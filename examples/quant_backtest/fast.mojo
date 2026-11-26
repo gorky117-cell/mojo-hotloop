@@ -1007,6 +1007,17 @@ def _capi_check_str_ptr(arg: PythonObject, str_tp: Int) raises -> PyObjectPtr:
     return arg._obj_ptr
 
 @always_inline
+def _capi_read_char_uptr(
+    p: PyObjectPtr,
+    i: Int,
+    is_ascii: Bool,
+    uptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
+) -> Int:
+    if is_ascii:
+        return Int(uptr[unsafe_offset=i])
+    return external_call["PyUnicode_ReadChar", Int](p, i)
+
+@always_inline
 def _py_slice_clamp(s_in: Int, e_in: Int, n: Int) -> Tuple[Int, Int]:
     var s = s_in + n if s_in < 0 else s_in
     var e = e_in + n if e_in < 0 else e_in
@@ -1231,7 +1242,7 @@ def _native_stateful_trailing_backtest(ticks: Int, start_price: Float64, stop_pc
                 cooldown = 5
         else:
             if (cooldown > 0):
-                cooldown = _checked_sub(cooldown, 1)
+                cooldown -= 1
             if (cooldown == 0):
                 units = _checked_div(_checked_mul(cash, _licm_2), price)
                 cash = 0.0
@@ -1274,7 +1285,7 @@ def _native_return_origin_stateful_trailing_backtest(ticks: Int, start_price: Fl
                 cooldown = 5
         else:
             if (cooldown > 0):
-                cooldown = _checked_sub(cooldown, 1)
+                cooldown -= 1
             if (cooldown == 0):
                 units = _checked_div(_checked_mul(cash, _licm_2), price)
                 cash = 0.0

@@ -17,7 +17,7 @@
 constant table promotion, and zero-copy _PyStr parameter propagation."""
 
 import ast
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Set, Tuple, Any
 
 _INT62_MAX = 1 << 62
 _INT62_MIN = -(1 << 62)
@@ -352,35 +352,86 @@ def analyze_int_intervals(
             else:
                 seen_assigns[v] = _join(seen_assigns.get(v), iv)
 
-        for st in ast.walk(body_mod):
-            if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
-                if st.value is not None:
-                    _record(st.target.id, _eval_int_interval_raw(st.value, intervals, pure_int_vars))
-            elif isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
-                _record(st.targets[0].id, _eval_int_interval_raw(st.value, intervals, pure_int_vars))
-            elif isinstance(st, ast.AugAssign) and isinstance(st.target, ast.Name):
-                v = st.target.id
-                if v in pure_int_vars:
-                    fake_bin = ast.BinOp(
-                        left=ast.Name(id=v, ctx=ast.Load()), op=st.op, right=st.value
-                    )
-                    _record(v, _eval_int_interval_raw(fake_bin, intervals, pure_int_vars))
-            elif isinstance(st, ast.For) and isinstance(st.target, ast.Name):
-                if isinstance(st.iter, ast.Call) and isinstance(st.iter.func, ast.Name) and st.iter.func.id == "range":
-                    rargs = st.iter.args
-                    if len(rargs) == 1:
-                        lo_r = 0
-                        stop_iv = _eval_int_interval_raw(rargs[0], intervals, pure_int_vars)
-                        hi_r = (stop_iv[1] - 1) if (stop_iv is not None and stop_iv is not _UNINIT and stop_iv[1] is not None) else None
-                        _record(st.target.id, (lo_r, hi_r))
-                    elif len(rargs) == 2:
-                        s_iv = _eval_int_interval_raw(rargs[0], intervals, pure_int_vars)
-                        e_iv = _eval_int_interval_raw(rargs[1], intervals, pure_int_vars)
-                        lo_r = s_iv[0] if (s_iv is not None and s_iv is not _UNINIT) else None
-                        hi_r = (e_iv[1] - 1) if (e_iv is not None and e_iv is not _UNINIT and e_iv[1] is not None) else None
-                        _record(st.target.id, (lo_r, hi_r))
-                    else:
-                        _record(st.target.id, (None, None))
+        def _clamp_with_cond(
+            base_ivs: Dict[str, Tuple[Optional[int], Optional[int]]],
+            cond: ast.expr,
+        ) -> Dict[str, Tuple[Optional[int], Optional[int]]]:
+            out = dict(base_ivs)
+            clauses = cond.values if (isinstance(cond, ast.BoolOp) and isinstance(cond.op, ast.And)) else [cond]
+            for cl in clauses:
+                if isinstance(cl, ast.Compare) and len(cl.ops) == 1:
+                    op, lhs, rhs = cl.ops[0], cl.left, cl.comparators[0]
+                    vname = None
+                    min_req = None
+                    c_r = _is_exact_int_const(rhs)
+                    c_l = _is_exact_int_const(lhs)
+                    if isinstance(lhs, ast.Name) and c_r is not None:
+                        if isinstance(op, ast.Gt):
+                            vname, min_req = lhs.id, c_r + 1
+                        elif isinstance(op, ast.GtE):
+                            vname, min_req = lhs.id, c_r
+                    elif isinstance(rhs, ast.Name) and c_l is not None:
+                        if isinstance(op, ast.Lt):
+                            vname, min_req = rhs.id, c_l + 1
+                        elif isinstance(op, ast.LtE):
+                            vname, min_req = rhs.id, c_l
+                    if vname and min_req is not None and vname in out:
+                        olo, ohi = out[vname]
+                        nlo = max(olo, min_req) if olo is not None else min_req
+                        out[vname] = (nlo, ohi)
+            return out
+
+        def _walk_stmts(stmts: List[ast.stmt], cur_ivs: Dict[str, Tuple[Optional[int], Optional[int]]]) -> None:
+            for st in stmts:
+                if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+                    if st.value is not None:
+                        _record(st.target.id, _eval_int_interval_raw(st.value, cur_ivs, pure_int_vars))
+                elif isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                    _record(st.targets[0].id, _eval_int_interval_raw(st.value, cur_ivs, pure_int_vars))
+                elif isinstance(st, ast.AugAssign) and isinstance(st.target, ast.Name):
+                    v = st.target.id
+                    if v in pure_int_vars:
+                        fake_bin = ast.BinOp(
+                            left=ast.Name(id=v, ctx=ast.Load()), op=st.op, right=st.value
+                        )
+                        _record(v, _eval_int_interval_raw(fake_bin, cur_ivs, pure_int_vars))
+                elif isinstance(st, ast.If):
+                    then_ivs = _clamp_with_cond(cur_ivs, st.test)
+                    _walk_stmts(st.body, then_ivs)
+                    _walk_stmts(st.orelse, cur_ivs)
+                elif isinstance(st, ast.For) and isinstance(st.target, ast.Name):
+                    if isinstance(st.iter, ast.Call) and isinstance(st.iter.func, ast.Name) and st.iter.func.id == "range":
+                        rargs = st.iter.args
+                        if len(rargs) == 1:
+                            lo_r = 0
+                            stop_iv = _eval_int_interval_raw(rargs[0], cur_ivs, pure_int_vars)
+                            hi_r = (stop_iv[1] - 1) if (stop_iv is not None and stop_iv is not _UNINIT and stop_iv[1] is not None) else None
+                            _record(st.target.id, (lo_r, hi_r))
+                        elif len(rargs) == 2:
+                            s_iv = _eval_int_interval_raw(rargs[0], cur_ivs, pure_int_vars)
+                            e_iv = _eval_int_interval_raw(rargs[1], cur_ivs, pure_int_vars)
+                            lo_r = s_iv[0] if (s_iv is not None and s_iv is not _UNINIT) else None
+                            hi_r = (e_iv[1] - 1) if (e_iv is not None and e_iv is not _UNINIT and e_iv[1] is not None) else None
+                            _record(st.target.id, (lo_r, hi_r))
+                        else:
+                            _record(st.target.id, (None, None))
+                    _walk_stmts(st.body, cur_ivs)
+                    _walk_stmts(st.orelse, cur_ivs)
+                elif isinstance(st, ast.While):
+                    then_ivs = _clamp_with_cond(cur_ivs, st.test)
+                    _walk_stmts(st.body, then_ivs)
+                    _walk_stmts(st.orelse, cur_ivs)
+                else:
+                    for ch_attr in ("body", "orelse", "handlers", "finalbody"):
+                        sub = getattr(st, ch_attr, None)
+                        if isinstance(sub, list):
+                            if ch_attr == "handlers":
+                                for h in sub:
+                                    _walk_stmts(getattr(h, "body", []), cur_ivs)
+                            else:
+                                _walk_stmts(sub, cur_ivs)
+
+        _walk_stmts(func_def.body, intervals)
 
         if iter_idx >= 2:
             # Standard widening to ensure fast convergence on counters (`i += 1`)
@@ -772,4 +823,517 @@ def find_repeated_pystr_ord(
         and ast.dump(cur.slice) == best[3]
     ):
         return best[1], best[2], best[3]
+    return None
+
+
+def _eval_int_interval_with_cond_mins(
+    node: ast.expr,
+    intervals: Dict[str, Tuple[Optional[int], Optional[int]]],
+    pure_int_vars: Set[str],
+    var_min_val: Dict[str, int],
+) -> Optional[Tuple[Optional[int], Optional[int]]]:
+    if not var_min_val:
+        return eval_int_interval(node, intervals, pure_int_vars)
+    clamped = dict(intervals)
+    for k, mv in var_min_val.items():
+        if k in clamped:
+            olo, ohi = clamped[k]
+            clamped[k] = (max(olo, mv) if olo is not None else mv, ohi)
+        elif k in pure_int_vars:
+            clamped[k] = (mv, None)
+    return eval_int_interval(node, clamped, pure_int_vars)
+
+
+def analyze_fixed_dp_lists(func_def: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """
+    Detect local fixed-size DP `list[int]` variables initialized via a single top-level
+    `for idx in range(bound): lst.append(...)` loop and row-swapped via trailing
+    `for k in range(bound): dst[k] = src[k]` inside an outer loop.
+    Returns analysis metadata enabling capacity preallocation, O(1) swap, and safe
+    bounded stack fast paths without altering semantics or overflow checks.
+    """
+    empty_decls: Dict[str, int] = {}
+    for idx, st in enumerate(func_def.body):
+        if (
+            isinstance(st, ast.AnnAssign)
+            and isinstance(st.target, ast.Name)
+            and isinstance(st.value, ast.List)
+            and len(st.value.elts) == 0
+            and ast.unparse(st.annotation) in ("list[int]", "List[int]")
+        ):
+            empty_decls[st.target.id] = idx
+    if len(empty_decls) < 1:
+        return None
+
+    # Disallow any return, call argument escape, aliasing, or mutation outside the init loop
+    list_names = set(empty_decls.keys())
+    init_loop_idx = -1
+    init_bound_expr: Optional[ast.expr] = None
+    init_bound_dump: str = ""
+    init_iv: str = ""
+    init_vals: Dict[str, ast.expr] = {}
+
+    for idx, st in enumerate(func_def.body):
+        if (
+            isinstance(st, ast.For)
+            and isinstance(st.target, ast.Name)
+            and not st.orelse
+            and isinstance(st.iter, ast.Call)
+            and isinstance(st.iter.func, ast.Name)
+            and st.iter.func.id == "range"
+            and len(st.iter.args) == 1
+            and st.body
+            and all(
+                isinstance(b, ast.Expr)
+                and isinstance(b.value, ast.Call)
+                and isinstance(b.value.func, ast.Attribute)
+                and b.value.func.attr == "append"
+                and isinstance(b.value.func.value, ast.Name)
+                and b.value.func.value.id in list_names
+                and len(b.value.args) == 1
+                for b in st.body
+            )
+        ):
+            appended = [b.value.func.value.id for b in st.body]  # type: ignore[union-attr]
+            if len(appended) == len(set(appended)) and set(appended) == list_names:
+                init_loop_idx = idx
+                init_bound_expr = st.iter.args[0]
+                init_bound_dump = ast.dump(init_bound_expr)
+                init_iv = st.target.id
+                init_vals = {
+                    b.value.func.value.id: b.value.args[0]  # type: ignore[union-attr]
+                    for b in st.body
+                }
+                break
+
+    if init_loop_idx < 0 or init_bound_expr is None:
+        return None
+    if any(decl_i >= init_loop_idx for decl_i in empty_decls.values()):
+        return None
+
+    # Ensure declarations and init are clean and vars never escape or resize outside init_loop
+    bound_names = {
+        n.id for n in ast.walk(init_bound_expr) if isinstance(n, ast.Name)
+    }
+    post_mod = ast.Module(body=func_def.body[init_loop_idx + 1 :], type_ignores=[])
+    for n in ast.walk(post_mod):
+        if isinstance(n, (ast.Assign, ast.AugAssign)) and isinstance(
+            getattr(n, "target", getattr(n, "targets", [None])[0]), ast.Name
+        ):
+            tname = n.target.id if isinstance(n, ast.AugAssign) else n.targets[0].id  # type: ignore[attr-defined]
+            if tname in list_names or tname in bound_names:
+                return None
+        elif isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id in list_names:
+            return None
+        elif isinstance(n, ast.Call):
+            for a in n.args:
+                if isinstance(a, ast.Name) and a.id in list_names:
+                    return None
+        elif isinstance(n, ast.Return) and isinstance(n.value, ast.Name) and n.value.id in list_names:
+            return None
+
+    # Verify list vars are not touched before init_loop_idx other than their empty decl
+    for idx in range(init_loop_idx):
+        if idx in empty_decls.values():
+            continue
+        for n in ast.walk(func_def.body[idx]):
+            if isinstance(n, ast.Name) and n.id in list_names:
+                return None
+
+    # Detect trailing row-copy loop `for k in range(bound): dst[k] = src[k]` where src is
+    # unconditionally overwritten row-by-row from 0..bound-1 before any next-row read
+    swap_loops: Dict[int, Tuple[str, str]] = {}
+    outer_row_loop_idx = -1
+    outer_row_bound: Optional[ast.expr] = None
+    for idx in range(init_loop_idx + 1, len(func_def.body)):
+        st = func_def.body[idx]
+        if (
+            isinstance(st, ast.For)
+            and isinstance(st.target, ast.Name)
+            and not st.orelse
+            and isinstance(st.iter, ast.Call)
+            and isinstance(st.iter.func, ast.Name)
+            and st.iter.func.id == "range"
+            and len(st.iter.args) == 2
+            and _is_exact_int_const(st.iter.args[0]) == 1
+            and len(st.body) >= 2
+        ):
+            last_st = st.body[-1]
+            if (
+                isinstance(last_st, ast.For)
+                and isinstance(last_st.target, ast.Name)
+                and not last_st.orelse
+                and isinstance(last_st.iter, ast.Call)
+                and isinstance(last_st.iter.func, ast.Name)
+                and last_st.iter.func.id == "range"
+                and len(last_st.iter.args) == 1
+                and ast.dump(last_st.iter.args[0]) == init_bound_dump
+                and len(last_st.body) == 1
+                and isinstance(last_st.body[0], ast.Assign)
+                and len(last_st.body[0].targets) == 1
+            ):
+                assign = last_st.body[0]
+                lhs, rhs = assign.targets[0], assign.value
+                kv = last_st.target.id
+                if (
+                    isinstance(lhs, ast.Subscript)
+                    and isinstance(lhs.value, ast.Name)
+                    and isinstance(lhs.slice, ast.Name)
+                    and lhs.slice.id == kv
+                    and isinstance(rhs, ast.Subscript)
+                    and isinstance(rhs.value, ast.Name)
+                    and isinstance(rhs.slice, ast.Name)
+                    and rhs.slice.id == kv
+                    and lhs.value.id in list_names
+                    and rhs.value.id in list_names
+                    and lhs.value.id != rhs.value.id
+                ):
+                    dst_v, src_v = lhs.value.id, rhs.value.id
+                    # Verify src_v[0] is written before any read of src_v and inner loop assigns src_v[j]
+                    s0 = st.body[0]
+                    src_0_written = (
+                        isinstance(s0, ast.Assign)
+                        and len(s0.targets) == 1
+                        and isinstance(s0.targets[0], ast.Subscript)
+                        and isinstance(s0.targets[0].value, ast.Name)
+                        and s0.targets[0].value.id == src_v
+                        and _is_exact_int_const(s0.targets[0].slice) == 0
+                    )
+                    dst_mutated = any(
+                        isinstance(b, (ast.Assign, ast.AugAssign))
+                        and any(
+                            isinstance(sub, ast.Subscript) and isinstance(sub.value, ast.Name) and sub.value.id == dst_v
+                            for sub in ast.walk(b if isinstance(b, ast.AugAssign) else b.targets[0])
+                        )
+                        for b in st.body[:-1]
+                    )
+                    if src_0_written and not dst_mutated:
+                        swap_loops[id(last_st)] = (dst_v, src_v)
+                        outer_row_loop_idx = idx
+                        outer_row_bound = st.iter.args[1]
+
+    # Check eligibility for StaticTuple[Int, 128] stack fast path when tail of func matches bounded DP
+    stack_safe = False
+    if (
+        len(empty_decls) == 2
+        and len(swap_loops) == 1
+        and outer_row_loop_idx == init_loop_idx + 1
+        and outer_row_bound is not None
+        and min(empty_decls.values()) == init_loop_idx - 2
+    ):
+        init_ok = all(
+            (isinstance(v, ast.Name) and v.id == init_iv)
+            or (_is_exact_int_const(v) is not None and 0 <= _is_exact_int_const(v) <= 16)
+            for v in init_vals.values()
+        )
+        # Ensure all arithmetic/assignments inside DP only add small bounded non-negative values
+        if init_ok:
+            stack_safe = True
+            row_st = func_def.body[outer_row_loop_idx]
+            small_cost_vars: Set[str] = set()
+            for sub in ast.walk(row_st):
+                if isinstance(sub, (ast.AnnAssign, ast.Assign)):
+                    tgt = sub.target if isinstance(sub, ast.AnnAssign) else sub.targets[0]
+                    if isinstance(tgt, ast.Name) and sub.value is not None:
+                        c = _is_exact_int_const(sub.value)
+                        if c is not None and 0 <= c <= 16:
+                            small_cost_vars.add(tgt.id)
+            for sub in ast.walk(row_st):
+                if isinstance(sub, ast.AugAssign):
+                    stack_safe = False
+                    break
+                if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.Add):
+                    r = sub.right
+                    rc = _is_exact_int_const(r)
+                    if not (
+                        (rc is not None and 0 <= rc <= 16)
+                        or (isinstance(r, ast.Name) and r.id in small_cost_vars)
+                    ):
+                        stack_safe = False
+                        break
+
+    return {
+        "list_vars": list_names,
+        "decl_indices": set(empty_decls.values()),
+        "init_loop_idx": init_loop_idx,
+        "bound_expr": init_bound_expr,
+        "swap_loops": swap_loops,
+        "stack_safe": stack_safe,
+        "outer_row_loop_idx": outer_row_loop_idx,
+        "outer_row_bound": outer_row_bound,
+    }
+
+
+def analyze_ptr_simd_loop(
+    for_node: ast.For,
+    ptr_float_vars: Set[str],
+    scalar_float_vars: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """
+    Recognize pure elementwise Float64 reduction (`acc += expr`) or extrema (`argmin`/`argmax`)
+    `for idx in range([start,] stop):` loops inside pointer-qualified functions for
+    4-wide `SIMD[DType.float64, 4]` codegen while preserving exact exception/bounds/order parity.
+    """
+    if (
+        not ptr_float_vars
+        or for_node.orelse
+        or not isinstance(for_node.target, ast.Name)
+        or not isinstance(for_node.iter, ast.Call)
+        or not isinstance(for_node.iter.func, ast.Name)
+        or for_node.iter.func.id != "range"
+        or len(for_node.iter.args) not in (1, 2)
+        or not for_node.body
+    ):
+        return None
+
+    ivar = for_node.target.id
+    start_expr: ast.expr = ast.Constant(value=0) if len(for_node.iter.args) == 1 else for_node.iter.args[0]
+    stop_expr: ast.expr = for_node.iter.args[0] if len(for_node.iter.args) == 1 else for_node.iter.args[1]
+
+    buf_offsets: Dict[str, Tuple[int, int]] = {}
+    loop_floats: Set[str] = set(scalar_float_vars)
+    sqrt_checks: List[ast.expr] = []
+    clamped_nonneg: Set[str] = set()
+    clamped_unit: Set[str] = set()
+
+    def _parse_ptr_sub(n: ast.Subscript) -> Optional[Tuple[str, int]]:
+        if not isinstance(n.value, ast.Name) or n.value.id not in ptr_float_vars or isinstance(n.slice, ast.Slice):
+            return None
+        bname = n.value.id
+        sl = n.slice
+        off: Optional[int] = None
+        if isinstance(sl, ast.Name) and sl.id == ivar:
+            off = 0
+        elif isinstance(sl, ast.BinOp) and isinstance(sl.left, ast.Name) and sl.left.id == ivar:
+            c = _is_exact_int_const(sl.right)
+            if c is not None:
+                if isinstance(sl.op, ast.Add):
+                    off = c
+                elif isinstance(sl.op, ast.Sub):
+                    off = -c
+        if off is None or abs(off) > 16:
+            return None
+        lo, hi = buf_offsets.get(bname, (off, off))
+        buf_offsets[bname] = (min(lo, off), max(hi, off))
+        return bname, off
+
+    def _is_safe_float_expr(e: ast.expr) -> bool:
+        if isinstance(e, ast.Constant) and isinstance(e.value, (int, float)) and not isinstance(e.value, bool):
+            return True
+        if isinstance(e, ast.Name):
+            return e.id in loop_floats
+        if isinstance(e, ast.UnaryOp) and isinstance(e.op, (ast.USub, ast.UAdd)):
+            return _is_safe_float_expr(e.operand)
+        if isinstance(e, ast.BinOp):
+            if isinstance(e.op, (ast.Add, ast.Sub, ast.Mult)):
+                return _is_safe_float_expr(e.left) and _is_safe_float_expr(e.right)
+            if isinstance(e.op, ast.Div):
+                # Allow division strictly by non-zero finite constant
+                if (
+                    isinstance(e.right, ast.Constant)
+                    and isinstance(e.right.value, (int, float))
+                    and not isinstance(e.right.value, bool)
+                    and float(e.right.value) != 0.0
+                ):
+                    return _is_safe_float_expr(e.left)
+                return False
+            return False
+        if isinstance(e, ast.Subscript):
+            return _parse_ptr_sub(e) is not None
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and isinstance(e.func.value, ast.Name) and e.func.value.id == "math":
+            if e.func.attr in ("sin", "cos", "fabs") and len(e.args) == 1:
+                return _is_safe_float_expr(e.args[0])
+            if e.func.attr == "atan2" and len(e.args) == 2:
+                return _is_safe_float_expr(e.args[0]) and _is_safe_float_expr(e.args[1])
+            if e.func.attr == "sqrt" and len(e.args) == 1:
+                if not _is_safe_float_expr(e.args[0]):
+                    return False
+                arg0 = e.args[0]
+                is_clamped = (
+                    isinstance(arg0, ast.Name) and arg0.id in clamped_nonneg
+                ) or (
+                    isinstance(arg0, ast.BinOp)
+                    and isinstance(arg0.op, ast.Sub)
+                    and isinstance(arg0.left, ast.Constant)
+                    and arg0.left.value == 1.0
+                    and isinstance(arg0.right, ast.Name)
+                    and arg0.right.id in clamped_unit
+                )
+                if not is_clamped:
+                    sqrt_checks.append(arg0)
+                return True
+        return False
+
+    def _is_simple_clamp_if(if_st: ast.If) -> Optional[Tuple[str, List[Tuple[str, ast.expr, ast.expr]]]]:
+        branches: List[Tuple[str, ast.expr, ast.expr]] = []
+        cur: Optional[ast.If] = if_st
+        target_v: Optional[str] = None
+        while cur is not None:
+            if (
+                len(cur.body) != 1
+                or not isinstance(cur.test, ast.Compare)
+                or len(cur.test.ops) != 1
+                or not isinstance(cur.test.left, ast.Name)
+            ):
+                return None
+            vn = cur.test.left.id
+            if target_v is None:
+                target_v = vn
+            elif target_v != vn:
+                return None
+            if vn not in loop_floats:
+                return None
+            op = cur.test.ops[0]
+            op_map = {ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}
+            if type(op) not in op_map:
+                return None
+            rhs_t = cur.test.comparators[0]
+            ass = cur.body[0]
+            if not (
+                isinstance(ass, ast.Assign)
+                and len(ass.targets) == 1
+                and isinstance(ass.targets[0], ast.Name)
+                and ass.targets[0].id == vn
+                and _is_safe_float_expr(rhs_t)
+                and _is_safe_float_expr(ass.value)
+            ):
+                return None
+            branches.append((op_map[type(op)], rhs_t, ass.value))
+            if not cur.orelse:
+                cur = None
+            elif len(cur.orelse) == 1 and isinstance(cur.orelse[0], ast.If):
+                cur = cur.orelse[0]
+            else:
+                return None
+        if target_v is None:
+            return None
+        return target_v, branches
+
+    # Validate body[:-1]
+    body = for_node.body
+    if len(body) < 1:
+        return None
+    for st in body[:-1]:
+        if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
+            if ast.unparse(st.annotation) != "float" or st.target.id == ivar or not _is_safe_float_expr(st.value):
+                return None
+            loop_floats.add(st.target.id)
+        elif isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+            tn = st.targets[0].id
+            if tn == ivar or not _is_safe_float_expr(st.value):
+                return None
+            loop_floats.add(tn)
+        elif isinstance(st, ast.If):
+            clamp = _is_simple_clamp_if(st)
+            if clamp is None:
+                return None
+            cv, cbr = clamp
+            # Track `[0.0, 1.0]` clamp for sqrt domain elision
+            has_ge_zero = any(op in ("<", "<=") and isinstance(r, ast.Constant) and float(r.value) >= 0.0 and isinstance(val, ast.Constant) and float(val.value) >= 0.0 for op, r, val in cbr)
+            has_le_one = any(op in (">", ">=") and isinstance(r, ast.Constant) and float(r.value) <= 1.0 and isinstance(val, ast.Constant) and float(val.value) <= 1.0 for op, r, val in cbr)
+            if has_ge_zero:
+                clamped_nonneg.add(cv)
+            if has_ge_zero and has_le_one:
+                clamped_unit.add(cv)
+        else:
+            return None
+
+    last = body[-1]
+    # Check Pattern 1: `acc += term` OR `acc = acc + term` / `acc = acc - term` / `acc = term + acc`
+    sum_match = None
+    if (
+        isinstance(last, ast.AugAssign)
+        and isinstance(last.target, ast.Name)
+        and isinstance(last.op, (ast.Add, ast.Sub))
+        and last.target.id in scalar_float_vars
+        and _is_safe_float_expr(last.value)
+    ):
+        sum_match = (last.target.id, "+" if isinstance(last.op, ast.Add) else "-", last.value)
+    elif (
+        isinstance(last, ast.Assign)
+        and len(last.targets) == 1
+        and isinstance(last.targets[0], ast.Name)
+        and last.targets[0].id in scalar_float_vars
+        and isinstance(last.value, ast.BinOp)
+        and isinstance(last.value.op, (ast.Add, ast.Sub))
+    ):
+        acc_cand = last.targets[0].id
+        if isinstance(last.value.left, ast.Name) and last.value.left.id == acc_cand and _is_safe_float_expr(last.value.right):
+            sum_match = (acc_cand, "+" if isinstance(last.value.op, ast.Add) else "-", last.value.right)
+        elif (
+            isinstance(last.value.op, ast.Add)
+            and isinstance(last.value.right, ast.Name)
+            and last.value.right.id == acc_cand
+            and _is_safe_float_expr(last.value.left)
+        ):
+            sum_match = (acc_cand, "+", last.value.left)
+
+    if sum_match is not None:
+        acc_var, op_str, term_node = sum_match
+        # Ensure acc_var was not referenced anywhere in body[:-1] or inside term_node
+        for st in body[:-1]:
+            if any(isinstance(n, ast.Name) and n.id == acc_var for n in ast.walk(st)):
+                return None
+        if any(isinstance(n, ast.Name) and n.id == acc_var for n in ast.walk(term_node)):
+            return None
+        if not buf_offsets:
+            return None
+        return {
+            "kind": "sum",
+            "ivar": ivar,
+            "start_expr": start_expr,
+            "stop_expr": stop_expr,
+            "buf_offsets": buf_offsets,
+            "acc_var": acc_var,
+            "op": op_str,
+            "term_expr": term_node,
+            "sqrt_checks": sqrt_checks,
+            "loop_floats": loop_floats,
+        }
+
+    # Check Pattern 2: `if cand < best_v: best_v = cand; best_idx = ivar` (or `>`)
+    if (
+        isinstance(last, ast.If)
+        and not last.orelse
+        and isinstance(last.test, ast.Compare)
+        and len(last.test.ops) == 1
+        and isinstance(last.test.ops[0], (ast.Lt, ast.Gt))
+        and isinstance(last.test.left, ast.Name)
+        and isinstance(last.test.comparators[0], ast.Name)
+        and len(last.body) == 2
+        and isinstance(last.body[0], ast.Assign)
+        and isinstance(last.body[1], ast.Assign)
+        and len(last.body[0].targets) == 1
+        and len(last.body[1].targets) == 1
+        and isinstance(last.body[0].targets[0], ast.Name)
+        and isinstance(last.body[1].targets[0], ast.Name)
+        and isinstance(last.body[0].value, ast.Name)
+        and isinstance(last.body[1].value, ast.Name)
+    ):
+        cand_var = last.test.left.id
+        best_var = last.test.comparators[0].id
+        if (
+            cand_var in loop_floats
+            and best_var in scalar_float_vars
+            and last.body[0].targets[0].id == best_var
+            and last.body[0].value.id == cand_var
+            and last.body[1].value.id == ivar
+            and buf_offsets
+        ):
+            best_idx_var = last.body[1].targets[0].id
+            for st in body[:-1]:
+                if any(isinstance(n, ast.Name) and n.id in (best_var, best_idx_var) for n in ast.walk(st)):
+                    return None
+            return {
+                "kind": "argmin" if isinstance(last.test.ops[0], ast.Lt) else "argmax",
+                "ivar": ivar,
+                "start_expr": start_expr,
+                "stop_expr": stop_expr,
+                "buf_offsets": buf_offsets,
+                "cand_var": cand_var,
+                "best_var": best_var,
+                "best_idx_var": best_idx_var,
+                "sqrt_checks": sqrt_checks,
+                "loop_floats": loop_floats,
+            }
     return None

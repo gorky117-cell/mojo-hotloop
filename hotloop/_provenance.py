@@ -238,10 +238,14 @@ class Entry:
         )
         self.context = self._pool + (self._types_tuple,)
     def __call__(self,*args):
-        if not self.root_valid():
+        fn = self.fn
+        if (fn.__code__ is not self.code or fn.__defaults__ is not self.defaults
+                or fn.__kwdefaults__ is not self.kwdefaults):
             raise ValueError(ERROR)
-        if self.context is None:
+        ctx = self.context
+        if ctx is None:
             self._prepare()
+            ctx = self.context
         elif not self._has_ndarray_type:
             _np_mod = sys.modules.get("numpy")
             if _np_mod is not None:
@@ -249,21 +253,32 @@ class Entry:
                 if _nd_type is not None:
                     self._has_ndarray_type = True
                     self._types_tuple = (*self._types_tuple[:7], _nd_type, True)
-                    self.context = self._pool + (self._types_tuple,)
-        if self.guards:
-            for namespace,name,bound,inner,bcode,code,defaults,kwdefaults in self.guards:
-                if (namespace.get(name) is not bound or _unwrap(bound) is not inner
-                    or bound.__code__ is not bcode or inner.__code__ is not code
+                    ctx = self._pool + (self._types_tuple,)
+                    self.context = ctx
+        guards = self.guards
+        if guards:
+            fn_type = types.FunctionType
+            for namespace,name,bound,inner,bcode,code,defaults,kwdefaults in guards:
+                if namespace.get(name) is not bound:
+                    raise ValueError(ERROR)
+                if type(bound) is not fn_type or type(bound.__dict__) is not dict or bound.__dict__.get("_original", bound) is not inner:
+                    raise ValueError(ERROR)
+                if (bound.__code__ is not bcode or inner.__code__ is not code
                     or inner.__defaults__ is not defaults or inner.__kwdefaults__ is not kwdefaults):
                     raise ValueError(ERROR)
-        for namespace,source,name,expected in self.builtin_guards:
-            if namespace.get(name,source.get(name)) is not expected:
-                raise ValueError(ERROR)
-        if self.math_guards:
-            for namespace,name,expected in self.math_guards:
-                if namespace.get("math") is not math or math.__dict__.get(name) is not expected:
+        builtin_guards = self.builtin_guards
+        if builtin_guards:
+            for namespace,source,name,expected in builtin_guards:
+                if namespace.get(name,source.get(name)) is not expected:
                     raise ValueError(ERROR)
-        return self.raw(self.context,*args)
+        math_guards = self.math_guards
+        if math_guards:
+            m_mod = math
+            m_dict = m_mod.__dict__
+            for namespace,name,expected in math_guards:
+                if namespace.get("math") is not m_mod or m_dict.get(name) is not expected:
+                    raise ValueError(ERROR)
+        return self.raw(ctx,*args)
 
 def bind(fn,raw,module):
     """Called only after existing artifact/ABI/inode verification and loading."""

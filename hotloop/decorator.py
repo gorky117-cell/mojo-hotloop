@@ -191,21 +191,29 @@ def _find_and_load_native_fn(fn: Callable):
     return None, None, reason, mod_file, source_hash, source_stamp
 
 
+_ENV_DATA = getattr(os.environ, "_data", None)
+
+
+def _fast_env_truthy(key_bytes: bytes, key_str: str) -> bool:
+    if _ENV_DATA is not None:
+        raw = _ENV_DATA.get(key_bytes)
+        if raw is None:
+            return False
+        if raw == b"1" or raw == b"true" or raw == b"yes":
+            return True
+        if raw == b"0" or raw == b"false" or raw == b"no" or raw == b"":
+            return False
+        return raw.decode("utf-8", "surrogateescape").strip().lower() in ("1", "true", "yes")
+    val = os.environ.get(key_str)
+    return val is not None and val.strip().lower() in ("1", "true", "yes")
+
+
 def _is_strict_active(explicit_strict: bool) -> bool:
-    if explicit_strict:
-        return True
-    if "HOTLOOP_STRICT" not in os.environ:
-        return False
-    val = os.environ["HOTLOOP_STRICT"].strip().lower()
-    return val in ("1", "true", "yes")
+    return explicit_strict or _fast_env_truthy(b"HOTLOOP_STRICT", "HOTLOOP_STRICT")
+
 
 def _is_force_native(explicit_force: bool, explicit_strict: bool) -> bool:
-    if explicit_force or explicit_strict:
-        return True
-    if "HOTLOOP_FORCE_NATIVE" not in os.environ:
-        return False
-    val = os.environ["HOTLOOP_FORCE_NATIVE"].strip().lower()
-    return val in ("1", "true", "yes")
+    return explicit_force or explicit_strict or _fast_env_truthy(b"HOTLOOP_FORCE_NATIVE", "HOTLOOP_FORCE_NATIVE")
 
 _SCALAR_EXACT_TYPES = frozenset((int, float, str, bool))
 _BASE_ALLOWED_TUPLE = (int, float, str, bool, list, array.array, memoryview)
@@ -447,6 +455,22 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
     last_check_time = 0.0
     _returns_list_str, _min_buf_len, _min_list_len = _compute_perf_profile(fn)
     _warned_slower = False
+    _environ = os.environ
+    _environ_get = _environ.get
+    _scalar_exact = _SCALAR_EXACT_TYPES
+    _strict_flag = strict
+    _arr_cls = array.array
+    _mv_cls = memoryview
+
+    _fast_env = _fast_env_truthy
+
+    def _compute_is_forced():
+        return (
+            wrapper._force_native
+            or _strict_flag
+            or _fast_env(b"HOTLOOP_FORCE_NATIVE", "HOTLOOP_FORCE_NATIVE")
+            or _fast_env(b"HOTLOOP_STRICT", "HOTLOOP_STRICT")
+        )
 
     def python_semantics(args, kwargs, reason):
         if _is_strict_active(strict):
@@ -462,7 +486,7 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
         nonlocal last_check_time, _warned_slower
         comp = wrapper._compiled
         if comp is not None:
-            if provenance_entry is not None and not provenance_entry.root_valid():
+            if provenance_entry is not None and comp is not provenance_entry and not provenance_entry.root_valid():
                 return python_semantics(args, kwargs, "callable code/default ownership changed")
             if not _can_bind_sig:
                 return python_semantics(args, kwargs, "callable signature requires Python execution")
@@ -478,32 +502,41 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
                 call_args = args
                 call_kwargs = kwargs
 
-            allowed_tuple, buf_types, nd_cls = _get_allowed_types()
-            is_forced = (
-                wrapper._force_native
-                or strict
-                or ("HOTLOOP_FORCE_NATIVE" in os.environ and os.environ["HOTLOOP_FORCE_NATIVE"].strip().lower() in ("1", "true", "yes"))
-                or ("HOTLOOP_STRICT" in os.environ and os.environ["HOTLOOP_STRICT"].strip().lower() in ("1", "true", "yes"))
-            )
-            needs_slower = (not is_forced) and _returns_list_str
+            is_forced = None
+            needs_slower = False
+            if _returns_list_str:
+                is_forced = _compute_is_forced()
+                needs_slower = not is_forced
+            nd_cls = _CACHED_ND_CLS
             for value in call_args:
                 vt = type(value)
-                if vt in _SCALAR_EXACT_TYPES:
+                if vt in _scalar_exact:
                     continue
                 if vt is list:
-                    if not is_forced and not needs_slower and len(value) < _min_list_len:
-                        needs_slower = True
+                    if not needs_slower:
+                        if is_forced is None:
+                            is_forced = _compute_is_forced()
+                        if not is_forced and len(value) < _min_list_len:
+                            needs_slower = True
                     continue
-                if vt in buf_types:
-                    if not _is_valid_native_buffer(value, nd_cls):
+                if nd_cls is None:
+                    _, _, nd_cls = _get_allowed_types()
+                if vt is nd_cls or vt is _arr_cls or vt is _mv_cls:
+                    try:
+                        buf_len = len(value)
+                    except TypeError:
                         return python_semantics(args, kwargs, "buffer layout requires Python semantics")
-                    if not is_forced and not needs_slower and len(value) < _min_buf_len:
+                    if is_forced is None:
+                        is_forced = _compute_is_forced()
+                    if not is_forced and buf_len < _min_buf_len:
+                        if not _is_valid_native_buffer(value, nd_cls):
+                            return python_semantics(args, kwargs, "buffer layout requires Python semantics")
                         needs_slower = True
                     continue
                 return python_semantics(args, kwargs, "input requires Python object semantics")
 
             if needs_slower:
-                if "HOTLOOP_STRICT_PERF" in os.environ and os.environ["HOTLOOP_STRICT_PERF"].strip().lower() in ("1", "true", "yes"):
+                if _fast_env(b"HOTLOOP_STRICT_PERF", "HOTLOOP_STRICT_PERF"):
                     wrapper._last_backend = "performance_not_qualified"
                     raise HotloopNativeExecutionError(
                         f"Strict performance mode enabled: native Mojo backend for '{fn.__name__}' is not "

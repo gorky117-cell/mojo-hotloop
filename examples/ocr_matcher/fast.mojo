@@ -1007,6 +1007,17 @@ def _capi_check_str_ptr(arg: PythonObject, str_tp: Int) raises -> PyObjectPtr:
     return arg._obj_ptr
 
 @always_inline
+def _capi_read_char_uptr(
+    p: PyObjectPtr,
+    i: Int,
+    is_ascii: Bool,
+    uptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
+) -> Int:
+    if is_ascii:
+        return Int(uptr[unsafe_offset=i])
+    return external_call["PyUnicode_ReadChar", Int](p, i)
+
+@always_inline
 def _py_slice_clamp(s_in: Int, e_in: Int, n: Int) -> Tuple[Int, Int]:
     var s = s_in + n if s_in < 0 else s_in
     var e = e_in + n if e_in < 0 else e_in
@@ -1215,45 +1226,75 @@ def _native_levenshtein_distance(s1: _PyStr, s2: _PyStr, max_dist: Int) raises -
         diff = _checked_neg(diff)
     if (diff > max_dist):
         return _checked_add(max_dist, 1)
-    var prev: List[Int] = List[Int]()
-    var curr: List[Int] = List[Int]()
-    for j in range((n + 1)):
-        prev.append(j)
-        curr.append(0)
-    for i in range(1, (m + 1)):
-        var _hotloop_origin_list_rhs_1 = i
-        curr[_checked_list_assignment_index(0, len(curr))] = _hotloop_origin_list_rhs_1
-        var min_row: Int = i
-        var ch1: Codepoint = s1.get_cp_unchecked((i - 1))
-        for j in range(1, (n + 1)):
-            var cost: Int = 1
-            if (Int(ch1) == s2.get_ord_unchecked((j - 1))):
-                cost = 0
-            var del_cost: Int = _checked_add(prev[j], 1)
-            var ins_cost: Int = _checked_add(curr[(j - 1)], 1)
-            var sub_cost: Int = _checked_add(prev[(j - 1)], cost)
-            var val: Int = del_cost
-            if (ins_cost < val):
-                val = ins_cost
-            if (sub_cost < val):
-                val = sub_cost
-            var _hotloop_origin_list_rhs_2 = val
-            curr[j] = _hotloop_origin_list_rhs_2
-            if (val < min_row):
-                min_row = val
-        if (min_row > max_dist):
-            return _checked_add(max_dist, 1)
+    var _dp_bnd_1: Int = (n + 1)
+    var _dp_m_2: Int = (m + 1)
+    if (_dp_bnd_1 > 0) and (_dp_bnd_1 <= 128) and (_dp_m_2 < 1000000000):
+        var prev = StaticTuple[Int, 128](fill=0)
+        var curr = StaticTuple[Int, 128](fill=0)
         for j in range((n + 1)):
-            var _hotloop_origin_list_rhs_3 = curr[j]
-            prev[j] = _hotloop_origin_list_rhs_3
-    return prev[_checked_pos_list_index(n, len(prev))]
+            prev[j] = j
+            curr[j] = 0
+        for i in range(1, (m + 1)):
+            curr[_checked_list_assignment_index(0, _dp_bnd_1)] = i
+            var min_row: Int = i
+            var ch1: Codepoint = s1.get_cp_unchecked((i - 1))
+            for j in range(1, (n + 1)):
+                var cost: Int = 1
+                if (Int(ch1) == s2.get_ord_unchecked((j - 1))):
+                    cost = 0
+                var del_cost: Int = (prev[j] + 1)
+                var ins_cost: Int = (curr[(j - 1)] + 1)
+                var sub_cost: Int = (prev[(j - 1)] + cost)
+                var val: Int = del_cost
+                if (ins_cost < val):
+                    val = ins_cost
+                if (sub_cost < val):
+                    val = sub_cost
+                curr[j] = val
+                if (val < min_row):
+                    min_row = val
+            if (min_row > max_dist):
+                return _checked_add(max_dist, 1)
+            swap(prev, curr)
+        return prev[_checked_pos_list_index(n, _dp_bnd_1)]
+    else:
+        var prev: List[Int] = List[Int](capacity=max(0, _dp_bnd_1))
+        var curr: List[Int] = List[Int](capacity=max(0, _dp_bnd_1))
+        for j in range((n + 1)):
+            prev.append(j)
+            curr.append(0)
+        for i in range(1, (m + 1)):
+            var _hotloop_origin_list_rhs_3 = i
+            curr[_checked_list_assignment_index(0, len(curr))] = _hotloop_origin_list_rhs_3
+            var min_row: Int = i
+            var ch1: Codepoint = s1.get_cp_unchecked((i - 1))
+            for j in range(1, (n + 1)):
+                var cost: Int = 1
+                if (Int(ch1) == s2.get_ord_unchecked((j - 1))):
+                    cost = 0
+                var del_cost: Int = _checked_add(prev[j], 1)
+                var ins_cost: Int = _checked_add(curr[(j - 1)], 1)
+                var sub_cost: Int = _checked_add(prev[(j - 1)], cost)
+                var val: Int = del_cost
+                if (ins_cost < val):
+                    val = ins_cost
+                if (sub_cost < val):
+                    val = sub_cost
+                var _hotloop_origin_list_rhs_4 = val
+                curr[j] = _hotloop_origin_list_rhs_4
+                if (val < min_row):
+                    min_row = val
+            if (min_row > max_dist):
+                return _checked_add(max_dist, 1)
+            swap(prev, curr)
+        return prev[_checked_pos_list_index(n, len(prev))]
 
 def _native_find_closest_match(query: _PyStr, candidates: List[_PyStr], max_distance: Int) raises -> Int:
     var best_idx: Int = -1
     var best_dist: Int = _checked_add(max_distance, 1)
     var num_candidates: Int = _len(candidates)
     for i in range(num_candidates):
-        var cand: _PyStr = candidates[i].copy()
+        ref cand = candidates[i]
         var dist: Int = _native_levenshtein_distance(query, cand, _checked_sub(best_dist, 1))
         if (dist < best_dist):
             best_dist = dist
@@ -1271,7 +1312,7 @@ def _native_return_origin_find_closest_match(query: _PyStr, candidates: List[_Py
     var best_dist: Int = _checked_add(max_distance, 1)
     var num_candidates: Int = _len(candidates)
     for i in range(num_candidates):
-        var cand: _PyStr = candidates[i].copy()
+        ref cand = candidates[i]
         var dist: Int = _native_levenshtein_distance(query, cand, _checked_sub(best_dist, 1))
         if (dist < best_dist):
             best_dist = dist

@@ -1007,6 +1007,17 @@ def _capi_check_str_ptr(arg: PythonObject, str_tp: Int) raises -> PyObjectPtr:
     return arg._obj_ptr
 
 @always_inline
+def _capi_read_char_uptr(
+    p: PyObjectPtr,
+    i: Int,
+    is_ascii: Bool,
+    uptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
+) -> Int:
+    if is_ascii:
+        return Int(uptr[unsafe_offset=i])
+    return external_call["PyUnicode_ReadChar", Int](p, i)
+
+@always_inline
 def _py_slice_clamp(s_in: Int, e_in: Int, n: Int) -> Tuple[Int, Int]:
     var s = s_in + n if s_in < 0 else s_in
     var e = e_in + n if e_in < 0 else e_in
@@ -1198,10 +1209,22 @@ def _hotloop_context_spec_impl() raises -> PythonObject:
     return PythonObject(String('{"builtins":{"chunk_document":["len"],"chunk_document_offsets":["len"]},"calls":{"chunk_document":[],"chunk_document_offsets":[]},"canonical":[0,1,2,3,4,5,9,10,11,12,13,14,15,16,20,21],"codes":{"chunk_document":"9a60db27637725574c1e9d8ebdd9d6359a4790d2bb5413547fdd76d1a2ff485d","chunk_document_offsets":"c527696d069be1440496b455208f82734670b42312e8ecabfab19c09e6a5b769"},"constants":[["chunk_document",1],["chunk_document",1],["chunk_document",1],["chunk_document",2],["chunk_document",1],["chunk_document",3],["chunk_document",4],["chunk_document",5],["chunk_document",6],["chunk_document",2],["chunk_document",2],["chunk_document_offsets",1],["chunk_document_offsets",1],["chunk_document_offsets",1],["chunk_document_offsets",2],["chunk_document_offsets",1],["chunk_document_offsets",3],["chunk_document_offsets",4],["chunk_document_offsets",5],["chunk_document_offsets",6],["chunk_document_offsets",2],["chunk_document_offsets",2]],"math":{"chunk_document":[],"chunk_document_offsets":[]},"profile":"cpython-3.12.16-pylong30-linux-x86_64-gil","version":1}'))
 
 def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: Int) raises -> PythonObject:
+    var _py_len_text: Int = external_call["PyUnicode_GetLength", Int](text)
+    var _utf8_sz_text: Int = 0
+    var _utf8_opt_text = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](text, Pointer(to=_utf8_sz_text))
+    var _is_ascii_text: Bool = False
+    var _dummy_u8_text: UInt8 = 0
+    var _raw_ptr_text = Pointer(to=_dummy_u8_text).unsafe_bitcast[UnsafePointer[UInt8, ImmUntrackedOrigin]]()[]
+    if _utf8_opt_text:
+        if _utf8_sz_text == _py_len_text:
+            _is_ascii_text = True
+            _raw_ptr_text = _utf8_opt_text.unsafe_value()
+    else:
+        external_call["PyErr_Clear", NoneType]()
     var chunks = PythonObject(from_owned=external_call["PyList_New", PyObjectPtr](0))
     if not chunks._obj_ptr:
         raise Error("MemoryError")
-    var n: Int = external_call["PyUnicode_GetLength", Int](text)
+    var n: Int = _py_len_text
     if ((n == 0) or (chunk_size <= 0)):
         return chunks^
     var step: Int = _checked_sub(chunk_size, chunk_overlap)
@@ -1211,8 +1234,7 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
     while (start < n):
         var ideal_end: Int = _checked_add(start, chunk_size)
         if (ideal_end >= n):
-            var _sln_1 = external_call["PyUnicode_GetLength", Int](text)
-            var _slb_2 = _py_slice_clamp(start, n, _sln_1)
+            var _slb_2 = _py_slice_clamp(start, n, _py_len_text)
             var _subp_3 = external_call["PyUnicode_Substring", PyObjectPtr](text, _slb_2[0], _slb_2[1])
             if not _subp_3:
                 raise Error("MemoryError")
@@ -1227,7 +1249,7 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
         var boundary: Int = -1
         var idx: Int = ideal_end
         while (idx > lookback_limit):
-            var ch: Int = external_call["PyUnicode_ReadChar", Int](text, _checked_index(idx, external_call["PyUnicode_GetLength", Int](text)))
+            var ch: Int = _capi_read_char_uptr(text, _checked_index(idx, _py_len_text), _is_ascii_text, _raw_ptr_text)
             if ((ch == 32) or (ch == 10) or (ch == 9)):
                 boundary = idx
                 break
@@ -1235,8 +1257,7 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
         var end: Int = ideal_end
         if (boundary > start):
             end = boundary
-        var _sln_5 = external_call["PyUnicode_GetLength", Int](text)
-        var _slb_6 = _py_slice_clamp(start, end, _sln_5)
+        var _slb_6 = _py_slice_clamp(start, end, _py_len_text)
         var _subp_7 = external_call["PyUnicode_Substring", PyObjectPtr](text, _slb_6[0], _slb_6[1])
         if not _subp_7:
             raise Error("MemoryError")

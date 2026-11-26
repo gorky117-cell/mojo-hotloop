@@ -1007,6 +1007,17 @@ def _capi_check_str_ptr(arg: PythonObject, str_tp: Int) raises -> PyObjectPtr:
     return arg._obj_ptr
 
 @always_inline
+def _capi_read_char_uptr(
+    p: PyObjectPtr,
+    i: Int,
+    is_ascii: Bool,
+    uptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
+) -> Int:
+    if is_ascii:
+        return Int(uptr[unsafe_offset=i])
+    return external_call["PyUnicode_ReadChar", Int](p, i)
+
+@always_inline
 def _py_slice_clamp(s_in: Int, e_in: Int, n: Int) -> Tuple[Int, Int]:
     var s = s_in + n if s_in < 0 else s_in
     var e = e_in + n if e_in < 0 else e_in
@@ -1375,13 +1386,13 @@ def _native_scrub_pii(text: _PyStr) raises -> String:
                 var candidate: String = text[i:_checked_add(i, 10)]
                 var boundary_after: Bool = True
                 if not ((_checked_add(i, 10) == n)):
-                    var _cse_ord_1: Int = text.get_ord_unchecked((i + 10))
+                    var _cse_ord_1: Int = text.get_ord_unchecked(_checked_add(i, 10))
                     boundary_after = (not (((_cse_ord_1 >= 65) and (_cse_ord_1 <= 90)) or ((_cse_ord_1 >= 48) and (_cse_ord_1 <= 57))))
                 if (boundary_after and _py_bool(_native_check_pan(_PyStr(candidate)))):
                     result.write('[REDACTED_PAN]')
                     i = _checked_add(i, 10)
                     continue
-        var is_num_start: Bool = (((Int(ch) >= 48) and (Int(ch) <= 57)) or ((Int(ch) == 43) and (_checked_add(i, 1) < n) and (text.get_ord_unchecked((i + 1)) >= 48) and (text.get_ord_unchecked((i + 1)) <= 57)))
+        var is_num_start: Bool = (((Int(ch) >= 48) and (Int(ch) <= 57)) or ((Int(ch) == 43) and (_checked_add(i, 1) < n) and (text.get_ord_unchecked(_checked_add(i, 1)) >= 48) and (text.get_ord_unchecked(_checked_add(i, 1)) <= 57)))
         var boundary_before: Bool = True
         if not ((i == 0)):
             var _cse_ord_2: Int = text.get_ord(_checked_sub(i, 1))
@@ -1396,7 +1407,7 @@ def _native_scrub_pii(text: _PyStr) raises -> String:
                     i = _checked_add(i, 1)
                 elif ((Int(curr) == 43) and (i == start_idx)):
                     i = _checked_add(i, 1)
-                elif (((Int(curr) == 32) or (Int(curr) == 45)) and ((_checked_add(i, 1) < n) and (text.get_ord_unchecked((i + 1)) >= 48) and (text.get_ord_unchecked((i + 1)) <= 57))):
+                elif (((Int(curr) == 32) or (Int(curr) == 45)) and ((_checked_add(i, 1) < n) and (text.get_ord_unchecked(_checked_add(i, 1)) >= 48) and (text.get_ord_unchecked(_checked_add(i, 1)) <= 57))):
                     i = _checked_add(i, 1)
                 else:
                     break
@@ -1436,7 +1447,7 @@ def _native_return_origin_scrub_pii(text: _PyStr) raises -> Tuple[String, Int, I
                 var candidate: String = text[i:_checked_add(i, 10)]
                 var boundary_after: Bool = True
                 if not ((_checked_add(i, 10) == n)):
-                    var _cse_ord_1: Int = text.get_ord_unchecked((i + 10))
+                    var _cse_ord_1: Int = text.get_ord_unchecked(_checked_add(i, 10))
                     boundary_after = (not (((_cse_ord_1 >= 65) and (_cse_ord_1 <= 90)) or ((_cse_ord_1 >= 48) and (_cse_ord_1 <= 57))))
                 if (boundary_after and _py_bool(_native_check_pan(_PyStr(candidate)))):
                     if result.byte_length() == 0:
@@ -1449,7 +1460,7 @@ def _native_return_origin_scrub_pii(text: _PyStr) raises -> Tuple[String, Int, I
                     result.write(_hotloop_origin_index_1)
                     i = _checked_add(i, 10)
                     continue
-        var is_num_start: Bool = (((Int(ch) >= 48) and (Int(ch) <= 57)) or ((Int(ch) == 43) and (_checked_add(i, 1) < n) and (text.get_ord_unchecked((i + 1)) >= 48) and (text.get_ord_unchecked((i + 1)) <= 57)))
+        var is_num_start: Bool = (((Int(ch) >= 48) and (Int(ch) <= 57)) or ((Int(ch) == 43) and (_checked_add(i, 1) < n) and (text.get_ord_unchecked(_checked_add(i, 1)) >= 48) and (text.get_ord_unchecked(_checked_add(i, 1)) <= 57)))
         var boundary_before: Bool = True
         if not ((i == 0)):
             var _cse_ord_2: Int = text.get_ord(_checked_sub(i, 1))
@@ -1464,7 +1475,7 @@ def _native_return_origin_scrub_pii(text: _PyStr) raises -> Tuple[String, Int, I
                     i = _checked_add(i, 1)
                 elif ((Int(curr) == 43) and (i == start_idx)):
                     i = _checked_add(i, 1)
-                elif (((Int(curr) == 32) or (Int(curr) == 45)) and ((_checked_add(i, 1) < n) and (text.get_ord_unchecked((i + 1)) >= 48) and (text.get_ord_unchecked((i + 1)) <= 57))):
+                elif (((Int(curr) == 32) or (Int(curr) == 45)) and ((_checked_add(i, 1) < n) and (text.get_ord_unchecked(_checked_add(i, 1)) >= 48) and (text.get_ord_unchecked(_checked_add(i, 1)) <= 57))):
                     i = _checked_add(i, 1)
                 else:
                     break

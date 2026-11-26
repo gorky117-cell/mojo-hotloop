@@ -1007,6 +1007,17 @@ def _capi_check_str_ptr(arg: PythonObject, str_tp: Int) raises -> PyObjectPtr:
     return arg._obj_ptr
 
 @always_inline
+def _capi_read_char_uptr(
+    p: PyObjectPtr,
+    i: Int,
+    is_ascii: Bool,
+    uptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
+) -> Int:
+    if is_ascii:
+        return Int(uptr[unsafe_offset=i])
+    return external_call["PyUnicode_ReadChar", Int](p, i)
+
+@always_inline
 def _py_slice_clamp(s_in: Int, e_in: Int, n: Int) -> Tuple[Int, Int]:
     var s = s_in + n if s_in < 0 else s_in
     var e = e_in + n if e_in < 0 else e_in
@@ -1369,34 +1380,99 @@ def _ptr_find_closest_point_to_ray(xs: UnsafePointer[Float64, ImmUntrackedOrigin
     _hotloop_origin_np_best_idx = False
     var min_dist_sq: Float64 = 1e+30
     _hotloop_origin_np_min_dist_sq = False
-    for i in range(n):
-        _hotloop_origin_np_i = False
-        var vx: Float64 = _checked_sub(xs[unsafe_offset=i], ray_ox)
-        _hotloop_origin_np_vx = (_np_xs or _hotloop_origin_np_ray_ox)
-        var vy: Float64 = _checked_sub(ys[unsafe_offset=i], ray_oy)
-        _hotloop_origin_np_vy = (_np_ys or _hotloop_origin_np_ray_oy)
-        var vz: Float64 = _checked_sub(zs[unsafe_offset=i], ray_oz)
-        _hotloop_origin_np_vz = (_np_zs or _hotloop_origin_np_ray_oz)
-        var t: Float64 = _checked_add(_checked_add(_checked_mul(vx, dx), _checked_mul(vy, dy)), _checked_mul(vz, dz))
-        _hotloop_origin_np_t = (((_hotloop_origin_np_vx or _hotloop_origin_np_dx) or (_hotloop_origin_np_vy or _hotloop_origin_np_dy)) or (_hotloop_origin_np_vz or _hotloop_origin_np_dz))
-        if (t < 0.0):
-            t = 0.0
-            _hotloop_origin_np_t = False
-        var wx: Float64 = _checked_sub(vx, _checked_mul(t, dx))
-        _hotloop_origin_np_wx = (_hotloop_origin_np_vx or (_hotloop_origin_np_t or _hotloop_origin_np_dx))
-        var wy: Float64 = _checked_sub(vy, _checked_mul(t, dy))
-        _hotloop_origin_np_wy = (_hotloop_origin_np_vy or (_hotloop_origin_np_t or _hotloop_origin_np_dy))
-        var wz: Float64 = _checked_sub(vz, _checked_mul(t, dz))
-        _hotloop_origin_np_wz = (_hotloop_origin_np_vz or (_hotloop_origin_np_t or _hotloop_origin_np_dz))
-        var dist_sq: Float64 = _checked_add(_checked_add(_checked_mul(wx, wx), _checked_mul(wy, wy)), _checked_mul(wz, wz))
-        _hotloop_origin_np_dist_sq = ((_hotloop_origin_np_wx or _hotloop_origin_np_wy) or _hotloop_origin_np_wz)
-        if (dist_sq < min_dist_sq):
-            min_dist_sq = dist_sq
-            _hotloop_origin_np_min_dist_sq = _hotloop_origin_np_dist_sq
-            best_idx = i
+    var _s_start_1: Int = 0
+    var _s_stop_2: Int = n
+    var _s_safe_3: Bool = (_s_start_1 >= 0)
+    _s_safe_3 = _s_safe_3 and (_s_stop_2 <= _len_xs)
+    _s_safe_3 = _s_safe_3 and (_s_stop_2 <= _len_ys)
+    _s_safe_3 = _s_safe_3 and (_s_stop_2 <= _len_zs)
+    if _s_safe_3 and ((_s_stop_2 - _s_start_1) >= 8):
+        var i: Int = _s_start_1
+        var _s_best_v_4 = SIMD[DType.float64, 4](min_dist_sq)
+        var _s_best_i_5 = SIMD[DType.int64, 4](-1)
+        var _s_step_6 = SIMD[DType.int64, 4](0, 1, 2, 3)
+        while (i + 4) <= _s_stop_2:
+            var vx = (xs.unsafe_load[width=4](i) - ray_ox)
+            var vy = (ys.unsafe_load[width=4](i) - ray_oy)
+            var vz = (zs.unsafe_load[width=4](i) - ray_oz)
+            var t = (((vx * dx) + (vy * dy)) + (vz * dz))
+            t = t.lt(SIMD[DType.float64, 4](0.0)).select(SIMD[DType.float64, 4](0.0), t)
+            var wx = (vx - (t * dx))
+            var wy = (vy - (t * dy))
+            var wz = (vz - (t * dz))
+            var dist_sq = (((wx * wx) + (wy * wy)) + (wz * wz))
+            var _s_mask_8 = dist_sq.lt(_s_best_v_4)
+            if any(_s_mask_8):
+                _s_best_v_4 = _s_mask_8.select(dist_sq, _s_best_v_4)
+                _s_best_i_5 = _s_mask_8.select(SIMD[DType.int64, 4](i) + _s_step_6, _s_best_i_5)
+            i += 4
+        var _s_chg_7: Bool = False
+        for _ln_9 in range(4):
+            var _dv_10 = _s_best_v_4[_ln_9]
+            var _iv_11 = Int(_s_best_i_5[_ln_9])
+            if (_dv_10 < min_dist_sq) or ((_dv_10 == min_dist_sq) and (_iv_11 >= 0) and ((best_idx < 0) or (_iv_11 < best_idx))):
+                min_dist_sq = _dv_10
+                best_idx = _iv_11
+                _s_chg_7 = True
+        if _s_chg_7:
             _hotloop_origin_0 = -1
             _hotloop_origin_0_item = -1
-            _hotloop_origin_np_best_idx = _hotloop_origin_np_i
+        while i < _s_stop_2:
+            var vx: Float64 = _checked_sub(xs[unsafe_offset=_checked_pos_list_index(i, _len_xs)], ray_ox)
+            _hotloop_origin_np_vx = (_np_xs or _hotloop_origin_np_ray_ox)
+            var vy: Float64 = _checked_sub(ys[unsafe_offset=_checked_pos_list_index(i, _len_ys)], ray_oy)
+            _hotloop_origin_np_vy = (_np_ys or _hotloop_origin_np_ray_oy)
+            var vz: Float64 = _checked_sub(zs[unsafe_offset=_checked_pos_list_index(i, _len_zs)], ray_oz)
+            _hotloop_origin_np_vz = (_np_zs or _hotloop_origin_np_ray_oz)
+            var t: Float64 = _checked_add(_checked_add(_checked_mul(vx, dx), _checked_mul(vy, dy)), _checked_mul(vz, dz))
+            _hotloop_origin_np_t = (((_hotloop_origin_np_vx or _hotloop_origin_np_dx) or (_hotloop_origin_np_vy or _hotloop_origin_np_dy)) or (_hotloop_origin_np_vz or _hotloop_origin_np_dz))
+            if (t < 0.0):
+                t = 0.0
+                _hotloop_origin_np_t = False
+            var wx: Float64 = _checked_sub(vx, _checked_mul(t, dx))
+            _hotloop_origin_np_wx = (_hotloop_origin_np_vx or (_hotloop_origin_np_t or _hotloop_origin_np_dx))
+            var wy: Float64 = _checked_sub(vy, _checked_mul(t, dy))
+            _hotloop_origin_np_wy = (_hotloop_origin_np_vy or (_hotloop_origin_np_t or _hotloop_origin_np_dy))
+            var wz: Float64 = _checked_sub(vz, _checked_mul(t, dz))
+            _hotloop_origin_np_wz = (_hotloop_origin_np_vz or (_hotloop_origin_np_t or _hotloop_origin_np_dz))
+            var dist_sq: Float64 = _checked_add(_checked_add(_checked_mul(wx, wx), _checked_mul(wy, wy)), _checked_mul(wz, wz))
+            _hotloop_origin_np_dist_sq = ((_hotloop_origin_np_wx or _hotloop_origin_np_wy) or _hotloop_origin_np_wz)
+            if (dist_sq < min_dist_sq):
+                min_dist_sq = dist_sq
+                _hotloop_origin_np_min_dist_sq = _hotloop_origin_np_dist_sq
+                best_idx = i
+                _hotloop_origin_0 = -1
+                _hotloop_origin_0_item = -1
+                _hotloop_origin_np_best_idx = _hotloop_origin_np_i
+            i += 1
+    else:
+        for i in range(_s_start_1, _s_stop_2):
+            var vx: Float64 = _checked_sub(xs[unsafe_offset=_checked_pos_list_index(i, _len_xs)], ray_ox)
+            _hotloop_origin_np_vx = (_np_xs or _hotloop_origin_np_ray_ox)
+            var vy: Float64 = _checked_sub(ys[unsafe_offset=_checked_pos_list_index(i, _len_ys)], ray_oy)
+            _hotloop_origin_np_vy = (_np_ys or _hotloop_origin_np_ray_oy)
+            var vz: Float64 = _checked_sub(zs[unsafe_offset=_checked_pos_list_index(i, _len_zs)], ray_oz)
+            _hotloop_origin_np_vz = (_np_zs or _hotloop_origin_np_ray_oz)
+            var t: Float64 = _checked_add(_checked_add(_checked_mul(vx, dx), _checked_mul(vy, dy)), _checked_mul(vz, dz))
+            _hotloop_origin_np_t = (((_hotloop_origin_np_vx or _hotloop_origin_np_dx) or (_hotloop_origin_np_vy or _hotloop_origin_np_dy)) or (_hotloop_origin_np_vz or _hotloop_origin_np_dz))
+            if (t < 0.0):
+                t = 0.0
+                _hotloop_origin_np_t = False
+            var wx: Float64 = _checked_sub(vx, _checked_mul(t, dx))
+            _hotloop_origin_np_wx = (_hotloop_origin_np_vx or (_hotloop_origin_np_t or _hotloop_origin_np_dx))
+            var wy: Float64 = _checked_sub(vy, _checked_mul(t, dy))
+            _hotloop_origin_np_wy = (_hotloop_origin_np_vy or (_hotloop_origin_np_t or _hotloop_origin_np_dy))
+            var wz: Float64 = _checked_sub(vz, _checked_mul(t, dz))
+            _hotloop_origin_np_wz = (_hotloop_origin_np_vz or (_hotloop_origin_np_t or _hotloop_origin_np_dz))
+            var dist_sq: Float64 = _checked_add(_checked_add(_checked_mul(wx, wx), _checked_mul(wy, wy)), _checked_mul(wz, wz))
+            _hotloop_origin_np_dist_sq = ((_hotloop_origin_np_wx or _hotloop_origin_np_wy) or _hotloop_origin_np_wz)
+            if (dist_sq < min_dist_sq):
+                min_dist_sq = dist_sq
+                _hotloop_origin_np_min_dist_sq = _hotloop_origin_np_dist_sq
+                best_idx = i
+                _hotloop_origin_0 = -1
+                _hotloop_origin_0_item = -1
+                _hotloop_origin_np_best_idx = _hotloop_origin_np_i
     return (best_idx, _hotloop_origin_0, _hotloop_origin_0_item, _hotloop_origin_np_best_idx)
 
 def _native_find_closest_point_to_ray(xs: List[Float64], ys: List[Float64], zs: List[Float64], ray_ox: Float64, ray_oy: Float64, ray_oz: Float64, ray_dx: Float64, ray_dy: Float64, ray_dz: Float64) raises -> Int:

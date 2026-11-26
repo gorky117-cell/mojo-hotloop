@@ -510,3 +510,104 @@ def sum_floats_corrupt_audit(xs: list[float]) -> float:
     )
     assert p2.stdout.strip().splitlines()[-1] == "python_fallback"
     assert "SHA256 verification" in p2.stderr
+
+
+def test_simd_argmin_sum_edge_cases_bounds_ties_and_domain_errors(tmp_path):
+    import importlib.util
+
+    sys.path.insert(0, str(ROOT))
+    from examples.ar_spatial.original import find_closest_point_to_ray
+    from examples.geo_distance.original import accumulate_haversine_distance
+
+    # 1. geo_distance unequal array length across SIMD threshold must raise IndexError
+    lats_65 = np.linspace(10.0, 20.0, 65, dtype=np.float64)
+    lons_17 = np.linspace(10.0, 20.0, 17, dtype=np.float64)
+    with pytest.raises(IndexError):
+        accumulate_haversine_distance(lats_65, lons_17)
+
+    # Odd / unaligned lengths across SIMD + scalar tail -> exact float type and value parity
+    for ln in (0, 1, 2, 5, 7, 8, 9, 13, 17, 65, 259):
+        la = np.linspace(12.0, 45.0, ln, dtype=np.float64)
+        lo = np.linspace(-70.0, 25.0, ln, dtype=np.float64)
+        res = accumulate_haversine_distance(la, lo)
+        ref = accumulate_haversine_distance._original(la, lo)
+        assert type(res) is float
+        assert res == pytest.approx(ref, rel=1e-12, abs=1e-12)
+
+    # 2. ar_spatial tie-breaking, NaN skipping, and unequal bounds across SIMD lanes
+    # Equal points at indices 1, 5, 9, 13, 17 across 4-wide SIMD vectors (len >= 16 triggers native SIMD!) -> picks 1
+    xs = np.array([10.0, 1.0, 8.0, 7.0, 6.0, 1.0, 5.0, 4.0, 3.0, 1.0, 2.0, 9.0, 11.0, 1.0, 12.0, 13.0, 14.0, 1.0, 15.0, 16.0], dtype=np.float64)
+    ys = np.zeros(20, dtype=np.float64)
+    zs = np.ones(20, dtype=np.float64)
+    idx_tie = find_closest_point_to_ray(xs, ys, zs, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    assert idx_tie == find_closest_point_to_ray._original(xs, ys, zs, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0) == 1
+    assert find_closest_point_to_ray._last_backend == "native"
+
+    # Also test tie inside the exact same SIMD vector (indices 2 and 3) + scalar tail
+    xs2 = np.array([10.0, 9.0, 0.5, 0.5] + [8.0] * 17, dtype=np.float64)
+    assert find_closest_point_to_ray(xs2, np.zeros(21), np.ones(21), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0) == 2
+
+    # NaN mixed into SIMD vector -> must skip NaN and pick exact Python winner
+    xs_nan = np.array([float("nan"), 10.0, float("nan"), 9.0, 2.0, float("nan"), 5.0, 6.0, 3.0, 4.0] + [11.0] * 10, dtype=np.float64)
+    ys_nan = np.zeros(20, dtype=np.float64)
+    zs_nan = np.ones(20, dtype=np.float64)
+    assert find_closest_point_to_ray(xs_nan, ys_nan, zs_nan, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0) == 4
+    assert find_closest_point_to_ray._last_backend == "native"
+
+    assert find_closest_point_to_ray(xs, ys, np.ones(25, dtype=np.float64), 0.0, 0.0, 0.0, 0.0, 0.0, 1.0) == -1
+    assert find_closest_point_to_ray._last_backend == "native"
+
+    # 3. Unclamped math.sqrt inside SIMD loop must preserve ValueError on negative element
+    sqrt_mod = tmp_path / "simd_sqrt.py"
+    sqrt_mod.write_text(
+        """
+import math
+from hotloop import hotloop
+
+@hotloop
+def sum_sqrt_arr(xs: list[float]) -> float:
+    n: int = len(xs)
+    acc: float = 0.0
+    for i in range(n):
+        acc += math.sqrt(xs[i])
+    return acc
+""",
+        encoding="utf-8",
+    )
+    ok, msg, _ = MojoBackend().build_ast(str(sqrt_mod), mod_name="fast")
+    assert ok, msg
+    spec = importlib.util.spec_from_file_location("v030_simd_sqrt", str(sqrt_mod))
+    sm = importlib.util.module_from_spec(spec)
+    sys.modules["v030_simd_sqrt"] = sm
+    spec.loader.exec_module(sm)
+
+    pos = np.arange(1.0, 17.0, dtype=np.float64)
+    assert sm.sum_sqrt_arr(pos) == pytest.approx(sm.sum_sqrt_arr._original(pos))
+    assert sm.sum_sqrt_arr._last_backend == "native"
+
+    neg_in_simd = np.array([1.0, 4.0, 9.0, -0.5] + [16.0] * 16, dtype=np.float64)
+    with pytest.raises(ValueError):
+        sm.sum_sqrt_arr(neg_in_simd)
+
+
+def test_dp_stack_boundary_128_and_large_overflow_safety():
+    sys.path.insert(0, str(ROOT))
+    from examples.ocr_matcher.original import find_closest_match
+
+    # Exact 127 / 128 / 129 / 160 boundary crossing between StaticTuple stack path and List heap path
+    for nlen in (0, 1, 126, 127, 128, 129, 160):
+        q = "a" * max(1, nlen)
+        cands = [
+            "b" * max(1, nlen),
+            ("a" * max(0, nlen - 2)) + "zz",
+            "a" * max(1, nlen),
+            "café" * 35,
+        ] * 4
+        got = find_closest_match(q, cands, 5)
+        ref = find_closest_match._original(q, cands, 5)
+        assert got == ref
+        assert find_closest_match._last_backend == "native"
+
+    # Large max_distance (near int64 ceiling) must never wrap silently
+    assert find_closest_match("abc", ["def", "xyz"] * 10, (1 << 62) - 10) == 0
+    assert find_closest_match("abc", ["def", "xyz"] * 10, 0) == -1

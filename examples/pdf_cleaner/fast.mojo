@@ -1007,6 +1007,17 @@ def _capi_check_str_ptr(arg: PythonObject, str_tp: Int) raises -> PyObjectPtr:
     return arg._obj_ptr
 
 @always_inline
+def _capi_read_char_uptr(
+    p: PyObjectPtr,
+    i: Int,
+    is_ascii: Bool,
+    uptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
+) -> Int:
+    if is_ascii:
+        return Int(uptr[unsafe_offset=i])
+    return external_call["PyUnicode_ReadChar", Int](p, i)
+
+@always_inline
 def _py_slice_clamp(s_in: Int, e_in: Int, n: Int) -> Tuple[Int, Int]:
     var s = s_in + n if s_in < 0 else s_in
     var e = e_in + n if e_in < 0 else e_in
@@ -1200,10 +1211,10 @@ def _native_clean_pdf_text(text: _PyStr) raises -> String:
     while (i < n):
         var ch: Codepoint = text.get_cp_unchecked(i)
         if ((Int(ch) == 45) and (_checked_add(i, 1) < n)):
-            var _cse_ord_1: Int = text.get_ord_unchecked((i + 1))
+            var _cse_ord_1: Int = text.get_ord_unchecked(_checked_add(i, 1))
             if ((_cse_ord_1 == 10) or (_cse_ord_1 == 13)):
                 if (i > 0):
-                    var _cse_ord_2: Int = text.get_ord_unchecked((i - 1))
+                    var _cse_ord_2: Int = text.get_ord_unchecked(_checked_sub(i, 1))
                     if (((_cse_ord_2 >= 97) and (_cse_ord_2 <= 122)) or ((_cse_ord_2 >= 65) and (_cse_ord_2 <= 90))):
                         i = _checked_add(i, 1)
                         while (i < n):
@@ -1270,10 +1281,10 @@ def _native_return_origin_clean_pdf_text(text: _PyStr) raises -> Tuple[String, I
     while (i < n):
         var ch: Codepoint = text.get_cp_unchecked(i)
         if ((Int(ch) == 45) and (_checked_add(i, 1) < n)):
-            var _cse_ord_1: Int = text.get_ord_unchecked((i + 1))
+            var _cse_ord_1: Int = text.get_ord_unchecked(_checked_add(i, 1))
             if ((_cse_ord_1 == 10) or (_cse_ord_1 == 13)):
                 if (i > 0):
-                    var _cse_ord_2: Int = text.get_ord_unchecked((i - 1))
+                    var _cse_ord_2: Int = text.get_ord_unchecked(_checked_sub(i, 1))
                     if (((_cse_ord_2 >= 97) and (_cse_ord_2 <= 122)) or ((_cse_ord_2 >= 65) and (_cse_ord_2 <= 90))):
                         i = _checked_add(i, 1)
                         while (i < n):
