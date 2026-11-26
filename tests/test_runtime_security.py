@@ -249,13 +249,19 @@ assert info["is_hotloop"] is True
 assert info["backend_available"] is True
 assert info["call_count_native"] == 0
 
-# Call native function
+# Call function with small ndarray (below cost threshold -> fallback) and larger 1D ndarray (native)
 arr = np.array([1.0, 2.0, 3.0], dtype=np.float64)
 sec_mod.sum_floats(arr)
+info_small = inspect_dispatch(sec_mod.sum_floats)
+assert info_small["call_count_native"] == 0
+assert info_small["call_count_fallback"] == 1
+assert info_small["last_backend"] == "python_fallback_slower"
+
+arr_large = np.ones(64, dtype=np.float64)
+assert sec_mod.sum_floats(arr_large) == 64.0
 info_after = inspect_dispatch(sec_mod.sum_floats)
-assert info_after["call_count_native"] == 0
-assert info_after["call_count_fallback"] == 1
-assert info_after["last_backend"] == "python_fallback_semantics"
+assert info_after["call_count_native"] == 1
+assert info_after["last_backend"] == "native"
 
 
 # Test on un-decorated function

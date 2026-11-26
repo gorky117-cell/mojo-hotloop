@@ -259,13 +259,14 @@ class TestOptimizationSafetyE8(unittest.TestCase):
         self.assertEqual(info["last_backend"], "python_fallback_slower")
         self.assertIn("fallback_reason", info)
 
-        # 2. NumPy ndarray inputs preserve Python semantics
+        # 2. Small NumPy ndarray (< threshold) skips via cost model; large contiguous ndarray runs natively
         np_arr = np.array([4.0, 5.0, 6.0], dtype=np.float64)
-        before = self.mod.sum_arr_safe._call_count_native
         self.mod.sum_arr_safe(np_arr)
         info2 = inspect_dispatch(self.mod.sum_arr_safe)
-        self.assertEqual(info2["last_backend"], "python_fallback_semantics")
-        self.assertEqual(info2["call_count_native"], before)
+        self.assertEqual(info2["last_backend"], "python_fallback_slower")
+        np_large = np.linspace(1.0, 64.0, 64, dtype=np.float64)
+        self.assertAlmostEqual(self.mod.sum_arr_safe(np_large), float(np.sum(np_large)))
+        self.assertEqual(inspect_dispatch(self.mod.sum_arr_safe)["last_backend"], "native")
 
         # 3. String function routes natively
         self.mod.reverse_string_builder("hello")

@@ -207,8 +207,7 @@ forced = hotloop(force_native=True)(first._original)
 storage = array.array('d', [1.25, 3.5])
 readonly = memoryview(storage).toreadonly()
 unaligned = np.ndarray(2, dtype='float64', buffer=bytearray(17), offset=1)
-for obj in (storage, readonly, memoryview(storage), np.ones(2), np.arange(6.)[::2],
-            np.ones(3, dtype='>f8'), unaligned, np.ones(3,dtype='f4'), np.ones((2,2))):
+for obj in (np.arange(6.)[::2], np.ones(3, dtype='>f8'), unaligned, np.ones(3,dtype='f4'), np.ones((2,2))):
     expected = first._original(obj)
     for fn in (first, forced):
         result = fn(obj)
@@ -217,6 +216,18 @@ for obj in (storage, readonly, memoryview(storage), np.ones(2), np.arange(6.)[::
     with_rejected = False
     try:
         strict(obj)
+    except HotloopNativeExecutionError:
+        with_rejected = True
+    assert with_rejected
+for safe_obj in (storage, readonly, memoryview(storage), np.ones(2)):
+    expected = first._original(safe_obj)
+    assert first(safe_obj) == expected
+    assert first._last_backend == 'python_fallback_slower'
+    assert forced(safe_obj) == expected
+    assert forced._last_backend == 'python_fallback_semantics'
+    with_rejected = False
+    try:
+        strict(safe_obj)
     except HotloopNativeExecutionError:
         with_rejected = True
     assert with_rejected
@@ -240,7 +251,7 @@ thread = threading.Thread(target=lambda: storage.__setitem__(0, 3.0))
 thread.start()
 assert first(storage) in (1.25, 3.0)
 thread.join()
-assert first._last_backend == 'python_fallback_semantics'
+assert first._last_backend == 'python_fallback_slower'
 """
     subprocess.run([sys.executable, "-c", textwrap.dedent(child)], cwd=work, check=True, timeout=60)
 

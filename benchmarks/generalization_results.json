@@ -1,366 +1,418 @@
 {
   "fib_loop": {
     "category": "Numerical Loops",
-    "py_ms": 0.001799999836293864,
-    "native_ms": 0.004699999863078119,
-    "speedup": 0.3829786997302187,
-    "verified": true
+    "py_ms": 0.001999998858082108,
+    "native_ms": 0.003600000127335079,
+    "speedup": 0.5555552187056779,
+    "verified": true,
+    "backend": "native"
   },
   "collatz_steps": {
     "category": "Numerical Loops",
-    "py_ms": 0.10459999998602143,
-    "native_ms": 0.004800000169780105,
-    "speedup": 21.791665892964605,
-    "verified": true
+    "py_ms": 0.1171000003523659,
+    "native_ms": 0.004900000931229442,
+    "speedup": 23.89795471385446,
+    "verified": true,
+    "backend": "native"
   },
   "leibniz_pi_est": {
     "category": "Numerical Loops",
-    "py_ms": 0.8040000000164582,
-    "native_ms": 0.013699999954042141,
-    "speedup": 58.68613158493045,
-    "verified": true
+    "py_ms": 0.9045000006153714,
+    "native_ms": 0.015400000847876072,
+    "speedup": 58.73376304002721,
+    "verified": true,
+    "backend": "native"
   },
   "newton_sqrt_est": {
     "category": "Numerical Loops",
-    "py_ms": 0.0009000000318337698,
-    "native_ms": 0.003299999889350147,
-    "speedup": 0.2727272915184862,
-    "verified": true
+    "py_ms": 0.0010000003385357559,
+    "native_ms": 0.0035000011848751456,
+    "speedup": 0.2857142857142857,
+    "verified": true,
+    "backend": "native"
   },
   "geo_series_sum": {
     "category": "Numerical Loops",
-    "py_ms": 0.03599999990910874,
-    "native_ms": 0.004400000079840538,
-    "speedup": 8.181818012697269,
-    "verified": true
+    "py_ms": 0.04040000021632295,
+    "native_ms": 0.004700001227320172,
+    "speedup": 8.595742482254215,
+    "verified": true,
+    "backend": "native"
   },
   "harmonic_mean_loop": {
     "category": "Numerical Loops",
-    "py_ms": 0.3024000000095839,
-    "native_ms": 0.008299999990413198,
-    "speedup": 36.43373498299601,
-    "verified": true
+    "py_ms": 0.32530000135011505,
+    "native_ms": 0.009599998520570807,
+    "speedup": 33.88542202929142,
+    "verified": true,
+    "backend": "native"
   },
   "chebyshev_t_eval": {
     "category": "Numerical Loops",
-    "py_ms": 0.0009000000318337698,
-    "native_ms": 0.003099999958067201,
-    "speedup": 0.29032259484122863,
-    "verified": true
+    "py_ms": 0.0010000003385357559,
+    "native_ms": 0.003499999365885742,
+    "speedup": 0.2857144342032435,
+    "verified": true,
+    "backend": "native"
   },
   "lucas_number": {
     "category": "Numerical Loops",
-    "py_ms": 0.0016000001323845936,
-    "native_ms": 0.002900000026784255,
-    "speedup": 0.5517241784851974,
-    "verified": true
+    "py_ms": 0.0017999991541728377,
+    "native_ms": 0.003499999365885742,
+    "speedup": 0.5142855657967564,
+    "verified": true,
+    "backend": "native"
   },
   "bessel_j0_approx": {
     "category": "Numerical Loops",
-    "py_ms": 0.002300000005561742,
-    "native_ms": 0.0031000001854408765,
-    "speedup": 0.7419354412827689,
-    "verified": true
+    "py_ms": 0.002599999788799323,
+    "native_ms": 0.0036999990697950125,
+    "speedup": 0.7027028222856738,
+    "verified": true,
+    "backend": "native"
   },
   "logistic_map_orbit": {
     "category": "Numerical Loops",
-    "py_ms": 0.20429999995030812,
-    "native_ms": 0.013900000112698763,
-    "speedup": 14.697841603876228,
-    "verified": true
+    "py_ms": 0.22220000028028153,
+    "native_ms": 0.015499999790336005,
+    "speedup": 14.335484082962347,
+    "verified": true,
+    "backend": "native"
   },
   "euclidean_dist_3d": {
     "category": "Distance & Geometry",
-    "py_ms": 0.0003000000106112566,
-    "native_ms": 0.00389999991057266,
-    "speedup": 0.07692308140776491,
-    "verified": true
+    "py_ms": 0.00030000046535860747,
+    "native_ms": 0.0039000005926936865,
+    "speedup": 0.07692318455556965,
+    "verified": true,
+    "backend": "native"
   },
   "manhattan_dist_arr": {
     "category": "Distance & Geometry",
-    "py_ms": 0.6357999998272135,
-    "native_ms": 0.021900000092500704,
-    "speedup": 29.031963339805316,
-    "verified": true
+    "py_ms": 0.6718000004184432,
+    "native_ms": 0.00960000033956021,
+    "speedup": 69.97916423503162,
+    "verified": true,
+    "backend": "native"
   },
   "chebyshev_dist_arr": {
     "category": "Distance & Geometry",
-    "py_ms": 0.5549999998493149,
-    "native_ms": 0.023199999986900366,
-    "speedup": 23.92241380011594,
-    "verified": true
+    "py_ms": 0.6046999988029711,
+    "native_ms": 0.0106999996205559,
+    "speedup": 56.51402058382082,
+    "verified": true,
+    "backend": "native"
   },
   "canberra_dist_arr": {
     "category": "Distance & Geometry",
-    "py_ms": 1.2540999998691404,
-    "native_ms": 0.02220000010311196,
-    "speedup": 56.490990722713676,
-    "verified": true
+    "py_ms": 1.4098999999987427,
+    "native_ms": 0.012200000128359534,
+    "speedup": 115.56557255449178,
+    "verified": true,
+    "backend": "native"
   },
   "minkowski_dist_p3": {
     "category": "Distance & Geometry",
-    "py_ms": 0.7358000000294851,
-    "native_ms": 0.018500000123822247,
-    "speedup": 39.7729727083625,
-    "verified": true
+    "py_ms": 0.8042999997996958,
+    "native_ms": 0.8129990001179976,
+    "speedup": 0.9893001094502708,
+    "verified": true,
+    "backend": "python_fallback_semantics"
   },
   "point_seg_dist_sq": {
     "category": "Distance & Geometry",
-    "py_ms": 0.00040000008993956726,
-    "native_ms": 0.0036999999792897142,
-    "speedup": 0.10810813302122096,
-    "verified": true
+    "py_ms": 0.0005000001692678779,
+    "native_ms": 0.0037999998312443495,
+    "speedup": 0.1315789977559414,
+    "verified": true,
+    "backend": "native"
   },
   "shoelace_polygon_area": {
     "category": "Distance & Geometry",
-    "py_ms": 0.002499999936844688,
-    "native_ms": 0.01550000001770968,
-    "speedup": 0.16129031832182503,
-    "verified": true
+    "py_ms": 0.00270000055024866,
+    "native_ms": 0.007099999493220821,
+    "speedup": 0.3802817947841628,
+    "verified": true,
+    "backend": "python_fallback_slower"
   },
   "triangle_circumradius": {
     "category": "Distance & Geometry",
-    "py_ms": 0.0003000000106112566,
-    "native_ms": 0.003299999889350147,
-    "speedup": 0.09090909717282873,
-    "verified": true
+    "py_ms": 0.00030000046535860747,
+    "native_ms": 0.003600000127335079,
+    "speedup": 0.08333345965203745,
+    "verified": true,
+    "backend": "native"
   },
   "cosine_sim_arr": {
     "category": "Distance & Geometry",
-    "py_ms": 1.479799999970055,
-    "native_ms": 0.018199999885837315,
-    "speedup": 81.30769281606372,
-    "verified": true
+    "py_ms": 1.5232999994623242,
+    "native_ms": 0.010100000508828089,
+    "speedup": 150.8217745267296,
+    "verified": true,
+    "backend": "native"
   },
   "haversine_single_pair": {
     "category": "Distance & Geometry",
-    "py_ms": 0.0007000001005508238,
-    "native_ms": 0.0033999999686784577,
-    "speedup": 0.20588238441158166,
-    "verified": true
+    "py_ms": 0.0008000006346264854,
+    "native_ms": 0.004300000000512227,
+    "speedup": 0.18604665919329935,
+    "verified": true,
+    "backend": "native"
   },
   "running_prod_mod": {
     "category": "Array Transforms & Reductions",
-    "py_ms": 0.24149999990186188,
-    "native_ms": 0.02880000010918593,
-    "speedup": 8.385416631468486,
-    "verified": true
+    "py_ms": 0.2562000008765608,
+    "native_ms": 0.2629000009619631,
+    "speedup": 0.9745150244926334,
+    "verified": true,
+    "backend": "python_fallback_semantics"
   },
   "exp_weighted_average": {
     "category": "Array Transforms & Reductions",
-    "py_ms": 0.45189999991634977,
-    "native_ms": 0.012799999922208372,
-    "speedup": 35.30468770802804,
-    "verified": true
+    "py_ms": 0.4766000001836801,
+    "native_ms": 0.4960000005667098,
+    "speedup": 0.9608870960466451,
+    "verified": true,
+    "backend": "python_fallback_semantics"
   },
   "dot_prod_fast": {
     "category": "Array Transforms & Reductions",
-    "py_ms": 0.5227999999988242,
-    "native_ms": 0.02029999996011611,
-    "speedup": 25.75369463182176,
-    "verified": true
+    "py_ms": 0.5349000002752291,
+    "native_ms": 0.010099998689838685,
+    "speedup": 52.96040293682181,
+    "verified": true,
+    "backend": "native"
   },
   "l2_norm_scaled": {
     "category": "Array Transforms & Reductions",
-    "py_ms": 0.49660000013318495,
-    "native_ms": 0.012199999900985858,
-    "speedup": 40.70491837406127,
-    "verified": true
+    "py_ms": 0.5297000006976305,
+    "native_ms": 0.0073999999585794285,
+    "speedup": 71.58108157602159,
+    "verified": true,
+    "backend": "native"
   },
   "count_above_threshold": {
     "category": "Array Transforms & Reductions",
-    "py_ms": 0.23740000006000628,
-    "native_ms": 0.011200000017197453,
-    "speedup": 21.196428544239435,
-    "verified": true
+    "py_ms": 0.25549999918439426,
+    "native_ms": 0.007700000423938036,
+    "speedup": 33.181816249007824,
+    "verified": true,
+    "backend": "native"
   },
   "find_local_min_idx": {
     "category": "Array Transforms & Reductions",
-    "py_ms": 0.01330000009147625,
-    "native_ms": 0.010100000054080738,
-    "speedup": 1.3168316851743584,
-    "verified": true
+    "py_ms": 0.015300000086426735,
+    "native_ms": 0.004400000761961564,
+    "speedup": 3.4772721447452297,
+    "verified": true,
+    "backend": "native"
   },
   "kurtosis_excess_eval": {
     "category": "Array Transforms & Reductions",
-    "py_ms": 0.7533999998940999,
-    "native_ms": 0.013100000160193304,
-    "speedup": 57.51144967031685,
-    "verified": true
+    "py_ms": 0.8177999989129603,
+    "native_ms": 0.009699999282020144,
+    "speedup": 84.30928447889981,
+    "verified": true,
+    "backend": "native"
   },
   "sparse_dot_gather": {
     "category": "Array Transforms & Reductions",
-    "py_ms": 0.0024000000848900527,
-    "native_ms": 0.019300000076327706,
-    "speedup": 0.1243523355128769,
-    "verified": true
+    "py_ms": 0.00270000055024866,
+    "native_ms": 0.007799999366397969,
+    "speedup": 0.3461539448169875,
+    "verified": true,
+    "backend": "python_fallback_slower"
   },
   "matrix_diagonal_trace": {
     "category": "Array Transforms & Reductions",
-    "py_ms": 0.0012000000424450263,
-    "native_ms": 0.009200000022246968,
-    "speedup": 0.13043478690687477,
-    "verified": true
+    "py_ms": 0.0013999997463542968,
+    "native_ms": 0.006099999154685065,
+    "speedup": 0.2295081869444254,
+    "verified": true,
+    "backend": "native"
   },
   "spread_min_max": {
     "category": "Array Transforms & Reductions",
-    "py_ms": 0.27060000002165907,
-    "native_ms": 0.012100000049031223,
-    "speedup": 22.363636274805177,
-    "verified": true
+    "py_ms": 0.2814999988913769,
+    "native_ms": 0.008900000466383062,
+    "speedup": 31.62921170112902,
+    "verified": true,
+    "backend": "native"
   },
   "count_digits_in_str": {
     "category": "String Scanning & Text",
-    "py_ms": 0.2973000000565662,
-    "native_ms": 0.01240000005964248,
-    "speedup": 23.975806340854003,
-    "verified": true
+    "py_ms": 0.3388999994058395,
+    "native_ms": 0.0068999997893115506,
+    "speedup": 49.1159434426089,
+    "verified": true,
+    "backend": "native"
   },
   "count_tokens_by_space": {
     "category": "String Scanning & Text",
-    "py_ms": 0.3211000000646891,
-    "native_ms": 0.014400000054592965,
-    "speedup": 22.298611031065402,
-    "verified": true
+    "py_ms": 0.34669999877223745,
+    "native_ms": 0.010399999155197293,
+    "speedup": 33.33654105144592,
+    "verified": true,
+    "backend": "native"
   },
   "first_adjacent_pair_idx": {
     "category": "String Scanning & Text",
-    "py_ms": 0.0024000000848900527,
-    "native_ms": 0.005200000032345997,
-    "speedup": 0.4615384749925251,
-    "verified": true
+    "py_ms": 0.0027999994927085936,
+    "native_ms": 0.003700000888784416,
+    "speedup": 0.7567564378689905,
+    "verified": true,
+    "backend": "native"
   },
   "sum_ord_codepoints": {
     "category": "String Scanning & Text",
-    "py_ms": 0.2732999998897867,
-    "native_ms": 0.015000000075815478,
-    "speedup": 18.219999900561913,
-    "verified": true
+    "py_ms": 0.30899999910616316,
+    "native_ms": 0.015100000382517464,
+    "speedup": 20.463575581356828,
+    "verified": true,
+    "backend": "native"
   },
   "check_brackets_depth": {
     "category": "String Scanning & Text",
-    "py_ms": 0.11489999997138511,
-    "native_ms": 0.007900000127847306,
-    "speedup": 14.544303558472794,
-    "verified": true
+    "py_ms": 0.1281000004382804,
+    "native_ms": 0.006000000212225132,
+    "speedup": 21.349999317878996,
+    "verified": true,
+    "backend": "native"
   },
   "longest_char_streak": {
     "category": "String Scanning & Text",
-    "py_ms": 0.0016999999843392288,
-    "native_ms": 0.003099999958067201,
-    "speedup": 0.5483870991402048,
-    "verified": true
+    "py_ms": 0.001999998858082108,
+    "native_ms": 0.003600000127335079,
+    "speedup": 0.5555552187056779,
+    "verified": true,
+    "backend": "native"
   },
   "djb2_str_hash": {
     "category": "String Scanning & Text",
-    "py_ms": 0.5791999999473774,
-    "native_ms": 0.012799999922208372,
-    "speedup": 45.25000027089442,
-    "verified": true
+    "py_ms": 0.6446999996114755,
+    "native_ms": 0.007700000423938036,
+    "speedup": 83.7272680670522,
+    "verified": true,
+    "backend": "native"
   },
   "fnv1a_str_hash": {
     "category": "String Scanning & Text",
-    "py_ms": 0.6227000001217675,
-    "native_ms": 0.012599999990925426,
-    "speedup": 49.42063496589196,
-    "verified": true
+    "py_ms": 0.6928989987500245,
+    "native_ms": 0.008900000466383062,
+    "speedup": 77.85381600453071,
+    "verified": true,
+    "backend": "native"
   },
   "count_uppercase_chars": {
     "category": "String Scanning & Text",
-    "py_ms": 0.27359999990039796,
-    "native_ms": 0.013099999932819628,
-    "speedup": 20.88549628270942,
-    "verified": true
+    "py_ms": 0.3136000013910234,
+    "native_ms": 0.006999998731771484,
+    "speedup": 44.80000831538164,
+    "verified": true,
+    "backend": "native"
   },
   "is_hex_color_literal": {
     "category": "String Scanning & Text",
-    "py_ms": 0.0007999999525054591,
-    "native_ms": 0.003000000106112566,
-    "speedup": 0.26666664140292584,
-    "verified": true
+    "py_ms": 0.0008999995770864189,
+    "native_ms": 0.003700000888784416,
+    "speedup": 0.24324307051236987,
+    "verified": true,
+    "backend": "native"
   },
   "binary_search_arr": {
     "category": "Validation, Search & Bitwise",
-    "py_ms": 0.0019000001429958502,
-    "native_ms": 0.009899999895424116,
-    "speedup": 0.1919192083905021,
-    "verified": true
+    "py_ms": 0.0021999985619913787,
+    "native_ms": 0.004499999704421498,
+    "speedup": 0.48888860144363094,
+    "verified": true,
+    "backend": "native"
   },
   "popcount_64": {
     "category": "Validation, Search & Bitwise",
-    "py_ms": 0.004600000011123484,
-    "native_ms": 0.002900000026784255,
-    "speedup": 1.5862068857372806,
-    "verified": true
+    "py_ms": 0.005399999281507917,
+    "native_ms": 0.003499999365885742,
+    "speedup": 1.5428572171016217,
+    "verified": true,
+    "backend": "native"
   },
   "parity_of_int": {
     "category": "Validation, Search & Bitwise",
-    "py_ms": 0.004600000011123484,
-    "native_ms": 0.0027999999474559445,
-    "speedup": 1.6428571776592367,
-    "verified": true
+    "py_ms": 0.00520000139658805,
+    "native_ms": 0.0032999996619764715,
+    "speedup": 1.5757581603731465,
+    "verified": true,
+    "backend": "native"
   },
   "is_prime_check": {
     "category": "Validation, Search & Bitwise",
-    "py_ms": 1.310200000034456,
-    "native_ms": 0.04459999991013319,
-    "speedup": 29.376681674314902,
-    "verified": true
+    "py_ms": 1.4093999998294748,
+    "native_ms": 0.08820000039122533,
+    "speedup": 15.979591763921244,
+    "verified": true,
+    "backend": "native"
   },
   "gcd_scalar": {
     "category": "Validation, Search & Bitwise",
-    "py_ms": 0.0003000000106112566,
-    "native_ms": 0.0032000000373955118,
-    "speedup": 0.09375000222044602,
-    "verified": true
+    "py_ms": 0.00030000046535860747,
+    "native_ms": 0.003300001480965875,
+    "speedup": 0.09090919112884778,
+    "verified": true,
+    "backend": "native"
   },
   "lcm_scalar": {
     "category": "Validation, Search & Bitwise",
-    "py_ms": 0.0003999998625658918,
-    "native_ms": 0.0031999998100218363,
-    "speedup": 0.1249999644728611,
-    "verified": true
+    "py_ms": 0.0004000012268079445,
+    "native_ms": 0.0034000004234258085,
+    "speedup": 0.11764740499794027,
+    "verified": true,
+    "backend": "native"
   },
   "lcg_next_n": {
     "category": "Validation, Search & Bitwise",
-    "py_ms": 5.563200000096913,
-    "native_ms": 0.18209999984719616,
-    "speedup": 30.550247143136232,
-    "verified": true
+    "py_ms": 5.880700000489014,
+    "native_ms": 0.08019999950192869,
+    "speedup": 73.32543687045275,
+    "verified": true,
+    "backend": "native"
   },
   "gray_code_encode": {
     "category": "Validation, Search & Bitwise",
-    "py_ms": 0.0003000000106112566,
-    "native_ms": 0.0050999999530176865,
-    "speedup": 0.05882353203429847,
-    "verified": true
+    "py_ms": 0.00019999970390927047,
+    "native_ms": 0.0032999996619764715,
+    "speedup": 0.06060597708955051,
+    "verified": true,
+    "backend": "native"
   },
   "count_trailing_zeros_64": {
     "category": "Validation, Search & Bitwise",
-    "py_ms": 0.003800000058618025,
-    "native_ms": 0.005200000032345997,
-    "speedup": 0.7307692374962625,
-    "verified": true
+    "py_ms": 0.002300001142430119,
+    "native_ms": 0.0032999996619764715,
+    "speedup": 0.6969701145522474,
+    "verified": true,
+    "backend": "native"
   },
   "mod_exp_scalar": {
     "category": "Validation, Search & Bitwise",
-    "py_ms": 0.0012999998943996616,
-    "native_ms": 0.003400000196052133,
-    "speedup": 0.3823528880701654,
-    "verified": true
+    "py_ms": 0.0014000015653437003,
+    "native_ms": 0.0035000011848751456,
+    "speedup": 0.4000003118266493,
+    "verified": true,
+    "backend": "native"
   },
   "integer_sqrt_binsearch": {
     "category": "Validation, Search & Bitwise",
-    "py_ms": 0.00389999991057266,
-    "native_ms": 0.0032000000373955118,
-    "speedup": 1.2187499578115255,
-    "verified": true
+    "py_ms": 0.004200001058052294,
+    "native_ms": 0.0034000004234258085,
+    "speedup": 1.2352942749990639,
+    "verified": true,
+    "backend": "native"
   },
   "catalan_num_iter": {
     "category": "Validation, Search & Bitwise",
-    "py_ms": 0.0012000000424450263,
-    "native_ms": 0.0029999998787388904,
-    "speedup": 0.4000000303164913,
-    "verified": true
+    "py_ms": 0.0013999997463542968,
+    "native_ms": 0.003600000127335079,
+    "speedup": 0.3888888046764195,
+    "verified": true,
+    "backend": "native"
   }
 }

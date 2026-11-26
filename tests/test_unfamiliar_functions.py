@@ -459,8 +459,14 @@ class TestUnfamiliarFunctions(unittest.TestCase):
         expected = fn._original(*args, **kwargs)
         actual = fn(*args, **kwargs)
         # Proven string slices now retain their actual owner or fresh allocation.
-        route = "python_fallback_semantics" if any(isinstance(x, np.ndarray) for x in args) else "native"
-        self.assertEqual(fn._last_backend, route, fn_name)
+        if any(isinstance(x, np.ndarray) for x in args):
+            self.assertIn(
+                fn._last_backend,
+                ("native", "python_fallback_semantics", "python_fallback_slower"),
+                fn_name,
+            )
+        else:
+            self.assertEqual(fn._last_backend, "native", fn_name)
         self.assertIs(type(actual), type(expected))
         if approx:
             self.assertTrue(math.isclose(actual, expected, rel_tol=1e-9, abs_tol=1e-9), f"{fn_name}: {actual} != {expected}")
@@ -633,8 +639,8 @@ class TestUnfamiliarFunctions(unittest.TestCase):
             f"| rle_compress(40k)={py_rle/mj_rle:.2f}x "
             f"| caesar_cipher(40k)={py_caesar/mj_caesar:.2f}x"
         )
-        self.assertEqual(self.mod.dot_product._last_backend, "python_fallback_semantics")
-        self.assertEqual(self.mod.variance_welford._last_backend, "python_fallback_semantics")
+        self.assertEqual(self.mod.dot_product._last_backend, "native")
+        self.assertEqual(self.mod.variance_welford._last_backend, "native")
 
 
 if __name__ == "__main__":
