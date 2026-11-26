@@ -20,6 +20,7 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import inspect
+import math as _math_mod
 import os
 import sys
 import textwrap
@@ -31,10 +32,16 @@ from typing import Any, Callable, Dict, Optional, Set, Tuple
 
 from pathlib import Path
 
+from . import _buffer as _buffer_mod
 from ._native_cache import (
     build_context, build_environment, build_identity, checked_binary,
     file_hash as _compute_file_hash, file_stamp, verify_cache_directory, find_mojo, read_manifest,
 )
+
+try:
+    from . import _fast_dispatch as _fast_dispatch_mod
+except ImportError:
+    _fast_dispatch_mod = None
 
 class HotloopError(Exception):
     """Base exception for all hotloop runtime errors."""
@@ -191,33 +198,17 @@ def _find_and_load_native_fn(fn: Callable):
     return None, None, reason, mod_file, source_hash, source_stamp
 
 
-_ENV_DATA = getattr(os.environ, "_data", None)
-
-
-_TRUTHY_ENV_BYTES = frozenset((b"1", b"true", b"yes", b"TRUE", b"YES"))
-_FALSY_ENV_BYTES = frozenset((b"0", b"false", b"no", b"", b"FALSE", b"NO"))
-
-
-def _fast_env_truthy(key_bytes: bytes, key_str: str) -> bool:
-    if _ENV_DATA is not None:
-        raw = _ENV_DATA.get(key_bytes)
-        if raw is None:
-            return False
-        if raw in _TRUTHY_ENV_BYTES:
-            return True
-        if raw in _FALSY_ENV_BYTES:
-            return False
-        return raw.decode("utf-8", "surrogateescape").strip().lower() in ("1", "true", "yes")
+def _env_truthy(key_str: str) -> bool:
     val = os.environ.get(key_str)
-    return val is not None and val.strip().lower() in ("1", "true", "yes")
+    return isinstance(val, str) and val.strip().lower() in ("1", "true", "yes")
 
 
 def _is_strict_active(explicit_strict: bool) -> bool:
-    return explicit_strict or _fast_env_truthy(b"HOTLOOP_STRICT", "HOTLOOP_STRICT")
+    return explicit_strict or _env_truthy("HOTLOOP_STRICT")
 
 
 def _is_force_native(explicit_force: bool, explicit_strict: bool) -> bool:
-    return explicit_force or explicit_strict or _fast_env_truthy(b"HOTLOOP_FORCE_NATIVE", "HOTLOOP_FORCE_NATIVE")
+    return explicit_force or explicit_strict or _env_truthy("HOTLOOP_FORCE_NATIVE")
 
 _SCALAR_EXACT_TYPES = frozenset((int, float, str, bool))
 _BASE_ALLOWED_TUPLE = (int, float, str, bool, list, array.array, memoryview)
@@ -459,42 +450,143 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
     last_check_time = 0.0
     _returns_list_str, _min_buf_len, _min_list_len = _compute_perf_profile(fn)
     _warned_slower = False
-    _environ = os.environ
-    _environ_get = _environ.get
     _scalar_exact = _SCALAR_EXACT_TYPES
     _strict_flag = strict
     _arr_cls = array.array
     _mv_cls = memoryview
 
-    _fast_env = _fast_env_truthy
     _monotonic = time.monotonic
 
     # Eagerly resolve ndarray class at decoration time if numpy is already imported
     if _CACHED_ND_CLS is None and "numpy" in sys.modules:
         _get_allowed_types()
     _nd_cls_local = _CACHED_ND_CLS
+    target = None
 
     def _compute_is_forced():
         return (
-            wrapper._force_native
-            or _strict_flag
-            or _fast_env(b"HOTLOOP_FORCE_NATIVE", "HOTLOOP_FORCE_NATIVE")
-            or _fast_env(b"HOTLOOP_STRICT", "HOTLOOP_STRICT")
+            target._force_native
+            or target._is_strict
+            or _env_truthy("HOTLOOP_FORCE_NATIVE")
+            or _env_truthy("HOTLOOP_STRICT")
         )
 
     def python_semantics(args, kwargs, reason):
-        if _is_strict_active(strict):
-            wrapper._last_backend = "native_error"
+        if _is_strict_active(target._is_strict):
+            target._last_backend = "native_error"
             raise HotloopNativeExecutionError(f"Strict native mode: {reason}")
-        wrapper._last_backend = "python_fallback_semantics"
-        wrapper._call_count_fallback += 1
+        target._last_backend = "python_fallback_semantics"
+        target._call_count_fallback += 1
         _warn_once((fn.__qualname__, "python_semantics"), f"[mojo-hotloop] {fn.__name__}: {reason}")
-        return wrapper._original(*args, **kwargs)
+        return target._original(*args, **kwargs)
+
+    def _handle_slower(args, kwargs):
+        if _env_truthy("HOTLOOP_STRICT_PERF"):
+            target._last_backend = "performance_not_qualified"
+            raise HotloopNativeExecutionError(
+                f"Strict performance mode enabled: native Mojo backend for '{fn.__name__}' is not "
+                f"qualified as faster than pure Python for standard collection inputs."
+            )
+        target._last_backend = "python_fallback_slower"
+        target._call_count_fallback += 1
+        nonlocal _warned_slower
+        if not _warned_slower:
+            _warned_slower = True
+            _warn_once(
+                (f"{fn.__module__}.{fn.__qualname__}", "slower_than_python"),
+                f"[mojo-hotloop] Python collection input/output detected for '{fn.__name__}'; "
+                f"per-element FFI conversion overhead makes native execution slower than pure Python. "
+                f"Safely executing pure Python implementation. "
+                f"(force_native=True may enable a qualified read-only list kernel.)"
+            )
+        return target._original(*args, **kwargs)
+
+    def _check_runtime_stale():
+        nonlocal last_check_time
+        current_stamp = file_stamp(target._mod_file)
+        if current_stamp != target._source_stamp:
+            curr_hash = _compute_file_hash(target._mod_file)
+            if curr_hash != target._source_hash:
+                target._compiled = None
+                target._fallback_reason = "Stale native binary detected: Source file modified during runtime"
+                return True
+            target._source_stamp = current_stamp
+        return False
+
+    def _handle_native_error_msg(err_str, args, kwargs, exc_obj=None):
+        is_strict = _is_strict_active(target._is_strict)
+        if "HOTLOOP_PYTHON_SEMANTICS" in err_str:
+            return python_semantics(args, kwargs, "native conversion cannot preserve Python semantics")
+        if "HOTLOOP_SURROGATE_ERROR" in err_str:
+            if is_strict:
+                target._last_backend = "native_error"
+                raise HotloopNativeExecutionError(
+                    f"Strict native mode enabled: input contains lone surrogate codepoints (U+D800 - U+DFFF) "
+                    f"which cannot be converted across UTF-8 C-ABI boundary."
+                ) from exc_obj
+            target._last_backend = "python_fallback_surrogate"
+            target._call_count_fallback += 1
+            _warn_once(
+                (f"{fn.__module__}.{fn.__qualname__}", "surrogate_fallback"),
+                f"[mojo-hotloop] Input contains lone surrogate codepoints for '{fn.__name__}'; "
+                f"UTF-8 C-ABI boundary cannot represent surrogates. Safely executing pure Python implementation."
+            )
+            return target._original(*args, **kwargs)
+        if "HOTLOOP_INCOMPATIBLE_LAYOUT" in err_str:
+            if is_strict:
+                target._last_backend = "native_error"
+                raise HotloopNativeExecutionError(
+                    f"Strict native mode enabled: {err_str}"
+                ) from exc_obj
+            target._last_backend = "python_fallback_incompatible_layout"
+            target._call_count_fallback += 1
+            return target._original(*args, **kwargs)
+        if ("HOTLOOP_INTEGER_OVERFLOW" in err_str or
+            "Python int too large to convert to C ssize_t" in err_str):
+            if is_strict:
+                target._last_backend = "native_error"
+                raise HotloopNativeExecutionError(
+                    f"Strict native mode enabled: native Mojo 64-bit integer overflow occurred: {err_str}"
+                ) from exc_obj
+
+            target._last_backend = "python_fallback_overflow"
+            target._call_count_fallback += 1
+            _warn_once(
+                (f"{fn.__module__}.{fn.__qualname__}", "integer_overflow"),
+                f"[mojo-hotloop] Integer overflow in native execution for '{fn.__name__}'; "
+                f"falling back to arbitrary-precision Python: {err_str}"
+            )
+            return target._original(*args, **kwargs)
+
+        if "HOTLOOP_MATH_RANGE_ERROR" in err_str:
+            target._call_count_native += 1
+            msg = err_str.split("HOTLOOP_MATH_RANGE_ERROR: ", 1)[-1]
+            raise OverflowError(msg) from None
+
+        if "HOTLOOP_ZERO_DIVISION_ERROR" in err_str:
+            target._call_count_native += 1
+            msg = err_str.split("HOTLOOP_ZERO_DIVISION_ERROR: ", 1)[-1]
+            raise ZeroDivisionError(msg) from None
+
+        if "HOTLOOP_VALUE_ERROR" in err_str:
+            target._call_count_native += 1
+            msg = err_str.split("HOTLOOP_VALUE_ERROR: ", 1)[-1]
+            raise ValueError(msg) from None
+
+        if "HOTLOOP_INDEX_ERROR" in err_str:
+            target._call_count_native += 1
+            msg = err_str.split("HOTLOOP_INDEX_ERROR: ", 1)[-1]
+            raise IndexError(msg) from None
+
+        target._call_count_native += 1
+        if exc_obj is not None:
+            raise exc_obj
+        raise RuntimeError(err_str)
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         nonlocal last_check_time, _warned_slower, _nd_cls_local
-        comp = wrapper._compiled
+        comp = target._compiled
         if comp is not None:
             if provenance_entry is not None and comp is not provenance_entry and not provenance_entry.root_valid():
                 return python_semantics(args, kwargs, "callable code/default ownership changed")
@@ -506,7 +598,7 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
                     bound.apply_defaults()
                     call_args = bound.args
                 except TypeError:
-                    return wrapper._original(*args, **kwargs)
+                    return target._original(*args, **kwargs)
             else:
                 call_args = args
 
@@ -549,146 +641,113 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
                 return python_semantics(args, kwargs, "input requires Python object semantics")
 
             if needs_slower:
-                if _fast_env(b"HOTLOOP_STRICT_PERF", "HOTLOOP_STRICT_PERF"):
-                    wrapper._last_backend = "performance_not_qualified"
-                    raise HotloopNativeExecutionError(
-                        f"Strict performance mode enabled: native Mojo backend for '{fn.__name__}' is not "
-                        f"qualified as faster than pure Python for standard collection inputs."
-                    )
-                wrapper._last_backend = "python_fallback_slower"
-                wrapper._call_count_fallback += 1
-                if not _warned_slower:
-                    _warned_slower = True
-                    _warn_once(
-                        (f"{fn.__module__}.{fn.__qualname__}", "slower_than_python"),
-                        f"[mojo-hotloop] Python collection input/output detected for '{fn.__name__}'; "
-                        f"per-element FFI conversion overhead makes native execution slower than pure Python. "
-                        f"Safely executing pure Python implementation. "
-                        f"(force_native=True may enable a qualified read-only list kernel.)"
-                    )
-                return wrapper._original(*args, **kwargs)
+                return _handle_slower(args, kwargs)
 
-            # Check for runtime modification of the source file (if runtime checking is active)
-            if check_interval is not None and wrapper._mod_file:
+            if check_interval is not None and target._mod_file:
                 now = _monotonic() if check_interval > 0.0 else 0.0
                 if check_interval == 0.0 or (now - last_check_time) >= check_interval:
                     last_check_time = now
-                    current_stamp = file_stamp(wrapper._mod_file)
-                    if current_stamp != wrapper._source_stamp:
-                        curr_hash = _compute_file_hash(wrapper._mod_file)
-                        if curr_hash != wrapper._source_hash:
-                            wrapper._compiled = None
-                            wrapper._fallback_reason = "Stale native binary detected: Source file modified during runtime"
-                            comp = None
-                        else:
-                            wrapper._source_stamp = current_stamp
+                    if _check_runtime_stale():
+                        comp = None
         else:
             call_args = args
 
         if comp is not None:
-            wrapper._last_backend = "native"
+            target._last_backend = "native"
             try:
                 res = comp._call_tuple(call_args) if comp is provenance_entry else comp(*call_args)
-                wrapper._call_count_native += 1
+                target._call_count_native += 1
                 return res
             except Exception as e:
-                is_strict = _is_strict_active(strict)
-                err_str = str(e)
-                if "HOTLOOP_PYTHON_SEMANTICS" in err_str:
-                    return python_semantics(args, kwargs, "native conversion cannot preserve Python semantics")
-                if "HOTLOOP_SURROGATE_ERROR" in err_str:
-                    if is_strict:
-                        wrapper._last_backend = "native_error"
-                        raise HotloopNativeExecutionError(
-                            f"Strict native mode enabled: input contains lone surrogate codepoints (U+D800 - U+DFFF) "
-                            f"which cannot be converted across UTF-8 C-ABI boundary."
-                        ) from e
-                    wrapper._last_backend = "python_fallback_surrogate"
-                    wrapper._call_count_fallback += 1
-                    _warn_once(
-                        (f"{fn.__module__}.{fn.__qualname__}", "surrogate_fallback"),
-                        f"[mojo-hotloop] Input contains lone surrogate codepoints for '{fn.__name__}'; "
-                        f"UTF-8 C-ABI boundary cannot represent surrogates. Safely executing pure Python implementation."
-                    )
-                    return wrapper._original(*args, **kwargs)
-                if "HOTLOOP_INCOMPATIBLE_LAYOUT" in err_str:
-                    if is_strict:
-                        wrapper._last_backend = "native_error"
-                        raise HotloopNativeExecutionError(
-                            f"Strict native mode enabled: {err_str}"
-                        ) from e
-                    wrapper._last_backend = "python_fallback_incompatible_layout"
-                    wrapper._call_count_fallback += 1
-                    return wrapper._original(*args, **kwargs)
-                # Check for integer overflow (either at C-ABI conversion or intermediate calculations)
-                if ("HOTLOOP_INTEGER_OVERFLOW" in err_str or
-                    "Python int too large to convert to C ssize_t" in err_str):
-                    if is_strict:
-                        wrapper._last_backend = "native_error"
-                        raise HotloopNativeExecutionError(
-                            f"Strict native mode enabled: native Mojo 64-bit integer overflow occurred: {err_str}"
-                        ) from e
+                return _handle_native_error_msg(str(e), args, kwargs, exc_obj=e)
 
-                    # Pure scalar function fallback: safe to re-execute in arbitrary-precision Python
-                    wrapper._last_backend = "python_fallback_overflow"
-                    wrapper._call_count_fallback += 1
-                    _warn_once(
-                        (f"{fn.__module__}.{fn.__qualname__}", "integer_overflow"),
-                        f"[mojo-hotloop] Integer overflow in native execution for '{fn.__name__}'; "
-                        f"falling back to arbitrary-precision Python: {err_str}"
-                    )
-                    return wrapper._original(*args, **kwargs)
-
-                elif "HOTLOOP_MATH_RANGE_ERROR" in err_str:
-                    # A CPython math exception is the native result, not a
-                    # request to replay application code in Python.
-                    wrapper._call_count_native += 1
-                    msg = err_str.split("HOTLOOP_MATH_RANGE_ERROR: ", 1)[-1]
-                    raise OverflowError(msg) from None
-
-                elif "HOTLOOP_ZERO_DIVISION_ERROR" in err_str:
-                    wrapper._call_count_native += 1
-                    msg = err_str.split("HOTLOOP_ZERO_DIVISION_ERROR: ", 1)[-1]
-                    raise ZeroDivisionError(msg) from None
-
-                elif "HOTLOOP_VALUE_ERROR" in err_str:
-                    wrapper._call_count_native += 1
-                    msg = err_str.split("HOTLOOP_VALUE_ERROR: ", 1)[-1]
-                    raise ValueError(msg) from None
-
-                elif "HOTLOOP_INDEX_ERROR" in err_str:
-                    wrapper._call_count_native += 1
-                    msg = err_str.split("HOTLOOP_INDEX_ERROR: ", 1)[-1]
-                    raise IndexError(msg) from None
-
-                # Re-raise any other native exception
-                wrapper._call_count_native += 1
-                raise
-
-        # Fallback path when native binary is missing, stale, or failed to load
-        is_strict = _is_strict_active(strict)
-        reason = wrapper._fallback_reason or "Compiled native implementation not available"
+        is_strict = _is_strict_active(target._is_strict)
+        reason = target._fallback_reason or "Compiled native implementation not available"
         is_stale = "Stale native binary" in reason or "stale cache" in reason
 
         if is_strict:
-            wrapper._last_backend = "native_error"
+            target._last_backend = "native_error"
             raise HotloopNativeExecutionError(
                 f"Strict native mode enabled: failed to execute native Mojo backend for '{fn.__name__}'. "
                 f"Reason: {reason}"
             )
 
-        wrapper._last_backend = "python_fallback_stale_cache" if is_stale else "python_fallback"
-        wrapper._call_count_fallback += 1
+        target._last_backend = "python_fallback_stale_cache" if is_stale else "python_fallback"
+        target._call_count_fallback += 1
         cache_sig = (f"{fn.__module__}.{fn.__qualname__}", tuple(type(a) for a in call_args))
-        _DISPATCH_QUALIFIER_CACHE[cache_sig] = ("fallback", wrapper._last_backend)
+        _DISPATCH_QUALIFIER_CACHE[cache_sig] = ("fallback", target._last_backend)
 
         _warn_once(
             (f"{fn.__module__}.{fn.__qualname__}", reason),
             f"[mojo-hotloop] Falling back to Python implementation for '{fn.__name__}': {reason}"
         )
 
-        return wrapper._original(*args, **kwargs)
+        return target._original(*args, **kwargs)
 
+    fast_capsule = getattr(provenance_entry, "fast_capsule", None) if provenance_entry is not None else None
+    init_backend = "native" if compiled_fn is not None else ("python_fallback_stale_cache" if ("Stale" in (init_error or "")) else "python_fallback")
+
+    if _fast_dispatch_mod is not None and fast_capsule is not None and _can_bind_sig:
+        def _slow_handler(args_tuple, kw_dict, mode_code, detail):
+            kw = kw_dict or {}
+            if mode_code == 2:
+                return python_semantics(args_tuple, kw, detail)
+            if mode_code == 3:
+                return _handle_slower(args_tuple, kw)
+            if mode_code == 4:
+                return _handle_native_error_msg(detail, args_tuple, kw)
+            if mode_code == 5:
+                target._call_count_native += 1
+                raise
+            return wrapper(*args_tuple, **kw)
+
+        def _prep_helper():
+            provenance_entry._prepare()
+            if _CACHED_ND_CLS is None and "numpy" in sys.modules:
+                _get_allowed_types()
+            nd_now = _CACHED_ND_CLS
+            bg = tuple((ns, src, nm, exp) for ns, src, nm, exp in provenance_entry.builtin_guards)
+            mg = tuple((ns, _math_mod, _math_mod.__dict__, nm, exp) for ns, nm, exp in provenance_entry.math_guards)
+            target._set_prepared(
+                provenance_entry._pool,
+                provenance_entry.context,
+                provenance_entry.guards,
+                bg,
+                mg,
+                nd_now,
+                _buffer_mod,
+            )
+
+        interval_ns = -1 if check_interval is None else int(check_interval * 1_000_000_000)
+        disp = _fast_dispatch_mod.create_dispatcher(
+            fn,
+            compiled_fn,
+            provenance_entry,
+            loaded_mod,
+            fast_capsule,
+            init_error,
+            strict,
+            force_native,
+            mode,
+            interval_ns,
+            _param_count,
+            _can_bind_sig,
+            _returns_list_str,
+            _min_buf_len,
+            _min_list_len,
+            mod_file,
+            source_hash,
+            source_stamp,
+            os,
+            _arr_cls,
+            _nd_cls_local,
+            (_slow_handler, _check_runtime_stale, _is_valid_native_buffer, _prep_helper),
+            init_backend,
+        )
+        target = disp
+        return disp
+
+    target = wrapper
     # Attach diagnostic and inspectable attributes
     wrapper._original = fn
     wrapper._compiled = compiled_fn
@@ -697,7 +756,7 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
     wrapper._is_strict = strict
     wrapper._force_native = force_native
     wrapper._cache_check = mode
-    wrapper._last_backend = "native" if compiled_fn is not None else ("python_fallback_stale_cache" if ("Stale" in (init_error or "")) else "python_fallback")
+    wrapper._last_backend = init_backend
     wrapper._call_count_native = 0
     wrapper._call_count_fallback = 0
     wrapper._mod_file = mod_file

@@ -1015,29 +1015,34 @@ def _c_str_matches_i64(fmt_addr: Int) -> Bool:
     return False
 
 @always_inline
-def _capi_try_acquire_buffer(
-    arg: PythonObject,
+def _capi_try_acquire_buffer_ptr(
+    p: PyObjectPtr,
     is_float64: Bool,
-    htp: _HotloopTypes,
+    list_tp: Int,
+    ndarray_tp: Int,
+    array_tp: Int,
+    mv_tp: Int,
     mut pb: _PyCBuffer,
     mut is_np_out: Bool,
 ) raises -> Int:
-    var tp = _py_ob_type_addr(arg)
-    if tp == htp.list_tp:
+    var tp = _raw_ob_type_addr(p)
+    if tp == list_tp:
         is_np_out = False
         return -1
-    var is_nd = (htp.ndarray_tp != 0) and (tp == htp.ndarray_tp)
-    var is_arr = tp == htp.array_tp
-    var is_mv = tp == htp.mv_tp
+    var is_nd = (ndarray_tp != 0) and (tp == ndarray_tp)
+    var is_arr = tp == array_tp
+    var is_mv = tp == mv_tp
     if not (is_nd or is_arr or is_mv):
         is_np_out = False
         return -2
     if is_mv:
+        external_call["Py_IncRef", NoneType](p)
+        var mv_obj = PythonObject(from_owned=p)
         var _bmod = Python.import_module("hotloop._buffer")
-        if not Bool(py=_bmod.verify_buffer_owner(arg)):
+        if not Bool(py=_bmod.verify_buffer_owner(mv_obj)):
             is_np_out = False
             return -2
-    var rc = external_call["PyObject_GetBuffer", c_int](arg._obj_ptr, Pointer(to=pb), c_int(0x011C))
+    var rc = external_call["PyObject_GetBuffer", c_int](p, Pointer(to=pb), c_int(0x011C))
     if rc != 0:
         external_call["PyErr_Clear", NoneType]()
         is_np_out = False
@@ -1077,55 +1082,91 @@ def _capi_try_acquire_buffer(
     return length
 
 @always_inline
-def _capi_check_int(arg: PythonObject, int_tp: Int) raises -> Int:
-    if _py_ob_type_addr(arg) != int_tp:
+def _capi_try_acquire_buffer(
+    arg: PythonObject,
+    is_float64: Bool,
+    htp: _HotloopTypes,
+    mut pb: _PyCBuffer,
+    mut is_np_out: Bool,
+) raises -> Int:
+    return _capi_try_acquire_buffer_ptr(
+        arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out
+    )
+
+@always_inline
+def _capi_check_int_ptr(p: PyObjectPtr, int_tp: Int) raises -> Int:
+    if _raw_ob_type_addr(p) != int_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
     var ovf = c_int(0)
-    var val = external_call["PyLong_AsLongAndOverflow", Int](arg._obj_ptr, Pointer(to=ovf))
+    var val = external_call["PyLong_AsLongAndOverflow", Int](p, Pointer(to=ovf))
     if ovf != 0:
         raise Error("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
     return val
 
 @always_inline
-def _capi_check_float(arg: PythonObject, float_tp: Int) raises -> Float64:
-    if _py_ob_type_addr(arg) != float_tp:
+def _capi_check_int(arg: PythonObject, int_tp: Int) raises -> Int:
+    return _capi_check_int_ptr(arg._obj_ptr, int_tp)
+
+@always_inline
+def _capi_check_float_ptr(p: PyObjectPtr, float_tp: Int) raises -> Float64:
+    if _raw_ob_type_addr(p) != float_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-    return external_call["PyFloat_AsDouble", Float64](arg._obj_ptr)
+    return external_call["PyFloat_AsDouble", Float64](p)
+
+@always_inline
+def _capi_check_float(arg: PythonObject, float_tp: Int) raises -> Float64:
+    return _capi_check_float_ptr(arg._obj_ptr, float_tp)
+
+@always_inline
+def _capi_check_bool_ptr(p: PyObjectPtr, bool_tp: Int, true_ptr: Int) raises -> Bool:
+    if _raw_ob_type_addr(p) != bool_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    return Pointer(to=p).unsafe_bitcast[Int]()[] == true_ptr
 
 @always_inline
 def _capi_check_bool(arg: PythonObject, bool_tp: Int, true_ptr: Int) raises -> Bool:
-    if _py_ob_type_addr(arg) != bool_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-    return _py_obj_addr(arg) == true_ptr
+    return _capi_check_bool_ptr(arg._obj_ptr, bool_tp, true_ptr)
 
 @always_inline
-def _capi_check_str(arg: PythonObject, str_tp: Int) raises -> String:
-    if _py_ob_type_addr(arg) != str_tp:
+def _capi_check_str_val_ptr(p: PyObjectPtr, str_tp: Int) raises -> String:
+    if _raw_ob_type_addr(p) != str_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
     var sz: Int = 0
-    var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](arg._obj_ptr, Pointer(to=sz))
+    var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=sz))
     if not cptr:
         external_call["PyErr_Clear", NoneType]()
         raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
     return String(unsafe_from_utf8=Span(unsafe_ptr=cptr.unsafe_value(), length=sz))
 
 @always_inline
-def _capi_unbox_pystr(arg: PythonObject, str_tp: Int) raises -> _PyStr:
-    if _py_ob_type_addr(arg) != str_tp:
+def _capi_check_str(arg: PythonObject, str_tp: Int) raises -> String:
+    return _capi_check_str_val_ptr(arg._obj_ptr, str_tp)
+
+@always_inline
+def _capi_unbox_pystr_ptr(p: PyObjectPtr, str_tp: Int) raises -> _PyStr:
+    if _raw_ob_type_addr(p) != str_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
     var sz: Int = 0
-    var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](arg._obj_ptr, Pointer(to=sz))
+    var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=sz))
     if not cptr:
         external_call["PyErr_Clear", NoneType]()
         raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
-    var py_len = external_call["PyUnicode_GetLength", Int](arg._obj_ptr)
+    var py_len = external_call["PyUnicode_GetLength", Int](p)
     return _PyStr(cptr.unsafe_value(), sz, py_len)
 
 @always_inline
-def _capi_check_str_ptr(arg: PythonObject, str_tp: Int) raises -> PyObjectPtr:
-    if _py_ob_type_addr(arg) != str_tp:
+def _capi_unbox_pystr(arg: PythonObject, str_tp: Int) raises -> _PyStr:
+    return _capi_unbox_pystr_ptr(arg._obj_ptr, str_tp)
+
+@always_inline
+def _capi_check_str_ptr_raw(p: PyObjectPtr, str_tp: Int) raises -> PyObjectPtr:
+    if _raw_ob_type_addr(p) != str_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-    return arg._obj_ptr
+    return p
+
+@always_inline
+def _capi_check_str_ptr(arg: PythonObject, str_tp: Int) raises -> PyObjectPtr:
+    return _capi_check_str_ptr_raw(arg._obj_ptr, str_tp)
 
 @always_inline
 def _capi_read_char_uptr(
@@ -1155,26 +1196,30 @@ def _py_slice_clamp(s_in: Int, e_in: Int, n: Int) -> Tuple[Int, Int]:
     return (s, e)
 
 @always_inline
-def _capi_unbox_float_list(arg: PythonObject, list_tp: Int, float_tp: Int) raises -> List[Float64]:
-    if _py_ob_type_addr(arg) != list_tp:
+def _capi_unbox_float_list_ptr(p: PyObjectPtr, list_tp: Int, float_tp: Int) raises -> List[Float64]:
+    if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
-    var n = external_call["PyList_Size", Int](arg._obj_ptr)
+    var n = external_call["PyList_Size", Int](p)
     var out = List[Float64](capacity=n)
     for i in range(n):
-        var item = external_call["PyList_GetItem", PyObjectPtr](arg._obj_ptr, i)
+        var item = external_call["PyList_GetItem", PyObjectPtr](p, i)
         if _raw_ob_type_addr(item) != float_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
         out.append(external_call["PyFloat_AsDouble", Float64](item))
     return out^
 
 @always_inline
-def _capi_unbox_int_list(arg: PythonObject, list_tp: Int, int_tp: Int) raises -> List[Int]:
-    if _py_ob_type_addr(arg) != list_tp:
+def _capi_unbox_float_list(arg: PythonObject, list_tp: Int, float_tp: Int) raises -> List[Float64]:
+    return _capi_unbox_float_list_ptr(arg._obj_ptr, list_tp, float_tp)
+
+@always_inline
+def _capi_unbox_int_list_ptr(p: PyObjectPtr, list_tp: Int, int_tp: Int) raises -> List[Int]:
+    if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
-    var n = external_call["PyList_Size", Int](arg._obj_ptr)
+    var n = external_call["PyList_Size", Int](p)
     var out = List[Int](capacity=n)
     for i in range(n):
-        var item = external_call["PyList_GetItem", PyObjectPtr](arg._obj_ptr, i)
+        var item = external_call["PyList_GetItem", PyObjectPtr](p, i)
         if _raw_ob_type_addr(item) != int_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
         var ovf = c_int(0)
@@ -1185,13 +1230,17 @@ def _capi_unbox_int_list(arg: PythonObject, list_tp: Int, int_tp: Int) raises ->
     return out^
 
 @always_inline
-def _capi_unbox_bool_list(arg: PythonObject, list_tp: Int, bool_tp: Int, true_ptr: Int) raises -> List[Bool]:
-    if _py_ob_type_addr(arg) != list_tp:
+def _capi_unbox_int_list(arg: PythonObject, list_tp: Int, int_tp: Int) raises -> List[Int]:
+    return _capi_unbox_int_list_ptr(arg._obj_ptr, list_tp, int_tp)
+
+@always_inline
+def _capi_unbox_bool_list_ptr(p: PyObjectPtr, list_tp: Int, bool_tp: Int, true_ptr: Int) raises -> List[Bool]:
+    if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
-    var n = external_call["PyList_Size", Int](arg._obj_ptr)
+    var n = external_call["PyList_Size", Int](p)
     var out = List[Bool](capacity=n)
     for i in range(n):
-        var item = external_call["PyList_GetItem", PyObjectPtr](arg._obj_ptr, i)
+        var item = external_call["PyList_GetItem", PyObjectPtr](p, i)
         if _raw_ob_type_addr(item) != bool_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
         var addr = Pointer(to=item).unsafe_bitcast[Int]()[]
@@ -1199,13 +1248,17 @@ def _capi_unbox_bool_list(arg: PythonObject, list_tp: Int, bool_tp: Int, true_pt
     return out^
 
 @always_inline
-def _capi_unbox_str_list(arg: PythonObject, list_tp: Int, str_tp: Int) raises -> List[String]:
-    if _py_ob_type_addr(arg) != list_tp:
+def _capi_unbox_bool_list(arg: PythonObject, list_tp: Int, bool_tp: Int, true_ptr: Int) raises -> List[Bool]:
+    return _capi_unbox_bool_list_ptr(arg._obj_ptr, list_tp, bool_tp, true_ptr)
+
+@always_inline
+def _capi_unbox_str_list_ptr(p: PyObjectPtr, list_tp: Int, str_tp: Int) raises -> List[String]:
+    if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
-    var n = external_call["PyList_Size", Int](arg._obj_ptr)
+    var n = external_call["PyList_Size", Int](p)
     var out = List[String](capacity=n)
     for i in range(n):
-        var item = external_call["PyList_GetItem", PyObjectPtr](arg._obj_ptr, i)
+        var item = external_call["PyList_GetItem", PyObjectPtr](p, i)
         if _raw_ob_type_addr(item) != str_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
         var sz: Int = 0
@@ -1217,13 +1270,17 @@ def _capi_unbox_str_list(arg: PythonObject, list_tp: Int, str_tp: Int) raises ->
     return out^
 
 @always_inline
-def _capi_unbox_pystr_list(arg: PythonObject, list_tp: Int, str_tp: Int) raises -> List[_PyStr]:
-    if _py_ob_type_addr(arg) != list_tp:
+def _capi_unbox_str_list(arg: PythonObject, list_tp: Int, str_tp: Int) raises -> List[String]:
+    return _capi_unbox_str_list_ptr(arg._obj_ptr, list_tp, str_tp)
+
+@always_inline
+def _capi_unbox_pystr_list_ptr(p: PyObjectPtr, list_tp: Int, str_tp: Int) raises -> List[_PyStr]:
+    if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
-    var n = external_call["PyList_Size", Int](arg._obj_ptr)
+    var n = external_call["PyList_Size", Int](p)
     var out = List[_PyStr](capacity=n)
     for i in range(n):
-        var item = external_call["PyList_GetItem", PyObjectPtr](arg._obj_ptr, i)
+        var item = external_call["PyList_GetItem", PyObjectPtr](p, i)
         if _raw_ob_type_addr(item) != str_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
         var sz: Int = 0
@@ -1236,40 +1293,65 @@ def _capi_unbox_pystr_list(arg: PythonObject, list_tp: Int, str_tp: Int) raises 
     return out^
 
 @always_inline
-def _capi_box_int_list(res: List[Int]) raises -> PythonObject:
+def _capi_unbox_pystr_list(arg: PythonObject, list_tp: Int, str_tp: Int) raises -> List[_PyStr]:
+    return _capi_unbox_pystr_list_ptr(arg._obj_ptr, list_tp, str_tp)
+
+@always_inline
+def _capi_box_int_list_ptr(res: List[Int]) raises -> PyObjectPtr:
     var n = len(res)
     var py_list = external_call["PyList_New", PyObjectPtr](n)
     if not py_list:
         raise Error("MemoryError")
     for i in range(n):
         var el = external_call["PyLong_FromLong", PyObjectPtr](res[i])
+        if not el:
+            external_call["Py_DecRef", NoneType](py_list)
+            raise Error("MemoryError")
         _ = external_call["PyList_SetItem", c_int](py_list, i, el)
-    return PythonObject(from_owned=py_list)
+    return py_list
 
 @always_inline
-def _capi_box_float_list(res: List[Float64]) raises -> PythonObject:
+def _capi_box_int_list(res: List[Int]) raises -> PythonObject:
+    return PythonObject(from_owned=_capi_box_int_list_ptr(res))
+
+@always_inline
+def _capi_box_float_list_ptr(res: List[Float64]) raises -> PyObjectPtr:
     var n = len(res)
     var py_list = external_call["PyList_New", PyObjectPtr](n)
     if not py_list:
         raise Error("MemoryError")
     for i in range(n):
         var el = external_call["PyFloat_FromDouble", PyObjectPtr](res[i])
+        if not el:
+            external_call["Py_DecRef", NoneType](py_list)
+            raise Error("MemoryError")
         _ = external_call["PyList_SetItem", c_int](py_list, i, el)
-    return PythonObject(from_owned=py_list)
+    return py_list
 
 @always_inline
-def _capi_box_bool_list(res: List[Bool]) raises -> PythonObject:
+def _capi_box_float_list(res: List[Float64]) raises -> PythonObject:
+    return PythonObject(from_owned=_capi_box_float_list_ptr(res))
+
+@always_inline
+def _capi_box_bool_list_ptr(res: List[Bool]) raises -> PyObjectPtr:
     var n = len(res)
     var py_list = external_call["PyList_New", PyObjectPtr](n)
     if not py_list:
         raise Error("MemoryError")
     for i in range(n):
         var el = external_call["PyBool_FromLong", PyObjectPtr](Int(res[i]))
+        if not el:
+            external_call["Py_DecRef", NoneType](py_list)
+            raise Error("MemoryError")
         _ = external_call["PyList_SetItem", c_int](py_list, i, el)
-    return PythonObject(from_owned=py_list)
+    return py_list
 
 @always_inline
-def _capi_box_str_list(res: List[String]) raises -> PythonObject:
+def _capi_box_bool_list(res: List[Bool]) raises -> PythonObject:
+    return PythonObject(from_owned=_capi_box_bool_list_ptr(res))
+
+@always_inline
+def _capi_box_str_list_ptr(res: List[String]) raises -> PyObjectPtr:
     var n = len(res)
     var py_list = external_call["PyList_New", PyObjectPtr](n)
     if not py_list:
@@ -1277,8 +1359,16 @@ def _capi_box_str_list(res: List[String]) raises -> PythonObject:
     for i in range(n):
         var s = res[i]
         var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](s.as_bytes().unsafe_ptr(), s.byte_length())
+        _ = s^
+        if not el:
+            external_call["Py_DecRef", NoneType](py_list)
+            raise Error("MemoryError")
         _ = external_call["PyList_SetItem", c_int](py_list, i, el)
-    return PythonObject(from_owned=py_list)
+    return py_list
+
+@always_inline
+def _capi_box_str_list(res: List[String]) raises -> PythonObject:
+    return PythonObject(from_owned=_capi_box_str_list_ptr(res))
 
 struct _ByteSpan(Sized, ImplicitlyCopyable, Copyable, Movable):
     var _ptr: UnsafePointer[UInt8, ImmUntrackedOrigin]
@@ -1465,19 +1555,24 @@ struct _ByteBuf(Sized, Movable):
         return el
 
 @always_inline
-def _capi_unbox_utf8(arg: PythonObject, str_tp: Int) raises -> _ByteSpan:
-    if _py_ob_type_addr(arg) != str_tp:
+def _capi_unbox_utf8_ptr(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
+    if _raw_ob_type_addr(p) != str_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
     var sz: Int = 0
-    var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](arg._obj_ptr, Pointer(to=sz))
+    var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=sz))
     if not cptr:
         external_call["PyErr_Clear", NoneType]()
         raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
     return _ByteSpan(cptr.unsafe_value(), 0, sz, sz)
 
 @always_inline
+def _capi_unbox_utf8(arg: PythonObject, str_tp: Int) raises -> _ByteSpan:
+    return _capi_unbox_utf8_ptr(arg._obj_ptr, str_tp)
+
+@always_inline
 def _capi_box_str_ptr(s: String) raises -> PyObjectPtr:
     var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](s.as_bytes().unsafe_ptr(), s.byte_length())
+    _ = s
     if not el:
         external_call["PyErr_Clear", NoneType]()
         raise Error("MemoryError")
@@ -1486,6 +1581,23 @@ def _capi_box_str_ptr(s: String) raises -> PyObjectPtr:
 @always_inline
 def _capi_box_str(s: String) raises -> PythonObject:
     return PythonObject(from_owned=_capi_box_str_ptr(s))
+
+@always_inline
+def _capi_fresh_str_ptr(s: String) raises -> PyObjectPtr:
+    var _owners = Python.import_module("hotloop._provenance")
+    var _fs = _owners.fresh_string(_capi_box_str(s))
+    var _fp = _fs._obj_ptr
+    external_call["Py_IncRef", NoneType](_fp)
+    _ = _fs^
+    return _fp
+
+@always_inline
+def _capi_make_capsule(ptr: UnsafePointer[NoneType, MutAnyOrigin]) raises -> PythonObject:
+    var cap = external_call["PyCapsule_New", PyObjectPtr](ptr, Int(0), Int(0))
+    if not cap:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    return PythonObject(from_owned=cap)
 """
 
 class ASTTranspileError(Exception):
@@ -1943,6 +2055,7 @@ class MojoASTTranspiler:
         self.var_min_val: Dict[str, int] = {}
         self.cse_ord_map: Dict[Tuple[str, str], str] = {}
         self.slice_list_ret_var: Optional[str] = None
+        self.fc_funcs: Dict[str, str] = {}
         self.unicode_ptr_vars: Set[str] = set()
         self.unicode_ord_vars: Set[str] = set()
         self.byte_builder_var: Optional[str] = None
@@ -2058,6 +2171,39 @@ class MojoASTTranspiler:
         if self.ret_mojo_type == "String":
             return f"{indent}var _res = {res_expr}\n{indent}return _capi_box_str(_res)"
         return f"{indent}var _res = {res_expr}\n{indent}return PythonObject(_res)"
+
+    def _box_return_ptr_block(self, res_expr: str, indent: str, types_ptr_var: str = "types_ptr") -> str:
+        lines = [f"{indent}var _res = {res_expr}"]
+        if self.ret_elem_type is not None:
+            if self.ret_elem_type == "int":
+                lines.append(f"{indent}return _capi_box_int_list_ptr(_res)")
+            elif self.ret_elem_type == "float":
+                lines.append(f"{indent}return _capi_box_float_list_ptr(_res)")
+            elif self.ret_elem_type == "bool":
+                lines.append(f"{indent}return _capi_box_bool_list_ptr(_res)")
+            else:
+                lines.append(f"{indent}return _capi_box_str_list_ptr(_res)")
+            return "\n".join(lines)
+        if self.ret_mojo_type == "String":
+            lines.append(f"{indent}return _capi_box_str_ptr(_res)")
+        elif self.ret_mojo_type == "Bool":
+            lines.append(f"{indent}var _bidx = 8 if _res else 9")
+            lines.append(f"{indent}var _bp = {types_ptr_var}.unsafe_bitcast[PyObjectPtr]()[unsafe_offset=_bidx]")
+            lines.append(f'{indent}external_call["Py_IncRef", NoneType](_bp)')
+            lines.append(f"{indent}return _bp")
+        elif self.ret_mojo_type == "Float64":
+            lines.append(f'{indent}var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)')
+            lines.append(f"{indent}if not _fp:")
+            lines.append(f'{indent}    external_call["PyErr_Clear", NoneType]()')
+            lines.append(f'{indent}    raise Error("MemoryError")')
+            lines.append(f"{indent}return _fp")
+        else:
+            lines.append(f'{indent}var _lp = external_call["PyLong_FromLong", PyObjectPtr](_res)')
+            lines.append(f"{indent}if not _lp:")
+            lines.append(f'{indent}    external_call["PyErr_Clear", NoneType]()')
+            lines.append(f'{indent}    raise Error("MemoryError")')
+            lines.append(f"{indent}return _lp")
+        return "\n".join(lines)
 
     def _emit_slice_expr(self, val: str, sl: ast.Slice, as_method: bool = True) -> str:
         if sl.step is not None:
@@ -2760,37 +2906,51 @@ class MojoASTTranspiler:
                 f"{indent}    {name}.append({conv})"
             )
 
-        def _build_capi_unbox_stmt(i: int, name: str, py_type: str, mojo_type: str, elem_type: Optional[str], indent: str) -> str:
+        def _build_capi_unbox_stmt(
+            i: int,
+            name: str,
+            py_type: str,
+            mojo_type: str,
+            elem_type: Optional[str],
+            indent: str,
+            ptr_mode: bool = False,
+        ) -> str:
+            arg_ref = f"args_ptr[unsafe_offset={i}]" if ptr_mode else f"arg{i}"
+            sfx = "_ptr" if ptr_mode else ""
+            tp_pfx = "_fc_tp_" if ptr_mode else "_htp."
             if elem_type is None:
                 if py_type == "int":
-                    return f"{indent}var {name} = _capi_check_int(arg{i}, _htp.int_tp)"
+                    return f"{indent}var {name} = _capi_check_int{sfx}({arg_ref}, {tp_pfx}int_tp)"
                 elif py_type == "float":
-                    return f"{indent}var {name} = _capi_check_float(arg{i}, _htp.float_tp)"
+                    return f"{indent}var {name} = _capi_check_float{sfx}({arg_ref}, {tp_pfx}float_tp)"
                 elif py_type == "bool":
-                    return f"{indent}var {name} = _capi_check_bool(arg{i}, _htp.bool_tp, _htp.true_ptr)"
+                    return f"{indent}var {name} = _capi_check_bool{sfx}({arg_ref}, {tp_pfx}bool_tp, {tp_pfx}true_ptr)"
                 elif py_type == "str":
                     if name in fn_unicode_ptr_names:
-                        return f"{indent}var {name} = _capi_check_str_ptr(arg{i}, _htp.str_tp)"
+                        fn_n = "_capi_check_str_ptr_raw" if ptr_mode else "_capi_check_str_ptr"
+                        return f"{indent}var {name} = {fn_n}({arg_ref}, {tp_pfx}str_tp)"
                     if name in fn_byte_stream_names:
-                        return f"{indent}var {name} = _capi_unbox_utf8(arg{i}, _htp.str_tp)"
+                        return f"{indent}var {name} = _capi_unbox_utf8{sfx}({arg_ref}, {tp_pfx}str_tp)"
                     if i in fn_pystr_params or name in subscripted_args:
-                        return f"{indent}var {name} = _capi_unbox_pystr(arg{i}, _htp.str_tp)"
-                    return f"{indent}var {name} = _capi_check_str(arg{i}, _htp.str_tp)"
+                        return f"{indent}var {name} = _capi_unbox_pystr{sfx}({arg_ref}, {tp_pfx}str_tp)"
+                    fn_n = "_capi_check_str_val_ptr" if ptr_mode else "_capi_check_str"
+                    return f"{indent}var {name} = {fn_n}({arg_ref}, {tp_pfx}str_tp)"
             else:
                 if elem_type == "float":
-                    return f"{indent}var {name} = _capi_unbox_float_list(arg{i}, _htp.list_tp, _htp.float_tp)"
+                    return f"{indent}var {name} = _capi_unbox_float_list{sfx}({arg_ref}, {tp_pfx}list_tp, {tp_pfx}float_tp)"
                 elif elem_type == "int":
-                    return f"{indent}var {name} = _capi_unbox_int_list(arg{i}, _htp.list_tp, _htp.int_tp)"
+                    return f"{indent}var {name} = _capi_unbox_int_list{sfx}({arg_ref}, {tp_pfx}list_tp, {tp_pfx}int_tp)"
                 elif elem_type == "bool":
-                    return f"{indent}var {name} = _capi_unbox_bool_list(arg{i}, _htp.list_tp, _htp.bool_tp, _htp.true_ptr)"
+                    return f"{indent}var {name} = _capi_unbox_bool_list{sfx}({arg_ref}, {tp_pfx}list_tp, {tp_pfx}bool_tp, {tp_pfx}true_ptr)"
                 elif elem_type == "str":
                     if i in fn_pystr_list_params:
-                        return f"{indent}var {name} = _capi_unbox_pystr_list(arg{i}, _htp.list_tp, _htp.str_tp)"
-                    return f"{indent}var {name} = _capi_unbox_str_list(arg{i}, _htp.list_tp, _htp.str_tp)"
+                        return f"{indent}var {name} = _capi_unbox_pystr_list{sfx}({arg_ref}, {tp_pfx}list_tp, {tp_pfx}str_tp)"
+                    return f"{indent}var {name} = _capi_unbox_str_list{sfx}({arg_ref}, {tp_pfx}list_tp, {tp_pfx}str_tp)"
             raise ASTTranspileError(f"Unsupported C-API unbox type: {py_type}")
 
         legacy_convs = ['    var _guard = Python.import_module("hotloop._arguments")'] if args else []
         capi_convs = []
+        fc_capi_convs = []
         call_args = []
         for i, (name, py_type, mojo_type, elem_type) in enumerate(args):
             legacy_convs.append(f'    var _input{i} = _guard.checked_argument(arg{i}, "{py_type}")')
@@ -2810,6 +2970,7 @@ class MojoASTTranspiler:
             else:
                 legacy_convs.append(f"    var {name} = {mojo_type}(py=_input{i})")
             capi_convs.append(_build_capi_unbox_stmt(i, name, py_type, mojo_type, elem_type, "        "))
+            fc_capi_convs.append(_build_capi_unbox_stmt(i, name, py_type, mojo_type, elem_type, "        ", ptr_mode=True))
             call_args.append(name)
 
         native_ret_type = "PythonObject" if fn_slice_list_str is not None else ret_mojo_type
@@ -2855,8 +3016,36 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
 {tagged_body}"""
             result = plan.prefix + "_result"
 
-            def _make_tagged_call_block(indent: str, use_capi_list_idx: bool) -> str:
+            def _make_tagged_call_block(indent: str, use_capi_list_idx: bool, ptr_mode: bool = False) -> str:
                 lines = [f"{indent}var {result} = {tagged_name}({', '.join(call_args)})"]
+                if ptr_mode:
+                    lines += [
+                        f"{indent}if {result}[1] == -2:",
+                        f"{indent}    var _cp = pool_ptr[unsafe_offset={result}[2]]",
+                        f'{indent}    external_call["Py_IncRef", NoneType](_cp)',
+                        f"{indent}    return _cp",
+                    ]
+                    if ret_mojo_type == "String" and not use_direct_pyobj:
+                        lines += [f"{indent}if {result}[1] == -3:", f"{indent}    return _capi_fresh_str_ptr({result}[0])"]
+                    for i, (_, _, _, element) in enumerate(args):
+                        lines.append(f"{indent}if {result}[1] == {i}:")
+                        if element is not None:
+                            lines += [
+                                f"{indent}    if {result}[2] >= 0:",
+                                f'{indent}        var _el_p = external_call["PyList_GetItem", PyObjectPtr](args_ptr[unsafe_offset={i}], {result}[2])',
+                                f'{indent}        external_call["Py_IncRef", NoneType](_el_p)',
+                                f"{indent}        return _el_p",
+                            ]
+                        lines += [
+                            f"{indent}    var _ap = args_ptr[unsafe_offset={i}]",
+                            f'{indent}    external_call["Py_IncRef", NoneType](_ap)',
+                            f"{indent}    return _ap",
+                        ]
+                    if use_direct_pyobj:
+                        lines.append(f"{indent}return {result}[0]")
+                    else:
+                        lines.append(self._box_return_ptr_block(f"{result}[0]", indent))
+                    return "\n".join(lines)
                 lines += [f"{indent}if {result}[1] == -2:", f"{indent}    return {context_name}[{result}[2]]"]
                 if ret_mojo_type == "String" and not use_direct_pyobj:
                     lines += [f"{indent}if {result}[1] == -3:",
@@ -2882,23 +3071,46 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                     lines.append(self._box_return_block(f"{result}[0]", indent, has_builtins=False))
                 return "\n".join(lines)
 
-            capi_call_block = _make_tagged_call_block("        ", True)
-            legacy_call_block = _make_tagged_call_block("    ", False)
+            capi_call_block = _make_tagged_call_block("        ", True, ptr_mode=False)
+            legacy_call_block = _make_tagged_call_block("    ", False, ptr_mode=False)
+            fc_call_block = _make_tagged_call_block("        ", True, ptr_mode=True)
         elif fn_slice_list_str is not None:
             capi_call_block = f"        return _native_{func_def.name}({', '.join(call_args)})"
             legacy_call_block = f"    return _native_{func_def.name}({', '.join(call_args)})"
+            fc_call_block = (
+                f"        var _sl_res = _native_{func_def.name}({', '.join(call_args)})\n"
+                f"        var _sl_p = _sl_res._obj_ptr\n"
+                f'        external_call["Py_IncRef", NoneType](_sl_p)\n'
+                f"        _ = _sl_res^\n"
+                f"        return _sl_p"
+            )
         else:
             capi_call_block = self._box_return_block(f"_native_{func_def.name}({', '.join(call_args)})", "        ", has_builtins=False)
             legacy_call_block = self._box_return_block(f"_native_{func_def.name}({', '.join(call_args)})", "    ", has_builtins=False)
+            fc_call_block = self._box_return_ptr_block(f"_native_{func_def.name}({', '.join(call_args)})", "        ")
+
+        fc_tp_decl = [
+            "        var _fc_tp_int_tp = types_ptr[unsafe_offset=0]",
+            "        var _fc_tp_float_tp = types_ptr[unsafe_offset=1]",
+            "        var _fc_tp_bool_tp = types_ptr[unsafe_offset=2]",
+            "        var _fc_tp_str_tp = types_ptr[unsafe_offset=3]",
+            "        var _fc_tp_list_tp = types_ptr[unsafe_offset=4]",
+            "        var _fc_tp_array_tp = types_ptr[unsafe_offset=5]",
+            "        var _fc_tp_mv_tp = types_ptr[unsafe_offset=6]",
+            "        var _fc_tp_ndarray_tp = types_ptr[unsafe_offset=7]",
+            "        var _fc_tp_true_ptr = types_ptr[unsafe_offset=8]",
+        ]
 
         if can_use_ptr:
             lease_decl = []
             lease_acq = []
+            fc_lease_acq = []
             finally_rel = []
             ptr_conds = []
             boxed_conds = []
             any_np_terms = []
             incompat_conds = []
+            fc_incompat_conds = []
             for name, py_type, mojo_type, elem_type, idx in safe_coll_args:
                 is_f64 = "True" if elem_type == "float" else "False"
                 lease_decl.extend([
@@ -2909,6 +3121,9 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                 lease_acq.append(
                     f"            _plen_{name} = _capi_try_acquire_buffer(arg{idx}, {is_f64}, _htp, _pb_{name}, _pnp_{name})"
                 )
+                fc_lease_acq.append(
+                    f"            _plen_{name} = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset={idx}], {is_f64}, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_{name}, _pnp_{name})"
+                )
                 finally_rel.append(
                     f'            if _pb_{name}.active: external_call["PyBuffer_Release", NoneType](Pointer(to=_pb_{name}))'
                 )
@@ -2918,15 +3133,24 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                 incompat_conds.append(
                     f"(_plen_{name} == -2 and (_py_ob_type_addr(arg{idx}) == _htp.array_tp or _py_ob_type_addr(arg{idx}) == _htp.mv_tp or (_htp.ndarray_tp != 0 and _py_ob_type_addr(arg{idx}) == _htp.ndarray_tp)))"
                 )
+                fc_incompat_conds.append(
+                    f"(_plen_{name} == -2 and (_raw_ob_type_addr(args_ptr[unsafe_offset={idx}]) == _fc_tp_array_tp or _raw_ob_type_addr(args_ptr[unsafe_offset={idx}]) == _fc_tp_mv_tp or (_fc_tp_ndarray_tp != 0 and _raw_ob_type_addr(args_ptr[unsafe_offset={idx}]) == _fc_tp_ndarray_tp)))"
+                )
 
             ptr_cond = " and ".join(ptr_conds)
             boxed_cond = " and ".join(boxed_conds)
             any_np_cond = " or ".join(any_np_terms)
             incompat_cond = " or ".join(incompat_conds)
+            fc_incompat_cond = " or ".join(fc_incompat_conds)
 
             ptr_prep = []
+            fc_ptr_prep = []
             if np_ptr_unsafe:
                 ptr_prep.extend([
+                    f"                if {any_np_cond}:",
+                    '                    raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar semantics require Python")',
+                ])
+                fc_ptr_prep.extend([
                     f"                if {any_np_cond}:",
                     '                    raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar semantics require Python")',
                 ])
@@ -2935,13 +3159,14 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                 if name in safe_ptr_names:
                     inner_mojo = "Int" if elem_type == "int" else "Float64"
                     dummy_val = "0" if elem_type == "int" else "0.0"
-                    ptr_prep.extend([
-                        f"                var _dummy_{name}: {inner_mojo} = {dummy_val}",
-                        f"                var _ptr_{name}: UnsafePointer[{inner_mojo}, ImmUntrackedOrigin] = Pointer(to=_dummy_{name}).unsafe_bitcast[UnsafePointer[{inner_mojo}, ImmUntrackedOrigin]]()[] if _plen_{name} == 0 else Pointer(to=_pb_{name}.buf).unsafe_bitcast[UnsafePointer[{inner_mojo}, ImmUntrackedOrigin]]()[]",
-                    ])
+                    ptr_line_1 = f"                var _dummy_{name}: {inner_mojo} = {dummy_val}"
+                    ptr_line_2 = f"                var _ptr_{name}: UnsafePointer[{inner_mojo}, ImmUntrackedOrigin] = Pointer(to=_dummy_{name}).unsafe_bitcast[UnsafePointer[{inner_mojo}, ImmUntrackedOrigin]]()[] if _plen_{name} == 0 else Pointer(to=_pb_{name}.buf).unsafe_bitcast[UnsafePointer[{inner_mojo}, ImmUntrackedOrigin]]()[]"
+                    ptr_prep.extend([ptr_line_1, ptr_line_2])
+                    fc_ptr_prep.extend([ptr_line_1, ptr_line_2])
                     ptr_call_args.extend([f"_ptr_{name}", f"_plen_{name}", f"_pnp_{name}"])
                 else:
                     ptr_prep.append(_build_capi_unbox_stmt(j, f"_p_{name}", py_type, mojo_type, elem_type, "                "))
+                    fc_ptr_prep.append(_build_capi_unbox_stmt(j, f"_p_{name}", py_type, mojo_type, elem_type, "                ", ptr_mode=True))
                     ptr_call_args.append(f"_p_{name}")
 
             ptr_ret_lines = [
@@ -2949,11 +3174,24 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                 "                if _ptr_res[1] == -2:",
                 f"                    return {context_name}[_ptr_res[2]]",
             ]
+            fc_ptr_ret_lines = [
+                f"                var _ptr_res = _ptr_{func_def.name}({', '.join(ptr_call_args)})",
+                "                if _ptr_res[1] == -2:",
+                "                    var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]",
+                '                    external_call["Py_IncRef", NoneType](_cp)',
+                "                    return _cp",
+            ]
             for j, (_, _, _, element) in enumerate(args):
                 if element is None:
                     ptr_ret_lines.extend([
                         f"                if _ptr_res[1] == {j}:",
                         f"                    return arg{j}",
+                    ])
+                    fc_ptr_ret_lines.extend([
+                        f"                if _ptr_res[1] == {j}:",
+                        f"                    var _ap = args_ptr[unsafe_offset={j}]",
+                        '                    external_call["Py_IncRef", NoneType](_ap)',
+                        "                    return _ap",
                     ])
             ptr_ret_lines.extend([
                 "                if _ptr_res[3]:",
@@ -2961,12 +3199,27 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                 f'                    return _buf_mod.box_numpy_scalar("{ret_mojo_type}", PythonObject(_ptr_res[0]))',
                 "                return PythonObject(_ptr_res[0])",
             ])
+            fc_ptr_ret_lines.extend([
+                "                if _ptr_res[3]:",
+                '                    var _buf_mod = Python.import_module("hotloop._buffer")',
+                f'                    var _bx = _buf_mod.box_numpy_scalar("{ret_mojo_type}", PythonObject(_ptr_res[0]))',
+                "                    var _bxp = _bx._obj_ptr",
+                '                    external_call["Py_IncRef", NoneType](_bxp)',
+                "                    _ = _bx^",
+                "                    return _bxp",
+                self._box_return_ptr_block("_ptr_res[0]", "                "),
+            ])
 
             capi_boxed_convs = [
                 _build_capi_unbox_stmt(j, name, py_type, mojo_type, elem_type, "                ")
                 for j, (name, py_type, mojo_type, elem_type) in enumerate(args)
             ]
+            fc_capi_boxed_convs = [
+                _build_capi_unbox_stmt(j, name, py_type, mojo_type, elem_type, "                ", ptr_mode=True)
+                for j, (name, py_type, mojo_type, elem_type) in enumerate(args)
+            ]
             capi_boxed_call = "\n".join("        " + line for line in capi_call_block.splitlines())
+            fc_boxed_call = "\n".join("        " + line for line in fc_call_block.splitlines())
             wrapper_code = f"""def _pywrap_{func_def.name}({wrapper_args_def}) raises -> PythonObject:
     var _htp = _extract_hotloop_types({context_name}, {self.meta_idx})
     if _htp.valid:
@@ -2987,11 +3240,55 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
 {chr(10).join(finally_rel)}
 {chr(10).join(legacy_convs)}
 {legacy_call_block}"""
+            fc_code = f"""def _fc_{func_def.name}(
+    pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    ctx_obj: PyObjectPtr,
+    args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
+    buf_mod: PyObjectPtr,
+    err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
+) abi("C") -> PyObjectPtr:
+    try:
+{chr(10).join(fc_tp_decl)}
+{chr(10).join(lease_decl)}
+        try:
+{chr(10).join(fc_lease_acq)}
+            if {ptr_cond}:
+{chr(10).join(fc_ptr_prep)}
+{chr(10).join(fc_ptr_ret_lines)}
+            elif {boxed_cond}:
+{chr(10).join(fc_capi_boxed_convs)}
+{fc_boxed_call}
+            elif {fc_incompat_cond}:
+                raise Error("HOTLOOP_INCOMPATIBLE_LAYOUT: incompatible buffer or mixed layout")
+            else:
+                raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        finally:
+{chr(10).join(finally_rel)}
+    except e:
+        var _err_s = String(e)
+        err_out[] = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](_err_s.as_bytes().unsafe_ptr(), _err_s.byte_length())
+        return PyObjectPtr()"""
+            wrapper_code = wrapper_code + "\n\n" + fc_code
             native_code = ptr_native_code + "\n\n" + native_code
         else:
             if not args:
                 wrapper_code = f"""def _pywrap_{func_def.name}({wrapper_args_def}) raises -> PythonObject:
 {legacy_call_block}"""
+                fc_code = f"""def _fc_{func_def.name}(
+    pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    ctx_obj: PyObjectPtr,
+    args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
+    buf_mod: PyObjectPtr,
+    err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
+) abi("C") -> PyObjectPtr:
+    try:
+{fc_call_block}
+    except e:
+        var _err_s = String(e)
+        err_out[] = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](_err_s.as_bytes().unsafe_ptr(), _err_s.byte_length())
+        return PyObjectPtr()"""
             else:
                 wrapper_code = f"""def _pywrap_{func_def.name}({wrapper_args_def}) raises -> PythonObject:
     var _htp = _extract_hotloop_types({context_name}, {self.meta_idx})
@@ -3000,7 +3297,25 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
 {capi_call_block}
 {chr(10).join(legacy_convs)}
 {legacy_call_block}"""
+                fc_code = f"""def _fc_{func_def.name}(
+    pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    ctx_obj: PyObjectPtr,
+    args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
+    buf_mod: PyObjectPtr,
+    err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
+) abi("C") -> PyObjectPtr:
+    try:
+{chr(10).join(fc_tp_decl)}
+{chr(10).join(fc_capi_convs)}
+{fc_call_block}
+    except e:
+        var _err_s = String(e)
+        err_out[] = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](_err_s.as_bytes().unsafe_ptr(), _err_s.byte_length())
+        return PyObjectPtr()"""
+            wrapper_code = wrapper_code + "\n\n" + fc_code
 
+        self.fc_funcs[func_def.name] = f"_fc_{func_def.name}"
         export_reg = f'        m.def_function[_pywrap_{func_def.name}]("{func_def.name}")'
 
         return export_reg, wrapper_code, native_code
@@ -4952,19 +5267,30 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
                 native_funcs.append(f"def _bs_{node.name}({', '.join(bs_args)}) raises -> Bool:\n{bs_body}")
 
     # Next, transpile @hotloop target functions with C-ABI wrappers and module export
+    exported_target_names: Set[str] = set()
     for node in target_nodes:
         reg, wrap, nat = transpiler.transpile_function_components(node)
         if node.name in restricted:
             continue
+        exported_target_names.add(node.name)
         export_regs.append(reg)
         wrappers.append(wrap)
         native_funcs.append(nat)
 
-    if "_hotloop_provenance_v1" in all_func_names:
+    if "_hotloop_provenance_v1" in all_func_names or "_hotloop_capsules_v1" in all_func_names:
         raise ASTTranspileError("Function name is reserved for private provenance metadata")
     export_regs.append('        m.def_function[_hotloop_context_spec_impl]("_hotloop_provenance_v1")')
+    export_regs.append('        m.def_function[_hotloop_capsules_v1_impl]("_hotloop_capsules_v1")')
     spec_literal = repr(json.dumps(layout.spec(),sort_keys=True,separators=(",",":")))
     wrappers.append(f"def _hotloop_context_spec_impl() raises -> PythonObject:\n    return PythonObject(String({spec_literal}))")
+    cap_lines = ["def _hotloop_capsules_v1_impl() raises -> PythonObject:", "    var caps = Python.dict()"]
+    for _cap_idx, (py_name, fc_sym) in enumerate(sorted(transpiler.fc_funcs.items())):
+        if py_name not in exported_target_names:
+            continue
+        cap_lines.append(f"    var _fv_{_cap_idx} = {fc_sym}")
+        cap_lines.append(f"    caps[{repr(py_name)}] = _capi_make_capsule(Pointer(to=_fv_{_cap_idx}).unsafe_bitcast[UnsafePointer[NoneType, MutAnyOrigin]]()[])")
+    cap_lines.append("    return caps^")
+    wrappers.append("\n".join(cap_lines))
     export_block = "\n".join(export_regs)
     wrappers_block = "\n\n".join(wrappers)
     native_block = "\n\n".join(native_funcs)

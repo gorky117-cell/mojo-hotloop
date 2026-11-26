@@ -156,7 +156,7 @@ class Entry:
         "fn", "raw", "spec", "code", "defaults", "kwdefaults",
         "context", "guards", "builtin_guards", "math_guards",
         "owners", "_pool", "_pool_len", "_has_ndarray_type", "_types_tuple",
-        "_bg_fast", "_mg_fast",
+        "_bg_fast", "_mg_fast", "fast_capsule",
     )
 
     def __init__(self, fn, raw, spec):
@@ -173,6 +173,7 @@ class Entry:
         self._types_tuple = ()
         self._bg_fast = ()
         self._mg_fast = ()
+        self.fast_capsule = None
     def root_valid(self):
         fn=self.fn
         return (fn.__code__ is self.code and fn.__defaults__ is self.defaults
@@ -320,7 +321,14 @@ class Entry:
 def bind(fn,raw,module):
     """Called only after existing artifact/ABI/inode verification and loading."""
     spec=json.loads(module._hotloop_provenance_v1())
-    return Entry(fn,raw,spec)
+    entry = Entry(fn,raw,spec)
+    caps_fn = getattr(module, "_hotloop_capsules_v1", None)
+    if caps_fn is not None:
+        try:
+            entry.fast_capsule = caps_fn().get(fn.__name__)
+        except Exception:
+            entry.fast_capsule = None
+    return entry
 
 
 def fresh_string(value):

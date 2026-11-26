@@ -1,0 +1,1012 @@
+/*
+ * Copyright 2026 Gaurav Kumar Singh
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+#include <structmember.h>
+#include <stdint.h>
+#include <time.h>
+
+#if PY_VERSION_HEX < 0x030c0000
+#error "hotloop._fast_dispatch requires Python >= 3.12"
+#endif
+
+/* Direct C-ABI capsule entrypoint exported by compiled Mojo fast.so modules. */
+typedef PyObject *(*hotloop_fast_fn_t)(
+    PyObject *const *pool_items,
+    PyObject *ctx_obj,
+    PyObject *const *args,
+    const int64_t *type_ptrs,
+    PyObject *buf_mod,
+    PyObject **out_err_msg
+);
+
+#define HL_SLOW_CALL_ORIGINAL   0
+#define HL_SLOW_GENERIC         1
+#define HL_SLOW_SEMANTICS       2
+#define HL_SLOW_SLOWER          3
+#define HL_SLOW_NATIVE_EXC      4
+#define HL_SLOW_PY_EXCEPTION    5
+
+typedef struct {
+    PyObject_HEAD
+    PyObject *dict;
+    vectorcallfunc vectorcall;
+
+    PyObject *fn;
+    PyObject *code;
+    PyObject *defaults;
+    PyObject *kwdefaults;
+
+    PyObject *compiled;
+    PyObject *provenance_entry;
+    PyObject *module;
+    PyObject *fallback_reason;
+    PyObject *cache_check;
+    PyObject *last_backend;
+    PyObject *mod_file;
+    PyObject *source_hash;
+    PyObject *source_stamp;
+
+    PyObject *wrapped;
+    PyObject *name;
+    PyObject *qualname;
+    PyObject *doc;
+    PyObject *annotations;
+    PyObject *mod_name;
+
+    PyObject *pool_tuple;
+    PyObject *ctx_tuple;
+    PyObject *cap_obj;
+    PyObject *guards_tuple;
+    PyObject *bg_tuple;
+    PyObject *mg_tuple;
+
+    PyObject *os_mod;
+    PyObject *buf_mod;
+    PyObject *array_cls;
+    PyObject *nd_cls;
+
+    PyObject *slow_handler;
+    PyObject *stale_checker;
+    PyObject *buf_validator;
+    PyObject *prep_helper;
+
+    hotloop_fast_fn_t fast_fn;
+    PyObject *const *pool_items;
+    Py_ssize_t param_count;
+    Py_ssize_t min_buf_len;
+    Py_ssize_t min_list_len;
+    Py_ssize_t call_count_native;
+    Py_ssize_t call_count_fallback;
+    int64_t check_interval_ns;
+    int64_t last_check_ns;
+    int64_t type_ptrs[10];
+
+    char strict_flag;
+    char force_native;
+    char can_bind_sig;
+    char returns_list_str;
+    char has_ndarray_type;
+    char prepared;
+} HotloopDispatcherObject;
+
+static PyObject *g_str_native = NULL;
+static PyObject *g_str_environ = NULL;
+static PyObject *g_str_get = NULL;
+static PyObject *g_str_strip = NULL;
+static PyObject *g_str_lower = NULL;
+static PyObject *g_str_original = NULL;
+static PyObject *g_str_dict = NULL;
+static PyObject *g_str_math = NULL;
+static PyObject *g_str_numpy = NULL;
+static PyObject *g_str_ndarray = NULL;
+static PyObject *g_str_strict_env = NULL;
+static PyObject *g_str_force_env = NULL;
+
+static PyObject *g_str_reason_ownership = NULL;
+static PyObject *g_str_reason_provenance = NULL;
+static PyObject *g_str_reason_buf = NULL;
+static PyObject *g_str_reason_obj = NULL;
+
+static PyObject *g_set_truthy = NULL;
+static PyObject *g_set_falsy = NULL;
+
+static inline int64_t
+hl_monotonic_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static inline int
+hl_env_truthy(PyObject *os_mod, PyObject *key_str)
+{
+    if (!os_mod) {
+        return 0;
+    }
+    PyObject *os_dict = PyModule_GetDict(os_mod);
+    if (!os_dict || !PyDict_CheckExact(os_dict)) {
+        return 0;
+    }
+    PyObject *environ_obj = PyDict_GetItemWithError(os_dict, g_str_environ);
+    if (!environ_obj) {
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+        }
+        return 0;
+    }
+    PyObject *val = PyObject_CallMethodOneArg(environ_obj, g_str_get, key_str);
+    if (!val) {
+        PyErr_Clear();
+        return 0;
+    }
+    if (val == Py_None || !PyUnicode_Check(val)) {
+        Py_DECREF(val);
+        return 0;
+    }
+    int c1 = PySet_Contains(g_set_truthy, val);
+    if (c1 > 0) {
+        Py_DECREF(val);
+        return 1;
+    }
+    if (c1 < 0) {
+        PyErr_Clear();
+    }
+    int c2 = PySet_Contains(g_set_falsy, val);
+    if (c2 > 0) {
+        Py_DECREF(val);
+        return 0;
+    }
+    if (c2 < 0) {
+        PyErr_Clear();
+    }
+    PyObject *stripped = PyObject_CallMethodNoArgs(val, g_str_strip);
+    Py_DECREF(val);
+    if (!stripped) {
+        PyErr_Clear();
+        return 0;
+    }
+    PyObject *lowered = PyObject_CallMethodNoArgs(stripped, g_str_lower);
+    Py_DECREF(stripped);
+    if (!lowered) {
+        PyErr_Clear();
+        return 0;
+    }
+    int c3 = PySet_Contains(g_set_truthy, lowered);
+    Py_DECREF(lowered);
+    if (c3 < 0) {
+        PyErr_Clear();
+        return 0;
+    }
+    return c3 > 0;
+}
+
+static inline int
+hl_compute_is_forced(HotloopDispatcherObject *d)
+{
+    if (d->force_native || d->strict_flag) {
+        return 1;
+    }
+    return hl_env_truthy(d->os_mod, g_str_force_env) || hl_env_truthy(d->os_mod, g_str_strict_env);
+}
+
+static PyObject *
+hl_call_slow(
+    HotloopDispatcherObject *d,
+    PyObject *const *args,
+    Py_ssize_t nargs,
+    PyObject *kwnames,
+    int mode,
+    PyObject *detail
+)
+{
+    PyObject *args_tuple = PyTuple_New(nargs);
+    if (!args_tuple) {
+        return NULL;
+    }
+    for (Py_ssize_t i = 0; i < nargs; i++) {
+        PyTuple_SET_ITEM(args_tuple, i, Py_NewRef(args[i]));
+    }
+    PyObject *kw_dict = NULL;
+    if (kwnames && PyTuple_GET_SIZE(kwnames) > 0) {
+        Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
+        kw_dict = PyDict_New();
+        if (!kw_dict) {
+            Py_DECREF(args_tuple);
+            return NULL;
+        }
+        for (Py_ssize_t i = 0; i < nkw; i++) {
+            PyObject *k = PyTuple_GET_ITEM(kwnames, i);
+            PyObject *v = args[nargs + i];
+            if (PyDict_SetItem(kw_dict, k, v) < 0) {
+                Py_DECREF(kw_dict);
+                Py_DECREF(args_tuple);
+                return NULL;
+            }
+        }
+    } else {
+        kw_dict = Py_NewRef(Py_None);
+    }
+    PyObject *mode_obj = PyLong_FromLong(mode);
+    if (!mode_obj) {
+        Py_DECREF(kw_dict);
+        Py_DECREF(args_tuple);
+        return NULL;
+    }
+    PyObject *det_obj = detail ? detail : Py_None;
+    PyObject *call_args[4] = {args_tuple, kw_dict, mode_obj, det_obj};
+    PyObject *res = PyObject_Vectorcall(d->slow_handler, call_args, 4, NULL);
+    Py_DECREF(mode_obj);
+    Py_DECREF(kw_dict);
+    Py_DECREF(args_tuple);
+    return res;
+}
+
+static inline int
+hl_check_root_valid(HotloopDispatcherObject *d)
+{
+    PyObject *fn = d->fn;
+    if (!PyFunction_Check(fn)) {
+        return 0;
+    }
+    return (
+        PyFunction_GET_CODE(fn) == d->code &&
+        PyFunction_GET_DEFAULTS(fn) == d->defaults &&
+        PyFunction_GET_KW_DEFAULTS(fn) == d->kwdefaults
+    );
+}
+
+static inline int
+hl_check_guards(HotloopDispatcherObject *d)
+{
+    if (d->guards_tuple) {
+        Py_ssize_t ng = PyTuple_GET_SIZE(d->guards_tuple);
+        for (Py_ssize_t i = 0; i < ng; i++) {
+            PyObject *item = PyTuple_GET_ITEM(d->guards_tuple, i);
+            PyObject *ns = PyTuple_GET_ITEM(item, 0);
+            PyObject *name = PyTuple_GET_ITEM(item, 1);
+            PyObject *bound = PyTuple_GET_ITEM(item, 2);
+            PyObject *inner = PyTuple_GET_ITEM(item, 3);
+            PyObject *bcode = PyTuple_GET_ITEM(item, 4);
+            PyObject *code = PyTuple_GET_ITEM(item, 5);
+            PyObject *defs = PyTuple_GET_ITEM(item, 6);
+            PyObject *kwdefs = PyTuple_GET_ITEM(item, 7);
+
+            if (!PyDict_CheckExact(ns)) {
+                return 0;
+            }
+            PyObject *cur_bound = PyDict_GetItemWithError(ns, name);
+            if (cur_bound != bound) {
+                if (PyErr_Occurred()) {
+                    PyErr_Clear();
+                }
+                return 0;
+            }
+            if (!PyFunction_Check(bound)) {
+                return 0;
+            }
+#if PY_VERSION_HEX >= 0x030c0000 && PY_VERSION_HEX < 0x030d0000
+            PyObject *bdict = ((PyFunctionObject *)bound)->func_dict;
+            if (bdict != NULL) {
+                if (!PyDict_CheckExact(bdict)) {
+                    return 0;
+                }
+                PyObject *orig = PyDict_GetItemWithError(bdict, g_str_original);
+                if (PyErr_Occurred()) {
+                    PyErr_Clear();
+                    return 0;
+                }
+                if ((orig ? orig : bound) != inner) {
+                    return 0;
+                }
+            } else if (bound != inner) {
+                return 0;
+            }
+#else
+            PyObject *bdict = PyObject_GetAttr(bound, g_str_dict);
+            if (!bdict) {
+                PyErr_Clear();
+                return 0;
+            }
+            if (!PyDict_CheckExact(bdict)) {
+                Py_DECREF(bdict);
+                return 0;
+            }
+            PyObject *orig = PyDict_GetItemWithError(bdict, g_str_original);
+            int ok_orig = !PyErr_Occurred() && ((orig ? orig : bound) == inner);
+            if (PyErr_Occurred()) {
+                PyErr_Clear();
+            }
+            Py_DECREF(bdict);
+            if (!ok_orig) {
+                return 0;
+            }
+#endif
+            PyObject *cur_defs = PyFunction_GET_DEFAULTS(inner);
+            if (!cur_defs) {
+                cur_defs = Py_None;
+            }
+            PyObject *cur_kwdefs = PyFunction_GET_KW_DEFAULTS(inner);
+            if (!cur_kwdefs) {
+                cur_kwdefs = Py_None;
+            }
+            if (
+                PyFunction_GET_CODE(bound) != bcode ||
+                PyFunction_GET_CODE(inner) != code ||
+                cur_defs != defs ||
+                cur_kwdefs != kwdefs
+            ) {
+                return 0;
+            }
+        }
+    }
+
+    if (d->bg_tuple) {
+        Py_ssize_t nb = PyTuple_GET_SIZE(d->bg_tuple);
+        for (Py_ssize_t i = 0; i < nb; i++) {
+            PyObject *item = PyTuple_GET_ITEM(d->bg_tuple, i);
+            PyObject *ns = PyTuple_GET_ITEM(item, 0);
+            PyObject *src = PyTuple_GET_ITEM(item, 1);
+            PyObject *nm = PyTuple_GET_ITEM(item, 2);
+            PyObject *exp = PyTuple_GET_ITEM(item, 3);
+            if (!PyDict_CheckExact(ns) || !PyDict_CheckExact(src)) {
+                return 0;
+            }
+            PyObject *v = PyDict_GetItemWithError(ns, nm);
+            if (v == NULL) {
+                if (PyErr_Occurred()) {
+                    PyErr_Clear();
+                    return 0;
+                }
+                v = PyDict_GetItemWithError(src, nm);
+                if (PyErr_Occurred()) {
+                    PyErr_Clear();
+                    return 0;
+                }
+            }
+            if (v != exp) {
+                return 0;
+            }
+        }
+    }
+
+    if (d->mg_tuple) {
+        Py_ssize_t nm_cnt = PyTuple_GET_SIZE(d->mg_tuple);
+        for (Py_ssize_t i = 0; i < nm_cnt; i++) {
+            PyObject *item = PyTuple_GET_ITEM(d->mg_tuple, i);
+            PyObject *ns = PyTuple_GET_ITEM(item, 0);
+            PyObject *m_mod = PyTuple_GET_ITEM(item, 1);
+            PyObject *m_dict = PyTuple_GET_ITEM(item, 2);
+            PyObject *nm = PyTuple_GET_ITEM(item, 3);
+            PyObject *exp = PyTuple_GET_ITEM(item, 4);
+            if (!PyDict_CheckExact(ns) || !PyDict_CheckExact(m_dict)) {
+                return 0;
+            }
+            PyObject *cur_m = PyDict_GetItemWithError(ns, g_str_math);
+            if (cur_m != m_mod) {
+                if (PyErr_Occurred()) {
+                    PyErr_Clear();
+                }
+                return 0;
+            }
+            PyObject *cur_v = PyDict_GetItemWithError(m_dict, nm);
+            if (cur_v != exp) {
+                if (PyErr_Occurred()) {
+                    PyErr_Clear();
+                }
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static PyObject *
+HotloopDispatcher_vectorcall(
+    PyObject *self_obj,
+    PyObject *const *args,
+    size_t nargsf,
+    PyObject *kwnames
+)
+{
+    HotloopDispatcherObject *d = (HotloopDispatcherObject *)self_obj;
+    Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
+
+    if (kwnames != NULL || nargs != d->param_count || !d->can_bind_sig) {
+        return hl_call_slow(d, args, nargs, kwnames, HL_SLOW_GENERIC, NULL);
+    }
+
+    if (d->compiled != d->provenance_entry || d->fast_fn == NULL) {
+        if (d->compiled != Py_None && d->compiled != d->provenance_entry) {
+            if (!hl_check_root_valid(d)) {
+                return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SEMANTICS, g_str_reason_ownership);
+            }
+        }
+        return hl_call_slow(d, args, nargs, NULL, HL_SLOW_GENERIC, NULL);
+    }
+
+    if (!d->prepared) {
+        PyObject *prep_res = PyObject_CallNoArgs(d->prep_helper);
+        if (!prep_res) {
+            PyErr_Clear();
+            return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SEMANTICS, g_str_reason_provenance);
+        }
+        Py_DECREF(prep_res);
+        if (!d->prepared) {
+            return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SEMANTICS, g_str_reason_provenance);
+        }
+    }
+
+    if (!hl_check_root_valid(d)) {
+        return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SEMANTICS, g_str_reason_ownership);
+    }
+
+    if (!hl_check_guards(d)) {
+        return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SEMANTICS, g_str_reason_provenance);
+    }
+
+    int is_forced = -1;
+    int needs_slower = 0;
+    if (d->returns_list_str) {
+        is_forced = hl_compute_is_forced(d);
+        needs_slower = !is_forced;
+    }
+
+    PyObject *nd_cls = d->nd_cls;
+    PyObject *array_cls = d->array_cls;
+
+    for (Py_ssize_t i = 0; i < nargs; i++) {
+        PyObject *val = args[i];
+        PyTypeObject *vt = Py_TYPE(val);
+        if (
+            vt == &PyLong_Type ||
+            vt == &PyFloat_Type ||
+            vt == &PyUnicode_Type ||
+            vt == &PyBool_Type
+        ) {
+            continue;
+        }
+        if (vt == &PyList_Type) {
+            if (!needs_slower && PyList_GET_SIZE(val) < d->min_list_len) {
+                if (is_forced < 0) {
+                    is_forced = hl_compute_is_forced(d);
+                }
+                if (!is_forced) {
+                    needs_slower = 1;
+                }
+            }
+            continue;
+        }
+        if (nd_cls == NULL) {
+            PyObject *mods = PyImport_GetModuleDict();
+            PyObject *np_mod = mods ? PyDict_GetItemWithError(mods, g_str_numpy) : NULL;
+            if (PyErr_Occurred()) {
+                PyErr_Clear();
+                np_mod = NULL;
+            }
+            if (np_mod != NULL) {
+                PyObject *nd = PyObject_GetAttr(np_mod, g_str_ndarray);
+                if (nd != NULL && nd != Py_None) {
+                    Py_XSETREF(d->nd_cls, nd);
+                    nd_cls = nd;
+                    d->type_ptrs[7] = (int64_t)(uintptr_t)nd;
+                    d->has_ndarray_type = 1;
+                } else {
+                    if (PyErr_Occurred()) {
+                        PyErr_Clear();
+                    }
+                    Py_XDECREF(nd);
+                }
+            }
+        }
+        if ((PyObject *)vt == nd_cls || (PyObject *)vt == array_cls || vt == &PyMemoryView_Type) {
+            Py_ssize_t buf_len = PyObject_Length(val);
+            if (buf_len < 0) {
+                PyErr_Clear();
+                return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SEMANTICS, g_str_reason_buf);
+            }
+            if (buf_len < d->min_buf_len) {
+                if (is_forced < 0) {
+                    is_forced = hl_compute_is_forced(d);
+                }
+                if (!is_forced) {
+                    PyObject *vargs[2] = {val, nd_cls ? nd_cls : Py_None};
+                    PyObject *vres = PyObject_Vectorcall(d->buf_validator, vargs, 2, NULL);
+                    if (!vres) {
+                        return NULL;
+                    }
+                    int valid = PyObject_IsTrue(vres);
+                    Py_DECREF(vres);
+                    if (valid <= 0) {
+                        if (valid < 0) {
+                            PyErr_Clear();
+                        }
+                        return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SEMANTICS, g_str_reason_buf);
+                    }
+                    needs_slower = 1;
+                }
+            }
+            continue;
+        }
+        return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SEMANTICS, g_str_reason_obj);
+    }
+
+    if (needs_slower) {
+        return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SLOWER, NULL);
+    }
+
+    if (d->check_interval_ns >= 0 && d->mod_file != Py_None) {
+        int64_t now_ns = (d->check_interval_ns > 0) ? hl_monotonic_ns() : 0;
+        if (d->check_interval_ns == 0 || (now_ns - d->last_check_ns) >= d->check_interval_ns) {
+            d->last_check_ns = now_ns;
+            PyObject *stale_res = PyObject_CallNoArgs(d->stale_checker);
+            if (!stale_res) {
+                return NULL;
+            }
+            int is_stale = PyObject_IsTrue(stale_res);
+            Py_DECREF(stale_res);
+            if (is_stale < 0) {
+                return NULL;
+            }
+            if (is_stale || d->compiled != d->provenance_entry) {
+                return hl_call_slow(d, args, nargs, NULL, HL_SLOW_GENERIC, NULL);
+            }
+        }
+    }
+
+    PyObject *err_msg = NULL;
+    PyObject *res = d->fast_fn(
+        d->pool_items,
+        d->ctx_tuple,
+        args,
+        d->type_ptrs,
+        d->buf_mod,
+        &err_msg
+    );
+    if (res != NULL) {
+        if (d->last_backend != g_str_native) {
+            Py_SETREF(d->last_backend, Py_NewRef(g_str_native));
+        }
+        d->call_count_native++;
+        return res;
+    }
+
+    if (err_msg != NULL) {
+        PyObject *slow_res = hl_call_slow(d, args, nargs, NULL, HL_SLOW_NATIVE_EXC, err_msg);
+        Py_DECREF(err_msg);
+        return slow_res;
+    }
+    if (!PyErr_Occurred()) {
+        PyErr_SetString(PyExc_RuntimeError, "Native execution returned NULL without exception");
+    }
+    d->call_count_native++;
+    return NULL;
+}
+
+static PyObject *
+HotloopDispatcher_descr_get(PyObject *self, PyObject *obj, PyObject *type)
+{
+    if (obj == NULL || obj == Py_None) {
+        return Py_NewRef(self);
+    }
+    return PyMethod_New(self, obj);
+}
+
+static int
+HotloopDispatcher_traverse(HotloopDispatcherObject *self, visitproc visit, void *arg)
+{
+    Py_VISIT(self->dict);
+    Py_VISIT(self->fn);
+    Py_VISIT(self->code);
+    Py_VISIT(self->defaults);
+    Py_VISIT(self->kwdefaults);
+    Py_VISIT(self->compiled);
+    Py_VISIT(self->provenance_entry);
+    Py_VISIT(self->module);
+    Py_VISIT(self->fallback_reason);
+    Py_VISIT(self->cache_check);
+    Py_VISIT(self->last_backend);
+    Py_VISIT(self->mod_file);
+    Py_VISIT(self->source_hash);
+    Py_VISIT(self->source_stamp);
+    Py_VISIT(self->wrapped);
+    Py_VISIT(self->name);
+    Py_VISIT(self->qualname);
+    Py_VISIT(self->doc);
+    Py_VISIT(self->annotations);
+    Py_VISIT(self->mod_name);
+    Py_VISIT(self->pool_tuple);
+    Py_VISIT(self->ctx_tuple);
+    Py_VISIT(self->cap_obj);
+    Py_VISIT(self->guards_tuple);
+    Py_VISIT(self->bg_tuple);
+    Py_VISIT(self->mg_tuple);
+    Py_VISIT(self->os_mod);
+    Py_VISIT(self->buf_mod);
+    Py_VISIT(self->array_cls);
+    Py_VISIT(self->nd_cls);
+    Py_VISIT(self->slow_handler);
+    Py_VISIT(self->stale_checker);
+    Py_VISIT(self->buf_validator);
+    Py_VISIT(self->prep_helper);
+    return 0;
+}
+
+static int
+HotloopDispatcher_clear(HotloopDispatcherObject *self)
+{
+    Py_CLEAR(self->dict);
+    Py_CLEAR(self->fn);
+    Py_CLEAR(self->code);
+    Py_CLEAR(self->defaults);
+    Py_CLEAR(self->kwdefaults);
+    Py_CLEAR(self->compiled);
+    Py_CLEAR(self->provenance_entry);
+    Py_CLEAR(self->module);
+    Py_CLEAR(self->fallback_reason);
+    Py_CLEAR(self->cache_check);
+    Py_CLEAR(self->last_backend);
+    Py_CLEAR(self->mod_file);
+    Py_CLEAR(self->source_hash);
+    Py_CLEAR(self->source_stamp);
+    Py_CLEAR(self->wrapped);
+    Py_CLEAR(self->name);
+    Py_CLEAR(self->qualname);
+    Py_CLEAR(self->doc);
+    Py_CLEAR(self->annotations);
+    Py_CLEAR(self->mod_name);
+    Py_CLEAR(self->pool_tuple);
+    Py_CLEAR(self->ctx_tuple);
+    Py_CLEAR(self->cap_obj);
+    Py_CLEAR(self->guards_tuple);
+    Py_CLEAR(self->bg_tuple);
+    Py_CLEAR(self->mg_tuple);
+    Py_CLEAR(self->os_mod);
+    Py_CLEAR(self->buf_mod);
+    Py_CLEAR(self->array_cls);
+    Py_CLEAR(self->nd_cls);
+    Py_CLEAR(self->slow_handler);
+    Py_CLEAR(self->stale_checker);
+    Py_CLEAR(self->buf_validator);
+    Py_CLEAR(self->prep_helper);
+    self->fast_fn = NULL;
+    self->pool_items = NULL;
+    return 0;
+}
+
+static void
+HotloopDispatcher_dealloc(HotloopDispatcherObject *self)
+{
+    PyObject_GC_UnTrack(self);
+    HotloopDispatcher_clear(self);
+    Py_TYPE(self)->tp_free((PyObject *)self);
+}
+
+static int
+HotloopDispatcher_init(HotloopDispatcherObject *self, PyObject *args, PyObject *kwds)
+{
+    PyErr_SetString(PyExc_TypeError, "HotloopDispatcher cannot be instantiated directly");
+    return -1;
+}
+
+static PyObject *
+HotloopDispatcher_set_prepared(PyObject *self_obj, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 7) {
+        PyErr_SetString(PyExc_TypeError, "_set_prepared expects 7 arguments");
+        return NULL;
+    }
+    HotloopDispatcherObject *d = (HotloopDispatcherObject *)self_obj;
+    PyObject *pool_tuple = args[0];
+    PyObject *ctx_tuple = args[1];
+    PyObject *guards_tuple = args[2];
+    PyObject *bg_tuple = args[3];
+    PyObject *mg_tuple = args[4];
+    PyObject *nd_cls = args[5];
+    PyObject *buf_mod = args[6];
+
+    if (!PyTuple_CheckExact(pool_tuple) || !PyTuple_CheckExact(ctx_tuple)) {
+        PyErr_SetString(PyExc_TypeError, "pool and ctx must be tuples");
+        return NULL;
+    }
+    Py_XSETREF(d->pool_tuple, Py_NewRef(pool_tuple));
+    Py_XSETREF(d->ctx_tuple, Py_NewRef(ctx_tuple));
+    d->pool_items = PyTuple_GET_SIZE(pool_tuple) > 0 ? &PyTuple_GET_ITEM(pool_tuple, 0) : NULL;
+
+    Py_XSETREF(d->guards_tuple, (guards_tuple != Py_None && PyTuple_GET_SIZE(guards_tuple) > 0) ? Py_NewRef(guards_tuple) : NULL);
+    Py_XSETREF(d->bg_tuple, (bg_tuple != Py_None && PyTuple_GET_SIZE(bg_tuple) > 0) ? Py_NewRef(bg_tuple) : NULL);
+    Py_XSETREF(d->mg_tuple, (mg_tuple != Py_None && PyTuple_GET_SIZE(mg_tuple) > 0) ? Py_NewRef(mg_tuple) : NULL);
+
+    if (nd_cls != Py_None) {
+        Py_XSETREF(d->nd_cls, Py_NewRef(nd_cls));
+        d->type_ptrs[7] = (int64_t)(uintptr_t)nd_cls;
+        d->has_ndarray_type = 1;
+    } else {
+        Py_CLEAR(d->nd_cls);
+        d->type_ptrs[7] = 0;
+        d->has_ndarray_type = 0;
+    }
+    Py_XSETREF(d->buf_mod, Py_NewRef(buf_mod));
+    d->prepared = 1;
+    Py_RETURN_NONE;
+}
+
+static PyMemberDef HotloopDispatcher_members[] = {
+    {"__dict__", T_OBJECT, offsetof(HotloopDispatcherObject, dict), READONLY, NULL},
+    {"_original", T_OBJECT_EX, offsetof(HotloopDispatcherObject, fn), 0, NULL},
+    {"_compiled", T_OBJECT_EX, offsetof(HotloopDispatcherObject, compiled), 0, NULL},
+    {"_module", T_OBJECT_EX, offsetof(HotloopDispatcherObject, module), 0, NULL},
+    {"_fallback_reason", T_OBJECT_EX, offsetof(HotloopDispatcherObject, fallback_reason), 0, NULL},
+    {"_is_strict", T_BOOL, offsetof(HotloopDispatcherObject, strict_flag), 0, NULL},
+    {"_force_native", T_BOOL, offsetof(HotloopDispatcherObject, force_native), 0, NULL},
+    {"_cache_check", T_OBJECT_EX, offsetof(HotloopDispatcherObject, cache_check), 0, NULL},
+    {"_last_backend", T_OBJECT_EX, offsetof(HotloopDispatcherObject, last_backend), 0, NULL},
+    {"_call_count_native", T_PYSSIZET, offsetof(HotloopDispatcherObject, call_count_native), 0, NULL},
+    {"_call_count_fallback", T_PYSSIZET, offsetof(HotloopDispatcherObject, call_count_fallback), 0, NULL},
+    {"_mod_file", T_OBJECT_EX, offsetof(HotloopDispatcherObject, mod_file), 0, NULL},
+    {"_source_hash", T_OBJECT_EX, offsetof(HotloopDispatcherObject, source_hash), 0, NULL},
+    {"_source_stamp", T_OBJECT_EX, offsetof(HotloopDispatcherObject, source_stamp), 0, NULL},
+    {"__wrapped__", T_OBJECT_EX, offsetof(HotloopDispatcherObject, wrapped), 0, NULL},
+    {"__name__", T_OBJECT_EX, offsetof(HotloopDispatcherObject, name), 0, NULL},
+    {"__qualname__", T_OBJECT_EX, offsetof(HotloopDispatcherObject, qualname), 0, NULL},
+    {"__doc__", T_OBJECT_EX, offsetof(HotloopDispatcherObject, doc), 0, NULL},
+    {"__annotations__", T_OBJECT_EX, offsetof(HotloopDispatcherObject, annotations), 0, NULL},
+    {"__module__", T_OBJECT_EX, offsetof(HotloopDispatcherObject, mod_name), 0, NULL},
+    {NULL, 0, 0, 0, NULL}
+};
+
+static PyMethodDef HotloopDispatcher_methods[] = {
+    {"_set_prepared", (PyCFunction)(void (*)(void))HotloopDispatcher_set_prepared, METH_FASTCALL, NULL},
+    {NULL, NULL, 0, NULL}
+};
+
+static PyTypeObject HotloopDispatcherType = {
+    PyVarObject_HEAD_INIT(NULL, 0)
+    .tp_name = "hotloop._fast_dispatch.HotloopDispatcher",
+    .tp_basicsize = sizeof(HotloopDispatcherObject),
+    .tp_itemsize = 0,
+    .tp_dealloc = (destructor)HotloopDispatcher_dealloc,
+    .tp_vectorcall_offset = offsetof(HotloopDispatcherObject, vectorcall),
+    .tp_call = PyVectorcall_Call,
+    .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_HAVE_VECTORCALL,
+    .tp_traverse = (traverseproc)HotloopDispatcher_traverse,
+    .tp_clear = (inquiry)HotloopDispatcher_clear,
+    .tp_methods = HotloopDispatcher_methods,
+    .tp_members = HotloopDispatcher_members,
+    .tp_dictoffset = offsetof(HotloopDispatcherObject, dict),
+    .tp_descr_get = HotloopDispatcher_descr_get,
+    .tp_init = (initproc)HotloopDispatcher_init,
+};
+
+static PyObject *
+create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
+{
+    if (nargs != 23) {
+        PyErr_SetString(PyExc_TypeError, "create_dispatcher expects 23 arguments");
+        return NULL;
+    }
+    PyObject *fn = args[0];
+    if (!PyFunction_Check(fn)) {
+        PyErr_SetString(PyExc_TypeError, "fn must be a Python function");
+        return NULL;
+    }
+    PyObject *cap_obj = args[4];
+    hotloop_fast_fn_t fast_fn = NULL;
+    if (cap_obj != Py_None) {
+        if (!PyCapsule_CheckExact(cap_obj)) {
+            PyErr_SetString(PyExc_TypeError, "capsule required");
+            return NULL;
+        }
+        fast_fn = (hotloop_fast_fn_t)PyCapsule_GetPointer(cap_obj, NULL);
+        if (!fast_fn) {
+            return NULL;
+        }
+    }
+    PyObject *helpers = args[21];
+    if (!PyTuple_CheckExact(helpers) || PyTuple_GET_SIZE(helpers) != 4) {
+        PyErr_SetString(PyExc_TypeError, "helpers must be a 4-tuple");
+        return NULL;
+    }
+
+    HotloopDispatcherObject *d = PyObject_GC_New(HotloopDispatcherObject, &HotloopDispatcherType);
+    if (!d) {
+        return NULL;
+    }
+    d->dict = NULL;
+    d->vectorcall = HotloopDispatcher_vectorcall;
+    d->fn = NULL;
+    d->code = NULL;
+    d->defaults = NULL;
+    d->kwdefaults = NULL;
+    d->compiled = NULL;
+    d->provenance_entry = NULL;
+    d->module = NULL;
+    d->fallback_reason = NULL;
+    d->cache_check = NULL;
+    d->last_backend = NULL;
+    d->mod_file = NULL;
+    d->source_hash = NULL;
+    d->source_stamp = NULL;
+    d->wrapped = NULL;
+    d->name = NULL;
+    d->qualname = NULL;
+    d->doc = NULL;
+    d->annotations = NULL;
+    d->mod_name = NULL;
+    d->pool_tuple = NULL;
+    d->ctx_tuple = NULL;
+    d->cap_obj = NULL;
+    d->guards_tuple = NULL;
+    d->bg_tuple = NULL;
+    d->mg_tuple = NULL;
+    d->os_mod = NULL;
+    d->buf_mod = NULL;
+    d->array_cls = NULL;
+    d->nd_cls = NULL;
+    d->slow_handler = NULL;
+    d->stale_checker = NULL;
+    d->buf_validator = NULL;
+    d->prep_helper = NULL;
+    d->fast_fn = fast_fn;
+    d->pool_items = NULL;
+    PyObject_GC_Track(d);
+
+    d->fn = Py_NewRef(fn);
+    d->code = Py_NewRef(PyFunction_GET_CODE(fn));
+    PyObject *defs = PyFunction_GET_DEFAULTS(fn);
+    d->defaults = defs ? Py_NewRef(defs) : NULL;
+    PyObject *kwdefs = PyFunction_GET_KW_DEFAULTS(fn);
+    d->kwdefaults = kwdefs ? Py_NewRef(kwdefs) : NULL;
+
+    d->compiled = Py_NewRef(args[1]);
+    d->provenance_entry = Py_NewRef(args[2]);
+    d->module = Py_NewRef(args[3]);
+    d->cap_obj = Py_NewRef(cap_obj);
+    d->fast_fn = fast_fn;
+
+    d->fallback_reason = Py_NewRef(args[5]);
+    d->strict_flag = (char)PyObject_IsTrue(args[6]);
+    d->force_native = (char)PyObject_IsTrue(args[7]);
+    d->cache_check = Py_NewRef(args[8]);
+    d->check_interval_ns = PyLong_AsLongLong(args[9]);
+    d->last_check_ns = 0;
+
+    d->param_count = PyLong_AsSsize_t(args[10]);
+    d->can_bind_sig = (char)PyObject_IsTrue(args[11]);
+    d->returns_list_str = (char)PyObject_IsTrue(args[12]);
+    d->min_buf_len = PyLong_AsSsize_t(args[13]);
+    d->min_list_len = PyLong_AsSsize_t(args[14]);
+
+    d->mod_file = Py_NewRef(args[15]);
+    d->source_hash = Py_NewRef(args[16]);
+    d->source_stamp = Py_NewRef(args[17]);
+
+    d->os_mod = Py_NewRef(args[18]);
+    d->array_cls = Py_NewRef(args[19]);
+    d->nd_cls = args[20] != Py_None ? Py_NewRef(args[20]) : NULL;
+    d->buf_mod = NULL;
+
+    d->slow_handler = Py_NewRef(PyTuple_GET_ITEM(helpers, 0));
+    d->stale_checker = Py_NewRef(PyTuple_GET_ITEM(helpers, 1));
+    d->buf_validator = Py_NewRef(PyTuple_GET_ITEM(helpers, 2));
+    d->prep_helper = Py_NewRef(PyTuple_GET_ITEM(helpers, 3));
+
+    d->last_backend = Py_NewRef(args[22]);
+    d->call_count_native = 0;
+    d->call_count_fallback = 0;
+
+    d->wrapped = Py_NewRef(fn);
+    d->name = PyObject_GetAttrString(fn, "__name__");
+    d->qualname = PyObject_GetAttrString(fn, "__qualname__");
+    d->doc = PyObject_GetAttrString(fn, "__doc__");
+    d->annotations = PyObject_GetAttrString(fn, "__annotations__");
+    d->mod_name = PyObject_GetAttrString(fn, "__module__");
+    if (!d->name || !d->qualname || !d->doc || !d->annotations || !d->mod_name) {
+        Py_DECREF(d);
+        return NULL;
+    }
+
+    d->pool_tuple = NULL;
+    d->ctx_tuple = NULL;
+    d->guards_tuple = NULL;
+    d->bg_tuple = NULL;
+    d->mg_tuple = NULL;
+    d->pool_items = NULL;
+
+    d->type_ptrs[0] = (int64_t)(uintptr_t)&PyLong_Type;
+    d->type_ptrs[1] = (int64_t)(uintptr_t)&PyFloat_Type;
+    d->type_ptrs[2] = (int64_t)(uintptr_t)&PyBool_Type;
+    d->type_ptrs[3] = (int64_t)(uintptr_t)&PyUnicode_Type;
+    d->type_ptrs[4] = (int64_t)(uintptr_t)&PyList_Type;
+    d->type_ptrs[5] = (int64_t)(uintptr_t)d->array_cls;
+    d->type_ptrs[6] = (int64_t)(uintptr_t)&PyMemoryView_Type;
+    d->type_ptrs[7] = d->nd_cls ? (int64_t)(uintptr_t)d->nd_cls : 0;
+    d->type_ptrs[8] = (int64_t)(uintptr_t)Py_True;
+    d->type_ptrs[9] = (int64_t)(uintptr_t)Py_False;
+    d->has_ndarray_type = d->nd_cls != NULL;
+    d->prepared = 0;
+
+    if (PyErr_Occurred()) {
+        Py_DECREF(d);
+        return NULL;
+    }
+    return (PyObject *)d;
+}
+
+static PyMethodDef FastDispatchMethods[] = {
+    {"create_dispatcher", (PyCFunction)(void (*)(void))create_dispatcher, METH_FASTCALL, NULL},
+    {NULL, NULL, 0, NULL}
+};
+
+static struct PyModuleDef fastdispatchmodule = {
+    PyModuleDef_HEAD_INIT,
+    "_fast_dispatch",
+    NULL,
+    -1,
+    FastDispatchMethods,
+    NULL,
+    NULL,
+    NULL,
+    NULL
+};
+
+PyMODINIT_FUNC
+PyInit__fast_dispatch(void)
+{
+    if (PyType_Ready(&HotloopDispatcherType) < 0) {
+        return NULL;
+    }
+    PyObject *m = PyModule_Create(&fastdispatchmodule);
+    if (!m) {
+        return NULL;
+    }
+    Py_INCREF(&HotloopDispatcherType);
+    if (PyModule_AddObject(m, "HotloopDispatcher", (PyObject *)&HotloopDispatcherType) < 0) {
+        Py_DECREF(&HotloopDispatcherType);
+        Py_DECREF(m);
+        return NULL;
+    }
+
+    g_str_native = PyUnicode_InternFromString("native");
+    g_str_environ = PyUnicode_InternFromString("environ");
+    g_str_get = PyUnicode_InternFromString("get");
+    g_str_strip = PyUnicode_InternFromString("strip");
+    g_str_lower = PyUnicode_InternFromString("lower");
+    g_str_original = PyUnicode_InternFromString("_original");
+    g_str_dict = PyUnicode_InternFromString("__dict__");
+    g_str_math = PyUnicode_InternFromString("math");
+    g_str_numpy = PyUnicode_InternFromString("numpy");
+    g_str_ndarray = PyUnicode_InternFromString("ndarray");
+    g_str_strict_env = PyUnicode_InternFromString("HOTLOOP_STRICT");
+    g_str_force_env = PyUnicode_InternFromString("HOTLOOP_FORCE_NATIVE");
+
+    g_str_reason_ownership = PyUnicode_InternFromString("callable code/default ownership changed");
+    g_str_reason_provenance = PyUnicode_InternFromString("return owner cannot be proven");
+    g_str_reason_buf = PyUnicode_InternFromString("buffer layout requires Python semantics");
+    g_str_reason_obj = PyUnicode_InternFromString("input requires Python object semantics");
+
+    const char *truthy_vals[5] = {"1", "true", "yes", "TRUE", "YES"};
+    const char *falsy_vals[6] = {"0", "false", "no", "", "FALSE", "NO"};
+    g_set_truthy = PySet_New(NULL);
+    g_set_falsy = PySet_New(NULL);
+    if (!g_set_truthy || !g_set_falsy) {
+        Py_DECREF(m);
+        return NULL;
+    }
+    for (int i = 0; i < 5; i++) {
+        PyObject *s = PyUnicode_InternFromString(truthy_vals[i]);
+        PySet_Add(g_set_truthy, s);
+        Py_DECREF(s);
+    }
+    for (int i = 0; i < 6; i++) {
+        PyObject *s = PyUnicode_InternFromString(falsy_vals[i]);
+        PySet_Add(g_set_falsy, s);
+        Py_DECREF(s);
+    }
+    return m;
+}

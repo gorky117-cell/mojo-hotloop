@@ -73,7 +73,8 @@ def implementation_revision():
     # implementation is fixed for the lifetime of a Python process.
     return _json_hash({
         path.relative_to(_PACKAGE).as_posix(): file_hash(path)
-        for path in sorted(_PACKAGE.rglob("*.py"))
+        for pattern in ("*.py", "*.c")
+        for path in sorted(_PACKAGE.rglob(pattern))
     })
 
 
