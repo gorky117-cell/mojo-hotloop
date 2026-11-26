@@ -145,8 +145,20 @@ def _unwrap(fn):
         raise ValueError(ERROR)
     return original
 
+_MATH_MOD = math
+_MATH_DICT = math.__dict__
+_FUNC_TYPE = types.FunctionType
+
+
 class Entry:
     """All owner proof precedes the native body, including private direct calls."""
+    __slots__ = (
+        "fn", "raw", "spec", "code", "defaults", "kwdefaults",
+        "context", "guards", "builtin_guards", "math_guards",
+        "owners", "_pool", "_pool_len", "_has_ndarray_type", "_types_tuple",
+        "_bg_fast", "_mg_fast",
+    )
+
     def __init__(self, fn, raw, spec):
         self.fn,self.raw,self.spec = fn,raw,spec
         self.code,self.defaults,self.kwdefaults = fn.__code__,fn.__defaults__,fn.__kwdefaults__
@@ -154,8 +166,13 @@ class Entry:
         self.guards = ()
         self.builtin_guards=()
         self.math_guards=()
+        self.owners = None
+        self._pool = ()
+        self._pool_len = 0
         self._has_ndarray_type = False
         self._types_tuple = ()
+        self._bg_fast = ()
+        self._mg_fast = ()
     def root_valid(self):
         fn=self.fn
         return (fn.__code__ is self.code and fn.__defaults__ is self.defaults
@@ -223,6 +240,10 @@ class Entry:
                 math_guards[(id(namespace),item)]=(namespace,item,MATH[item])
         self.builtin_guards=tuple(builtin_guards.values())
         self.math_guards=tuple(math_guards.values())
+        self._bg_fast = tuple(
+            (ns, src.get, nm, exp) for ns, src, nm, exp in self.builtin_guards
+        )
+        self._mg_fast = self.math_guards
         # Keep actual owners/code and constants alive; never retain just object ids.
         import array as _array_mod
         self.owners=owners
@@ -237,7 +258,8 @@ class Entry:
             _array_mod.array, memoryview, _nd_type, True,
         )
         self.context = self._pool + (self._types_tuple,)
-    def __call__(self,*args):
+
+    def _call_tuple(self, args):
         fn = self.fn
         if (fn.__code__ is not self.code or fn.__defaults__ is not self.defaults
                 or fn.__kwdefaults__ is not self.kwdefaults):
@@ -257,7 +279,7 @@ class Entry:
                     self.context = ctx
         guards = self.guards
         if guards:
-            fn_type = types.FunctionType
+            fn_type = _FUNC_TYPE
             for namespace,name,bound,inner,bcode,code,defaults,kwdefaults in guards:
                 if namespace.get(name) is not bound:
                     raise ValueError(ERROR)
@@ -266,19 +288,34 @@ class Entry:
                 if (bound.__code__ is not bcode or inner.__code__ is not code
                     or inner.__defaults__ is not defaults or inner.__kwdefaults__ is not kwdefaults):
                     raise ValueError(ERROR)
-        builtin_guards = self.builtin_guards
-        if builtin_guards:
-            for namespace,source,name,expected in builtin_guards:
-                if namespace.get(name,source.get(name)) is not expected:
+        bg_fast = self._bg_fast
+        if bg_fast:
+            for ns, src_get, nm, exp in bg_fast:
+                if (ns[nm] if nm in ns else src_get(nm)) is not exp:
                     raise ValueError(ERROR)
-        math_guards = self.math_guards
-        if math_guards:
-            m_mod = math
-            m_dict = m_mod.__dict__
-            for namespace,name,expected in math_guards:
-                if namespace.get("math") is not m_mod or m_dict.get(name) is not expected:
+        mg_fast = self._mg_fast
+        if mg_fast:
+            m_mod = _MATH_MOD
+            m_dict = _MATH_DICT
+            for ns, nm, exp in mg_fast:
+                if ns.get("math") is not m_mod or m_dict.get(nm) is not exp:
                     raise ValueError(ERROR)
-        return self.raw(ctx,*args)
+        raw = self.raw
+        n = len(args)
+        if n == 1:
+            return raw(ctx, args[0])
+        if n == 2:
+            return raw(ctx, args[0], args[1])
+        if n == 3:
+            return raw(ctx, args[0], args[1], args[2])
+        if n == 4:
+            return raw(ctx, args[0], args[1], args[2], args[3])
+        if n == 9:
+            return raw(ctx, args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8])
+        return raw(ctx, *args)
+
+    def __call__(self,*args):
+        return self._call_tuple(args)
 
 def bind(fn,raw,module):
     """Called only after existing artifact/ABI/inode verification and loading."""

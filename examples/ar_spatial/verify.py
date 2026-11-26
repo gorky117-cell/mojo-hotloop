@@ -65,7 +65,8 @@ def run_tests():
         np_ys = np.array(ys, dtype=np.float64)
         np_zs = np.array(zs, dtype=np.float64)
         mojo_res = find_closest_point_to_ray(np_xs, np_ys, np_zs, ox, oy, oz, dx, dy, dz)
-        assert find_closest_point_to_ray._last_backend == "python_fallback_semantics"
+        exp_np_bk = "native" if len(np_xs) >= 16 else "python_fallback_slower"
+        assert find_closest_point_to_ray._last_backend == exp_np_bk, f"Unexpected backend {find_closest_point_to_ray._last_backend}"
         assert type(mojo_res) is type(find_closest_point_to_ray._original(np_xs, np_ys, np_zs, ox, oy, oz, dx, dy, dz))
         native_res = forced(xs, ys, zs, ox, oy, oz, dx, dy, dz)
         assert native_res == py_res
@@ -117,7 +118,8 @@ def run_tests():
         py_res = find_closest_point_to_ray._original(xs, ys, zs, ox, oy, oz, dx, dy, dz)
         np_res = numpy_closest_point_to_ray(xs, ys, zs, ox, oy, oz, dx, dy, dz)
         mojo_res = find_closest_point_to_ray(np_xs, np_ys, np_zs, ox, oy, oz, dx, dy, dz)
-        assert find_closest_point_to_ray._last_backend == "python_fallback_semantics"
+        exp_np_bk = "native" if n_points >= 16 else "python_fallback_slower"
+        assert find_closest_point_to_ray._last_backend == exp_np_bk, f"Unexpected backend {find_closest_point_to_ray._last_backend} for n={n_points}"
         assert type(mojo_res) is type(find_closest_point_to_ray._original(np_xs, np_ys, np_zs, ox, oy, oz, dx, dy, dz))
         native_res = forced(xs, ys, zs, ox, oy, oz, dx, dy, dz)
         assert native_res == py_res
@@ -142,8 +144,13 @@ def run_tests():
         total_3d_points += n_points
 
     total_tests = deterministic_passed + random_passed
+    nc = np.linspace(1.0, 20.0, 40, dtype=np.float64)[::2]
+    nc_res = find_closest_point_to_ray(nc, nc, nc, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    assert find_closest_point_to_ray._last_backend == "python_fallback_incompatible_layout"
+    assert nc_res == find_closest_point_to_ray._original(nc, nc, nc, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
     native_runs = forced._call_count_native
-    print(f"[✓] Stage D7: AR Spatial 3D PASSED: {total_tests} tests verified ({total_3d_points} 3D vertices, 100% matched against NumPy & Py, {native_runs} forced native boxed-list calls and {total_tests} ndarray Python fallback calls, 0 mismatches). Zero errors.")
+    np_native_runs = find_closest_point_to_ray._call_count_native
+    print(f"[✓] Stage D7: AR Spatial 3D PASSED: {total_tests} tests verified ({total_3d_points} 3D vertices, 100% matched against NumPy & Py, {np_native_runs} default-native ndarray calls, {native_runs} forced native boxed-list calls, 0 mismatches). Zero errors.")
 
 if __name__ == "__main__":
     run_tests()

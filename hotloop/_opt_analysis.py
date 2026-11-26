@@ -1337,3 +1337,765 @@ def analyze_ptr_simd_loop(
                 "loop_floats": loop_floats,
             }
     return None
+
+
+# ---------------------------------------------------------------------------
+# Phase B2: Byte-builder, UTF-8 byte-stream, and reusable loop-list analyses
+# ---------------------------------------------------------------------------
+
+
+def _is_ascii_single_char_const(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and len(node.value) == 1
+        and ord(node.value) < 128
+    )
+
+
+def analyze_byte_builder_var(
+    func_def: ast.FunctionDef, parse_type_annotation
+) -> Optional[str]:
+    """
+    Identify a single local `str` accumulator `res: str = ""` that is initialized
+    once at top-level of `func_def.body`, only appended via `res += ...`, and only
+    read at `return res` (with no other string mutations or escapes).
+    """
+    if not func_def.returns:
+        return None
+    ret_py, _, _ = parse_type_annotation(func_def.returns)
+    if ret_py != "str":
+        return None
+
+    parent_map: Dict[int, ast.AST] = {}
+    body_mod = ast.Module(body=func_def.body, type_ignores=[])
+    for par in ast.walk(body_mod):
+        for ch in ast.iter_child_nodes(par):
+            parent_map[id(ch)] = par
+
+    cand: Optional[str] = None
+    decl_idx = -1
+    for idx, st in enumerate(func_def.body):
+        if (
+            isinstance(st, ast.AnnAssign)
+            and isinstance(st.target, ast.Name)
+            and isinstance(st.value, ast.Constant)
+            and st.value.value == ""
+            and ast.unparse(st.annotation) == "str"
+        ):
+            cand = st.target.id
+            decl_idx = idx
+            break
+    if cand is None:
+        return None
+
+    has_aug_add = False
+    for idx, st in enumerate(func_def.body):
+        for n in ast.walk(st):
+            if isinstance(n, ast.Name) and n.id == cand:
+                if idx < decl_idx:
+                    return None
+                if idx == decl_idx and st.target is n:
+                    continue
+                par = parent_map.get(id(n))
+                if (
+                    isinstance(par, ast.AugAssign)
+                    and par.target is n
+                    and isinstance(par.op, ast.Add)
+                ):
+                    has_aug_add = True
+                    continue
+                if isinstance(par, ast.Return) and par.value is n:
+                    continue
+                return None
+
+    return cand if has_aug_add else None
+
+
+def _compare_uses_char_subj(node: ast.AST, is_char_subj) -> bool:
+    for sub in ast.walk(node):
+        if is_char_subj(sub):
+            return True
+    return False
+
+
+def _expr_uses_char_subj_safely(
+    node: ast.AST, is_char_subj, slice_lit_param: Optional[str] = None
+) -> bool:
+    """
+    Verify every character comparison involving `is_char_subj(sub)` is invariant
+    when executed on valid UTF-8 bytes vs decoded Unicode codepoints.
+
+    Specifically:
+    - All character constants must be strict ASCII (`ord < 128`).
+    - Two non-constant char subjects may never be compared directly.
+    - Unpaired ordering (`ch > 'a'`, `ch <= 'z'`) is disallowed outside a
+      conjunctive ASCII interval (`lo <= ch <= hi` or `ch >= lo and ch <= hi`)
+      or a disjunctive complement (`ch < lo or ch > hi`) where non-ASCII bytes
+      `[128..255]` behave identically to codepoints `[128..]`.
+    - Direct slice literal equality `text[a:b] == 'ascii'` is valid when `'ascii'`
+      is pure non-empty ASCII (`ord < 128`).
+    """
+
+    def _subj_key(e: ast.AST) -> Optional[str]:
+        if is_char_subj(e):
+            return ast.dump(e)
+        return None
+
+    def _check_single_cmp(
+        c: ast.Compare,
+        and_lo: Optional[Dict[str, int]] = None,
+        and_hi: Optional[Dict[str, int]] = None,
+        or_lt: Optional[Dict[str, int]] = None,
+        or_gt: Optional[Dict[str, int]] = None,
+    ) -> bool:
+        if slice_lit_param is not None:
+            sl_ok = _check_slice_literal_ascii_cmp(c, slice_lit_param)
+            if sl_ok is True:
+                return True
+            if sl_ok is False:
+                return False
+
+        items = [c.left] + list(c.comparators)
+        has_s = any(_subj_key(x) is not None for x in items)
+        if not has_s:
+            return all(_expr_uses_char_subj_safely(x, is_char_subj, slice_lit_param) for x in items)
+        # All items must be char subjects or 1-char ASCII consts, never two char subjects
+        keys = [_subj_key(x) for x in items]
+        consts = [
+            ord(x.value) if _is_ascii_single_char_const(x) else None  # type: ignore[arg-type]
+            for x in items
+        ]
+        if any(k is None and cv is None for k, cv in zip(keys, consts)):
+            return False
+        if sum(1 for k in keys if k is not None) != 1 and len(c.ops) == 1:
+            return False
+
+        # Chained range `lo <= x <= hi` (with 1 char subj in middle and ASCII constants at ends)
+        if (
+            len(c.ops) == 2
+            and keys[0] is None
+            and keys[1] is not None
+            and keys[2] is None
+            and consts[0] is not None
+            and consts[2] is not None
+        ):
+            op0, op1 = c.ops[0], c.ops[1]
+            if isinstance(op0, (ast.Lt, ast.LtE)) and isinstance(op1, (ast.Lt, ast.LtE)):
+                return consts[0] <= consts[2] < 128
+            if isinstance(op0, (ast.Gt, ast.GtE)) and isinstance(op1, (ast.Gt, ast.GtE)):
+                return consts[2] <= consts[0] < 128
+            return False
+
+        if len(c.ops) != 1:
+            return False
+
+        op = c.ops[0]
+        if isinstance(op, (ast.Eq, ast.NotEq)):
+            return sum(1 for k in keys if k is not None) == 1 and sum(1 for cv in consts if cv is not None) == 1
+
+        # Single ordering comparison: normalize to `(subj, norm_op, ascii_val)`
+        if sum(1 for k in keys if k is not None) != 1 or sum(1 for cv in consts if cv is not None) != 1:
+            return False
+        if keys[0] is not None:
+            sk, av = keys[0], consts[1]
+            nop = op
+        else:
+            sk, av = keys[1], consts[0]
+            flip = {ast.Lt: ast.Gt, ast.LtE: ast.GtE, ast.Gt: ast.Lt, ast.GtE: ast.LtE}
+            nop = flip[type(op)]()
+        assert sk is not None and av is not None and av < 128
+
+        if isinstance(nop, (ast.GtE, ast.Gt)) and and_lo is not None:
+            and_lo[sk] = max(and_lo.get(sk, -1), av)
+            return True
+        if isinstance(nop, (ast.LtE, ast.Lt)) and and_hi is not None:
+            and_hi[sk] = min(and_hi.get(sk, 256), av)
+            return True
+        if isinstance(nop, (ast.Lt, ast.LtE)) and or_lt is not None:
+            or_lt[sk] = max(or_lt.get(sk, -1), av)
+            return True
+        if isinstance(nop, (ast.Gt, ast.GtE)) and or_gt is not None:
+            or_gt[sk] = min(or_gt.get(sk, 256), av)
+            return True
+        return False
+
+    def _walk(
+        e: ast.AST,
+        and_lo: Optional[Dict[str, int]] = None,
+        and_hi: Optional[Dict[str, int]] = None,
+        or_lt: Optional[Dict[str, int]] = None,
+        or_gt: Optional[Dict[str, int]] = None,
+    ) -> bool:
+        if isinstance(e, ast.Compare):
+            return _check_single_cmp(e, and_lo, and_hi, or_lt, or_gt)
+        if isinstance(e, ast.BoolOp) and isinstance(e.op, ast.And):
+            lo_map: Dict[str, int] = dict(and_lo) if and_lo is not None else {}
+            hi_map: Dict[str, int] = dict(and_hi) if and_hi is not None else {}
+            for v in e.values:
+                if not _walk(v, lo_map, hi_map, None, None):
+                    return False
+            for k in set(lo_map) | set(hi_map):
+                if k not in lo_map or k not in hi_map or lo_map[k] > hi_map[k] or hi_map[k] >= 128:
+                    return False
+            return True
+        if isinstance(e, ast.BoolOp) and isinstance(e.op, ast.Or):
+            lt_map: Dict[str, int] = dict(or_lt) if or_lt is not None else {}
+            gt_map: Dict[str, int] = dict(or_gt) if or_gt is not None else {}
+            for v in e.values:
+                if not _walk(v, None, None, lt_map, gt_map):
+                    return False
+            for k in set(lt_map) | set(gt_map):
+                if k not in lt_map or k not in gt_map or lt_map[k] > gt_map[k] or gt_map[k] >= 128:
+                    return False
+            return True
+        if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.Not):
+            return _walk(e.operand, None, None, None, None)
+        if isinstance(e, (ast.Name, ast.Constant)):
+            return True
+        if is_char_subj(e):
+            return False
+        for ch in ast.iter_child_nodes(e):
+            if not _walk(ch, None, None, None, None):
+                return False
+        return True
+
+    return _walk(node)
+
+
+def _cond_guards_ascii_digit(test: ast.AST, vname: str) -> bool:
+    """Return True if condition `test` proves `vname` lies within `'0'..'9'` (inclusive)."""
+    lo: Optional[int] = None
+    hi: Optional[int] = None
+
+    def _scan(e: ast.AST) -> None:
+        nonlocal lo, hi
+        if isinstance(e, ast.BoolOp) and isinstance(e.op, ast.And):
+            for v in e.values:
+                _scan(v)
+        elif isinstance(e, ast.Compare):
+            if len(e.ops) == 1 and isinstance(e.left, ast.Name) and e.left.id == vname and _is_ascii_single_char_const(e.comparators[0]):
+                av = ord(e.comparators[0].value)  # type: ignore[arg-type]
+                op = e.ops[0]
+                if isinstance(op, ast.GtE):
+                    lo = av if lo is None else max(lo, av)
+                elif isinstance(op, ast.Gt):
+                    lo = (av + 1) if lo is None else max(lo, av + 1)
+                elif isinstance(op, ast.LtE):
+                    hi = av if hi is None else min(hi, av)
+                elif isinstance(op, ast.Lt):
+                    hi = (av - 1) if hi is None else min(hi, av - 1)
+            elif (
+                len(e.ops) == 2
+                and isinstance(e.comparators[0], ast.Name)
+                and e.comparators[0].id == vname
+                and _is_ascii_single_char_const(e.left)
+                and _is_ascii_single_char_const(e.comparators[1])
+                and isinstance(e.ops[0], (ast.Lt, ast.LtE))
+                and isinstance(e.ops[1], (ast.Lt, ast.LtE))
+            ):
+                l0 = ord(e.left.value) + (1 if isinstance(e.ops[0], ast.Lt) else 0)  # type: ignore[arg-type]
+                h0 = ord(e.comparators[1].value) - (1 if isinstance(e.ops[1], ast.Lt) else 0)  # type: ignore[arg-type]
+                lo = l0 if lo is None else max(lo, l0)
+                hi = h0 if hi is None else min(hi, h0)
+
+    _scan(test)
+    return lo is not None and hi is not None and lo >= 48 and hi <= 57 and lo <= hi
+
+
+def collect_bytespan_bool_helpers(
+    all_nodes: List[ast.FunctionDef],
+    parse_type_annotation,
+) -> Dict[str, Tuple[str, int]]:
+    """
+    Identify pure internal helpers `def h(s: str) -> bool` that require a fixed
+    length `K` and prove every character `0..K-1` is ASCII (< 128).
+    Returns `{helper_name: (param_name, fixed_len)}` so callers using UTF-8
+    `_ByteSpan` slices of length `K` can specialize `h` with zero heap allocs.
+    """
+    helpers: Dict[str, Tuple[str, int]] = {}
+    for fn in all_nodes:
+        if len(fn.args.args) != 1 or not fn.args.args[0].annotation or not fn.returns:
+            continue
+        p_py, _, _ = parse_type_annotation(fn.args.args[0].annotation)
+        r_py, _, _ = parse_type_annotation(fn.returns)
+        if p_py != "str" or r_py != "bool":
+            continue
+        pname = fn.args.args[0].arg
+
+        if not fn.body:
+            continue
+        st0 = fn.body[0]
+        if not (
+            isinstance(st0, ast.If)
+            and not st0.orelse
+            and len(st0.body) == 1
+            and isinstance(st0.body[0], ast.Return)
+            and isinstance(st0.body[0].value, ast.Constant)
+            and st0.body[0].value.value is False
+            and isinstance(st0.test, ast.Compare)
+            and len(st0.test.ops) == 1
+            and isinstance(st0.test.ops[0], ast.NotEq)
+            and isinstance(st0.test.left, ast.Call)
+            and isinstance(st0.test.left.func, ast.Name)
+            and st0.test.left.func.id == "len"
+            and len(st0.test.left.args) == 1
+            and isinstance(st0.test.left.args[0], ast.Name)
+            and st0.test.left.args[0].id == pname
+        ):
+            continue
+        fixed_k = _is_exact_int_const(st0.test.comparators[0])
+        if fixed_k is None or fixed_k <= 0 or fixed_k > 256:
+            continue
+
+        char_locals: Set[str] = set()
+        tail_mod = ast.Module(body=fn.body[1:], type_ignores=[])
+        tail_parents: Dict[int, ast.AST] = {}
+        for p in ast.walk(tail_mod):
+            for c in ast.iter_child_nodes(p):
+                tail_parents[id(c)] = p
+
+        ok = True
+        for st in fn.body[1:]:
+            for n in ast.walk(st):
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+                    if n.func.id not in ("range",):
+                        ok = False
+                        break
+                elif isinstance(n, ast.Attribute):
+                    ok = False
+                    break
+                elif isinstance(n, (ast.AnnAssign, ast.Assign)):
+                    tgt = n.target if isinstance(n, ast.AnnAssign) else (n.targets[0] if len(n.targets) == 1 else None)
+                    if (
+                        isinstance(tgt, ast.Name)
+                        and isinstance(n.value, ast.Subscript)
+                        and isinstance(n.value.value, ast.Name)
+                        and n.value.value.id == pname
+                        and not isinstance(n.value.slice, ast.Slice)
+                    ):
+                        char_locals.add(tgt.id)
+                    elif isinstance(tgt, ast.Name) and tgt.id == pname:
+                        ok = False
+                        break
+            if not ok:
+                break
+        if not ok:
+            continue
+
+        def _is_helper_char(e: ast.AST) -> bool:
+            return (
+                (isinstance(e, ast.Name) and e.id in char_locals)
+                or (isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and e.value.id == pname and not isinstance(e.slice, ast.Slice))
+            )
+
+        for n in ast.walk(tail_mod):
+            if isinstance(n, ast.Name) and n.id == pname:
+                par = tail_parents.get(id(n))
+                if not (isinstance(par, ast.Subscript) and par.value is n and not isinstance(par.slice, ast.Slice)):
+                    ok = False
+                    break
+            elif isinstance(n, ast.Name) and n.id in char_locals and isinstance(n.ctx, ast.Load):
+                cur = tail_parents.get(id(n))
+                top_bool = None
+                while cur is not None and isinstance(cur, (ast.Compare, ast.BoolOp, ast.UnaryOp)):
+                    top_bool = cur
+                    cur = tail_parents.get(id(cur))
+                if top_bool is None or not _expr_uses_char_subj_safely(top_bool, _is_helper_char):
+                    ok = False
+                    break
+        if not ok:
+            continue
+
+        for n in ast.walk(tail_mod):
+            if isinstance(n, ast.If) and not _expr_uses_char_subj_safely(n.test, _is_helper_char):
+                ok = False
+                break
+            elif isinstance(n, ast.Return) and n.value is not None and _compare_uses_char_subj(n.value, _is_helper_char):
+                if not _expr_uses_char_subj_safely(n.value, _is_helper_char):
+                    ok = False
+                    break
+        if ok:
+            helpers[fn.name] = (pname, fixed_k)
+    return helpers
+
+
+def _check_slice_literal_ascii_cmp(node: ast.AST, str_param: str) -> Optional[bool]:
+    """If `node` is `text[a:b] == 'lit'` (or !=), return True if pure non-empty ASCII lit, False if invalid."""
+    if not isinstance(node, ast.Compare) or len(node.ops) != 1 or not isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
+        return None
+    l, r = node.left, node.comparators[0]
+    for sl_n, c_n in ((l, r), (r, l)):
+        if (
+            isinstance(sl_n, ast.Subscript)
+            and isinstance(sl_n.value, ast.Name)
+            and sl_n.value.id == str_param
+            and isinstance(sl_n.slice, ast.Slice)
+            and sl_n.slice.step is None
+        ):
+            if isinstance(c_n, ast.Constant) and isinstance(c_n.value, str) and len(c_n.value) > 0 and c_n.value.isascii():
+                return True
+            return False
+    return None
+
+
+def analyze_utf8_byte_stream(
+    func_def: ast.FunctionDef,
+    bytespan_helpers: Dict[str, Tuple[str, int]],
+    parse_type_annotation,
+) -> Optional[Dict[str, Any]]:
+    """
+    Determine whether `func_def` can execute directly on CPython's UTF-8 byte
+    buffer (`_ByteSpan`) and `_ByteBuf` accumulator instead of decoding `_PyStr`
+    `List[Codepoint]`, while remaining 100% semantically identical for ASCII and
+    arbitrary multi-byte UTF-8 text.
+    """
+    builder_var = analyze_byte_builder_var(func_def, parse_type_annotation)
+    if builder_var is None:
+        return None
+
+    str_params = []
+    for arg in func_def.args.args:
+        if not arg.annotation:
+            return None
+        py_t, _, elem_t = parse_type_annotation(arg.annotation)
+        if elem_t is not None:
+            return None
+        if py_t == "str":
+            str_params.append(arg.arg)
+    if len(str_params) != 1:
+        return None
+    str_param = str_params[0]
+
+    body_mod = ast.Module(body=func_def.body, type_ignores=[])
+    parent_map: Dict[int, ast.AST] = {}
+    for par in ast.walk(body_mod):
+        for ch in ast.iter_child_nodes(par):
+            parent_map[id(ch)] = par
+
+    for n in ast.walk(body_mod):
+        if isinstance(n, ast.For) and isinstance(n.iter, ast.Name) and n.iter.id == str_param:
+            return None
+
+    len_vars: Set[str] = set()
+    byte_ord_vars: Set[str] = set()
+    byte_span_vars: Set[str] = set()
+    mutated: Set[str] = collect_assigned_names(body_mod)
+
+    for n in ast.walk(body_mod):
+        if isinstance(n, (ast.AnnAssign, ast.Assign)):
+            tgt = n.target if isinstance(n, ast.AnnAssign) else (n.targets[0] if len(n.targets) == 1 else None)
+            if isinstance(tgt, ast.Name) and n.value is not None:
+                vname = tgt.id
+                if (
+                    isinstance(n.value, ast.Call)
+                    and isinstance(n.value.func, ast.Name)
+                    and n.value.func.id == "len"
+                    and len(n.value.args) == 1
+                    and isinstance(n.value.args[0], ast.Name)
+                    and n.value.args[0].id == str_param
+                ):
+                    len_vars.add(vname)
+                elif (
+                    isinstance(n.value, ast.Subscript)
+                    and isinstance(n.value.value, ast.Name)
+                    and n.value.value.id == str_param
+                ):
+                    if isinstance(n.value.slice, ast.Slice):
+                        if n.value.slice.step is not None:
+                            return None
+                        byte_span_vars.add(vname)
+                    else:
+                        byte_ord_vars.add(vname)
+
+    if str_param in mutated:
+        return None
+
+    assign_counts: Dict[str, int] = {}
+    for n in ast.walk(body_mod):
+        if isinstance(n, (ast.AnnAssign, ast.Assign)):
+            tgt = n.target if isinstance(n, ast.AnnAssign) else (n.targets[0] if len(n.targets) == 1 else None)
+            if isinstance(tgt, ast.Name):
+                assign_counts[tgt.id] = assign_counts.get(tgt.id, 0) + 1
+        elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name):
+            assign_counts[n.target.id] = assign_counts.get(n.target.id, 0) + 2
+
+    for lv in len_vars | byte_ord_vars | byte_span_vars:
+        if assign_counts.get(lv, 0) != 1:
+            return None
+
+    def _is_stream_char(e: ast.AST) -> bool:
+        return (
+            (isinstance(e, ast.Name) and e.id in byte_ord_vars)
+            or (
+                isinstance(e, ast.Subscript)
+                and isinstance(e.value, ast.Name)
+                and e.value.id == str_param
+                and not isinstance(e.slice, ast.Slice)
+            )
+        )
+
+    span_helpers_called: Set[str] = set()
+    int_digit_vars: Set[str] = set()
+
+    for n in ast.walk(body_mod):
+        if isinstance(n, ast.Name) and n.id == str_param:
+            par = parent_map.get(id(n))
+            if isinstance(par, ast.Call) and isinstance(par.func, ast.Name) and par.func.id == "len" and par.args == [n]:
+                continue
+            if isinstance(par, ast.Subscript) and par.value is n:
+                if not isinstance(par.slice, ast.Slice):
+                    gpar = parent_map.get(id(par))
+                    if isinstance(gpar, ast.AnnAssign) and gpar.value is par and isinstance(gpar.target, ast.Name) and gpar.target.id in byte_ord_vars:
+                        continue
+                    if isinstance(gpar, ast.Assign) and gpar.value is par and len(gpar.targets) == 1 and isinstance(gpar.targets[0], ast.Name) and gpar.targets[0].id in byte_ord_vars:
+                        continue
+                    if isinstance(gpar, (ast.Compare, ast.BoolOp, ast.UnaryOp)):
+                        continue
+                    return None
+                else:
+                    if par.slice.step is not None:
+                        return None
+                    gpar = parent_map.get(id(par))
+                    if isinstance(gpar, ast.AnnAssign) and gpar.value is par and isinstance(gpar.target, ast.Name) and gpar.target.id in byte_span_vars:
+                        continue
+                    if isinstance(gpar, ast.Assign) and gpar.value is par and len(gpar.targets) == 1 and isinstance(gpar.targets[0], ast.Name) and gpar.targets[0].id in byte_span_vars:
+                        continue
+                    sl_ok = _check_slice_literal_ascii_cmp(gpar, str_param) if gpar is not None else None
+                    if sl_ok is True:
+                        continue
+                    return None
+            return None
+
+        elif isinstance(n, ast.Name) and n.id in len_vars and isinstance(n.ctx, ast.Load):
+            par = parent_map.get(id(n))
+            if isinstance(par, ast.Compare):
+                cur = parent_map.get(id(par))
+                if isinstance(cur, (ast.If, ast.While, ast.BoolOp, ast.UnaryOp, ast.Assign, ast.AnnAssign)):
+                    continue
+            return None
+
+        elif isinstance(n, ast.Name) and n.id in byte_ord_vars and isinstance(n.ctx, ast.Load):
+            par = parent_map.get(id(n))
+            if isinstance(par, ast.AugAssign) and par.target is not n and isinstance(par.target, ast.Name) and par.target.id == builder_var and par.value is n:
+                continue
+            if isinstance(par, ast.Call) and isinstance(par.func, ast.Name) and par.func.id == "int" and par.args == [n]:
+                int_digit_vars.add(n.id)
+                continue
+            if isinstance(par, (ast.Compare, ast.BoolOp, ast.UnaryOp)):
+                continue
+            return None
+
+        elif isinstance(n, ast.Name) and n.id in byte_span_vars and isinstance(n.ctx, ast.Load):
+            par = parent_map.get(id(n))
+            if isinstance(par, ast.AugAssign) and par.target is not n and isinstance(par.target, ast.Name) and par.target.id == builder_var and par.value is n:
+                continue
+            if (
+                isinstance(par, ast.Call)
+                and isinstance(par.func, ast.Name)
+                and par.func.id in bytespan_helpers
+                and not par.keywords
+                and par.args == [n]
+            ):
+                span_helpers_called.add(par.func.id)
+                continue
+            return None
+
+    for n in ast.walk(body_mod):
+        if isinstance(n, (ast.If, ast.While)):
+            if _compare_uses_char_subj(n.test, _is_stream_char):
+                if not _expr_uses_char_subj_safely(n.test, _is_stream_char, slice_lit_param=str_param):
+                    return None
+            elif not _expr_uses_char_subj_safely(n.test, _is_stream_char, slice_lit_param=str_param):
+                return None
+        elif isinstance(n, (ast.AnnAssign, ast.Assign)) and n.value is not None:
+            if _compare_uses_char_subj(n.value, _is_stream_char):
+                tgt = n.target if isinstance(n, ast.AnnAssign) else (n.targets[0] if len(n.targets) == 1 else None)
+                if isinstance(tgt, ast.Name) and tgt.id in byte_ord_vars and n.value is not None:
+                    continue
+                if not _expr_uses_char_subj_safely(n.value, _is_stream_char, slice_lit_param=str_param):
+                    return None
+        elif isinstance(n, ast.Return) and n.value is not None:
+            if isinstance(n.value, ast.Name) and n.value.id == builder_var:
+                continue
+            if isinstance(n.value, ast.Constant) and isinstance(n.value.value, str):
+                continue
+            return None
+
+    def _has_unguarded_int(node: ast.AST, g: Set[str]) -> bool:
+        for sub in ast.walk(node):
+            if (
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Name)
+                and sub.func.id == "int"
+                and len(sub.args) == 1
+                and isinstance(sub.args[0], ast.Name)
+                and sub.args[0].id in int_digit_vars
+                and sub.args[0].id not in g
+            ):
+                return True
+        return False
+
+    def _verify_stmts(
+        stmts: List[ast.stmt], active_ascii_strides: Set[int], guarded_digits: Set[str]
+    ) -> bool:
+        for st in stmts:
+            if isinstance(st, ast.If):
+                if _has_unguarded_int(st.test, guarded_digits):
+                    return False
+                extra = set(active_ascii_strides)
+                for sub in ast.walk(st.test):
+                    if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                        if sub.func.id in span_helpers_called:
+                            _, fixed_k = bytespan_helpers[sub.func.id]
+                            extra.add(fixed_k)
+                extra_digits = set(guarded_digits)
+                for dv in int_digit_vars:
+                    if _cond_guards_ascii_digit(st.test, dv):
+                        extra_digits.add(dv)
+                if not _verify_stmts(st.body, extra, extra_digits):
+                    return False
+                if not _verify_stmts(st.orelse, active_ascii_strides, guarded_digits):
+                    return False
+            elif isinstance(st, ast.While):
+                if _has_unguarded_int(st.test, guarded_digits):
+                    return False
+                extra_digits = set(guarded_digits)
+                for dv in int_digit_vars:
+                    if _cond_guards_ascii_digit(st.test, dv):
+                        extra_digits.add(dv)
+                if not _verify_stmts(st.body, active_ascii_strides, extra_digits):
+                    return False
+            else:
+                # Any int(digit_var) outside guarded '0'..'9' branch is rejected (e.g., Unicode digits)
+                for sub in ast.walk(st):
+                    if (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Name)
+                        and sub.func.id == "int"
+                        and len(sub.args) == 1
+                        and isinstance(sub.args[0], ast.Name)
+                        and sub.args[0].id in int_digit_vars
+                        and sub.args[0].id not in guarded_digits
+                    ):
+                        return False
+                if isinstance(st, ast.AugAssign) and isinstance(st.op, ast.Add):
+                    if isinstance(st.target, ast.Name) and st.target.id != builder_var:
+                        c_inc = _is_exact_int_const(st.value)
+                        if c_inc is None or c_inc < 0:
+                            return False
+                        if c_inc > 1 and c_inc not in active_ascii_strides:
+                            return False
+        return True
+
+    if not _verify_stmts(func_def.body, set(), set()):
+        return None
+
+    return {
+        "str_param": str_param,
+        "builder_var": builder_var,
+        "len_vars": len_vars,
+        "byte_ord_vars": byte_ord_vars,
+        "byte_span_vars": byte_span_vars,
+        "span_helpers_called": span_helpers_called,
+        "int_digit_vars": int_digit_vars,
+    }
+
+
+def analyze_reusable_loop_lists(
+    func_def: ast.FunctionDef,
+    parse_type_annotation,
+    borrowed_list_is_read_only,
+    return_origins: Dict[str, object],
+    func_map: Optional[Dict[str, ast.FunctionDef]] = None,
+) -> Tuple[Dict[int, List[Tuple[str, str]]], Set[str]]:
+    """
+    Detect local empty list accumulators (`v: list[int] = []` / `list[float] = []`)
+    recreated on each iteration of a loop that never escape or return, so they
+    can be hoisted once before the outer loop and reset with `.clear()`.
+    Returns `({outer_loop_stmt_id: [(var_name, mojo_list_type)]}, all_var_names)`.
+    """
+    parent_map: Dict[int, ast.AST] = {}
+    body_mod = ast.Module(body=func_def.body, type_ignores=[])
+    for par in ast.walk(body_mod):
+        for ch in ast.iter_child_nodes(par):
+            parent_map[id(ch)] = par
+
+    top_loops = [st for st in func_def.body if isinstance(st, (ast.For, ast.While))]
+    if not top_loops:
+        return {}, set()
+
+    hoisted: Dict[int, List[Tuple[str, str]]] = {}
+    reused_vars: Set[str] = set()
+
+    for loop_st in top_loops:
+        cands: Dict[str, str] = {}
+        decl_ids: Dict[str, int] = {}
+        loop_mod = ast.Module(body=loop_st.body, type_ignores=[])
+        for n in ast.walk(loop_mod):
+            if (
+                isinstance(n, ast.AnnAssign)
+                and isinstance(n.target, ast.Name)
+                and isinstance(n.value, ast.List)
+                and len(n.value.elts) == 0
+            ):
+                py_t, m_t, el_t = parse_type_annotation(n.annotation)
+                if el_t in ("int", "float", "bool") and py_t.startswith("list["):
+                    vn = n.target.id
+                    if vn in decl_ids:
+                        cands.pop(vn, None)
+                    else:
+                        cands[vn] = m_t
+                        decl_ids[vn] = id(n)
+        if not cands:
+            continue
+
+        for vn, m_t in list(cands.items()):
+            appears_outside = False
+            for st in func_def.body:
+                if st is loop_st:
+                    continue
+                if any(isinstance(x, ast.Name) and x.id == vn for x in ast.walk(st)):
+                    appears_outside = True
+                    break
+            if appears_outside:
+                continue
+
+            decl_id = decl_ids[vn]
+            ok = True
+            for n in ast.walk(loop_mod):
+                if isinstance(n, ast.Name) and n.id == vn:
+                    if isinstance(n.ctx, ast.Store):
+                        par = parent_map.get(id(n))
+                        if isinstance(par, ast.AnnAssign) and id(par) == decl_id:
+                            continue
+                        ok = False
+                        break
+                    par = parent_map.get(id(n))
+                    if isinstance(par, ast.Attribute) and par.value is n and par.attr in ("append", "clear"):
+                        continue
+                    if isinstance(par, ast.Subscript) and par.value is n and not isinstance(par.slice, ast.Slice):
+                        continue
+                    if isinstance(par, ast.Call) and isinstance(par.func, ast.Name):
+                        if par.func.id == "len" and par.args == [n]:
+                            continue
+                        if par.func.id in return_origins and not par.keywords:
+                            c_plan = return_origins[par.func.id]
+                            ret_set = getattr(c_plan, "returned", set())
+                            arg_idxs = [ai for ai, av in enumerate(par.args) if av is n]
+                            if len(arg_idxs) == 1 and arg_idxs[0] not in ret_set:
+                                if func_map is not None and par.func.id in func_map:
+                                    cfn = func_map[par.func.id]
+                                    if arg_idxs[0] < len(cfn.args.args):
+                                        p_arg_name = cfn.args.args[arg_idxs[0]].arg
+                                        if not borrowed_list_is_read_only(cfn, p_arg_name):
+                                            ok = False
+                                            break
+                                continue
+                    ok = False
+                    break
+            if ok:
+                hoisted.setdefault(id(loop_st), []).append((vn, m_t))
+                reused_vars.add(vn)
+
+    return hoisted, reused_vars

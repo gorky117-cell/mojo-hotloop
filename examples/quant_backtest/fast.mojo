@@ -437,6 +437,20 @@ struct _PyStr(Sized, Copyable, Movable):
                 self._cps.append(cp)
 
     @always_inline
+    def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], byte_len: Int, py_len: Int):
+        self._s = String()
+        self._ext_ptr = ptr
+        self._ext_len = byte_len
+        var is_ascii = (byte_len == py_len)
+        self._is_ascii = is_ascii
+        self._cps = List[Codepoint]()
+        if not is_ascii:
+            var sp = StringSlice(unsafe_from_utf8=Span(unsafe_ptr=ptr, length=byte_len))
+            self._cps = List[Codepoint](capacity=py_len)
+            for cp in sp.codepoints():
+                self._cps.append(cp)
+
+    @always_inline
     def _byte_at(self, i: Int) -> UInt8:
         if self._ext_ptr:
             return self._ext_ptr.unsafe_value()[unsafe_offset=i]
@@ -998,7 +1012,8 @@ def _capi_unbox_pystr(arg: PythonObject, str_tp: Int) raises -> _PyStr:
     if not cptr:
         external_call["PyErr_Clear", NoneType]()
         raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
-    return _PyStr(cptr.unsafe_value(), sz)
+    var py_len = external_call["PyUnicode_GetLength", Int](arg._obj_ptr)
+    return _PyStr(cptr.unsafe_value(), sz, py_len)
 
 @always_inline
 def _capi_check_str_ptr(arg: PythonObject, str_tp: Int) raises -> PyObjectPtr:
@@ -1110,7 +1125,8 @@ def _capi_unbox_pystr_list(arg: PythonObject, list_tp: Int, str_tp: Int) raises 
         if not cptr:
             external_call["PyErr_Clear", NoneType]()
             raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
-        out.append(_PyStr(cptr.unsafe_value(), sz))
+        var py_len = external_call["PyUnicode_GetLength", Int](item)
+        out.append(_PyStr(cptr.unsafe_value(), sz, py_len))
     return out^
 
 @always_inline
@@ -1157,6 +1173,213 @@ def _capi_box_str_list(res: List[String]) raises -> PythonObject:
         var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](s.as_bytes().unsafe_ptr(), s.byte_length())
         _ = external_call["PyList_SetItem", c_int](py_list, i, el)
     return PythonObject(from_owned=py_list)
+
+struct _ByteSpan(Sized, ImplicitlyCopyable, Copyable, Movable):
+    var _ptr: UnsafePointer[UInt8, ImmUntrackedOrigin]
+    var _start: Int
+    var _len: Int
+    var _total_len: Int
+
+    @always_inline
+    def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], start: Int, length: Int, total_len: Int):
+        self._ptr = ptr
+        self._start = start
+        self._len = length
+        self._total_len = total_len
+
+    @always_inline
+    def __len__(self) -> Int:
+        return self._len
+
+    @always_inline
+    def get_ord_unchecked(self, i: Int) -> Int:
+        return Int(self._ptr[unsafe_offset=self._start + i])
+
+    @always_inline
+    def get_ord(self, idx: Int) raises -> Int:
+        var i = _checked_index(idx, self._len)
+        return Int(self._ptr[unsafe_offset=self._start + i])
+
+    @always_inline
+    def get_cp_unchecked(self, i: Int) -> Codepoint:
+        return Codepoint(self._ptr[unsafe_offset=self._start + i])
+
+    @always_inline
+    def get_cp(self, idx: Int) raises -> Codepoint:
+        var i = _checked_index(idx, self._len)
+        return Codepoint(self._ptr[unsafe_offset=self._start + i])
+
+    @always_inline
+    def subspan(self, start_in: Int, end_in: Int) -> _ByteSpan:
+        var n = self._len
+        var start = start_in + n if start_in < 0 else start_in
+        var end = end_in + n if end_in < 0 else end_in
+        var s_c = max(0, min(n, start))
+        var e_c = max(0, min(n, end))
+        var slen = max(0, e_c - s_c)
+        return _ByteSpan(self._ptr, self._start + s_c, slen, self._total_len)
+
+    @always_inline
+    def eq_slice(self, start_in: Int, end_in: Int, lit: String) -> Bool:
+        var n = self._len
+        var start = start_in + n if start_in < 0 else start_in
+        var end = end_in + n if end_in < 0 else end_in
+        var s_c = max(0, min(n, start))
+        var e_c = max(0, min(n, end))
+        var lraw = lit.as_bytes()
+        if s_c >= e_c:
+            return len(lraw) == 0
+        if (e_c - s_c) != len(lraw):
+            return False
+        var base = self._start + s_c
+        for k in range(len(lraw)):
+            if self._ptr[unsafe_offset=base + k] != lraw[k]:
+                return False
+        return True
+
+    @always_inline
+    def to_string(self) -> String:
+        if self._len <= 0:
+            return String()
+        return String(unsafe_from_utf8=Span(unsafe_ptr=self._ptr.unsafe_offset(self._start), length=self._len))
+
+@always_inline
+def _py_bool(x: _ByteSpan) -> Bool:
+    return x._len > 0
+
+@always_inline
+def _len(x: _ByteSpan) -> Int:
+    return x._len
+
+@always_inline
+def _checked_digit_ord(c: Int) raises -> Int:
+    if c >= 48 and c <= 57:
+        return c - 48
+    raise Error("HOTLOOP_VALUE_ERROR: invalid literal for int() with base 10")
+
+struct _ByteBuf(Sized, Movable):
+    var _buf: List[UInt8]
+    var _len: Int
+    var _cap: Int
+
+    @always_inline
+    def __init__(out self, init_cap: Int = 64):
+        var c = max(64, init_cap)
+        self._buf = List[UInt8](capacity=c)
+        self._buf.resize(unsafe_uninit_length=c)
+        self._len = 0
+        self._cap = c
+
+    @always_inline
+    def __len__(self) -> Int:
+        return self._len
+
+    @always_inline
+    def is_empty(self) -> Bool:
+        return self._len == 0
+
+    @no_inline
+    def _grow(mut self, extra: Int):
+        var need = self._len + extra
+        var new_cap = max(self._cap * 2, need + (need >> 1))
+        self._buf.resize(unsafe_uninit_length=new_cap)
+        self._cap = new_cap
+
+    @always_inline
+    def write_byte(mut self, b: UInt8):
+        if self._len >= self._cap:
+            self._grow(1)
+        self._buf.unsafe_ptr()[unsafe_offset=self._len] = b
+        self._len += 1
+
+    @always_inline
+    def write_byte2(mut self, b0: UInt8, b1: UInt8):
+        if self._len + 2 > self._cap:
+            self._grow(2)
+        var p = self._buf.unsafe_ptr()
+        p[unsafe_offset=self._len] = b0
+        p[unsafe_offset=self._len + 1] = b1
+        self._len += 2
+
+    @always_inline
+    def write_bytes(mut self, p: UnsafePointer[UInt8, _], n: Int):
+        if n <= 0:
+            return
+        if self._len + n > self._cap:
+            self._grow(n)
+        var dst = self._buf.unsafe_ptr().unsafe_offset(self._len)
+        for k in range(n):
+            dst[unsafe_offset=k] = p[unsafe_offset=k]
+        self._len += n
+
+    @always_inline
+    def write_span(mut self, s: _ByteSpan):
+        self.write_bytes(s._ptr.unsafe_offset(s._start), s._len)
+
+    @always_inline
+    def write_str(mut self, s: String):
+        self.write_bytes(s.as_bytes().unsafe_ptr(), s.byte_length())
+
+    @always_inline
+    def write_pystr(mut self, s: _PyStr):
+        if s._ext_ptr:
+            self.write_bytes(s._ext_ptr.unsafe_value(), s._ext_len)
+        else:
+            self.write_str(s._s)
+
+    @always_inline
+    def write_cp(mut self, cp: Codepoint):
+        var code = Int(cp)
+        if code < 128:
+            self.write_byte(UInt8(code))
+        else:
+            self.write_str(String(cp))
+
+    @always_inline
+    def write_ord(mut self, code: Int):
+        if code < 128:
+            self.write_byte(UInt8(code))
+        else:
+            var cp_opt = Codepoint.from_u32(UInt32(code))
+            if cp_opt:
+                self.write_str(String(cp_opt.unsafe_value()))
+
+    @always_inline
+    def to_string(self) -> String:
+        if self._len == 0:
+            return String()
+        return String(unsafe_from_utf8=Span(unsafe_ptr=self._buf.unsafe_ptr(), length=self._len))
+
+    @always_inline
+    def to_pyobject_ptr(self) raises -> PyObjectPtr:
+        var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](self._buf.unsafe_ptr(), self._len)
+        if not el:
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+        return el
+
+@always_inline
+def _capi_unbox_utf8(arg: PythonObject, str_tp: Int) raises -> _ByteSpan:
+    if _py_ob_type_addr(arg) != str_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    var sz: Int = 0
+    var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](arg._obj_ptr, Pointer(to=sz))
+    if not cptr:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+    return _ByteSpan(cptr.unsafe_value(), 0, sz, sz)
+
+@always_inline
+def _capi_box_str_ptr(s: String) raises -> PyObjectPtr:
+    var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](s.as_bytes().unsafe_ptr(), s.byte_length())
+    if not el:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    return el
+
+@always_inline
+def _capi_box_str(s: String) raises -> PythonObject:
+    return PythonObject(from_owned=_capi_box_str_ptr(s))
 
 
 # Python-only entries: 

@@ -34,36 +34,42 @@ def run_tests():
         ("Repeated letters " + "a" * 100, 20, 5),
     ]
 
-    # 1b. Check default conservative fallback on -> list[str] return before forcing native
+    # 1b. Check default native execution on -> list[str] return via safe slice-list provenance
     fb_res = chunk_document("Hello world test", 10, 2)
-    if fb_res != chunk_document._original("Hello world test", 10, 2) or chunk_document._last_backend != "python_fallback_slower":
-        print(f"[FAIL] Expected python_fallback_slower for list[str] return, got {chunk_document._last_backend}")
+    if fb_res != chunk_document._original("Hello world test", 10, 2) or chunk_document._last_backend != "native":
+        print(f"[FAIL] Expected native backend for list[str] return, got {chunk_document._last_backend}")
         sys.exit(1)
 
-    # 2. Forced mode retains safe semantic fallback for potentially aliased
-    # string elements. Integer offsets remain native and all parity checks stay.
+    # 2. Default & strict modes execute natively and preserve full-slice object identity (`chunks[0] is text`).
+    # Lone-surrogate strings still safely fall back in default mode and refuse under strict=True.
     text = "short non-interned document " * 2
-    chunk_document._force_native = True
     assert chunk_document(text, len(text) + 1, 0)[0] is text
-    # Strict mode must not enter an unproven native alias path.
+    assert chunk_document._last_backend == "native"
     from hotloop import hotloop, HotloopNativeExecutionError
+    strict_fn = hotloop(strict=True)(chunk_document._original)
+    strict_res = strict_fn(text, len(text) + 1, 0)
+    assert strict_res[0] is text and strict_fn._last_backend == "native"
+    surr_txt = "bad\ud800surrogate"
+    assert strict_fn(surr_txt, 10, 2) == chunk_document._original(surr_txt, 10, 2)
+    assert strict_fn._last_backend == "native"
+    class _StrSub(str):
+        pass
     try:
-        hotloop(strict=True)(chunk_document._original)(text, len(text) + 1, 0)
+        strict_fn(_StrSub("hello world"), 10, 2)
     except HotloopNativeExecutionError:
         pass
     else:
-        raise AssertionError("strict chunk_document must reject unproven provenance")
+        raise AssertionError("strict chunk_document must reject str subclasses")
 
-    # Verify all original 1020 value/reconstruction cases.
-    chunk_document._force_native = True
+    # Verify all original 1020 value/reconstruction cases natively by default.
     try:
         deterministic_passed = 0
         for text, c_size, c_overlap in deterministic_cases:
             py_res = chunk_document._original(text, c_size, c_overlap)
             mojo_res = chunk_document(text, c_size, c_overlap)
 
-            if chunk_document._last_backend != "python_fallback_semantics":
-                print(f"[FAIL] Expected semantic fallback under force_native, got {chunk_document._last_backend}")
+            if chunk_document._last_backend != "native":
+                print(f"[FAIL] Expected native backend, got {chunk_document._last_backend}")
                 sys.exit(1)
 
             if type(mojo_res) is not list or any(type(item) is not str for item in mojo_res):
@@ -124,8 +130,8 @@ def run_tests():
             py_res = chunk_document._original(text, c_size, c_overlap)
             mojo_res = chunk_document(text, c_size, c_overlap)
 
-            if chunk_document._last_backend != "python_fallback_semantics":
-                print(f"[FAIL] Expected semantic fallback at #{test_idx}, got {chunk_document._last_backend}")
+            if chunk_document._last_backend != "native":
+                print(f"[FAIL] Expected native backend at #{test_idx}, got {chunk_document._last_backend}")
                 sys.exit(1)
 
             if type(mojo_res) is not list or any(type(item) is not str for item in mojo_res):
@@ -150,7 +156,7 @@ def run_tests():
 
     total_tests = deterministic_passed + random_passed
     native_runs = chunk_document._call_count_native
-    print(f"[✓] Stage D2: RAG Document Chunker PASSED: {total_tests} tests verified ({total_chunks_verified} total chunks, {native_runs} native executions; forced semantic fallback + default list[str] fallback verified, 0 mismatches). Zero errors.")
+    print(f"[✓] Stage D2: RAG Document Chunker PASSED: {total_tests} tests verified ({total_chunks_verified} total chunks, {native_runs} default-native executions, 0 mismatches). Zero errors.")
 
 if __name__ == "__main__":
     run_tests()

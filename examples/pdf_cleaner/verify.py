@@ -8,20 +8,17 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from examples.pdf_cleaner.original import clean_pdf_text
 
-# Regex baseline for comparison and validation
-RE_HYPHEN_BREAK = re.compile(r"(?<=[a-zA-Z])-\n[ \t\r\n]*")
-RE_FORM_FEED = re.compile(r"\f[ \t\r\n]*")
-RE_PAGE_NUM = re.compile(r"\nPage \d+(?=\n|\r|$)")
-RE_SPACES = re.compile(r"[ \t]+")
-RE_NEWLINES = re.compile(r"\n{3,}")
+# Strictly equivalent single-pass Python regex baseline (preserves left-to-right precedence)
+_RE_PDF_STRICT = re.compile(
+    r"((?<=[a-zA-Z])-[\n\r][\n\r \t]*|\nPage [0-9]+(?=\n|\r|$))"
+    r"|(\f[ \t\n\r]*|\n\r*\n[\n\r]*)"
+    r"|([ \t]+)"
+    r"|(\n\r*)"
+)
+_PDF_REPL_TABLE = (None, "", "\n\n", " ", "\n")
 
 def regex_clean_pdf(text: str) -> str:
-    text = RE_HYPHEN_BREAK.sub("", text)
-    text = RE_FORM_FEED.sub("\n\n", text)
-    text = RE_PAGE_NUM.sub("", text)
-    text = RE_SPACES.sub(" ", text)
-    text = RE_NEWLINES.sub("\n\n", text)
-    return text
+    return _RE_PDF_STRICT.sub(lambda m: _PDF_REPL_TABLE[m.lastindex], text)
 
 def run_tests():
     print("[*] Starting Stage D3: PDF Text Cleaner Verification Suite...")
@@ -54,6 +51,12 @@ def run_tests():
         py_res = clean_pdf_text._original(text)
         mojo_res = clean_pdf_text(text)
 
+        re_res = regex_clean_pdf(text)
+        if re_res != py_res:
+            print(f"[FAIL] Strict regex mismatch in deterministic case: text={text!r}")
+            print(f"  Py:    {py_res!r}")
+            print(f"  Regex: {re_res!r}")
+            sys.exit(1)
         if py_res != mojo_res:
             print(f"[FAIL] Mismatch in deterministic case: text={text!r}")
             print(f"  Py:   {py_res!r}")
@@ -86,6 +89,10 @@ def run_tests():
         py_res = clean_pdf_text._original(text)
         mojo_res = clean_pdf_text(text)
 
+        re_res = regex_clean_pdf(text)
+        if re_res != py_res:
+            print(f"[FAIL] Strict regex mismatch at random test #{test_idx}: text={text!r}")
+            sys.exit(1)
         if py_res != mojo_res:
             print(f"[FAIL] Mismatch at random test #{test_idx}:")
             print(f"  Input text: {text!r}")

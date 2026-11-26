@@ -194,14 +194,18 @@ def _find_and_load_native_fn(fn: Callable):
 _ENV_DATA = getattr(os.environ, "_data", None)
 
 
+_TRUTHY_ENV_BYTES = frozenset((b"1", b"true", b"yes", b"TRUE", b"YES"))
+_FALSY_ENV_BYTES = frozenset((b"0", b"false", b"no", b"", b"FALSE", b"NO"))
+
+
 def _fast_env_truthy(key_bytes: bytes, key_str: str) -> bool:
     if _ENV_DATA is not None:
         raw = _ENV_DATA.get(key_bytes)
         if raw is None:
             return False
-        if raw == b"1" or raw == b"true" or raw == b"yes":
+        if raw in _TRUTHY_ENV_BYTES:
             return True
-        if raw == b"0" or raw == b"false" or raw == b"no" or raw == b"":
+        if raw in _FALSY_ENV_BYTES:
             return False
         return raw.decode("utf-8", "surrogateescape").strip().lower() in ("1", "true", "yes")
     val = os.environ.get(key_str)
@@ -463,6 +467,12 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
     _mv_cls = memoryview
 
     _fast_env = _fast_env_truthy
+    _monotonic = time.monotonic
+
+    # Eagerly resolve ndarray class at decoration time if numpy is already imported
+    if _CACHED_ND_CLS is None and "numpy" in sys.modules:
+        _get_allowed_types()
+    _nd_cls_local = _CACHED_ND_CLS
 
     def _compute_is_forced():
         return (
@@ -483,7 +493,7 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
-        nonlocal last_check_time, _warned_slower
+        nonlocal last_check_time, _warned_slower, _nd_cls_local
         comp = wrapper._compiled
         if comp is not None:
             if provenance_entry is not None and comp is not provenance_entry and not provenance_entry.root_valid():
@@ -495,43 +505,46 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
                     bound = _sig.bind(*args, **kwargs)
                     bound.apply_defaults()
                     call_args = bound.args
-                    call_kwargs: Dict = {}
                 except TypeError:
                     return wrapper._original(*args, **kwargs)
             else:
                 call_args = args
-                call_kwargs = kwargs
 
             is_forced = None
             needs_slower = False
             if _returns_list_str:
                 is_forced = _compute_is_forced()
                 needs_slower = not is_forced
-            nd_cls = _CACHED_ND_CLS
+            nd_cls = _nd_cls_local
+            if nd_cls is None:
+                nd_cls = _CACHED_ND_CLS
+                if nd_cls is None and "numpy" in sys.modules:
+                    _, _, nd_cls = _get_allowed_types()
+                if nd_cls is not None:
+                    _nd_cls_local = nd_cls
             for value in call_args:
                 vt = type(value)
                 if vt in _scalar_exact:
                     continue
                 if vt is list:
-                    if not needs_slower:
+                    if not needs_slower and len(value) < _min_list_len:
                         if is_forced is None:
                             is_forced = _compute_is_forced()
-                        if not is_forced and len(value) < _min_list_len:
+                        if not is_forced:
                             needs_slower = True
                     continue
-                if nd_cls is None:
-                    _, _, nd_cls = _get_allowed_types()
                 if vt is nd_cls or vt is _arr_cls or vt is _mv_cls:
                     try:
                         buf_len = len(value)
                     except TypeError:
                         return python_semantics(args, kwargs, "buffer layout requires Python semantics")
-                    if is_forced is None:
-                        is_forced = _compute_is_forced()
-                    if not is_forced and buf_len < _min_buf_len:
-                        if not _is_valid_native_buffer(value, nd_cls):
-                            return python_semantics(args, kwargs, "buffer layout requires Python semantics")
-                        needs_slower = True
+                    if buf_len < _min_buf_len:
+                        if is_forced is None:
+                            is_forced = _compute_is_forced()
+                        if not is_forced:
+                            if not _is_valid_native_buffer(value, nd_cls):
+                                return python_semantics(args, kwargs, "buffer layout requires Python semantics")
+                            needs_slower = True
                     continue
                 return python_semantics(args, kwargs, "input requires Python object semantics")
 
@@ -557,7 +570,7 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
 
             # Check for runtime modification of the source file (if runtime checking is active)
             if check_interval is not None and wrapper._mod_file:
-                now = time.monotonic() if check_interval > 0.0 else 0.0
+                now = _monotonic() if check_interval > 0.0 else 0.0
                 if check_interval == 0.0 or (now - last_check_time) >= check_interval:
                     last_check_time = now
                     current_stamp = file_stamp(wrapper._mod_file)
@@ -566,16 +579,16 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
                         if curr_hash != wrapper._source_hash:
                             wrapper._compiled = None
                             wrapper._fallback_reason = "Stale native binary detected: Source file modified during runtime"
+                            comp = None
                         else:
                             wrapper._source_stamp = current_stamp
         else:
             call_args = args
-            call_kwargs = kwargs
 
-        if wrapper._compiled is not None:
+        if comp is not None:
             wrapper._last_backend = "native"
             try:
-                res = wrapper._compiled(*call_args, **call_kwargs)
+                res = comp._call_tuple(call_args) if comp is provenance_entry else comp(*call_args)
                 wrapper._call_count_native += 1
                 return res
             except Exception as e:

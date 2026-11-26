@@ -437,6 +437,20 @@ struct _PyStr(Sized, Copyable, Movable):
                 self._cps.append(cp)
 
     @always_inline
+    def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], byte_len: Int, py_len: Int):
+        self._s = String()
+        self._ext_ptr = ptr
+        self._ext_len = byte_len
+        var is_ascii = (byte_len == py_len)
+        self._is_ascii = is_ascii
+        self._cps = List[Codepoint]()
+        if not is_ascii:
+            var sp = StringSlice(unsafe_from_utf8=Span(unsafe_ptr=ptr, length=byte_len))
+            self._cps = List[Codepoint](capacity=py_len)
+            for cp in sp.codepoints():
+                self._cps.append(cp)
+
+    @always_inline
     def _byte_at(self, i: Int) -> UInt8:
         if self._ext_ptr:
             return self._ext_ptr.unsafe_value()[unsafe_offset=i]
@@ -998,7 +1012,8 @@ def _capi_unbox_pystr(arg: PythonObject, str_tp: Int) raises -> _PyStr:
     if not cptr:
         external_call["PyErr_Clear", NoneType]()
         raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
-    return _PyStr(cptr.unsafe_value(), sz)
+    var py_len = external_call["PyUnicode_GetLength", Int](arg._obj_ptr)
+    return _PyStr(cptr.unsafe_value(), sz, py_len)
 
 @always_inline
 def _capi_check_str_ptr(arg: PythonObject, str_tp: Int) raises -> PyObjectPtr:
@@ -1110,7 +1125,8 @@ def _capi_unbox_pystr_list(arg: PythonObject, list_tp: Int, str_tp: Int) raises 
         if not cptr:
             external_call["PyErr_Clear", NoneType]()
             raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
-        out.append(_PyStr(cptr.unsafe_value(), sz))
+        var py_len = external_call["PyUnicode_GetLength", Int](item)
+        out.append(_PyStr(cptr.unsafe_value(), sz, py_len))
     return out^
 
 @always_inline
@@ -1158,6 +1174,213 @@ def _capi_box_str_list(res: List[String]) raises -> PythonObject:
         _ = external_call["PyList_SetItem", c_int](py_list, i, el)
     return PythonObject(from_owned=py_list)
 
+struct _ByteSpan(Sized, ImplicitlyCopyable, Copyable, Movable):
+    var _ptr: UnsafePointer[UInt8, ImmUntrackedOrigin]
+    var _start: Int
+    var _len: Int
+    var _total_len: Int
+
+    @always_inline
+    def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], start: Int, length: Int, total_len: Int):
+        self._ptr = ptr
+        self._start = start
+        self._len = length
+        self._total_len = total_len
+
+    @always_inline
+    def __len__(self) -> Int:
+        return self._len
+
+    @always_inline
+    def get_ord_unchecked(self, i: Int) -> Int:
+        return Int(self._ptr[unsafe_offset=self._start + i])
+
+    @always_inline
+    def get_ord(self, idx: Int) raises -> Int:
+        var i = _checked_index(idx, self._len)
+        return Int(self._ptr[unsafe_offset=self._start + i])
+
+    @always_inline
+    def get_cp_unchecked(self, i: Int) -> Codepoint:
+        return Codepoint(self._ptr[unsafe_offset=self._start + i])
+
+    @always_inline
+    def get_cp(self, idx: Int) raises -> Codepoint:
+        var i = _checked_index(idx, self._len)
+        return Codepoint(self._ptr[unsafe_offset=self._start + i])
+
+    @always_inline
+    def subspan(self, start_in: Int, end_in: Int) -> _ByteSpan:
+        var n = self._len
+        var start = start_in + n if start_in < 0 else start_in
+        var end = end_in + n if end_in < 0 else end_in
+        var s_c = max(0, min(n, start))
+        var e_c = max(0, min(n, end))
+        var slen = max(0, e_c - s_c)
+        return _ByteSpan(self._ptr, self._start + s_c, slen, self._total_len)
+
+    @always_inline
+    def eq_slice(self, start_in: Int, end_in: Int, lit: String) -> Bool:
+        var n = self._len
+        var start = start_in + n if start_in < 0 else start_in
+        var end = end_in + n if end_in < 0 else end_in
+        var s_c = max(0, min(n, start))
+        var e_c = max(0, min(n, end))
+        var lraw = lit.as_bytes()
+        if s_c >= e_c:
+            return len(lraw) == 0
+        if (e_c - s_c) != len(lraw):
+            return False
+        var base = self._start + s_c
+        for k in range(len(lraw)):
+            if self._ptr[unsafe_offset=base + k] != lraw[k]:
+                return False
+        return True
+
+    @always_inline
+    def to_string(self) -> String:
+        if self._len <= 0:
+            return String()
+        return String(unsafe_from_utf8=Span(unsafe_ptr=self._ptr.unsafe_offset(self._start), length=self._len))
+
+@always_inline
+def _py_bool(x: _ByteSpan) -> Bool:
+    return x._len > 0
+
+@always_inline
+def _len(x: _ByteSpan) -> Int:
+    return x._len
+
+@always_inline
+def _checked_digit_ord(c: Int) raises -> Int:
+    if c >= 48 and c <= 57:
+        return c - 48
+    raise Error("HOTLOOP_VALUE_ERROR: invalid literal for int() with base 10")
+
+struct _ByteBuf(Sized, Movable):
+    var _buf: List[UInt8]
+    var _len: Int
+    var _cap: Int
+
+    @always_inline
+    def __init__(out self, init_cap: Int = 64):
+        var c = max(64, init_cap)
+        self._buf = List[UInt8](capacity=c)
+        self._buf.resize(unsafe_uninit_length=c)
+        self._len = 0
+        self._cap = c
+
+    @always_inline
+    def __len__(self) -> Int:
+        return self._len
+
+    @always_inline
+    def is_empty(self) -> Bool:
+        return self._len == 0
+
+    @no_inline
+    def _grow(mut self, extra: Int):
+        var need = self._len + extra
+        var new_cap = max(self._cap * 2, need + (need >> 1))
+        self._buf.resize(unsafe_uninit_length=new_cap)
+        self._cap = new_cap
+
+    @always_inline
+    def write_byte(mut self, b: UInt8):
+        if self._len >= self._cap:
+            self._grow(1)
+        self._buf.unsafe_ptr()[unsafe_offset=self._len] = b
+        self._len += 1
+
+    @always_inline
+    def write_byte2(mut self, b0: UInt8, b1: UInt8):
+        if self._len + 2 > self._cap:
+            self._grow(2)
+        var p = self._buf.unsafe_ptr()
+        p[unsafe_offset=self._len] = b0
+        p[unsafe_offset=self._len + 1] = b1
+        self._len += 2
+
+    @always_inline
+    def write_bytes(mut self, p: UnsafePointer[UInt8, _], n: Int):
+        if n <= 0:
+            return
+        if self._len + n > self._cap:
+            self._grow(n)
+        var dst = self._buf.unsafe_ptr().unsafe_offset(self._len)
+        for k in range(n):
+            dst[unsafe_offset=k] = p[unsafe_offset=k]
+        self._len += n
+
+    @always_inline
+    def write_span(mut self, s: _ByteSpan):
+        self.write_bytes(s._ptr.unsafe_offset(s._start), s._len)
+
+    @always_inline
+    def write_str(mut self, s: String):
+        self.write_bytes(s.as_bytes().unsafe_ptr(), s.byte_length())
+
+    @always_inline
+    def write_pystr(mut self, s: _PyStr):
+        if s._ext_ptr:
+            self.write_bytes(s._ext_ptr.unsafe_value(), s._ext_len)
+        else:
+            self.write_str(s._s)
+
+    @always_inline
+    def write_cp(mut self, cp: Codepoint):
+        var code = Int(cp)
+        if code < 128:
+            self.write_byte(UInt8(code))
+        else:
+            self.write_str(String(cp))
+
+    @always_inline
+    def write_ord(mut self, code: Int):
+        if code < 128:
+            self.write_byte(UInt8(code))
+        else:
+            var cp_opt = Codepoint.from_u32(UInt32(code))
+            if cp_opt:
+                self.write_str(String(cp_opt.unsafe_value()))
+
+    @always_inline
+    def to_string(self) -> String:
+        if self._len == 0:
+            return String()
+        return String(unsafe_from_utf8=Span(unsafe_ptr=self._buf.unsafe_ptr(), length=self._len))
+
+    @always_inline
+    def to_pyobject_ptr(self) raises -> PyObjectPtr:
+        var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](self._buf.unsafe_ptr(), self._len)
+        if not el:
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+        return el
+
+@always_inline
+def _capi_unbox_utf8(arg: PythonObject, str_tp: Int) raises -> _ByteSpan:
+    if _py_ob_type_addr(arg) != str_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    var sz: Int = 0
+    var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](arg._obj_ptr, Pointer(to=sz))
+    if not cptr:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+    return _ByteSpan(cptr.unsafe_value(), 0, sz, sz)
+
+@always_inline
+def _capi_box_str_ptr(s: String) raises -> PyObjectPtr:
+    var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](s.as_bytes().unsafe_ptr(), s.byte_length())
+    if not el:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    return el
+
+@always_inline
+def _capi_box_str(s: String) raises -> PythonObject:
+    return PythonObject(from_owned=_capi_box_str_ptr(s))
+
 
 # Python-only entries: 
 @export
@@ -1173,30 +1396,27 @@ def PyInit_fast() abi("C") -> PythonObject:
 def _pywrap_scrub_pii(_hotloop_origin_context: PythonObject, arg0: PythonObject) raises -> PythonObject:
     var _htp = _extract_hotloop_types(_hotloop_origin_context, 122)
     if _htp.valid:
-        var text = _capi_unbox_pystr(arg0, _htp.str_tp)
+        var text = _capi_unbox_utf8(arg0, _htp.str_tp)
         var _hotloop_origin_result = _native_return_origin_scrub_pii(text)
         if _hotloop_origin_result[1] == -2:
             return _hotloop_origin_context[_hotloop_origin_result[2]]
-        if _hotloop_origin_result[1] == -3:
-            var _owners = Python.import_module("hotloop._provenance")
-            return _owners.fresh_string(PythonObject(_hotloop_origin_result[0]))
         if _hotloop_origin_result[1] == 0:
             return arg0
-        var _res = _hotloop_origin_result[0]
-        return PythonObject(_res)
+        return PythonObject(from_owned=_hotloop_origin_result[0])
     var _guard = Python.import_module("hotloop._arguments")
     var _input0 = _guard.checked_argument(arg0, "str")
-    var text = _PyStr(String(py=_input0))
+    var _leg_sz_text: Int = 0
+    var _leg_cptr_text = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](_input0._obj_ptr, Pointer(to=_leg_sz_text))
+    if not _leg_cptr_text:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+    var text = _ByteSpan(_leg_cptr_text.unsafe_value(), 0, _leg_sz_text, _leg_sz_text)
     var _hotloop_origin_result = _native_return_origin_scrub_pii(text)
     if _hotloop_origin_result[1] == -2:
         return _hotloop_origin_context[_hotloop_origin_result[2]]
-    if _hotloop_origin_result[1] == -3:
-        var _owners = Python.import_module("hotloop._provenance")
-        return _owners.fresh_string(PythonObject(_hotloop_origin_result[0]))
     if _hotloop_origin_result[1] == 0:
         return arg0
-    var _res = _hotloop_origin_result[0]
-    return PythonObject(_res)
+    return PythonObject(from_owned=_hotloop_origin_result[0])
 
 def _hotloop_context_spec_impl() raises -> PythonObject:
     return PythonObject(String('{"builtins":{"check_luhn":["len","range"],"check_pan":["len","range"],"check_phone":["len"],"check_verhoeff":["len","range"],"scrub_pii":["int","len"]},"calls":{"check_luhn":[],"check_pan":[],"check_phone":[],"check_verhoeff":[],"scrub_pii":["check_luhn","check_pan","check_phone","check_verhoeff"]},"canonical":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,43,44,45,48,49,53,56,57,59,61,63,65,66,67,68,70,72,74,77,81,82,84,86,87,89,91,93,95,97,101,103,106,107,109,111,121],"codes":{"check_luhn":"b7ddaff453a545c044096974b68576a01f56e957054cf51c61ced1d6b7883ecd","check_pan":"75bab45b808ef52c814a78ffb4de7ec10b0d44fbfe12c20ef1190d507523629f","check_phone":"c84a00dd49aced46f138e8fb0e10f3a373be1a25062c87545318959ed615092c","check_verhoeff":"47102f3abbbe9baac5e5879c8b36ef438deab35bba78e10a30c8c6d5535cab89","scrub_pii":"97aed1cdd5f59be96c6a469431e0ad1b1b06f303a91411d03220f0b459ca3b8b"},"constants":[["check_luhn",1],["check_luhn",2],["check_luhn",3],["check_luhn",4],["check_luhn",5],["check_luhn",5],["check_luhn",5],["check_luhn",6],["check_luhn",6],["check_luhn",7],["check_luhn",4],["check_verhoeff",1],["check_verhoeff",2],["check_verhoeff",3],["check_verhoeff",4],["check_verhoeff",2],["check_verhoeff",3],["check_verhoeff",7],["check_verhoeff",8],["check_verhoeff",9],["check_verhoeff",8],["check_verhoeff",3],["check_phone",1],["check_phone",2],["check_phone",3],["check_phone",4],["check_phone",2],["check_phone",2],["check_phone",5],["check_phone",3],["check_phone",6],["check_phone",2],["check_phone",7],["check_phone",5],["check_phone",5],["check_phone",8],["check_phone",3],["check_phone",9],["check_pan",1],["check_pan",2],["check_pan",3],["check_pan",4],["check_pan",5],["check_pan",2],["check_pan",3],["check_pan",6],["check_pan",7],["check_pan",8],["check_pan",2],["check_pan",6],["check_pan",4],["check_pan",5],["scrub_pii",1],["scrub_pii",2],["scrub_pii",3],["scrub_pii",4],["scrub_pii",2],["scrub_pii",5],["scrub_pii",3],["scrub_pii",5],["scrub_pii",4],["scrub_pii",5],["scrub_pii",6],["scrub_pii",5],["scrub_pii",7],["scrub_pii",8],["scrub_pii",8],["scrub_pii",8],["scrub_pii",8],["scrub_pii",3],["scrub_pii",8],["scrub_pii",4],["scrub_pii",8],["scrub_pii",6],["scrub_pii",8],["scrub_pii",7],["scrub_pii",9],["scrub_pii",8],["scrub_pii",6],["scrub_pii",7],["scrub_pii",10],["scrub_pii",5],["scrub_pii",5],["scrub_pii",6],["scrub_pii",5],["scrub_pii",7],["scrub_pii",2],["scrub_pii",5],["scrub_pii",3],["scrub_pii",5],["scrub_pii",4],["scrub_pii",5],["scrub_pii",11],["scrub_pii",5],["scrub_pii",12],["scrub_pii",5],["scrub_pii",6],["scrub_pii",5],["scrub_pii",7],["scrub_pii",6],["scrub_pii",7],["scrub_pii",5],["scrub_pii",10],["scrub_pii",5],["scrub_pii",13],["scrub_pii",14],["scrub_pii",5],["scrub_pii",5],["scrub_pii",6],["scrub_pii",5],["scrub_pii",7],["scrub_pii",5],["scrub_pii",3],["scrub_pii",4],["scrub_pii",11],["scrub_pii",12],["scrub_pii",6],["scrub_pii",7],["scrub_pii",15],["scrub_pii",16],["scrub_pii",17],["scrub_pii",5]],"math":{"check_luhn":[],"check_pan":[],"check_phone":[],"check_verhoeff":[],"scrub_pii":[]},"profile":"cpython-3.12.16-pylong30-linux-x86_64-gil","version":1}'))
@@ -1374,173 +1594,184 @@ def _native_return_origin_check_pan(s: _PyStr) raises -> Tuple[Bool, Int, Int]:
     var ch_last: Codepoint = s.get_cp_unchecked(9)
     return (((Int(ch_last) >= 65) and (Int(ch_last) <= 90)), -1, -1)
 
-def _native_scrub_pii(text: _PyStr) raises -> String:
-    var result: String = String()
-    result.reserve_bytes(_len(text))
-    var n: Int = _len(text)
+def _bs_check_pan(s: _ByteSpan) raises -> Bool:
+    if (s._len != 10):
+        return False
+    for i in range(5):
+        var ch: Int = Int(s._ptr[unsafe_offset=s._start + i])
+        if ((ch < 65) or (ch > 90)):
+            return False
+    for i in range(5, 9):
+        var ch: Int = Int(s._ptr[unsafe_offset=s._start + i])
+        if ((ch < 48) or (ch > 57)):
+            return False
+    var ch_last: Int = Int(s._ptr[unsafe_offset=s._start + 9])
+    return ((ch_last >= 65) and (ch_last <= 90))
+
+def _native_scrub_pii(text: _ByteSpan) raises -> String:
+    var result: _ByteBuf = _ByteBuf(max(64, _len(text) + (_len(text) >> 2)))
+    var n: Int = text._len
     var i: Int = 0
+    var digits: List[Int] = List[Int](capacity=24)
     while (i < n):
-        var ch: Codepoint = text.get_cp_unchecked(i)
-        if ((Int(ch) >= 65) and (Int(ch) <= 90) and ((i == 0) or (not (((text.get_ord(_checked_sub(i, 1)) >= 65) and (text.get_ord(_checked_sub(i, 1)) <= 90)) or ((text.get_ord(_checked_sub(i, 1)) >= 48) and (text.get_ord(_checked_sub(i, 1)) <= 57)))))):
-            if (_checked_add(i, 10) <= n):
-                var candidate: String = text[i:_checked_add(i, 10)]
+        var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
+        if ((ch >= 65) and (ch <= 90) and ((i == 0) or (not (((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 65) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 90)) or ((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 57)))))):
+            if ((i + 10) <= n):
+                var candidate: _ByteSpan = text.subspan(i, (i + 10))
                 var boundary_after: Bool = True
-                if not ((_checked_add(i, 10) == n)):
-                    var _cse_ord_1: Int = text.get_ord_unchecked(_checked_add(i, 10))
+                if not (((i + 10) == n)):
+                    var _cse_ord_1: Int = text.get_ord_unchecked((i + 10))
                     boundary_after = (not (((_cse_ord_1 >= 65) and (_cse_ord_1 <= 90)) or ((_cse_ord_1 >= 48) and (_cse_ord_1 <= 57))))
-                if (boundary_after and _py_bool(_native_check_pan(_PyStr(candidate)))):
-                    result.write('[REDACTED_PAN]')
-                    i = _checked_add(i, 10)
+                if (boundary_after and _py_bool(_bs_check_pan(candidate))):
+                    result.write_str(String('[REDACTED_PAN]'))
+                    i += 10
                     continue
-        var is_num_start: Bool = (((Int(ch) >= 48) and (Int(ch) <= 57)) or ((Int(ch) == 43) and (_checked_add(i, 1) < n) and (text.get_ord_unchecked(_checked_add(i, 1)) >= 48) and (text.get_ord_unchecked(_checked_add(i, 1)) <= 57)))
+        var is_num_start: Bool = (((ch >= 48) and (ch <= 57)) or ((ch == 43) and (_checked_add(i, 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57)))
         var boundary_before: Bool = True
         if not ((i == 0)):
             var _cse_ord_2: Int = text.get_ord(_checked_sub(i, 1))
             boundary_before = (not (((_cse_ord_2 >= 65) and (_cse_ord_2 <= 90)) or ((_cse_ord_2 >= 97) and (_cse_ord_2 <= 122)) or ((_cse_ord_2 >= 48) and (_cse_ord_2 <= 57))))
         if (is_num_start and boundary_before):
             var start_idx: Int = i
-            var digits: List[Int] = List[Int]()
+            digits.clear()
             while (i < n):
-                var curr: Codepoint = text.get_cp_unchecked(i)
-                if ((Int(curr) >= 48) and (Int(curr) <= 57)):
-                    digits.append(_py_int_cp(curr))
-                    i = _checked_add(i, 1)
-                elif ((Int(curr) == 43) and (i == start_idx)):
-                    i = _checked_add(i, 1)
-                elif (((Int(curr) == 32) or (Int(curr) == 45)) and ((_checked_add(i, 1) < n) and (text.get_ord_unchecked(_checked_add(i, 1)) >= 48) and (text.get_ord_unchecked(_checked_add(i, 1)) <= 57))):
-                    i = _checked_add(i, 1)
+                var curr: Int = Int(text._ptr[unsafe_offset=text._start + i])
+                if ((curr >= 48) and (curr <= 57)):
+                    digits.append(_checked_digit_ord(curr))
+                    i += 1
+                elif ((curr == 43) and (i == start_idx)):
+                    i += 1
+                elif (((curr == 32) or (curr == 45)) and (((i + 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57))):
+                    i += 1
                 else:
                     break
-            var candidate_num: String = text[start_idx:i]
+            var candidate_num: _ByteSpan = text.subspan(start_idx, i)
             var boundary_after_num: Bool = True
             if not ((i == n)):
                 var _cse_ord_3: Int = text.get_ord_unchecked(i)
                 boundary_after_num = (not (((_cse_ord_3 >= 65) and (_cse_ord_3 <= 90)) or ((_cse_ord_3 >= 97) and (_cse_ord_3 <= 122)) or ((_cse_ord_3 >= 48) and (_cse_ord_3 <= 57))))
             if (boundary_after_num and _py_bool(_native_check_luhn(digits))):
-                result.write('[REDACTED_CC]')
+                result.write_str(String('[REDACTED_CC]'))
             elif (boundary_after_num and _py_bool(_native_check_verhoeff(digits))):
-                result.write('[REDACTED_AADHAAR]')
+                result.write_str(String('[REDACTED_AADHAAR]'))
             elif (boundary_after_num and _py_bool(_native_check_phone(digits))):
-                result.write('[REDACTED_PHONE]')
+                result.write_str(String('[REDACTED_PHONE]'))
             else:
-                result.write(candidate_num)
+                result.write_span(candidate_num)
             continue
-        result.write(ch)
+        result.write_byte(UInt8(ch))
         i = _checked_add(i, 1)
-    return result^
+    return result.to_string()
 
-def _native_return_origin_scrub_pii(text: _PyStr) raises -> Tuple[String, Int, Int]:
+def _native_return_origin_scrub_pii(text: _ByteSpan) raises -> Tuple[PyObjectPtr, Int, Int]:
     var _hotloop_origin_0: Int = -1
     var _hotloop_origin_0_item: Int = -1
     var _hotloop_origin_1: Int = -1
     var _hotloop_origin_1_item: Int = -1
-    var result: String = String()
-    result.reserve_bytes(_len(text))
+    var result: _ByteBuf = _ByteBuf(max(64, _len(text) + (_len(text) >> 2)))
     _hotloop_origin_1 = -2
     _hotloop_origin_1_item = 52
-    var n: Int = _len(text)
+    var n: Int = text._len
     var i: Int = 0
+    var digits: List[Int] = List[Int](capacity=24)
     while (i < n):
-        var ch: Codepoint = text.get_cp_unchecked(i)
-        if ((Int(ch) >= 65) and (Int(ch) <= 90) and ((i == 0) or (not (((text.get_ord(_checked_sub(i, 1)) >= 65) and (text.get_ord(_checked_sub(i, 1)) <= 90)) or ((text.get_ord(_checked_sub(i, 1)) >= 48) and (text.get_ord(_checked_sub(i, 1)) <= 57)))))):
-            if (_checked_add(i, 10) <= n):
-                var candidate: String = text[i:_checked_add(i, 10)]
+        var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
+        if ((ch >= 65) and (ch <= 90) and ((i == 0) or (not (((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 65) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 90)) or ((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 57)))))):
+            if ((i + 10) <= n):
+                var candidate: _ByteSpan = text.subspan(i, (i + 10))
                 var boundary_after: Bool = True
-                if not ((_checked_add(i, 10) == n)):
-                    var _cse_ord_1: Int = text.get_ord_unchecked(_checked_add(i, 10))
+                if not (((i + 10) == n)):
+                    var _cse_ord_1: Int = text.get_ord_unchecked((i + 10))
                     boundary_after = (not (((_cse_ord_1 >= 65) and (_cse_ord_1 <= 90)) or ((_cse_ord_1 >= 48) and (_cse_ord_1 <= 57))))
-                if (boundary_after and _py_bool(_native_check_pan(_PyStr(candidate)))):
-                    if result.byte_length() == 0:
+                if (boundary_after and _py_bool(_bs_check_pan(candidate))):
+                    if result.is_empty():
                         _hotloop_origin_1 = -2
                         _hotloop_origin_1_item = 76
                     else:
                         _hotloop_origin_1 = -1
                         _hotloop_origin_1_item = -1
-                    var _hotloop_origin_index_1 = '[REDACTED_PAN]'
-                    result.write(_hotloop_origin_index_1)
-                    i = _checked_add(i, 10)
+                    result.write_str(String('[REDACTED_PAN]'))
+                    i += 10
                     continue
-        var is_num_start: Bool = (((Int(ch) >= 48) and (Int(ch) <= 57)) or ((Int(ch) == 43) and (_checked_add(i, 1) < n) and (text.get_ord_unchecked(_checked_add(i, 1)) >= 48) and (text.get_ord_unchecked(_checked_add(i, 1)) <= 57)))
+        var is_num_start: Bool = (((ch >= 48) and (ch <= 57)) or ((ch == 43) and (_checked_add(i, 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57)))
         var boundary_before: Bool = True
         if not ((i == 0)):
             var _cse_ord_2: Int = text.get_ord(_checked_sub(i, 1))
             boundary_before = (not (((_cse_ord_2 >= 65) and (_cse_ord_2 <= 90)) or ((_cse_ord_2 >= 97) and (_cse_ord_2 <= 122)) or ((_cse_ord_2 >= 48) and (_cse_ord_2 <= 57))))
         if (is_num_start and boundary_before):
             var start_idx: Int = i
-            var digits: List[Int] = List[Int]()
+            digits.clear()
             while (i < n):
-                var curr: Codepoint = text.get_cp_unchecked(i)
-                if ((Int(curr) >= 48) and (Int(curr) <= 57)):
-                    digits.append(_py_int_cp(curr))
-                    i = _checked_add(i, 1)
-                elif ((Int(curr) == 43) and (i == start_idx)):
-                    i = _checked_add(i, 1)
-                elif (((Int(curr) == 32) or (Int(curr) == 45)) and ((_checked_add(i, 1) < n) and (text.get_ord_unchecked(_checked_add(i, 1)) >= 48) and (text.get_ord_unchecked(_checked_add(i, 1)) <= 57))):
-                    i = _checked_add(i, 1)
+                var curr: Int = Int(text._ptr[unsafe_offset=text._start + i])
+                if ((curr >= 48) and (curr <= 57)):
+                    digits.append(_checked_digit_ord(curr))
+                    i += 1
+                elif ((curr == 43) and (i == start_idx)):
+                    i += 1
+                elif (((curr == 32) or (curr == 45)) and (((i + 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57))):
+                    i += 1
                 else:
                     break
-            var _hotloop_origin_index_2 = start_idx
-            var _hotloop_origin_index_3 = i
-            var _hotloop_origin_index_4 = 1
-            var _hotloop_origin_index_5 = text[_hotloop_origin_index_2:_hotloop_origin_index_3]
-            var _hotloop_origin_index_6: Int = -3 if _hotloop_origin_index_4 != 1 else -1
-            var _hotloop_origin_index_7: Int = -1
-            if _hotloop_origin_index_4 == 1 and (_hotloop_origin_index_2 == 0 or _hotloop_origin_index_2 <= -_len(text)) and _hotloop_origin_index_3 >= _len(text):
-                _hotloop_origin_index_6 = 0
-                _hotloop_origin_index_7 = -1
-            var _hotloop_origin_index_8 = _hotloop_origin_index_5
-            var candidate_num: String = _hotloop_origin_index_8
-            _hotloop_origin_0 = _hotloop_origin_index_6
-            _hotloop_origin_0_item = _hotloop_origin_index_7
+            var _hotloop_origin_index_1 = start_idx
+            var _hotloop_origin_index_2 = i
+            var _hotloop_origin_index_3 = 1
+            var _hotloop_origin_index_4 = text.subspan(_hotloop_origin_index_1, _hotloop_origin_index_2)
+            var _hotloop_origin_index_5: Int = -3 if _hotloop_origin_index_3 != 1 else -1
+            var _hotloop_origin_index_6: Int = -1
+            if _hotloop_origin_index_3 == 1 and (_hotloop_origin_index_1 == 0 or _hotloop_origin_index_1 <= -_len(text)) and _hotloop_origin_index_2 >= _len(text):
+                _hotloop_origin_index_5 = 0
+                _hotloop_origin_index_6 = -1
+            var _hotloop_origin_index_7 = _hotloop_origin_index_4
+            var candidate_num: _ByteSpan = _hotloop_origin_index_7
+            _hotloop_origin_0 = _hotloop_origin_index_5
+            _hotloop_origin_0_item = _hotloop_origin_index_6
             var boundary_after_num: Bool = True
             if not ((i == n)):
                 var _cse_ord_3: Int = text.get_ord_unchecked(i)
                 boundary_after_num = (not (((_cse_ord_3 >= 65) and (_cse_ord_3 <= 90)) or ((_cse_ord_3 >= 97) and (_cse_ord_3 <= 122)) or ((_cse_ord_3 >= 48) and (_cse_ord_3 <= 57))))
             if (boundary_after_num and _py_bool(_native_check_luhn(digits))):
-                if result.byte_length() == 0:
+                if result.is_empty():
                     _hotloop_origin_1 = -2
                     _hotloop_origin_1_item = 118
                 else:
                     _hotloop_origin_1 = -1
                     _hotloop_origin_1_item = -1
-                var _hotloop_origin_index_9 = '[REDACTED_CC]'
-                result.write(_hotloop_origin_index_9)
+                result.write_str(String('[REDACTED_CC]'))
             elif (boundary_after_num and _py_bool(_native_check_verhoeff(digits))):
-                if result.byte_length() == 0:
+                if result.is_empty():
                     _hotloop_origin_1 = -2
                     _hotloop_origin_1_item = 119
                 else:
                     _hotloop_origin_1 = -1
                     _hotloop_origin_1_item = -1
-                var _hotloop_origin_index_10 = '[REDACTED_AADHAAR]'
-                result.write(_hotloop_origin_index_10)
+                result.write_str(String('[REDACTED_AADHAAR]'))
             elif (boundary_after_num and _py_bool(_native_check_phone(digits))):
-                if result.byte_length() == 0:
+                if result.is_empty():
                     _hotloop_origin_1 = -2
                     _hotloop_origin_1_item = 120
                 else:
                     _hotloop_origin_1 = -1
                     _hotloop_origin_1_item = -1
-                var _hotloop_origin_index_11 = '[REDACTED_PHONE]'
-                result.write(_hotloop_origin_index_11)
+                result.write_str(String('[REDACTED_PHONE]'))
             else:
                 if not (not _py_bool(candidate_num)):
-                    if result.byte_length() == 0:
+                    if result.is_empty():
                         _hotloop_origin_1 = _hotloop_origin_0
                         _hotloop_origin_1_item = _hotloop_origin_0_item
                     else:
                         _hotloop_origin_1 = -1
                         _hotloop_origin_1_item = -1
-                var _hotloop_origin_index_12 = candidate_num
-                result.write(_hotloop_origin_index_12)
+                result.write_span(candidate_num)
             continue
-        if result.byte_length() == 0:
+        if result.is_empty():
             _hotloop_origin_1 = -1
             _hotloop_origin_1_item = -1
         else:
             _hotloop_origin_1 = -1
             _hotloop_origin_1_item = -1
-        var _hotloop_origin_index_13 = ch
-        result.write(_hotloop_origin_index_13)
+        var _hotloop_origin_index_8 = ch
+        result.write_byte(UInt8(_hotloop_origin_index_8))
         i = _checked_add(i, 1)
-    return (result^, _hotloop_origin_1, _hotloop_origin_1_item)
+    if _hotloop_origin_1 != -1:
+        return (PyObjectPtr(), _hotloop_origin_1, _hotloop_origin_1_item)
+    return (result.to_pyobject_ptr(), -1, -1)

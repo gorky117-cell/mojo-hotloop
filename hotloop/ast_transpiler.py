@@ -543,6 +543,20 @@ struct _PyStr(Sized, Copyable, Movable):
                 self._cps.append(cp)
 
     @always_inline
+    def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], byte_len: Int, py_len: Int):
+        self._s = String()
+        self._ext_ptr = ptr
+        self._ext_len = byte_len
+        var is_ascii = (byte_len == py_len)
+        self._is_ascii = is_ascii
+        self._cps = List[Codepoint]()
+        if not is_ascii:
+            var sp = StringSlice(unsafe_from_utf8=Span(unsafe_ptr=ptr, length=byte_len))
+            self._cps = List[Codepoint](capacity=py_len)
+            for cp in sp.codepoints():
+                self._cps.append(cp)
+
+    @always_inline
     def _byte_at(self, i: Int) -> UInt8:
         if self._ext_ptr:
             return self._ext_ptr.unsafe_value()[unsafe_offset=i]
@@ -1104,7 +1118,8 @@ def _capi_unbox_pystr(arg: PythonObject, str_tp: Int) raises -> _PyStr:
     if not cptr:
         external_call["PyErr_Clear", NoneType]()
         raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
-    return _PyStr(cptr.unsafe_value(), sz)
+    var py_len = external_call["PyUnicode_GetLength", Int](arg._obj_ptr)
+    return _PyStr(cptr.unsafe_value(), sz, py_len)
 
 @always_inline
 def _capi_check_str_ptr(arg: PythonObject, str_tp: Int) raises -> PyObjectPtr:
@@ -1216,7 +1231,8 @@ def _capi_unbox_pystr_list(arg: PythonObject, list_tp: Int, str_tp: Int) raises 
         if not cptr:
             external_call["PyErr_Clear", NoneType]()
             raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
-        out.append(_PyStr(cptr.unsafe_value(), sz))
+        var py_len = external_call["PyUnicode_GetLength", Int](item)
+        out.append(_PyStr(cptr.unsafe_value(), sz, py_len))
     return out^
 
 @always_inline
@@ -1263,6 +1279,213 @@ def _capi_box_str_list(res: List[String]) raises -> PythonObject:
         var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](s.as_bytes().unsafe_ptr(), s.byte_length())
         _ = external_call["PyList_SetItem", c_int](py_list, i, el)
     return PythonObject(from_owned=py_list)
+
+struct _ByteSpan(Sized, ImplicitlyCopyable, Copyable, Movable):
+    var _ptr: UnsafePointer[UInt8, ImmUntrackedOrigin]
+    var _start: Int
+    var _len: Int
+    var _total_len: Int
+
+    @always_inline
+    def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], start: Int, length: Int, total_len: Int):
+        self._ptr = ptr
+        self._start = start
+        self._len = length
+        self._total_len = total_len
+
+    @always_inline
+    def __len__(self) -> Int:
+        return self._len
+
+    @always_inline
+    def get_ord_unchecked(self, i: Int) -> Int:
+        return Int(self._ptr[unsafe_offset=self._start + i])
+
+    @always_inline
+    def get_ord(self, idx: Int) raises -> Int:
+        var i = _checked_index(idx, self._len)
+        return Int(self._ptr[unsafe_offset=self._start + i])
+
+    @always_inline
+    def get_cp_unchecked(self, i: Int) -> Codepoint:
+        return Codepoint(self._ptr[unsafe_offset=self._start + i])
+
+    @always_inline
+    def get_cp(self, idx: Int) raises -> Codepoint:
+        var i = _checked_index(idx, self._len)
+        return Codepoint(self._ptr[unsafe_offset=self._start + i])
+
+    @always_inline
+    def subspan(self, start_in: Int, end_in: Int) -> _ByteSpan:
+        var n = self._len
+        var start = start_in + n if start_in < 0 else start_in
+        var end = end_in + n if end_in < 0 else end_in
+        var s_c = max(0, min(n, start))
+        var e_c = max(0, min(n, end))
+        var slen = max(0, e_c - s_c)
+        return _ByteSpan(self._ptr, self._start + s_c, slen, self._total_len)
+
+    @always_inline
+    def eq_slice(self, start_in: Int, end_in: Int, lit: String) -> Bool:
+        var n = self._len
+        var start = start_in + n if start_in < 0 else start_in
+        var end = end_in + n if end_in < 0 else end_in
+        var s_c = max(0, min(n, start))
+        var e_c = max(0, min(n, end))
+        var lraw = lit.as_bytes()
+        if s_c >= e_c:
+            return len(lraw) == 0
+        if (e_c - s_c) != len(lraw):
+            return False
+        var base = self._start + s_c
+        for k in range(len(lraw)):
+            if self._ptr[unsafe_offset=base + k] != lraw[k]:
+                return False
+        return True
+
+    @always_inline
+    def to_string(self) -> String:
+        if self._len <= 0:
+            return String()
+        return String(unsafe_from_utf8=Span(unsafe_ptr=self._ptr.unsafe_offset(self._start), length=self._len))
+
+@always_inline
+def _py_bool(x: _ByteSpan) -> Bool:
+    return x._len > 0
+
+@always_inline
+def _len(x: _ByteSpan) -> Int:
+    return x._len
+
+@always_inline
+def _checked_digit_ord(c: Int) raises -> Int:
+    if c >= 48 and c <= 57:
+        return c - 48
+    raise Error("HOTLOOP_VALUE_ERROR: invalid literal for int() with base 10")
+
+struct _ByteBuf(Sized, Movable):
+    var _buf: List[UInt8]
+    var _len: Int
+    var _cap: Int
+
+    @always_inline
+    def __init__(out self, init_cap: Int = 64):
+        var c = max(64, init_cap)
+        self._buf = List[UInt8](capacity=c)
+        self._buf.resize(unsafe_uninit_length=c)
+        self._len = 0
+        self._cap = c
+
+    @always_inline
+    def __len__(self) -> Int:
+        return self._len
+
+    @always_inline
+    def is_empty(self) -> Bool:
+        return self._len == 0
+
+    @no_inline
+    def _grow(mut self, extra: Int):
+        var need = self._len + extra
+        var new_cap = max(self._cap * 2, need + (need >> 1))
+        self._buf.resize(unsafe_uninit_length=new_cap)
+        self._cap = new_cap
+
+    @always_inline
+    def write_byte(mut self, b: UInt8):
+        if self._len >= self._cap:
+            self._grow(1)
+        self._buf.unsafe_ptr()[unsafe_offset=self._len] = b
+        self._len += 1
+
+    @always_inline
+    def write_byte2(mut self, b0: UInt8, b1: UInt8):
+        if self._len + 2 > self._cap:
+            self._grow(2)
+        var p = self._buf.unsafe_ptr()
+        p[unsafe_offset=self._len] = b0
+        p[unsafe_offset=self._len + 1] = b1
+        self._len += 2
+
+    @always_inline
+    def write_bytes(mut self, p: UnsafePointer[UInt8, _], n: Int):
+        if n <= 0:
+            return
+        if self._len + n > self._cap:
+            self._grow(n)
+        var dst = self._buf.unsafe_ptr().unsafe_offset(self._len)
+        for k in range(n):
+            dst[unsafe_offset=k] = p[unsafe_offset=k]
+        self._len += n
+
+    @always_inline
+    def write_span(mut self, s: _ByteSpan):
+        self.write_bytes(s._ptr.unsafe_offset(s._start), s._len)
+
+    @always_inline
+    def write_str(mut self, s: String):
+        self.write_bytes(s.as_bytes().unsafe_ptr(), s.byte_length())
+
+    @always_inline
+    def write_pystr(mut self, s: _PyStr):
+        if s._ext_ptr:
+            self.write_bytes(s._ext_ptr.unsafe_value(), s._ext_len)
+        else:
+            self.write_str(s._s)
+
+    @always_inline
+    def write_cp(mut self, cp: Codepoint):
+        var code = Int(cp)
+        if code < 128:
+            self.write_byte(UInt8(code))
+        else:
+            self.write_str(String(cp))
+
+    @always_inline
+    def write_ord(mut self, code: Int):
+        if code < 128:
+            self.write_byte(UInt8(code))
+        else:
+            var cp_opt = Codepoint.from_u32(UInt32(code))
+            if cp_opt:
+                self.write_str(String(cp_opt.unsafe_value()))
+
+    @always_inline
+    def to_string(self) -> String:
+        if self._len == 0:
+            return String()
+        return String(unsafe_from_utf8=Span(unsafe_ptr=self._buf.unsafe_ptr(), length=self._len))
+
+    @always_inline
+    def to_pyobject_ptr(self) raises -> PyObjectPtr:
+        var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](self._buf.unsafe_ptr(), self._len)
+        if not el:
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+        return el
+
+@always_inline
+def _capi_unbox_utf8(arg: PythonObject, str_tp: Int) raises -> _ByteSpan:
+    if _py_ob_type_addr(arg) != str_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    var sz: Int = 0
+    var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](arg._obj_ptr, Pointer(to=sz))
+    if not cptr:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+    return _ByteSpan(cptr.unsafe_value(), 0, sz, sz)
+
+@always_inline
+def _capi_box_str_ptr(s: String) raises -> PyObjectPtr:
+    var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](s.as_bytes().unsafe_ptr(), s.byte_length())
+    if not el:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    return el
+
+@always_inline
+def _capi_box_str(s: String) raises -> PythonObject:
+    return PythonObject(from_owned=_capi_box_str_ptr(s))
 """
 
 class ASTTranspileError(Exception):
@@ -1669,12 +1892,20 @@ class MojoASTTranspiler:
         meta_idx: int = 0,
         func_pystr_params: Optional[Dict[str, Set[int]]] = None,
         func_pystr_list_params: Optional[Dict[str, Set[int]]] = None,
+        bytespan_helpers: Optional[Dict[str, Tuple[str, int]]] = None,
+        byte_stream_plans: Optional[Dict[str, Dict[str, Any]]] = None,
+        func_map: Optional[Dict[str, ast.FunctionDef]] = None,
+        called_funcs: Optional[Set[str]] = None,
     ):
         self.mod_name = mod_name
         self.return_origins = return_origins or {}
         self.meta_idx = meta_idx
         self.func_pystr_params: Dict[str, Set[int]] = func_pystr_params or {}
         self.func_pystr_list_params: Dict[str, Set[int]] = func_pystr_list_params or {}
+        self.bytespan_helpers: Dict[str, Tuple[str, int]] = bytespan_helpers or {}
+        self.byte_stream_plans: Dict[str, Dict[str, Any]] = byte_stream_plans or {}
+        self.func_map: Dict[str, ast.FunctionDef] = func_map or {}
+        self.called_funcs: Set[str] = called_funcs or set()
         self.origin_plan = None
         self.used_native_names = {"_native_" + name for name in (known_funcs or ())}
         self.known_funcs: Set[str] = known_funcs or set()
@@ -1714,9 +1945,19 @@ class MojoASTTranspiler:
         self.slice_list_ret_var: Optional[str] = None
         self.unicode_ptr_vars: Set[str] = set()
         self.unicode_ord_vars: Set[str] = set()
+        self.byte_builder_var: Optional[str] = None
+        self.byte_stream_plan: Optional[Dict[str, Any]] = None
+        self.byte_stream_vars: Set[str] = set()
+        self.byte_ord_vars: Set[str] = set()
+        self.byte_span_vars: Set[str] = set()
+        self.reusable_loop_lists_map: Dict[int, List[Tuple[str, str]]] = {}
+        self.reused_list_vars: Set[str] = set()
+        self.direct_pyobj_builder: bool = False
         self.licm_expr_map: Dict[str, str] = {}
         self.dp_plan: Optional[Dict[str, Any]] = None
         self.dp_stack_mode: bool = False
+        self.dp_stack_size: int = 128
+        self.dp_ascii_ptrs: Dict[str, str] = {}
         self.dp_swap_loops: Dict[int, Tuple[str, str]] = {}
         self.dp_bound_code: str = ""
         self.pystr_unmutated_locals: Set[str] = set()
@@ -1814,6 +2055,8 @@ class MojoASTTranspiler:
             else:
                 lines.append(f"{indent}return _capi_box_str_list(_res)")
             return "\n".join(lines)
+        if self.ret_mojo_type == "String":
+            return f"{indent}var _res = {res_expr}\n{indent}return _capi_box_str(_res)"
         return f"{indent}var _res = {res_expr}\n{indent}return PythonObject(_res)"
 
     def _emit_slice_expr(self, val: str, sl: ast.Slice, as_method: bool = True) -> str:
@@ -1847,6 +2090,54 @@ class MojoASTTranspiler:
         for n in names:
             self.bound_facts.pop(n, None)
             self.var_min_val.pop(n, None)
+
+    def _add_neg_cond_bounds(
+        self,
+        cond: ast.expr,
+        facts: Dict[str, List[Tuple[str, int, int]]],
+        min_vals: Dict[str, int],
+    ) -> None:
+        if isinstance(cond, ast.Compare) and len(cond.ops) == 1 and isinstance(cond.ops[0], ast.Eq):
+            lhs, rhs = cond.left, cond.comparators[0]
+            dec0 = _opt_analysis.decompose_affine_index(lhs)
+            if dec0 is not None and dec0[0] is not None:
+                bv0, c0_off = dec0
+                c0_rhs = _opt_analysis._is_exact_int_const(rhs)
+                if c0_off == 0 and c0_rhs == 0:
+                    cur_m = min_vals.get(bv0, 0 if bv0 in self.always_nonneg else -1)
+                    if cur_m >= 0:
+                        min_vals[bv0] = max(cur_m, 1)
+                elif c0_off >= 0 and isinstance(rhs, ast.Name) and rhs.id in self.seq_len_vars:
+                    cur_facts = facts.get(bv0, ())
+                    for s in self.seq_len_vars[rhs.id]:
+                        if any(fs == s and fmax >= c0_off - 1 for fs, _, fmax in cur_facts):
+                            facts.setdefault(bv0, []).append((s, 0, c0_off))
+            elif isinstance(rhs, ast.Name) and _opt_analysis._is_exact_int_const(lhs) == 0:
+                cur_m = min_vals.get(rhs.id, 0 if rhs.id in self.always_nonneg else -1)
+                if cur_m >= 0:
+                    min_vals[rhs.id] = max(cur_m, 1)
+
+    def _effective_int_intervals(self) -> Dict[str, Tuple[Optional[int], Optional[int]]]:
+        if not self.bound_facts:
+            return self.int_intervals
+        eff: Optional[Dict[str, Tuple[Optional[int], Optional[int]]]] = None
+        for bv, flist in self.bound_facts.items():
+            if bv not in self.pure_int_vars:
+                continue
+            vmin = self.var_min_val.get(bv, 0 if bv in self.always_nonneg else None)
+            if vmin is None or vmin < 0:
+                continue
+            for fs, _, fmax in flist:
+                if fs in self.ro_seqs and -1024 <= fmax <= 1024:
+                    if eff is None:
+                        eff = dict(self.int_intervals)
+                    cur_lo, cur_hi = eff.get(bv, (None, None))
+                    nlo = vmin if cur_lo is None else max(cur_lo, vmin)
+                    hi_cap = _opt_analysis._MAX_MEM_LEN + 1024
+                    nhi = hi_cap if cur_hi is None else min(cur_hi, hi_cap)
+                    eff[bv] = (nlo, nhi)
+                    break
+        return eff if eff is not None else self.int_intervals
 
     def _add_cond_bounds(
         self,
@@ -1914,6 +2205,13 @@ class MojoASTTranspiler:
             if bvar is None:
                 if delta >= 0:
                     if seq_name in self.fixed_seq_lens and delta < self.fixed_seq_lens[seq_name]:
+                        return "inbounds"
+                    if (
+                        delta == 0
+                        and self.dp_stack_mode
+                        and self.dp_plan is not None
+                        and seq_name in self.dp_plan["list_vars"]
+                    ):
                         return "inbounds"
                     return "nonneg"
                 return "checked"
@@ -2015,6 +2313,7 @@ class MojoASTTranspiler:
         subscripted_args: Set[str],
         reassigned_vars: Set[str],
         ptr_coll_names: Optional[Dict[str, str]] = None,
+        bytespan_param: Optional[str] = None,
     ) -> Tuple[List[str], str]:
         self.scopes = [set()]
         self.var_types.clear()
@@ -2042,9 +2341,41 @@ class MojoASTTranspiler:
         self.unicode_ord_vars = set()
         self.licm_expr_map = {}
 
+        self.byte_builder_var = (
+            None
+            if (ptr_coll_names or slice_list_spec is not None or bytespan_param is not None)
+            else _opt_analysis.analyze_byte_builder_var(func_def, parse_type_annotation)
+        )
+        self.byte_stream_plan = (
+            None
+            if (ptr_coll_names or slice_list_spec is not None or bytespan_param is not None)
+            else _opt_analysis.analyze_utf8_byte_stream(func_def, self.bytespan_helpers, parse_type_annotation)
+        )
+        self.byte_stream_vars = set()
+        self.byte_ord_vars = set()
+        self.byte_span_vars = set()
+        if bytespan_param is not None:
+            self.byte_stream_vars = {bytespan_param}
+            self.byte_ord_vars = _collect_codepoint_vars(func_def, {bytespan_param})
+        elif self.byte_stream_plan is not None:
+            self.byte_stream_vars = {self.byte_stream_plan["str_param"]}
+            self.byte_ord_vars = set(self.byte_stream_plan["byte_ord_vars"])
+            self.byte_span_vars = set(self.byte_stream_plan["byte_span_vars"])
+
+        if not ptr_coll_names and bytespan_param is None:
+            self.reusable_loop_lists_map, _ = _opt_analysis.analyze_reusable_loop_lists(
+                func_def, parse_type_annotation, _borrowed_list_is_read_only, self.return_origins, self.func_map
+            )
+        else:
+            self.reusable_loop_lists_map = {}
+        self.reused_list_vars = set()
+
         pystr_arg_names = {
             name for idx, (name, _, mojo_type, _) in enumerate(args)
-            if (idx in fn_pystr_params or name in subscripted_args) and mojo_type == "String" and name not in self.unicode_ptr_vars
+            if (idx in fn_pystr_params or name in subscripted_args)
+            and mojo_type == "String"
+            and name not in self.unicode_ptr_vars
+            and name not in self.byte_stream_vars
         }
         self.codepoint_vars = _collect_codepoint_vars(func_def, pystr_arg_names)
         if self.unicode_ptr_vars:
@@ -2120,6 +2451,8 @@ class MojoASTTranspiler:
         }
         for _up in self.unicode_ptr_vars:
             self.ro_seqs.add(_up)
+        for _bsv in self.byte_stream_vars:
+            self.ro_seqs.add(_bsv)
         self.bound_facts = {}
         self.var_min_val = {}
         self.cse_ord_map = {}
@@ -2127,6 +2460,8 @@ class MojoASTTranspiler:
         self._tmp_counter = 0
         self.dp_plan = None
         self.dp_stack_mode = False
+        self.dp_stack_size = 128
+        self.dp_ascii_ptrs = {}
         self.dp_swap_loops = {}
         self.dp_bound_code = ""
         self._last_simd_emitted = False
@@ -2164,6 +2499,10 @@ class MojoASTTranspiler:
                     f"    else:",
                     f'        external_call["PyErr_Clear", NoneType]()',
                 ])
+            elif name in self.byte_stream_vars:
+                sig_args.append(f"{name}: _ByteSpan")
+                self.borrowed_names.add(name)
+                self.var_types[name] = "_ByteSpan"
             elif idx in fn_pystr_list_params and elem_type == "str":
                 sig_args.append(f"{name}: List[_PyStr]")
                 self.borrowed_names.add(name)
@@ -2212,26 +2551,107 @@ class MojoASTTranspiler:
             body_lines.append(f"    var {bnd_tmp}: Int = {self.dp_bound_code}")
             body_lines.append(f"    var {m_tmp}: Int = {m_code}")
             self.dp_bound_code = bnd_tmp
-            body_lines.append(f"    if ({bnd_tmp} > 0) and ({bnd_tmp} <= 128) and ({m_tmp} < 1000000000):")
+
+            # Detect immutable _PyStr parameters used solely for len() and ord/char compares in body[min_decl:]
+            tail_mod = ast.Module(body=func_def.body[min_decl:], type_ignores=[])
+            tail_parents: Dict[int, ast.AST] = {}
+            for _p in ast.walk(tail_mod):
+                for _c in ast.iter_child_nodes(_p):
+                    tail_parents[id(_c)] = _p
+            mutated_tail = set()
+            for _st in func_def.body[min_decl:]:
+                mutated_tail |= _opt_analysis.collect_assigned_names(_st)
+            dp_ascii_params: List[str] = []
+            for _pname, _, _, _ in args:
+                if self.var_types.get(_pname) != "_PyStr" or _pname in mutated_tail:
+                    continue
+                _p_ok = True
+                _has_sub = False
+                for _n in ast.walk(tail_mod):
+                    if isinstance(_n, ast.Name) and _n.id == _pname and isinstance(_n.ctx, ast.Load):
+                        _par = tail_parents.get(id(_n))
+                        if isinstance(_par, ast.Call) and isinstance(_par.func, ast.Name) and _par.func.id == "len" and _par.args == [_n]:
+                            continue
+                        if isinstance(_par, ast.Subscript) and _par.value is _n and not isinstance(_par.slice, ast.Slice):
+                            _has_sub = True
+                            _spar = tail_parents.get(id(_par))
+                            if isinstance(_spar, ast.Compare):
+                                continue
+                            if isinstance(_spar, ast.Call) and isinstance(_spar.func, ast.Name) and _spar.func.id in ("ord", "int") and _spar.args == [_par]:
+                                continue
+                            if (
+                                isinstance(_spar, (ast.AnnAssign, ast.Assign))
+                                and (
+                                    (isinstance(_spar, ast.AnnAssign) and isinstance(_spar.target, ast.Name) and _spar.target.id in self.codepoint_vars)
+                                    or (isinstance(_spar, ast.Assign) and len(_spar.targets) == 1 and isinstance(_spar.targets[0], ast.Name) and _spar.targets[0].id in self.codepoint_vars)
+                                )
+                            ):
+                                _tgt_name = _spar.target.id if isinstance(_spar, ast.AnnAssign) else _spar.targets[0].id
+                                # Ensure _tgt_name in tail_mod is only used in Compare or ord/int (never += String concat)
+                                for _cn in ast.walk(tail_mod):
+                                    if isinstance(_cn, ast.Name) and _cn.id == _tgt_name and isinstance(_cn.ctx, ast.Load):
+                                        _cpar = tail_parents.get(id(_cn))
+                                        if not (
+                                            isinstance(_cpar, ast.Compare)
+                                            or (isinstance(_cpar, ast.Call) and isinstance(_cpar.func, ast.Name) and _cpar.func.id in ("ord", "int"))
+                                        ):
+                                            _p_ok = False
+                                            break
+                                if _p_ok:
+                                    continue
+                        _p_ok = False
+                        break
+                if _p_ok and _has_sub:
+                    dp_ascii_params.append(_pname)
+
             snap_scopes = [set(s) for s in self.scopes]
             snap_vt = dict(self.var_types)
             snap_st_lens = dict(self.static_tuple_lens)
             snap_ro = set(self.ro_seqs)
             snap_bf, snap_mv = self._snapshot_bounds()
 
-            self.indent_level += 1
-            self._proven_safe_int_depth += 1
-            self.dp_stack_mode = True
-            for s_idx in range(min_decl, len(func_def.body)):
-                body_lines.append(self.visit_stmt(func_def.body[s_idx]))
-            self.dp_stack_mode = False
-            self._proven_safe_int_depth -= 1
-            self.indent_level -= 1
+            def _emit_dp_body(stack_sz: int, use_ascii: bool) -> None:
+                self.scopes = [set(s) for s in snap_scopes]
+                self.var_types = dict(snap_vt)
+                self.static_tuple_lens = dict(snap_st_lens)
+                self.ro_seqs = set(snap_ro)
+                self._restore_bounds((snap_bf, snap_mv))
+                self.dp_stack_mode = True
+                self.dp_stack_size = stack_sz
+                self.dp_ascii_ptrs = {p: f"_dp_aptr_{p}_{stack_sz}" for p in dp_ascii_params} if use_ascii else {}
+                if use_ascii:
+                    for p in dp_ascii_params:
+                        body_lines.append(f"{self.indent()}var _dp_aptr_{p}_{stack_sz} = {p}._ext_ptr.unsafe_value()")
+                self._proven_safe_int_depth += 1
+                for s_idx in range(min_decl, len(func_def.body)):
+                    body_lines.append(self.visit_stmt(func_def.body[s_idx]))
+                self._proven_safe_int_depth -= 1
+                self.dp_ascii_ptrs = {}
+                self.dp_stack_mode = False
+                self.dp_stack_size = 128
 
-            self.scopes = snap_scopes
-            self.var_types = snap_vt
-            self.static_tuple_lens = snap_st_lens
-            self.ro_seqs = snap_ro
+            for _tier_i, _stack_sz in enumerate((32, 128)):
+                _kw = "if" if _tier_i == 0 else "elif"
+                body_lines.append(f"    {_kw} ({bnd_tmp} > 0) and ({bnd_tmp} <= {_stack_sz}) and ({m_tmp} < 1000000000):")
+                self.indent_level += 1
+                if dp_ascii_params:
+                    _cond_parts = [f"{p}._is_ascii and Bool({p}._ext_ptr)" for p in dp_ascii_params]
+                    body_lines.append(f"{self.indent()}if {' and '.join(_cond_parts)}:")
+                    self.indent_level += 1
+                    _emit_dp_body(_stack_sz, True)
+                    self.indent_level -= 1
+                    body_lines.append(f"{self.indent()}else:")
+                    self.indent_level += 1
+                    _emit_dp_body(_stack_sz, False)
+                    self.indent_level -= 1
+                else:
+                    _emit_dp_body(_stack_sz, False)
+                self.indent_level -= 1
+
+            self.scopes = [set(s) for s in snap_scopes]
+            self.var_types = dict(snap_vt)
+            self.static_tuple_lens = dict(snap_st_lens)
+            self.ro_seqs = set(snap_ro)
             self._restore_bounds((snap_bf, snap_mv))
 
             body_lines.append("    else:")
@@ -2325,6 +2745,8 @@ class MojoASTTranspiler:
         fn_pystr_list_params = self.func_pystr_list_params.get(func_def.name, set())
         fn_slice_list_str = plan.slice_list_str if plan is not None else None
         fn_unicode_ptr_names = fn_slice_list_str[1] if fn_slice_list_str is not None else set()
+        fn_bs_plan = self.byte_stream_plans.get(func_def.name)
+        fn_byte_stream_names = {fn_bs_plan["str_param"]} if (fn_bs_plan is not None and fn_slice_list_str is None) else set()
 
         def _build_legacy_list_unbox(idx: int, name: str, mojo_type: str, elem_type: str, indent: str) -> str:
             inner_mojo = "Float64" if elem_type == "float" else ("Int" if elem_type == "int" else ("String" if elem_type == "str" else "Bool"))
@@ -2349,6 +2771,8 @@ class MojoASTTranspiler:
                 elif py_type == "str":
                     if name in fn_unicode_ptr_names:
                         return f"{indent}var {name} = _capi_check_str_ptr(arg{i}, _htp.str_tp)"
+                    if name in fn_byte_stream_names:
+                        return f"{indent}var {name} = _capi_unbox_utf8(arg{i}, _htp.str_tp)"
                     if i in fn_pystr_params or name in subscripted_args:
                         return f"{indent}var {name} = _capi_unbox_pystr(arg{i}, _htp.str_tp)"
                     return f"{indent}var {name} = _capi_check_str(arg{i}, _htp.str_tp)"
@@ -2374,6 +2798,13 @@ class MojoASTTranspiler:
                 legacy_convs.append(_build_legacy_list_unbox(i, name, mojo_type, elem_type, "    "))
             elif name in fn_unicode_ptr_names:
                 legacy_convs.append(f"    var {name} = _input{i}._obj_ptr")
+            elif name in fn_byte_stream_names:
+                legacy_convs.append(f"    var _leg_sz_{name}: Int = 0")
+                legacy_convs.append(f'    var _leg_cptr_{name} = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](_input{i}._obj_ptr, Pointer(to=_leg_sz_{name}))')
+                legacy_convs.append(f"    if not _leg_cptr_{name}:")
+                legacy_convs.append('        external_call["PyErr_Clear", NoneType]()')
+                legacy_convs.append('        raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")')
+                legacy_convs.append(f"    var {name} = _ByteSpan(_leg_cptr_{name}.unsafe_value(), 0, _leg_sz_{name}, _leg_sz_{name})")
             elif py_type == "str" and (i in fn_pystr_params or name in subscripted_args):
                 legacy_convs.append(f"    var {name} = _PyStr(String(py=_input{i}))")
             else:
@@ -2396,22 +2827,38 @@ class MojoASTTranspiler:
         has_tagged = plan is not None and bool(plan.scalar and plan.returned)
         if has_tagged:
             tagged_name = self.tagged_names[func_def.name]
+            bb_name = _opt_analysis.analyze_byte_builder_var(func_def, parse_type_annotation)
+            use_direct_pyobj = (
+                bb_name is not None
+                and ret_mojo_type == "String"
+                and func_def.name not in self.called_funcs
+                and fn_slice_list_str is None
+                and all(
+                    isinstance(r_n.value, ast.Constant) and isinstance(r_n.value.value, str)
+                    or (isinstance(r_n.value, ast.Name) and r_n.value.id == bb_name)
+                    for r_n in ast.walk(ast.Module(body=func_def.body, type_ignores=[]))
+                    if isinstance(r_n, ast.Return) and r_n.value is not None
+                )
+            )
             self.origin_plan = plan
+            self.direct_pyobj_builder = use_direct_pyobj
             try:
                 tagged_args, tagged_body = self._transpile_body(
                     copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
             finally:
+                self.direct_pyobj_builder = False
                 self.origin_plan = None
+            tagged_ret_t = "PyObjectPtr" if use_direct_pyobj else ret_mojo_type
             native_code += f"""
 
-def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int, Int]:
+def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int, Int]:
 {tagged_body}"""
             result = plan.prefix + "_result"
 
             def _make_tagged_call_block(indent: str, use_capi_list_idx: bool) -> str:
                 lines = [f"{indent}var {result} = {tagged_name}({', '.join(call_args)})"]
                 lines += [f"{indent}if {result}[1] == -2:", f"{indent}    return {context_name}[{result}[2]]"]
-                if ret_mojo_type == "String":
+                if ret_mojo_type == "String" and not use_direct_pyobj:
                     lines += [f"{indent}if {result}[1] == -3:",
                               f'{indent}    var _owners = Python.import_module("hotloop._provenance")',
                               f"{indent}    return _owners.fresh_string(PythonObject({result}[0]))"]
@@ -2429,7 +2876,10 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                             lines += [f"{indent}    if {result}[2] >= 0:",
                                       f"{indent}        return _input{i}[{result}[2]]"]
                     lines.append(f"{indent}    return arg{i}")
-                lines.append(self._box_return_block(f"{result}[0]", indent, has_builtins=False))
+                if use_direct_pyobj:
+                    lines.append(f"{indent}return PythonObject(from_owned={result}[0])")
+                else:
+                    lines.append(self._box_return_block(f"{result}[0]", indent, has_builtins=False))
                 return "\n".join(lines)
 
             capi_call_block = _make_tagged_call_block("        ", True)
@@ -2616,7 +3066,7 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                       emit(f"var {tag}: Int = -3 if {step} != 1 else -1"),emit(f"var {slot}: Int = -1"),
                       emit(f"if {step} == 1 and ({lower} == 0 or {lower} <= -_len({container})) and {upper} >= _len({container}):"),
                       emit(f"    {tag} = {original_tag}"),emit(f"    {slot} = {original_slot}")]
-            self.var_types[result]="String"
+            self.var_types[result]="_ByteSpan" if self.var_types.get(container)=="_ByteSpan" else "String"
             return lines,result,tag,slot
         if kind=="concat":
             left,lval,lt,ls=self._origin_expr(node.left)
@@ -2659,7 +3109,9 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
             result,tag,slot,value=(plan.temporary() for _ in range(4))
             # A helper with fresh-only returns uses the ordinary native ABI.
             if not callee_plan.returned:
-                lines.append(emit(f"var {value} = _native_{callee}({', '.join(values)})"))
+                use_bs = len(values) == 1 and callee in self.bytespan_helpers and self.var_types.get(values[0]) == "_ByteSpan"
+                cfn = f"_bs_{callee}" if use_bs else f"_native_{callee}"
+                lines.append(emit(f"var {value} = {cfn}({', '.join(values)})"))
                 return lines,value,"-1","-1"
             lines += [emit(f"var {result} = {self.tagged_names[callee]}({', '.join(values)})"),
                 emit(f"var {tag} = {result}[1]"),emit(f"var {slot} = {result}[2]")]
@@ -2729,14 +3181,14 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
             expression=ast.copy_location(ast.BinOp(left=copy.deepcopy(node.target),op=ast.Mod(),right=node.value),node)
             replacement=ast.copy_location(ast.Assign(targets=[node.target],value=expression),node)
             return self.visit_stmt(replacement)
-        if isinstance(node,ast.AugAssign) and tracked and self.var_types.get(targets[0])=="String" and isinstance(node.op,ast.Add):
+        if isinstance(node,ast.AugAssign) and tracked and self.var_types.get(targets[0]) in ("String", "_ByteBuf") and isinstance(node.op,ast.Add):
             name=targets[0]
             lines,value,tag,slot=self._origin_expr(node.value)
             target_tag,target_slot=plan.reference(name)
             # Materialize a nontrivial RHS before both its empty test and write.
             # Otherwise a fresh-return helper or formatting call would run twice.
             typ=self.var_types.get(value)
-            if not isinstance(node.value,(ast.Name,ast.Constant)) or typ=="_PyStr":
+            if (not isinstance(node.value,(ast.Name,ast.Constant)) or typ=="_PyStr") and typ!="_ByteSpan":
                 temp=plan.temporary()
                 expression=value+".to_string()" if typ=="_PyStr" else value
                 lines.append(self.indent()+f"var {temp} = {expression}")
@@ -2746,14 +3198,15 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
             # Byte length is O(1); never scan UTF-8 output on every append.
             constant=isinstance(node.value,ast.Constant) and type(node.value.value) is str
             typ=self.var_types.get(value)
-            rhs_empty=("True" if node.value.value=="" else "False") if constant else ("False" if typ=="Codepoint" else f"not _py_bool({value})")
+            rhs_empty=("True" if node.value.value=="" else "False") if constant else ("False" if typ in ("Codepoint","_ByteOrd","_UnicodeOrd") else f"not _py_bool({value})")
+            empty_chk=f"{name}.is_empty()" if self.var_types.get(name)=="_ByteBuf" else f"{name}.byte_length() == 0"
             if rhs_empty!="True":
                 outer=[] if rhs_empty=="False" else [self.indent()+f"if not ({rhs_empty}):"]
                 level=self.indent()+("" if rhs_empty=="False" else "    ")
-                lines+=outer+[level+f"if {name}.byte_length() == 0:",level+f"    {target_tag} = {tag}",level+f"    {target_slot} = {slot}",
+                lines+=outer+[level+f"if {empty_chk}:",level+f"    {target_tag} = {tag}",level+f"    {target_slot} = {slot}",
                     level+"else:",level+f"    {target_tag} = -1",level+f"    {target_slot} = -1"]
             replacement=copy.deepcopy(node)
-            if lines:
+            if lines and not constant and typ!="_ByteSpan":
                 temp=plan.temporary()
                 # The lowered expression may be a string literal or a Codepoint.
                 lines.append(self.indent()+f"var {temp} = {value}")
@@ -2783,6 +3236,22 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                 if self.ptr_np_tracking:
                     np_flag = self._emit_is_np(value)
                     result=prefix+f"({result[len(prefix):]}, {tag}, {slot}, {np_flag})"
+                elif self.direct_pyobj_builder:
+                    if isinstance(value, ast.Name) and self.var_types.get(value.id) == "_ByteBuf":
+                        ind = self.indent()
+                        result = (
+                            f"{ind}if {tag} != -1:\n"
+                            f"{ind}    return (PyObjectPtr(), {tag}, {slot})\n"
+                            f"{ind}return ({value.id}.to_pyobject_ptr(), -1, -1)"
+                        )
+                    else:
+                        ind = self.indent()
+                        ret_expr = result[len(prefix):]
+                        result = (
+                            f"{ind}if {tag} != -1:\n"
+                            f"{ind}    return (PyObjectPtr(), {tag}, {slot})\n"
+                            f"{ind}return (_capi_box_str_ptr({ret_expr}), -1, -1)"
+                        )
                 else:
                     result=prefix+f"({result[len(prefix):]}, {tag}, {slot})"
             else:
@@ -3049,6 +3518,8 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
             if isinstance(node.value, ast.List) and len(node.value.elts) == 0:
                 return f"{self.indent()}return {self.ret_mojo_type}()"
             val = self.visit_expr(node.value)
+            if self.ret_mojo_type == "String" and isinstance(node.value, ast.Name) and self.var_types.get(node.value.id) == "_ByteBuf":
+                return f"{self.indent()}return {val}.to_string()"
             if self.ret_mojo_type == "String" and isinstance(node.value, ast.Name) and self.var_types.get(node.value.id) == "_PyStr":
                 return f"{self.indent()}return {val}.to_string()"
             if (self.ret_elem_type is not None or self.ret_mojo_type == "String") and isinstance(node.value, ast.Name):
@@ -3090,7 +3561,7 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                 and isinstance(node.value.op, ast.Or)
                 and len(node.value.values) == 2
             ):
-                pystr_vars = {k for k, vt in self.var_types.items() if vt == "_PyStr"}
+                pystr_vars = {k for k, vt in self.var_types.items() if vt in ("_PyStr", "_ByteSpan")}
                 rep = _opt_analysis.find_repeated_pystr_ord(node.value.values[1], pystr_vars)
                 if rep is not None:
                     r_seq, r_idx, r_dump = rep
@@ -3137,6 +3608,23 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                     f'{ind}if not {var_name}._obj_ptr:\n'
                     f'{ind}    raise Error("MemoryError")'
                 )
+            elif var_name in self.reused_list_vars and isinstance(node.value, ast.List) and len(node.value.elts) == 0:
+                self.var_types[var_name] = mojo_type
+                return f"{self.indent()}{var_name}.clear()"
+            elif var_name in self.byte_ord_vars and isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Name) and not isinstance(node.value.slice, ast.Slice):
+                src_name = node.value.value.id
+                safety = self._check_subscript_safety(src_name, node.value.slice)
+                idx_code = self._emit_index_for_safety(node.value.slice, safety)
+                mojo_type = "Int"
+                self.var_types[var_name] = "_ByteOrd"
+                if safety == "inbounds":
+                    expr_code = f"Int({src_name}._ptr[unsafe_offset={src_name}._start + {idx_code}])"
+                else:
+                    expr_code = f"{src_name}.get_ord({idx_code})"
+            elif var_name in self.byte_span_vars:
+                mojo_type = "_ByteSpan"
+                self.var_types[var_name] = "_ByteSpan"
+                expr_code = self.visit_expr(node.value)
             elif var_name in self.unicode_ord_vars and isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Name):
                 src_name = node.value.value.id
                 safety = self._check_subscript_safety(src_name, node.value.slice)
@@ -3160,24 +3648,40 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                 src_name = node.value.value.id
                 safety = self._check_subscript_safety(src_name, node.value.slice)
                 idx_code = self._emit_index_for_safety(node.value.slice, safety)
-                mojo_type = "Codepoint"
-                self.var_types[var_name] = "Codepoint"
-                get_fn = "get_cp_unchecked" if safety == "inbounds" else "get_cp"
-                expr_code = f"{src_name}.{get_fn}({idx_code})"
+                if src_name in self.dp_ascii_ptrs:
+                    aptr = self.dp_ascii_ptrs[src_name]
+                    mojo_type = "Int"
+                    self.var_types[var_name] = "_UnicodeOrd"
+                    if safety == "inbounds":
+                        expr_code = f"Int({aptr}[unsafe_offset={idx_code}])"
+                    else:
+                        hlp = "_checked_pos_list_index" if safety == "nonneg" else "_checked_list_index"
+                        expr_code = f"Int({aptr}[unsafe_offset={hlp}({idx_code}, _len({src_name}))])"
+                else:
+                    mojo_type = "Codepoint"
+                    self.var_types[var_name] = "Codepoint"
+                    get_fn = "get_cp_unchecked" if safety == "inbounds" else "get_cp"
+                    expr_code = f"{src_name}.{get_fn}({idx_code})"
             elif isinstance(node.value, ast.List) and len(node.value.elts) == 0:
                 if self.dp_plan is not None and var_name in self.dp_plan["list_vars"]:
                     if self.dp_stack_mode:
-                        self.static_tuple_lens[var_name] = 128
+                        st_sz = self.dp_stack_size
+                        self.static_tuple_lens[var_name] = st_sz
                         self.ro_seqs.add(var_name)
-                        self.var_types[var_name] = "StaticTuple[Int, 128]"
+                        self.var_types[var_name] = f"StaticTuple[Int, {st_sz}]"
                         if not is_declared:
                             self.scopes[-1].add(var_name)
-                            return f"{self.indent()}var {var_name} = StaticTuple[Int, 128](fill=0)"
-                        return f"{self.indent()}{var_name} = StaticTuple[Int, 128](fill=0)"
+                            return f"{self.indent()}var {var_name} = StaticTuple[Int, {st_sz}](fill=0)"
+                        return f"{self.indent()}{var_name} = StaticTuple[Int, {st_sz}](fill=0)"
                     else:
                         expr_code = f"{mojo_type}(capacity=max(0, {self.dp_bound_code}))"
                 else:
                     expr_code = f"{mojo_type}()"
+            elif mojo_type == "String" and isinstance(node.value, ast.Constant) and node.value.value == "" and self.byte_builder_var == var_name:
+                init_cap = f"max(64, _len({self.primary_str_arg}) + (_len({self.primary_str_arg}) >> 2))" if self.primary_str_arg else "64"
+                self.var_types[var_name] = "_ByteBuf"
+                self.scopes[-1].add(var_name)
+                return f"{self.indent()}var {var_name}: _ByteBuf = _ByteBuf({init_cap})"
             elif mojo_type == "String" and isinstance(node.value, ast.Constant) and node.value.value == "":
                 reserve_call = f"\n{self.indent()}{var_name}.reserve_bytes(_len({self.primary_str_arg}))" if self.primary_str_arg else ""
                 expr_code = f"String(){reserve_call}"
@@ -3225,7 +3729,7 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                     and isinstance(node.value.op, ast.Or)
                     and len(node.value.values) == 2
                 ):
-                    pystr_vars = {k for k, vt in self.var_types.items() if vt == "_PyStr"}
+                    pystr_vars = {k for k, vt in self.var_types.items() if vt in ("_PyStr", "_ByteSpan")}
                     rep = _opt_analysis.find_repeated_pystr_ord(node.value.values[1], pystr_vars)
                     if rep is not None:
                         r_seq, r_idx, r_dump = rep
@@ -3271,7 +3775,21 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                         f'{ind}if not {var_name}._obj_ptr:\n'
                         f'{ind}    raise Error("MemoryError")'
                     )
-                if var_name in self.unicode_ord_vars and isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Name):
+                if var_name in self.byte_ord_vars and isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Name) and not isinstance(node.value.slice, ast.Slice):
+                    src_name = node.value.value.id
+                    safety = self._check_subscript_safety(src_name, node.value.slice)
+                    idx_code = self._emit_index_for_safety(node.value.slice, safety)
+                    self.var_types[var_name] = "_ByteOrd"
+                    inferred_annot = ": Int"
+                    if safety == "inbounds":
+                        expr_code = f"Int({src_name}._ptr[unsafe_offset={src_name}._start + {idx_code}])"
+                    else:
+                        expr_code = f"{src_name}.get_ord({idx_code})"
+                elif var_name in self.byte_span_vars:
+                    self.var_types[var_name] = "_ByteSpan"
+                    inferred_annot = ": _ByteSpan"
+                    expr_code = self.visit_expr(node.value)
+                elif var_name in self.unicode_ord_vars and isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Name):
                     src_name = node.value.value.id
                     safety = self._check_subscript_safety(src_name, node.value.slice)
                     idx_code = self._emit_index_for_safety(node.value.slice, safety)
@@ -3294,10 +3812,20 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                     src_name = node.value.value.id
                     safety = self._check_subscript_safety(src_name, node.value.slice)
                     idx_code = self._emit_index_for_safety(node.value.slice, safety)
-                    self.var_types[var_name] = "Codepoint"
-                    inferred_annot = ": Codepoint"
-                    get_fn = "get_cp_unchecked" if safety == "inbounds" else "get_cp"
-                    expr_code = f"{src_name}.{get_fn}({idx_code})"
+                    if src_name in self.dp_ascii_ptrs:
+                        aptr = self.dp_ascii_ptrs[src_name]
+                        self.var_types[var_name] = "_UnicodeOrd"
+                        inferred_annot = ": Int"
+                        if safety == "inbounds":
+                            expr_code = f"Int({aptr}[unsafe_offset={idx_code}])"
+                        else:
+                            hlp = "_checked_pos_list_index" if safety == "nonneg" else "_checked_list_index"
+                            expr_code = f"Int({aptr}[unsafe_offset={hlp}({idx_code}, _len({src_name}))])"
+                    else:
+                        self.var_types[var_name] = "Codepoint"
+                        inferred_annot = ": Codepoint"
+                        get_fn = "get_cp_unchecked" if safety == "inbounds" else "get_cp"
+                        expr_code = f"{src_name}.{get_fn}({idx_code})"
                 elif isinstance(node.value, ast.List) and len(node.value.elts) == 0:
                     inferred_type = self.var_types.get(var_name, self.ret_mojo_type)
                     self.var_types.setdefault(var_name, inferred_type)
@@ -3374,6 +3902,46 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
             if not isinstance(node.target, ast.Name):
                 raise ASTTranspileError("Only variable or subscript augmented assignments are supported")
             var_name = node.target.id
+            if self.var_types.get(var_name) == "_ByteBuf" and isinstance(node.op, ast.Add):
+                if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                    bs = node.value.value.encode("utf-8")
+                    if len(bs) == 0:
+                        return f"{self.indent()}pass"
+                    if len(bs) == 1:
+                        return f"{self.indent()}{var_name}.write_byte(UInt8({bs[0]}))"
+                    if len(bs) == 2:
+                        return f"{self.indent()}{var_name}.write_byte2(UInt8({bs[0]}), UInt8({bs[1]}))"
+                    return f"{self.indent()}{var_name}.write_str(String({repr(node.value.value)}))"
+                if isinstance(node.value, ast.Name) and node.value.id in self.var_types:
+                    rvt = self.var_types[node.value.id]
+                    if rvt == "_ByteSpan":
+                        return f"{self.indent()}{var_name}.write_span({node.value.id})"
+                    if rvt == "_ByteOrd":
+                        return f"{self.indent()}{var_name}.write_byte(UInt8({node.value.id}))"
+                    if rvt == "_UnicodeOrd":
+                        return f"{self.indent()}{var_name}.write_ord({node.value.id})"
+                    if rvt == "Codepoint":
+                        return f"{self.indent()}{var_name}.write_cp({node.value.id})"
+                    if rvt == "_PyStr":
+                        return f"{self.indent()}{var_name}.write_pystr({node.value.id})"
+                if (
+                    isinstance(node.value, ast.Subscript)
+                    and isinstance(node.value.value, ast.Name)
+                    and not isinstance(node.value.slice, ast.Slice)
+                ):
+                    sn = node.value.value.id
+                    svt = self.var_types.get(sn)
+                    idx_expr = self.visit_expr(node.value.slice)
+                    if svt == "_ByteSpan":
+                        safety = self._check_subscript_safety(sn, node.value.slice)
+                        idx_c = self._emit_index_for_safety(node.value.slice, safety)
+                        if safety == "inbounds":
+                            return f"{self.indent()}{var_name}.write_byte({sn}._ptr[unsafe_offset={sn}._start + {idx_c}])"
+                        return f"{self.indent()}{var_name}.write_byte(UInt8({sn}.get_ord({idx_c})))"
+                    if svt == "_PyStr":
+                        return f"{self.indent()}{var_name}.write_cp({sn}.get_cp({idx_expr}))"
+                expr_code = self.visit_expr(node.value)
+                return f"{self.indent()}{var_name}.write_str({expr_code})"
             if self.var_types.get(var_name) == "String" and isinstance(node.op, ast.Add):
                 if (
                     isinstance(node.value, ast.Subscript)
@@ -3399,11 +3967,12 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                     op_sym = self.visit_op(node.op)
                     self._invalidate_bounds({var_name})
                     return f"{self.indent()}{var_name} {op_sym}= {expr_code}"
-                _lv_iv = _opt_analysis._eval_int_interval_with_cond_mins(ast.Name(id=var_name, ctx=ast.Load()), self.int_intervals, self.pure_int_vars, self.var_min_val)
-                _rv_iv = _opt_analysis._eval_int_interval_with_cond_mins(node.value, self.int_intervals, self.pure_int_vars, self.var_min_val)
+                _eff_ivs = self._effective_int_intervals()
+                _lv_iv = _opt_analysis._eval_int_interval_with_cond_mins(ast.Name(id=var_name, ctx=ast.Load()), _eff_ivs, self.pure_int_vars, self.var_min_val)
+                _rv_iv = _opt_analysis._eval_int_interval_with_cond_mins(node.value, _eff_ivs, self.pure_int_vars, self.var_min_val)
                 if _lv_iv is not None and _rv_iv is not None:
                     _fake_b = ast.BinOp(left=ast.Name(id=var_name, ctx=ast.Load()), op=node.op, right=node.value)
-                    if _opt_analysis._eval_int_interval_with_cond_mins(_fake_b, self.int_intervals, self.pure_int_vars, self.var_min_val) is not None:
+                    if _opt_analysis._eval_int_interval_with_cond_mins(_fake_b, _eff_ivs, self.pure_int_vars, self.var_min_val) is not None:
                         op_sym = self.visit_op(node.op)
                         self._invalidate_bounds({var_name})
                         return f"{self.indent()}{var_name} {op_sym}= {expr_code}"
@@ -3416,7 +3985,7 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
 
         elif isinstance(node, ast.If):
             # Detect single-branch `if A and ... and OrExprWithRepeatedSub:` -> nested guarded CSE
-            pystr_vars = {k for k, vt in self.var_types.items() if vt == "_PyStr"}
+            pystr_vars = {k for k, vt in self.var_types.items() if vt in ("_PyStr", "_ByteSpan")}
             if not node.orelse and isinstance(node.test, ast.BoolOp) and isinstance(node.test.op, ast.And) and len(node.test.values) >= 2:
                 last_conj = node.test.values[-1]
                 rep = _opt_analysis.find_repeated_pystr_ord(last_conj, pystr_vars)
@@ -3503,6 +4072,12 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                 _simd_plan = _opt_analysis.analyze_ptr_simd_loop(node, _p_floats, _s_floats)
                 if _simd_plan is not None:
                     return self._emit_ptr_simd_for(node, _simd_plan)
+            hoist_decls: List[str] = []
+            for _rv, _rt in self.reusable_loop_lists_map.get(id(node), ()):
+                self.scopes[-1].add(_rv)
+                self.var_types[_rv] = _rt
+                self.reused_list_vars.add(_rv)
+                hoist_decls.append(f"{self.indent()}var {_rv}: {_rt} = {_rt}(capacity=24)")
             var_name = node.target.id
             body_mutated = set()
             for b in node.body:
@@ -3610,9 +4185,17 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
             self.licm_expr_map = prev_licm
             self._restore_bounds(snap)
             self._invalidate_bounds(body_mutated | {var_name})
+            if hoist_decls:
+                return "\n".join([*hoist_decls, *lines])
             return "\n".join(lines)
 
         elif isinstance(node, ast.While):
+            hoist_w_decls: List[str] = []
+            for _rv, _rt in self.reusable_loop_lists_map.get(id(node), ()):
+                self.scopes[-1].add(_rv)
+                self.var_types[_rv] = _rt
+                self.reused_list_vars.add(_rv)
+                hoist_w_decls.append(f"{self.indent()}var {_rv}: {_rt} = {_rt}(capacity=24)")
             body_mutated = set()
             for b in node.body:
                 body_mutated |= _opt_analysis.collect_assigned_names(b)
@@ -3629,7 +4212,7 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                 self.var_types[l_tmp] = "Float64"
                 self.licm_expr_map[l_dk] = l_tmp
 
-            pystr_vars = {k for k, vt in self.var_types.items() if vt == "_PyStr"}
+            pystr_vars = {k for k, vt in self.var_types.items() if vt in ("_PyStr", "_ByteSpan")}
             if isinstance(node.test, ast.BoolOp) and isinstance(node.test.op, ast.And) and len(node.test.values) >= 2:
                 last_conj = node.test.values[-1]
                 rep = _opt_analysis.find_repeated_pystr_ord(last_conj, pystr_vars)
@@ -3637,7 +4220,7 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                     r_seq, r_idx, r_dump = rep
                     lead_expr = node.test.values[0] if len(node.test.values) == 2 else ast.BoolOp(op=ast.And(), values=node.test.values[:-1])
                     lead_code = self._emit_cond_expr(lead_expr)
-                    lines = [*pre_licm_lines, f"{self.indent()}while {lead_code}:"]
+                    lines = [*hoist_w_decls, *pre_licm_lines, f"{self.indent()}while {lead_code}:"]
                     self.indent_level += 1
                     self.scopes.append(set())
                     self._add_cond_bounds(lead_expr, self.bound_facts, self.var_min_val)
@@ -3664,7 +4247,7 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                     self._invalidate_bounds(body_mutated)
                     return "\n".join(lines)
 
-            lines = list(pre_licm_lines)
+            lines = [*hoist_w_decls, *pre_licm_lines]
             test_code = self._emit_cond_expr(node.test)
             lines.append(f"{self.indent()}while {test_code}:")
             self.indent_level += 1
@@ -3793,6 +4376,18 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                 return f"{seq_n}[{hlp}({idx}, {slen})]"
             val = self.visit_expr(node.value)
             val_type = self.var_types.get(node.value.id) if isinstance(node.value, ast.Name) else None
+            if val_type == "_ByteSpan":
+                if isinstance(node.slice, ast.Slice):
+                    if node.slice.step is not None:
+                        raise ASTTranspileError("Stepped slice is not supported on _ByteSpan")
+                    start = self.visit_expr(node.slice.lower) if node.slice.lower else "0"
+                    end = self.visit_expr(node.slice.upper) if node.slice.upper else f"{val}._len"
+                    return f"{val}.subspan({start}, {end})"
+                safety = self._check_subscript_safety(node.value.id, node.slice)  # type: ignore[arg-type]
+                idx = self._emit_index_for_safety(node.slice, safety)
+                if safety == "inbounds":
+                    return f"Int({val}._ptr[unsafe_offset={val}._start + {idx}])"
+                return f"{val}.get_ord({idx})"
             if val_type == "_PyStr":
                 if isinstance(node.slice, ast.Slice):
                     return self._emit_slice_expr(val, node.slice, as_method=True)
@@ -3851,10 +4446,11 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                     and _is_dp_int_node(node.right)
                 ):
                     return f"({left} {op_sym} {right})"
-                _liv = _opt_analysis._eval_int_interval_with_cond_mins(node.left, self.int_intervals, self.pure_int_vars, self.var_min_val)
-                _riv = _opt_analysis._eval_int_interval_with_cond_mins(node.right, self.int_intervals, self.pure_int_vars, self.var_min_val)
+                _eff_ivs = self._effective_int_intervals()
+                _liv = _opt_analysis._eval_int_interval_with_cond_mins(node.left, _eff_ivs, self.pure_int_vars, self.var_min_val)
+                _riv = _opt_analysis._eval_int_interval_with_cond_mins(node.right, _eff_ivs, self.pure_int_vars, self.var_min_val)
                 if _liv is not None and _riv is not None:
-                    if _opt_analysis._eval_int_interval_with_cond_mins(node, self.int_intervals, self.pure_int_vars, self.var_min_val) is not None:
+                    if _opt_analysis._eval_int_interval_with_cond_mins(node, _eff_ivs, self.pure_int_vars, self.var_min_val) is not None:
                         return f"({left} {op_sym} {right})"
             if isinstance(node.op, ast.Add):
                 return f"_checked_add({left}, {right})"
@@ -3929,7 +4525,15 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                 return isinstance(n, ast.Name) and self.var_types.get(n.id) == "Codepoint"
 
             def _is_cse_ord_var(n: ast.expr) -> bool:
-                return isinstance(n, ast.Name) and (n.id in self.cse_ord_map or self.var_types.get(n.id) == "_UnicodeOrd")
+                return isinstance(n, ast.Name) and (n.id in self.cse_ord_map or self.var_types.get(n.id) in ("_UnicodeOrd", "_ByteOrd"))
+
+            def _is_bytespan_sub(n: ast.expr) -> bool:
+                return (
+                    isinstance(n, ast.Subscript)
+                    and isinstance(n.value, ast.Name)
+                    and self.var_types.get(n.value.id) == "_ByteSpan"
+                    and not isinstance(n.slice, ast.Slice)
+                )
 
             def _is_unicode_sub(n: ast.expr) -> bool:
                 return (
@@ -3943,8 +4547,8 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                 return isinstance(n, ast.Constant) and isinstance(n.value, str) and len(n.value) == 1
 
             all_items = [node.left] + list(node.comparators)
-            has_char_subj = any(_is_pystr_sub(x) or _is_unicode_sub(x) or _is_cp_var(x) or _is_cse_ord_var(x) for x in all_items)
-            all_char_compat = all(_is_pystr_sub(x) or _is_unicode_sub(x) or _is_cp_var(x) or _is_cse_ord_var(x) or _is_single_char_const(x) for x in all_items)
+            has_char_subj = any(_is_pystr_sub(x) or _is_unicode_sub(x) or _is_bytespan_sub(x) or _is_cp_var(x) or _is_cse_ord_var(x) for x in all_items)
+            all_char_compat = all(_is_pystr_sub(x) or _is_unicode_sub(x) or _is_bytespan_sub(x) or _is_cp_var(x) or _is_cse_ord_var(x) or _is_single_char_const(x) for x in all_items)
 
             if has_char_subj and all_char_compat:
                 def _as_ord(n: ast.expr) -> str:
@@ -3955,10 +4559,23 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                         safety = self._check_subscript_safety(vname, n.slice)  # type: ignore[attr-defined]
                         idx_c = self._emit_index_for_safety(n.slice, safety)  # type: ignore[attr-defined]
                         return self._unicode_read(vname, safety, idx_c)
+                    if _is_bytespan_sub(n):
+                        vname = n.value.id  # type: ignore[attr-defined]
+                        safety = self._check_subscript_safety(vname, n.slice)  # type: ignore[attr-defined]
+                        idx_c = self._emit_index_for_safety(n.slice, safety)  # type: ignore[attr-defined]
+                        if safety == "inbounds":
+                            return f"Int({vname}._ptr[unsafe_offset={vname}._start + {idx_c}])"
+                        return f"{vname}.get_ord({idx_c})"
                     if _is_pystr_sub(n):
                         vname = n.value.id  # type: ignore[attr-defined]
                         safety = self._check_subscript_safety(vname, n.slice)  # type: ignore[attr-defined]
                         idx_c = self._emit_index_for_safety(n.slice, safety)  # type: ignore[attr-defined]
+                        if vname in self.dp_ascii_ptrs:
+                            aptr = self.dp_ascii_ptrs[vname]
+                            if safety == "inbounds":
+                                return f"Int({aptr}[unsafe_offset={idx_c}])"
+                            hlp = "_checked_pos_list_index" if safety == "nonneg" else "_checked_list_index"
+                            return f"Int({aptr}[unsafe_offset={hlp}({idx_c}, _len({vname}))])"
                         ord_fn = "get_ord_unchecked" if safety == "inbounds" else "get_ord"
                         return f"{vname}.{ord_fn}({idx_c})"
                     if _is_cp_var(n):
@@ -3975,7 +4592,7 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                     if (
                         isinstance(a, ast.Subscript)
                         and isinstance(a.value, ast.Name)
-                        and self.var_types.get(a.value.id) == "_PyStr"
+                        and self.var_types.get(a.value.id) in ("_PyStr", "_ByteSpan")
                         and isinstance(a.slice, ast.Slice)
                         and a.slice.step is None
                         and isinstance(b, ast.Constant)
@@ -4013,7 +4630,14 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                 finally:
                     self._restore_bounds(snap)
                 return f"({' and '.join(values)})"
-            values = [self._emit_cond_expr(v) for v in node.values]
+            snap = self._snapshot_bounds()
+            values = []
+            try:
+                for v in node.values:
+                    values.append(self._emit_cond_expr(v))
+                    self._add_neg_cond_bounds(v, self.bound_facts, self.var_min_val)
+            finally:
+                self._restore_bounds(snap)
             return f"({' or '.join(values)})"
 
         elif isinstance(node, ast.Call):
@@ -4025,6 +4649,8 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                         aname = node.args[0].id
                         if aname in self.unicode_ptr_vars:
                             return f"_py_len_{aname}"
+                        if aname in self.byte_stream_vars or self.var_types.get(aname) == "_ByteSpan":
+                            return f"{aname}._len"
                         if aname in self.active_ptr_lens:
                             return self.active_ptr_lens[aname]
                         if aname in self.static_tuple_lens:
@@ -4051,11 +4677,17 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                     ):
                         safety = self._check_subscript_safety(a0.value.id, a0.slice)
                         idx_c = self._emit_index_for_safety(a0.slice, safety)
+                        if a0.value.id in self.dp_ascii_ptrs:
+                            aptr = self.dp_ascii_ptrs[a0.value.id]
+                            if safety == "inbounds":
+                                return f"Int({aptr}[unsafe_offset={idx_c}])"
+                            hlp = "_checked_pos_list_index" if safety == "nonneg" else "_checked_list_index"
+                            return f"Int({aptr}[unsafe_offset={hlp}({idx_c}, _len({a0.value.id}))])"
                         ord_fn = "get_ord_unchecked" if safety == "inbounds" else "get_ord"
                         return f"{a0.value.id}.{ord_fn}({idx_c})"
                     if isinstance(a0, ast.Constant) and isinstance(a0.value, str) and len(a0.value) == 1:
                         return str(ord(a0.value))
-                    if isinstance(a0, ast.Name) and self.var_types.get(a0.id) == "_UnicodeOrd":
+                    if isinstance(a0, ast.Name) and self.var_types.get(a0.id) in ("_UnicodeOrd", "_ByteOrd"):
                         return args[0]
                     if isinstance(a0, ast.Name) and self.var_types.get(a0.id) == "Codepoint":
                         return f"Int({args[0]})"
@@ -4072,8 +4704,12 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                     return f"String({', '.join(args)})"
                 elif fn_name in ("min", "max", "int", "float"):
                     if fn_name == "int":
-                        if len(node.args) == 1 and isinstance(node.args[0], ast.Name) and self.var_types.get(node.args[0].id) == "Codepoint":
-                            return f"_py_int_cp({args[0]})"
+                        if len(node.args) == 1 and isinstance(node.args[0], ast.Name):
+                            a0t = self.var_types.get(node.args[0].id)
+                            if a0t == "Codepoint":
+                                return f"_py_int_cp({args[0]})"
+                            if a0t in ("_UnicodeOrd", "_ByteOrd"):
+                                return f"_checked_digit_ord({args[0]})"
                         return f"Int({', '.join(args)})"
                     if fn_name == "float":
                         return f"Float64({', '.join(args)})"
@@ -4081,6 +4717,13 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                 elif fn_name == "range":
                     return f"range({', '.join(args)})"
                 elif fn_name in self.known_funcs:
+                    if (
+                        fn_name in self.bytespan_helpers
+                        and len(node.args) == 1
+                        and isinstance(node.args[0], ast.Name)
+                        and self.var_types.get(node.args[0].id) == "_ByteSpan"
+                    ):
+                        return f"_bs_{fn_name}({args[0]})"
                     callee_pystr = self.func_pystr_params.get(fn_name, set())
                     conv_args = []
                     for idx_a, (a_node, a_str) in enumerate(zip(node.args, args)):
@@ -4262,6 +4905,19 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         return_origins,
         _borrowed_list_is_read_only,
     )
+    all_nodes_list = [*helper_nodes, *target_nodes]
+    func_map = {fn.name: fn for fn in all_nodes_list}
+    bytespan_helpers = _opt_analysis.collect_bytespan_bool_helpers(all_nodes_list, parse_type_annotation)
+    byte_stream_plans: Dict[str, Dict[str, Any]] = {}
+    bytespan_helpers_called: Set[str] = set()
+    for fn in all_nodes_list:
+        ro_plan = return_origins.get(fn.name)
+        has_slice_list = getattr(ro_plan, "slice_list_str", None) is not None if ro_plan is not None else False
+        if not has_slice_list and fn.name not in restricted:
+            bs_plan = _opt_analysis.analyze_utf8_byte_stream(fn, bytespan_helpers, parse_type_annotation)
+            if bs_plan is not None:
+                byte_stream_plans[fn.name] = bs_plan
+                bytespan_helpers_called |= bs_plan["span_helpers_called"]
 
     transpiler = MojoASTTranspiler(
         mod_name,
@@ -4270,6 +4926,10 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         meta_idx=len(layout.constants),
         func_pystr_params=func_pystr_params,
         func_pystr_list_params=func_pystr_list_params,
+        bytespan_helpers=bytespan_helpers,
+        byte_stream_plans=byte_stream_plans,
+        func_map=func_map,
+        called_funcs={c for targets in calls.values() for c in targets},
     )
     export_regs = []
     wrappers = []
@@ -4280,6 +4940,16 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         _, _, nat = transpiler.transpile_function_components(node)
         if node.name not in restricted:
             native_funcs.append(nat)
+            if node.name in bytespan_helpers_called:
+                p_name, _ = bytespan_helpers[node.name]
+                bs_args, bs_body = transpiler._transpile_body(
+                    copy.deepcopy(node),
+                    [(p_name, "str", "String", None)],
+                    {p_name},
+                    set(),
+                    bytespan_param=p_name,
+                )
+                native_funcs.append(f"def _bs_{node.name}({', '.join(bs_args)}) raises -> Bool:\n{bs_body}")
 
     # Next, transpile @hotloop target functions with C-ABI wrappers and module export
     for node in target_nodes:

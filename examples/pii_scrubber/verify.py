@@ -8,29 +8,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from examples.pii_scrubber.original import scrub_pii, check_luhn, check_verhoeff, check_phone, check_pan
 
-# 1. Equivalent Compiled Python Regular Expressions Implementation
-RE_PAN = re.compile(r"\b[A-Z]{5}[0-9]{4}[A-Z]\b")
-RE_CC = re.compile(r"\b(?:\d{4}[ -]?){3}\d{1,7}\b")
-RE_AADHAAR = re.compile(r"\b[2-9]\d{3}[ -]?\d{4}[ -]?\d{4}\b")
-RE_PHONE = re.compile(r"(?:\+91[ -]?|0)?[6-9]\d{4}[ -]?\d{5}\b")
+# 1. Strictly Equivalent Single-Pass Python Regular Expressions Implementation
+_RE_PII_STRICT = re.compile(
+    r"(?<![A-Z0-9])[A-Z]{5}[0-9]{4}[A-Z](?![A-Z0-9])"
+    r"|(?<![A-Za-z0-9])\+?+[0-9](?:[ -]?[0-9]){9,}+(?:[ -]?[0-9])*+(?![A-Za-z0-9])"
+)
+_DIGIT_MAP = {chr(48 + i): i for i in range(10)}
 
-def scrub_cc_match(m):
-    digits = [ord(c) - 48 for c in m.group(0) if "0" <= c <= "9"]
-    return "[REDACTED_CC]" if check_luhn(digits) else m.group(0)
-
-def scrub_aadhaar_match(m):
-    digits = [ord(c) - 48 for c in m.group(0) if "0" <= c <= "9"]
-    return "[REDACTED_AADHAAR]" if check_verhoeff(digits) else m.group(0)
-
-def scrub_phone_match(m):
-    digits = [ord(c) - 48 for c in m.group(0) if "0" <= c <= "9"]
-    return "[REDACTED_PHONE]" if check_phone(digits) else m.group(0)
+def _pii_strict_repl(m) -> str:
+    s = m.group(0)
+    if s[0] >= "A":
+        return "[REDACTED_PAN]"
+    digits = [_DIGIT_MAP[c] for c in s if "0" <= c <= "9"]
+    if check_luhn(digits):
+        return "[REDACTED_CC]"
+    if check_verhoeff(digits):
+        return "[REDACTED_AADHAAR]"
+    if check_phone(digits):
+        return "[REDACTED_PHONE]"
+    return s
 
 def regex_scrub_pii(text: str) -> str:
-    text = RE_PAN.sub("[REDACTED_PAN]", text)
-    text = RE_CC.sub(scrub_cc_match, text)
-    text = RE_AADHAAR.sub(scrub_aadhaar_match, text)
-    return RE_PHONE.sub(scrub_phone_match, text)
+    return _RE_PII_STRICT.sub(_pii_strict_repl, text)
 
 # Helper generators for synthetic test data (NO REAL PII EVER)
 def gen_synthetic_card(rng: random.Random) -> str:
@@ -151,6 +150,7 @@ def run_tests():
         expected_py = py_ref(text)
         actual_mojo = scrub_pii(text)
         
+        assert regex_scrub_pii(text) == expected_py, f"Strict regex mismatch on {text!r}"
         assert actual_mojo == expected_py, (
             f"Mojo vs Python mismatch on case {repr(text)}:\n"
             f"  Expected: {repr(expected_py)}\n"
@@ -196,6 +196,7 @@ def run_tests():
         expected = py_ref(text)
         actual = scrub_pii(text)
         
+        assert regex_scrub_pii(text) == expected, f"Strict regex mismatch on trial {trial}"
         assert actual == expected, (
             f"Mismatch on trial {trial} ({repr(text)}):\n"
             f"  Expected: {repr(expected)}\n"

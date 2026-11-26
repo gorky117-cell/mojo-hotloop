@@ -54,7 +54,8 @@ def run_tests():
         np_lats = np.array(lats, dtype=np.float64)
         np_lons = np.array(lons, dtype=np.float64)
         mojo_res = accumulate_haversine_distance(np_lats, np_lons)
-        assert accumulate_haversine_distance._last_backend == "python_fallback_semantics"
+        exp_np_bk = "native" if len(np_lats) >= 4 else "python_fallback_slower"
+        assert accumulate_haversine_distance._last_backend == exp_np_bk, f"Unexpected backend {accumulate_haversine_distance._last_backend}"
         assert type(mojo_res) is type(accumulate_haversine_distance._original(np_lats, np_lons))
         native_res = forced(lats, lons)
         assert math.isclose(native_res, py_res, rel_tol=1e-8, abs_tol=1e-8)
@@ -105,7 +106,8 @@ def run_tests():
         np_lons = np.array(lons, dtype=np.float64)
         py_res = accumulate_haversine_distance._original(lats, lons)
         mojo_res = accumulate_haversine_distance(np_lats, np_lons)
-        assert accumulate_haversine_distance._last_backend == "python_fallback_semantics"
+        exp_np_bk = "native" if n_points >= 4 else "python_fallback_slower"
+        assert accumulate_haversine_distance._last_backend == exp_np_bk, f"Unexpected backend {accumulate_haversine_distance._last_backend} for n={n_points}"
         assert type(mojo_res) is type(accumulate_haversine_distance._original(np_lats, np_lons))
         native_res = forced(lats, lons)
         assert math.isclose(native_res, py_res, rel_tol=1e-8, abs_tol=1e-8)
@@ -125,8 +127,14 @@ def run_tests():
         total_points += n_points
 
     total_tests = deterministic_passed + random_passed
+    nc_la = np.linspace(10.0, 20.0, 40, dtype=np.float64)[::2]
+    nc_lo = np.linspace(30.0, 40.0, 40, dtype=np.float64)[::2]
+    nc_res = accumulate_haversine_distance(nc_la, nc_lo)
+    assert accumulate_haversine_distance._last_backend == "python_fallback_incompatible_layout"
+    assert math.isclose(nc_res, accumulate_haversine_distance._original(nc_la, nc_lo), rel_tol=1e-12)
     native_runs = forced._call_count_native
-    print(f"[✓] Stage D6: Geo Distance PASSED: {total_tests} tests verified ({total_points} GPS waypoints, 100% matched against NumPy & Py, {native_runs} forced native boxed-list calls and {total_tests} ndarray Python fallback calls, 0 mismatches). Zero errors.")
+    np_native_runs = accumulate_haversine_distance._call_count_native
+    print(f"[✓] Stage D6: Geo Distance PASSED: {total_tests} tests verified ({total_points} GPS waypoints, 100% matched against NumPy & Py, {np_native_runs} default-native ndarray calls, {native_runs} forced native boxed-list calls, 0 mismatches). Zero errors.")
 
 if __name__ == "__main__":
     run_tests()
