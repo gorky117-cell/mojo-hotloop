@@ -16,6 +16,8 @@
 import ast
 import copy
 import json
+import math as _py_math
+from . import _opt_analysis
 from . import _provenance
 from . import _return_origin
 import inspect
@@ -244,6 +246,36 @@ def _checked_div(a: Int, b: Float64) raises -> Float64:
     return Float64(a) / b
 
 @always_inline
+def _checked_np_div(a: Float64, a_np: Bool, b: Float64, b_np: Bool) raises -> Float64:
+    if b == 0.0:
+        if a_np or b_np:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
+        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+    return a / b
+
+@always_inline
+def _checked_np_div(a: Float64, a_np: Bool, b: Int, b_np: Bool) raises -> Float64:
+    if b == 0:
+        if a_np or b_np:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
+        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+    return a / Float64(b)
+
+@always_inline
+def _checked_np_div(a: Int, a_np: Bool, b: Float64, b_np: Bool) raises -> Float64:
+    if b == 0.0:
+        if a_np or b_np:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
+        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+    return Float64(a) / b
+
+@always_inline
+def _checked_np_div(a: Int, a_np: Bool, b: Int, b_np: Bool) raises -> Float64:
+    if a_np or b_np:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy integer true division requires Python")
+    return _checked_div(a, b)
+
+@always_inline
 def _checked_floordiv(a: Int, b: Int) raises -> Int:
     if b == 0:
         raise Error("HOTLOOP_ZERO_DIVISION_ERROR: integer division or modulo by zero")
@@ -365,6 +397,12 @@ def _checked_list_assignment_index(idx: Int, n: Int) raises -> Int:
     raise Error("HOTLOOP_INDEX_ERROR: list assignment index out of range")
 
 @always_inline
+def _checked_pos_list_index(idx: Int, n: Int) raises -> Int:
+    if idx >= n:
+        raise Error("HOTLOOP_INDEX_ERROR: list index out of range")
+    return idx
+
+@always_inline
 def _py_bool(x: Bool) -> Bool:
     return x
 
@@ -394,6 +432,10 @@ def _py_bool(x: List[Bool]) -> Bool:
 
 @always_inline
 def _py_bool(x: List[String]) -> Bool:
+    return len(x) > 0
+
+@always_inline
+def _py_bool(x: List[_PyStr]) -> Bool:
     return len(x) > 0
 
 @always_inline
@@ -436,35 +478,90 @@ def _len(l: List[Bool]) -> Int:
 def _len(l: List[String]) -> Int:
     return len(l)
 
-struct _PyStr(Sized):
+@always_inline
+def _len(l: List[_PyStr]) -> Int:
+    return len(l)
+
+@always_inline
+def _bytes_is_ascii(ptr: UnsafePointer[UInt8, _], n: Int) -> Bool:
+    var acc = SIMD[DType.uint8, 32](0)
+    var k = 0
+    while k + 32 <= n:
+        acc |= ptr.unsafe_load[width=32](k)
+        k += 32
+    if (acc.reduce_or() & 0x80) != 0:
+        return False
+    while k < n:
+        if ptr[unsafe_offset=k] >= 128:
+            return False
+        k += 1
+    return True
+
+@always_inline
+def _py_int_cp(cp: Codepoint) raises -> Int:
+    var o = Int(cp)
+    if o >= 48 and o <= 57:
+        return o - 48
+    if o < 128:
+        raise Error("HOTLOOP_VALUE_ERROR: invalid literal for int() with base 10")
+    raise Error("HOTLOOP_PYTHON_SEMANTICS: non-ASCII int() requires Python")
+
+struct _PyStr(Sized, Copyable, Movable):
     var _s: String
+    var _ext_ptr: Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]
+    var _ext_len: Int
     var _cps: List[Codepoint]
     var _is_ascii: Bool
 
     @always_inline
     def __init__(out self, s: String):
         self._s = s
+        self._ext_ptr = None
+        self._ext_len = 0
+        var n = self._s.byte_length()
         var raw = self._s.as_bytes()
-        var is_ascii = True
-        for k in range(len(raw)):
-            if raw[k] >= 128:
-                is_ascii = False
-                break
+        var is_ascii = _bytes_is_ascii(raw.unsafe_ptr(), n)
         self._is_ascii = is_ascii
         self._cps = List[Codepoint]()
         if not is_ascii:
-            self._cps = List[Codepoint](capacity=len(raw))
+            self._cps = List[Codepoint](capacity=n)
             for cp in self._s.codepoints():
                 self._cps.append(cp)
 
     @always_inline
+    def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], byte_len: Int):
+        self._s = String()
+        self._ext_ptr = ptr
+        self._ext_len = byte_len
+        var is_ascii = _bytes_is_ascii(ptr, byte_len)
+        self._is_ascii = is_ascii
+        self._cps = List[Codepoint]()
+        if not is_ascii:
+            var sp = StringSlice(unsafe_from_utf8=Span(unsafe_ptr=ptr, length=byte_len))
+            self._cps = List[Codepoint](capacity=byte_len)
+            for cp in sp.codepoints():
+                self._cps.append(cp)
+
+    @always_inline
+    def _byte_at(self, i: Int) -> UInt8:
+        if self._ext_ptr:
+            return self._ext_ptr.unsafe_value()[unsafe_offset=i]
+        return self._s.as_bytes()[i]
+
+    @always_inline
+    def _byte_len(self) -> Int:
+        return self._ext_len if self._ext_ptr else self._s.byte_length()
+
+    @always_inline
     def __len__(self) -> Int:
         if self._is_ascii:
-            return self._s.byte_length()
+            return self._byte_len()
         return len(self._cps)
 
     @always_inline
     def to_string(self) -> String:
+        if self._ext_ptr:
+            return String(unsafe_from_utf8=Span(unsafe_ptr=self._ext_ptr.unsafe_value(), length=self._ext_len))
         return self._s
 
     @always_inline
@@ -475,14 +572,26 @@ struct _PyStr(Sized):
     def get_cp(self, idx: Int) raises -> Codepoint:
         var i = _checked_index(idx, len(self))
         if self._is_ascii:
-            return Codepoint(self._s.as_bytes()[i])
+            return Codepoint(self._byte_at(i))
+        return self._cps[i]
+
+    @always_inline
+    def get_cp_unchecked(self, i: Int) -> Codepoint:
+        if self._is_ascii:
+            return Codepoint(self._byte_at(i))
         return self._cps[i]
 
     @always_inline
     def get_ord(self, idx: Int) raises -> Int:
         var i = _checked_index(idx, len(self))
         if self._is_ascii:
-            return Int(self._s.as_bytes()[i])
+            return Int(self._byte_at(i))
+        return Int(self._cps[i])
+
+    @always_inline
+    def get_ord_unchecked(self, i: Int) -> Int:
+        if self._is_ascii:
+            return Int(self._byte_at(i))
         return Int(self._cps[i])
 
     @always_inline
@@ -499,6 +608,8 @@ struct _PyStr(Sized):
         if s_c >= e_c:
             return String()
         if self._is_ascii:
+            if self._ext_ptr:
+                return String(unsafe_from_utf8=Span(unsafe_ptr=self._ext_ptr.unsafe_value().unsafe_offset(s_c), length=e_c - s_c))
             return String(self._s[byte=s_c:e_c])
         var res = String()
         res.reserve_bytes((e_c - s_c) * 4)
@@ -519,6 +630,12 @@ struct _PyStr(Sized):
             var lraw = lit.as_bytes()
             if (e_c - s_c) != len(lraw):
                 return False
+            if self._ext_ptr:
+                var ptr = self._ext_ptr.unsafe_value()
+                for k in range(len(lraw)):
+                    if ptr[unsafe_offset=s_c + k] != lraw[k]:
+                        return False
+                return True
             var raw = self._s.as_bytes()
             for k in range(len(lraw)):
                 if raw[s_c + k] != lraw[k]:
@@ -556,18 +673,17 @@ struct _PyStr(Sized):
                 e_c = -1
         var res = String()
         if self._is_ascii:
-            var raw = self._s.as_bytes()
             res.reserve_bytes(n)
             var k = s_c
             if step_val > 0:
                 while k < e_c:
-                    res.write(Codepoint(raw[k]))
+                    res.write(Codepoint(self._byte_at(k)))
                     if step_val >= e_c - k:
                         break
                     k += step_val
             else:
                 while k > e_c:
-                    res.write(Codepoint(raw[k]))
+                    res.write(Codepoint(self._byte_at(k)))
                     if step_val <= e_c - k:
                         break
                     k += step_val
@@ -591,49 +707,67 @@ struct _PyStr(Sized):
     @always_inline
     def codepoints(self) -> List[Codepoint]:
         if self._is_ascii:
-            var out = List[Codepoint](capacity=self._s.byte_length())
-            for cp in self._s.codepoints():
-                out.append(cp)
+            var blen = self._byte_len()
+            var out = List[Codepoint](capacity=blen)
+            if self._ext_ptr:
+                var sp = StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ext_ptr.unsafe_value(), length=blen))
+                for cp in sp.codepoints():
+                    out.append(cp)
+            else:
+                for cp in self._s.codepoints():
+                    out.append(cp)
             return out^
         return self._cps.copy()
 
     @always_inline
     def startswith(self, prefix: String) -> Bool:
+        if self._ext_ptr:
+            return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ext_ptr.unsafe_value(), length=self._ext_len)).startswith(prefix)
         return self._s.startswith(prefix)
 
     @always_inline
     def startswith(self, prefix: _PyStr) -> Bool:
-        return self._s.startswith(prefix._s)
+        return self.startswith(prefix.to_string())
 
     @always_inline
     def startswith(self, prefix: String, start: Int) -> Bool:
         if self._is_ascii:
+            if self._ext_ptr:
+                return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ext_ptr.unsafe_value(), length=self._ext_len)).startswith(prefix, start)
             return self._s.startswith(prefix, start)
         return self[start:].startswith(prefix)
 
     @always_inline
     def startswith(self, prefix: String, start: Int, end: Int) -> Bool:
         if self._is_ascii:
+            if self._ext_ptr:
+                return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ext_ptr.unsafe_value(), length=self._ext_len)).startswith(prefix, start, end)
             return self._s.startswith(prefix, start, end)
         return self[start:end].startswith(prefix)
 
     @always_inline
     def endswith(self, suffix: String) -> Bool:
+        if self._ext_ptr:
+            return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ext_ptr.unsafe_value(), length=self._ext_len)).endswith(suffix)
         return self._s.endswith(suffix)
 
     @always_inline
     def endswith(self, suffix: _PyStr) -> Bool:
-        return self._s.endswith(suffix._s)
+        return self.endswith(suffix.to_string())
 
     @always_inline
     def endswith(self, suffix: String, start: Int) -> Bool:
         if self._is_ascii:
+            if self._ext_ptr:
+                return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ext_ptr.unsafe_value(), length=self._ext_len)).endswith(suffix, start)
             return self._s.endswith(suffix, start)
         return self[start:].endswith(suffix)
 
     @always_inline
     def endswith(self, suffix: String, start: Int, end: Int) -> Bool:
         if self._is_ascii:
+            if self._ext_ptr:
+                return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ext_ptr.unsafe_value(), length=self._ext_len)).endswith(suffix, start, end)
             return self._s.endswith(suffix, start, end)
         return self[start:end].endswith(suffix)
 
@@ -751,6 +885,373 @@ def _checked_abs(a: Int) raises -> Int:
 @always_inline
 def _checked_abs(a: Float64) -> Float64:
     return abs(a)
+
+@always_inline
+def _py_ob_type_addr(obj: PythonObject) -> Int:
+    var p = Pointer(to=obj).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
+    return p[unsafe_offset=1]
+
+@always_inline
+def _raw_ob_type_addr(raw_ptr: PyObjectPtr) -> Int:
+    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
+    return p[unsafe_offset=1]
+
+@always_inline
+def _py_obj_addr(obj: PythonObject) -> Int:
+    return Pointer(to=obj).unsafe_bitcast[Int]()[]
+
+struct _HotloopTypes(Copyable, Movable):
+    var valid: Bool
+    var int_tp: Int
+    var float_tp: Int
+    var bool_tp: Int
+    var str_tp: Int
+    var list_tp: Int
+    var array_tp: Int
+    var mv_tp: Int
+    var ndarray_tp: Int
+    var true_ptr: Int
+
+    def __init__(out self):
+        self.valid = False
+        self.int_tp = 0
+        self.float_tp = 0
+        self.bool_tp = 0
+        self.str_tp = 0
+        self.list_tp = 0
+        self.array_tp = 0
+        self.mv_tp = 0
+        self.ndarray_tp = 0
+        self.true_ptr = 0
+
+@always_inline
+def _extract_hotloop_types(ctx: PythonObject, meta_idx: Int) -> _HotloopTypes:
+    var res = _HotloopTypes()
+    var ctx_len = external_call["PyTuple_Size", Int](ctx._obj_ptr)
+    if ctx_len <= meta_idx:
+        return res^
+    var tbl = external_call["PyTuple_GetItem", Int](ctx._obj_ptr, meta_idx)
+    if tbl == 0:
+        return res^
+    res.valid = True
+    res.int_tp = external_call["PyTuple_GetItem", Int](tbl, 0)
+    res.float_tp = external_call["PyTuple_GetItem", Int](tbl, 1)
+    res.bool_tp = external_call["PyTuple_GetItem", Int](tbl, 2)
+    res.str_tp = external_call["PyTuple_GetItem", Int](tbl, 3)
+    res.list_tp = external_call["PyTuple_GetItem", Int](tbl, 4)
+    res.array_tp = external_call["PyTuple_GetItem", Int](tbl, 5)
+    res.mv_tp = external_call["PyTuple_GetItem", Int](tbl, 6)
+    var nd_raw = external_call["PyTuple_GetItem", Int](tbl, 7)
+    res.true_ptr = external_call["PyTuple_GetItem", Int](tbl, 8)
+    var none_ptr = _py_obj_addr(PythonObject(None))
+    res.ndarray_tp = 0 if nd_raw == none_ptr else nd_raw
+    return res^
+
+struct _PyCBuffer(Defaultable):
+    var buf: Int
+    var obj: Int
+    var length: Int
+    var itemsize: Int
+    var readonly: c_int
+    var ndim: c_int
+    var format: Int
+    var shape: Int
+    var strides: Int
+    var suboffsets: Int
+    var internal: Int
+    var active: Bool
+
+    def __init__(out self):
+        self.buf = 0
+        self.obj = 0
+        self.length = 0
+        self.itemsize = 0
+        self.readonly = 0
+        self.ndim = 0
+        self.format = 0
+        self.shape = 0
+        self.strides = 0
+        self.suboffsets = 0
+        self.internal = 0
+        self.active = False
+
+@always_inline
+def _c_str_matches_f64(fmt_addr: Int) -> Bool:
+    if fmt_addr == 0:
+        return False
+    var p = Pointer(to=fmt_addr).unsafe_bitcast[UnsafePointer[UInt8, ImmutAnyOrigin]]()[]
+    var c0 = p[unsafe_offset=0]
+    if c0 == 100:
+        return p[unsafe_offset=1] == 0
+    if c0 == 64:
+        return p[unsafe_offset=1] == 100 and p[unsafe_offset=2] == 0
+    return False
+
+@always_inline
+def _c_str_matches_i64(fmt_addr: Int) -> Bool:
+    if fmt_addr == 0:
+        return False
+    var p = Pointer(to=fmt_addr).unsafe_bitcast[UnsafePointer[UInt8, ImmutAnyOrigin]]()[]
+    var c0 = p[unsafe_offset=0]
+    if c0 == 113 or c0 == 108:
+        return p[unsafe_offset=1] == 0
+    if c0 == 64:
+        var c1 = p[unsafe_offset=1]
+        return (c1 == 113 or c1 == 108) and p[unsafe_offset=2] == 0
+    return False
+
+@always_inline
+def _capi_try_acquire_buffer(
+    arg: PythonObject,
+    is_float64: Bool,
+    htp: _HotloopTypes,
+    mut pb: _PyCBuffer,
+    mut is_np_out: Bool,
+) raises -> Int:
+    var tp = _py_ob_type_addr(arg)
+    if tp == htp.list_tp:
+        is_np_out = False
+        return -1
+    var is_nd = (htp.ndarray_tp != 0) and (tp == htp.ndarray_tp)
+    var is_arr = tp == htp.array_tp
+    var is_mv = tp == htp.mv_tp
+    if not (is_nd or is_arr or is_mv):
+        is_np_out = False
+        return -2
+    if is_mv:
+        var _bmod = Python.import_module("hotloop._buffer")
+        if not Bool(py=_bmod.verify_buffer_owner(arg)):
+            is_np_out = False
+            return -2
+    var rc = external_call["PyObject_GetBuffer", c_int](arg._obj_ptr, Pointer(to=pb), c_int(0x011C))
+    if rc != 0:
+        external_call["PyErr_Clear", NoneType]()
+        is_np_out = False
+        return -2
+    pb.active = True
+    if pb.ndim != 1 or pb.suboffsets != 0 or pb.itemsize != 8 or pb.shape == 0:
+        external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+        pb.active = False
+        is_np_out = False
+        return -2
+    var fmt_ok = _c_str_matches_f64(pb.format) if is_float64 else _c_str_matches_i64(pb.format)
+    if not fmt_ok:
+        external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+        pb.active = False
+        is_np_out = False
+        return -2
+    var shape_p = Pointer(to=pb.shape).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
+    var length = shape_p[unsafe_offset=0]
+    if length < 0 or pb.length != length * 8:
+        external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+        pb.active = False
+        is_np_out = False
+        return -2
+    if length > 0:
+        if pb.strides == 0 or pb.buf == 0 or (pb.buf % 8) != 0:
+            external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+            pb.active = False
+            is_np_out = False
+            return -2
+        var stride_p = Pointer(to=pb.strides).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
+        if stride_p[unsafe_offset=0] != 8:
+            external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+            pb.active = False
+            is_np_out = False
+            return -2
+    is_np_out = is_nd
+    return length
+
+@always_inline
+def _capi_check_int(arg: PythonObject, int_tp: Int) raises -> Int:
+    if _py_ob_type_addr(arg) != int_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    var ovf = c_int(0)
+    var val = external_call["PyLong_AsLongAndOverflow", Int](arg._obj_ptr, Pointer(to=ovf))
+    if ovf != 0:
+        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
+    return val
+
+@always_inline
+def _capi_check_float(arg: PythonObject, float_tp: Int) raises -> Float64:
+    if _py_ob_type_addr(arg) != float_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    return external_call["PyFloat_AsDouble", Float64](arg._obj_ptr)
+
+@always_inline
+def _capi_check_bool(arg: PythonObject, bool_tp: Int, true_ptr: Int) raises -> Bool:
+    if _py_ob_type_addr(arg) != bool_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    return _py_obj_addr(arg) == true_ptr
+
+@always_inline
+def _capi_check_str(arg: PythonObject, str_tp: Int) raises -> String:
+    if _py_ob_type_addr(arg) != str_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    var sz: Int = 0
+    var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](arg._obj_ptr, Pointer(to=sz))
+    if not cptr:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+    return String(unsafe_from_utf8=Span(unsafe_ptr=cptr.unsafe_value(), length=sz))
+
+@always_inline
+def _capi_unbox_pystr(arg: PythonObject, str_tp: Int) raises -> _PyStr:
+    if _py_ob_type_addr(arg) != str_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    var sz: Int = 0
+    var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](arg._obj_ptr, Pointer(to=sz))
+    if not cptr:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+    return _PyStr(cptr.unsafe_value(), sz)
+
+@always_inline
+def _capi_check_str_ptr(arg: PythonObject, str_tp: Int) raises -> PyObjectPtr:
+    if _py_ob_type_addr(arg) != str_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    return arg._obj_ptr
+
+@always_inline
+def _py_slice_clamp(s_in: Int, e_in: Int, n: Int) -> Tuple[Int, Int]:
+    var s = s_in + n if s_in < 0 else s_in
+    var e = e_in + n if e_in < 0 else e_in
+    if s < 0:
+        s = 0
+    elif s > n:
+        s = n
+    if e < 0:
+        e = 0
+    elif e > n:
+        e = n
+    if e < s:
+        e = s
+    return (s, e)
+
+@always_inline
+def _capi_unbox_float_list(arg: PythonObject, list_tp: Int, float_tp: Int) raises -> List[Float64]:
+    if _py_ob_type_addr(arg) != list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
+    var n = external_call["PyList_Size", Int](arg._obj_ptr)
+    var out = List[Float64](capacity=n)
+    for i in range(n):
+        var item = external_call["PyList_GetItem", PyObjectPtr](arg._obj_ptr, i)
+        if _raw_ob_type_addr(item) != float_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        out.append(external_call["PyFloat_AsDouble", Float64](item))
+    return out^
+
+@always_inline
+def _capi_unbox_int_list(arg: PythonObject, list_tp: Int, int_tp: Int) raises -> List[Int]:
+    if _py_ob_type_addr(arg) != list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
+    var n = external_call["PyList_Size", Int](arg._obj_ptr)
+    var out = List[Int](capacity=n)
+    for i in range(n):
+        var item = external_call["PyList_GetItem", PyObjectPtr](arg._obj_ptr, i)
+        if _raw_ob_type_addr(item) != int_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        var ovf = c_int(0)
+        var v = external_call["PyLong_AsLongAndOverflow", Int](item, Pointer(to=ovf))
+        if ovf != 0:
+            raise Error("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
+        out.append(v)
+    return out^
+
+@always_inline
+def _capi_unbox_bool_list(arg: PythonObject, list_tp: Int, bool_tp: Int, true_ptr: Int) raises -> List[Bool]:
+    if _py_ob_type_addr(arg) != list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
+    var n = external_call["PyList_Size", Int](arg._obj_ptr)
+    var out = List[Bool](capacity=n)
+    for i in range(n):
+        var item = external_call["PyList_GetItem", PyObjectPtr](arg._obj_ptr, i)
+        if _raw_ob_type_addr(item) != bool_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        var addr = Pointer(to=item).unsafe_bitcast[Int]()[]
+        out.append(addr == true_ptr)
+    return out^
+
+@always_inline
+def _capi_unbox_str_list(arg: PythonObject, list_tp: Int, str_tp: Int) raises -> List[String]:
+    if _py_ob_type_addr(arg) != list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
+    var n = external_call["PyList_Size", Int](arg._obj_ptr)
+    var out = List[String](capacity=n)
+    for i in range(n):
+        var item = external_call["PyList_GetItem", PyObjectPtr](arg._obj_ptr, i)
+        if _raw_ob_type_addr(item) != str_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        var sz: Int = 0
+        var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](item, Pointer(to=sz))
+        if not cptr:
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+        out.append(String(unsafe_from_utf8=Span(unsafe_ptr=cptr.unsafe_value(), length=sz)))
+    return out^
+
+@always_inline
+def _capi_unbox_pystr_list(arg: PythonObject, list_tp: Int, str_tp: Int) raises -> List[_PyStr]:
+    if _py_ob_type_addr(arg) != list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
+    var n = external_call["PyList_Size", Int](arg._obj_ptr)
+    var out = List[_PyStr](capacity=n)
+    for i in range(n):
+        var item = external_call["PyList_GetItem", PyObjectPtr](arg._obj_ptr, i)
+        if _raw_ob_type_addr(item) != str_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        var sz: Int = 0
+        var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](item, Pointer(to=sz))
+        if not cptr:
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+        out.append(_PyStr(cptr.unsafe_value(), sz))
+    return out^
+
+@always_inline
+def _capi_box_int_list(res: List[Int]) raises -> PythonObject:
+    var n = len(res)
+    var py_list = external_call["PyList_New", PyObjectPtr](n)
+    if not py_list:
+        raise Error("MemoryError")
+    for i in range(n):
+        var el = external_call["PyLong_FromLong", PyObjectPtr](res[i])
+        _ = external_call["PyList_SetItem", c_int](py_list, i, el)
+    return PythonObject(from_owned=py_list)
+
+@always_inline
+def _capi_box_float_list(res: List[Float64]) raises -> PythonObject:
+    var n = len(res)
+    var py_list = external_call["PyList_New", PyObjectPtr](n)
+    if not py_list:
+        raise Error("MemoryError")
+    for i in range(n):
+        var el = external_call["PyFloat_FromDouble", PyObjectPtr](res[i])
+        _ = external_call["PyList_SetItem", c_int](py_list, i, el)
+    return PythonObject(from_owned=py_list)
+
+@always_inline
+def _capi_box_bool_list(res: List[Bool]) raises -> PythonObject:
+    var n = len(res)
+    var py_list = external_call["PyList_New", PyObjectPtr](n)
+    if not py_list:
+        raise Error("MemoryError")
+    for i in range(n):
+        var el = external_call["PyBool_FromLong", PyObjectPtr](Int(res[i]))
+        _ = external_call["PyList_SetItem", c_int](py_list, i, el)
+    return PythonObject(from_owned=py_list)
+
+@always_inline
+def _capi_box_str_list(res: List[String]) raises -> PythonObject:
+    var n = len(res)
+    var py_list = external_call["PyList_New", PyObjectPtr](n)
+    if not py_list:
+        raise Error("MemoryError")
+    for i in range(n):
+        var s = res[i]
+        var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](s.as_bytes().unsafe_ptr(), s.byte_length())
+        _ = external_call["PyList_SetItem", c_int](py_list, i, el)
+    return PythonObject(from_owned=py_list)
 """
 
 class ASTTranspileError(Exception):
@@ -778,6 +1279,129 @@ def _collect_reassigned_vars(func_def: ast.FunctionDef) -> Set[str]:
             if node.func.attr in ("append", "clear") and isinstance(node.func.value, ast.Name):
                 reassigned.add(node.func.value.id)
     return reassigned
+
+
+def _is_ptr_safe_arg(func_def: ast.FunctionDef, arg_name: str) -> bool:
+    """Returns True iff every occurrence of arg_name in func_def.body is len(arg) or read arg[idx]."""
+    parent_map: Dict[int, ast.AST] = {}
+    for parent in ast.walk(func_def):
+        for child in ast.iter_child_nodes(parent):
+            parent_map[id(child)] = parent
+
+    body_nodes = ast.Module(body=func_def.body, type_ignores=[])
+    for node in ast.walk(body_nodes):
+        if isinstance(node, ast.Name) and node.id == arg_name:
+            parent = parent_map.get(id(node))
+            if (
+                isinstance(parent, ast.Call)
+                and isinstance(parent.func, ast.Name)
+                and parent.func.id == "len"
+                and len(parent.args) == 1
+                and parent.args[0] is node
+            ):
+                continue
+            if (
+                isinstance(parent, ast.Subscript)
+                and parent.value is node
+                and isinstance(parent.ctx, ast.Load)
+                and not isinstance(parent.slice, ast.Slice)
+            ):
+                continue
+            return False
+    return True
+
+
+def _collect_ptr_scalar_targets(func_def: ast.FunctionDef, exclude: Set[str]) -> Set[str]:
+    """Collect local scalar variable names assigned inside func_def.body."""
+    targets: Set[str] = set()
+    body = ast.Module(body=func_def.body, type_ignores=[])
+    for node in ast.walk(body):
+        if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            for name in _return_origin._targets(node):
+                if name not in exclude:
+                    targets.add(name)
+        elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+            if node.target.id not in exclude:
+                targets.add(node.target.id)
+    return targets
+
+
+def _np_ptr_has_unsafe_ops(
+    func_def: ast.FunctionDef,
+    safe_coll_names: Set[str],
+    known_funcs: Set[str],
+    plan: Optional["_return_origin.ReturnOrigin"],
+) -> bool:
+    """Return True if any collection-derived value hits an operator where NumPy scalars diverge."""
+    tainted: Set[str] = set()
+
+    def expr_tainted(node: Optional[ast.AST]) -> bool:
+        if node is None:
+            return False
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            return node.value.id in safe_coll_names
+        if isinstance(node, ast.Name):
+            return node.id in tainted
+        if isinstance(node, ast.Constant):
+            return False
+        if isinstance(node, ast.UnaryOp):
+            return False if isinstance(node.op, ast.Not) else expr_tainted(node.operand)
+        if isinstance(node, ast.BinOp):
+            return expr_tainted(node.left) or expr_tainted(node.right)
+        if isinstance(node, ast.IfExp):
+            return expr_tainted(node.body) or expr_tainted(node.orelse)
+        if isinstance(node, ast.Compare):
+            return expr_tainted(node.left) or any(expr_tainted(c) for c in node.comparators)
+        if isinstance(node, ast.BoolOp):
+            return any(expr_tainted(v) for v in node.values)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in ("abs", "min", "max"):
+                return any(expr_tainted(a) for a in node.args)
+            return False
+        return False
+
+    stmts = [n for n in ast.walk(ast.Module(body=func_def.body, type_ignores=[]))
+             if isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign))]
+    changed = True
+    while changed:
+        changed = False
+        for stmt in stmts:
+            if expr_tainted(stmt.value):
+                for name in _return_origin._targets(stmt):
+                    if name not in tainted:
+                        tainted.add(name)
+                        changed = True
+
+    unsafe_binops = (ast.FloorDiv, ast.Mod, ast.Pow, ast.LShift, ast.RShift, ast.BitAnd, ast.BitOr, ast.BitXor)
+    for node in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+        if isinstance(node, ast.BinOp):
+            t_any = expr_tainted(node.left) or expr_tainted(node.right)
+            if t_any and isinstance(node.op, unsafe_binops):
+                return True
+            if t_any and isinstance(node.op, ast.Div) and plan is not None:
+                lt = plan.expression_type(node.left)
+                rt = plan.expression_type(node.right)
+                if lt == "int" and rt == "int":
+                    return True
+        elif isinstance(node, ast.AugAssign):
+            t_lhs = isinstance(node.target, ast.Name) and node.target.id in tainted
+            t_any = t_lhs or expr_tainted(node.value)
+            if t_any and isinstance(node.op, unsafe_binops):
+                return True
+            if t_any and isinstance(node.op, ast.Div) and plan is not None:
+                lt = plan.expression_type(node.target)
+                rt = plan.expression_type(node.value)
+                if lt == "int" and rt == "int":
+                    return True
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Invert):
+            if expr_tainted(node.operand):
+                return True
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in ("min", "max") and any(expr_tainted(a) for a in node.args):
+                return True
+            if node.func.id in known_funcs and any(expr_tainted(a) for a in node.args):
+                return True
+    return False
 
 
 def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> bool:
@@ -940,7 +1564,7 @@ def _collect_codepoint_vars(func_def: ast.FunctionDef, pystr_vars: Set[str]) -> 
                 elif (
                     isinstance(parent, ast.Call)
                     and isinstance(parent.func, ast.Name)
-                    and parent.func.id == "ord"
+                    and parent.func.id in ("ord", "int")
                     and len(parent.args) == 1
                     and parent.args[0] is node
                 ):
@@ -1026,9 +1650,20 @@ def _eval_constant_expr(node: ast.expr) -> Optional[object]:
 
 
 class MojoASTTranspiler:
-    def __init__(self, mod_name: str, known_funcs: Optional[Set[str]] = None, return_origins=None):
+    def __init__(
+        self,
+        mod_name: str,
+        known_funcs: Optional[Set[str]] = None,
+        return_origins=None,
+        meta_idx: int = 0,
+        func_pystr_params: Optional[Dict[str, Set[int]]] = None,
+        func_pystr_list_params: Optional[Dict[str, Set[int]]] = None,
+    ):
         self.mod_name = mod_name
         self.return_origins = return_origins or {}
+        self.meta_idx = meta_idx
+        self.func_pystr_params: Dict[str, Set[int]] = func_pystr_params or {}
+        self.func_pystr_list_params: Dict[str, Set[int]] = func_pystr_list_params or {}
         self.origin_plan = None
         self.used_native_names = {"_native_" + name for name in (known_funcs or ())}
         self.known_funcs: Set[str] = known_funcs or set()
@@ -1046,7 +1681,75 @@ class MojoASTTranspiler:
         self.ret_mojo_type: str = "Int"
         self.ret_elem_type: Optional[str] = None
         self.codepoint_vars: Set[str] = set()
+        self.pystr_local_vars: Set[str] = set()
+        self.pystr_list_arg_names: Set[str] = set()
+        self.active_ptr_lens: Dict[str, str] = {}
+        self.ptr_np_tracking: bool = False
+        self.ptr_np_prefix: str = ""
+        self.ptr_np_vars: Set[str] = set()
+        self.static_tuple_lists: Dict[str, Tuple[str, int, ast.List]] = {}
+        self.static_tuple_lens: Dict[str, int] = {}
+        self.pure_int_vars: Set[str] = set()
+        self.int_intervals: Dict[str, Tuple[Optional[int], Optional[int]]] = {}
+        self.ro_seqs: Set[str] = set()
+        self.seq_len_vars: Dict[str, Set[str]] = {}
+        self.fixed_seq_lens: Dict[str, int] = {}
+        self.eq_len_groups: Dict[str, Set[str]] = {}
+        self.plus_len_seqs: Dict[str, Tuple[str, int]] = {}
+        self.always_nonneg: Set[str] = set()
+        self.bound_facts: Dict[str, List[Tuple[str, int, int]]] = {}
+        self.var_min_val: Dict[str, int] = {}
+        self.cse_ord_map: Dict[Tuple[str, str], str] = {}
+        self.slice_list_ret_var: Optional[str] = None
+        self.unicode_ptr_vars: Set[str] = set()
+        self.unicode_ord_vars: Set[str] = set()
+        self.licm_expr_map: Dict[str, str] = {}
+        self._proven_safe_int_depth: int = 0
         self._tmp_counter: int = 0
+
+    def _or_np_expr(self, a: str, b: str) -> str:
+        if a == "False":
+            return b
+        if b == "False" or a == b:
+            return a
+        return f"({a} or {b})"
+
+    def _emit_is_np(self, node: Optional[ast.AST]) -> str:
+        if node is None or isinstance(node, ast.Constant):
+            return "False"
+        if isinstance(node, ast.Name):
+            if node.id in self.ptr_np_vars:
+                return f"{self.ptr_np_prefix}{node.id}"
+            return "False"
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in self.active_ptr_lens:
+            return f"_np_{node.value.id}"
+        if isinstance(node, ast.UnaryOp):
+            if isinstance(node.op, ast.Not):
+                return "False"
+            return self._emit_is_np(node.operand)
+        if isinstance(node, ast.BinOp):
+            return self._or_np_expr(self._emit_is_np(node.left), self._emit_is_np(node.right))
+        if isinstance(node, ast.Compare):
+            acc = self._emit_is_np(node.left)
+            for comp in node.comparators:
+                acc = self._or_np_expr(acc, self._emit_is_np(comp))
+            return acc
+        if isinstance(node, ast.IfExp):
+            t_np = self._emit_is_np(node.body)
+            f_np = self._emit_is_np(node.orelse)
+            if t_np == f_np:
+                return t_np
+            return f"({t_np} if {self._emit_cond_expr(node.test)} else {f_np})"
+        if isinstance(node, ast.BoolOp):
+            acc = "False"
+            for val in node.values:
+                acc = self._or_np_expr(acc, self._emit_is_np(val))
+            return acc
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id == "abs" and len(node.args) == 1:
+                return self._emit_is_np(node.args[0])
+            return "False"
+        return "False"
 
     def indent(self) -> str:
         return "    " * self.indent_level
@@ -1085,14 +1788,14 @@ class MojoASTTranspiler:
     def _box_return_block(self, res_expr: str, indent: str, has_builtins: bool) -> str:
         if self.ret_elem_type is not None:
             lines = [f"{indent}var _res = {res_expr}"]
-            if not has_builtins:
-                lines.append(f'{indent}var _builtins = Python.import_module("builtins")')
-            lines.extend([
-                f"{indent}var _py_res = _builtins.list()",
-                f"{indent}for _i in range(len(_res)):",
-                f"{indent}    _py_res.append(_res[_i])",
-                f"{indent}return _py_res",
-            ])
+            if self.ret_elem_type == "int":
+                lines.append(f"{indent}return _capi_box_int_list(_res)")
+            elif self.ret_elem_type == "float":
+                lines.append(f"{indent}return _capi_box_float_list(_res)")
+            elif self.ret_elem_type == "bool":
+                lines.append(f"{indent}return _capi_box_bool_list(_res)")
+            else:
+                lines.append(f"{indent}return _capi_box_str_list(_res)")
             return "\n".join(lines)
         return f"{indent}var _res = {res_expr}\n{indent}return PythonObject(_res)"
 
@@ -1112,21 +1815,299 @@ class MojoASTTranspiler:
             return f"{val}[{start}:{end}]"
         return f"_str_slice({val}, True, {start}, True, {end}, 1)"
 
+    def _snapshot_bounds(self):
+        return (
+            {k: list(v) for k, v in self.bound_facts.items()},
+            dict(self.var_min_val),
+        )
+
+    def _restore_bounds(self, snap) -> None:
+        bf, mv = snap
+        self.bound_facts = bf
+        self.var_min_val = mv
+
+    def _invalidate_bounds(self, names: Set[str]) -> None:
+        for n in names:
+            self.bound_facts.pop(n, None)
+            self.var_min_val.pop(n, None)
+
+    def _add_cond_bounds(
+        self,
+        cond: ast.expr,
+        facts: Dict[str, List[Tuple[str, int, int]]],
+        min_vals: Dict[str, int],
+    ) -> None:
+        clauses = cond.values if (isinstance(cond, ast.BoolOp) and isinstance(cond.op, ast.And)) else [cond]
+        for cl in clauses:
+            if isinstance(cl, ast.Compare) and len(cl.ops) == 1:
+                op = cl.ops[0]
+                lhs, rhs = cl.left, cl.comparators[0]
+                # Normalize `v > 0` / `v >= 1` / `0 < v` / `1 <= v`
+                if isinstance(op, ast.Gt) and isinstance(lhs, ast.Name):
+                    c0 = _opt_analysis._is_exact_int_const(rhs)
+                    if c0 is not None and c0 >= 0:
+                        min_vals[lhs.id] = max(min_vals.get(lhs.id, 0), c0 + 1)
+                elif isinstance(op, ast.GtE) and isinstance(lhs, ast.Name):
+                    c0 = _opt_analysis._is_exact_int_const(rhs)
+                    if c0 is not None and c0 >= 0:
+                        min_vals[lhs.id] = max(min_vals.get(lhs.id, 0), c0)
+                elif isinstance(op, ast.Lt) and isinstance(rhs, ast.Name):
+                    c0 = _opt_analysis._is_exact_int_const(lhs)
+                    if c0 is not None and c0 >= 0:
+                        min_vals[rhs.id] = max(min_vals.get(rhs.id, 0), c0 + 1)
+                elif isinstance(op, ast.LtE) and isinstance(rhs, ast.Name):
+                    c0 = _opt_analysis._is_exact_int_const(lhs)
+                    if c0 is not None and c0 >= 0:
+                        min_vals[rhs.id] = max(min_vals.get(rhs.id, 0), c0)
+
+                if isinstance(op, (ast.Lt, ast.LtE)):
+                    dec = _opt_analysis.decompose_affine_index(lhs)
+                    if dec is not None and dec[0] is not None:
+                        bvar, c_off = dec
+                        if c_off >= 0 and (bvar in self.always_nonneg or min_vals.get(bvar, -1) >= 0):
+                            max_d = c_off if isinstance(op, ast.Lt) else (c_off - 1)
+                            target_seqs: List[str] = []
+                            if isinstance(rhs, ast.Name) and rhs.id in self.seq_len_vars:
+                                target_seqs.extend(self.seq_len_vars[rhs.id])
+                            elif (
+                                isinstance(rhs, ast.Call)
+                                and isinstance(rhs.func, ast.Name)
+                                and rhs.func.id == "len"
+                                and len(rhs.args) == 1
+                                and isinstance(rhs.args[0], ast.Name)
+                                and rhs.args[0].id in self.ro_seqs
+                            ):
+                                target_seqs.extend(self.eq_len_groups.get(rhs.args[0].id, {rhs.args[0].id}))
+                            if target_seqs:
+                                mback = max(0, min_vals.get(bvar, 0 if bvar in self.always_nonneg else 0))
+                                lst = facts.setdefault(bvar, [])
+                                for s in target_seqs:
+                                    lst.append((s, -mback, max_d))
+
+    def _check_subscript_safety(self, seq_name: str, slice_node: ast.expr) -> str:
+        if seq_name not in self.ro_seqs and seq_name not in self.plus_len_seqs:
+            return "checked"
+        iv = _opt_analysis.eval_int_interval(slice_node, self.int_intervals, self.pure_int_vars)
+        if iv is not None and iv[0] >= 0:
+            if seq_name in self.fixed_seq_lens and iv[1] < self.fixed_seq_lens[seq_name]:
+                return "inbounds"
+        dec = _opt_analysis.decompose_affine_index(slice_node)
+        if dec is not None:
+            bvar, delta = dec
+            if bvar is None:
+                if delta >= 0:
+                    if seq_name in self.fixed_seq_lens and delta < self.fixed_seq_lens[seq_name]:
+                        return "inbounds"
+                    return "nonneg"
+                return "checked"
+            bmin = self.var_min_val.get(bvar, 0 if bvar in self.always_nonneg else None)
+            if bmin is not None and (bmin + delta) >= 0:
+                for f_seq, f_min, f_max in self.bound_facts.get(bvar, ()):
+                    eff_min = min(f_min, -bmin) if bmin > 0 else f_min
+                    if f_seq == seq_name and eff_min <= delta <= f_max:
+                        return "inbounds"
+                return "nonneg"
+        return "checked"
+
+    def _emit_index_for_safety(self, slice_node: ast.expr, safety: str) -> str:
+        if safety == "inbounds":
+            self._proven_safe_int_depth += 1
+            try:
+                return self.visit_expr(slice_node)
+            finally:
+                self._proven_safe_int_depth -= 1
+        return self.visit_expr(slice_node)
+
+    def _expr_is_float64(self, node: ast.expr) -> bool:
+        if isinstance(node, ast.Constant) and type(node.value) is float:
+            return True
+        if isinstance(node, ast.Name):
+            return self.var_types.get(node.id) == "Float64"
+        if isinstance(node, ast.UnaryOp):
+            return self._expr_is_float64(node.operand)
+        if isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.Div):
+                return True
+            return self._expr_is_float64(node.left) or self._expr_is_float64(node.right)
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            vt = self.var_types.get(node.value.id, "")
+            return vt == "List[Float64]" or "Float64" in vt
+        return False
+
+    def _collect_float_licm(self, stmts: List[ast.stmt], loop_mutated: Set[str]) -> List[Tuple[ast.BinOp, str]]:
+        """Collect pure loop-invariant scalar Float64 (+, -, *) expressions safe to hoist before a loop."""
+        declared = {n for s in self.scopes for n in s}
+        seen_dumps: Set[str] = set(self.licm_expr_map.keys())
+        found: List[Tuple[ast.BinOp, str]] = []
+
+        def _is_safe_licm_subexpr(e: ast.expr) -> bool:
+            if isinstance(e, ast.Constant):
+                return type(e.value) in (int, float)
+            if isinstance(e, ast.Name):
+                return (
+                    e.id in declared
+                    and e.id not in loop_mutated
+                    and self.var_types.get(e.id) in ("Float64", "Int")
+                )
+            if isinstance(e, ast.UnaryOp) and isinstance(e.op, (ast.USub, ast.UAdd)):
+                return _is_safe_licm_subexpr(e.operand)
+            if isinstance(e, ast.BinOp) and isinstance(e.op, (ast.Add, ast.Sub, ast.Mult)):
+                return _is_safe_licm_subexpr(e.left) and _is_safe_licm_subexpr(e.right)
+            return False
+
+        def _visit(node: ast.AST) -> None:
+            if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+                if (
+                    self._expr_is_float64(node)
+                    and _is_safe_licm_subexpr(node)
+                    and any(isinstance(sub, ast.Name) for sub in ast.walk(node))
+                    and (not self.ptr_np_tracking or self._emit_is_np(node) == "False")
+                ):
+                    dk = ast.dump(node)
+                    if dk not in seen_dumps:
+                        seen_dumps.add(dk)
+                        found.append((node, dk))
+                    return
+            for child in ast.iter_child_nodes(node):
+                _visit(child)
+
+        for st in stmts:
+            _visit(st)
+        return found
+
+    def _replace_cse_sub(self, node: ast.expr, seq_name: str, dump_key: str, cse_var: str) -> ast.expr:
+        cloned = copy.deepcopy(node)
+
+        class _Replacer(ast.NodeTransformer):
+            def visit_Subscript(self, sub: ast.Subscript):
+                if (
+                    isinstance(sub.value, ast.Name)
+                    and sub.value.id == seq_name
+                    and not isinstance(sub.slice, ast.Slice)
+                    and ast.dump(sub.slice) == dump_key
+                ):
+                    return ast.copy_location(ast.Name(id=cse_var, ctx=ast.Load()), sub)
+                return self.generic_visit(sub)
+
+        return _Replacer().visit(cloned)
+
     def _transpile_body(
         self,
         func_def: ast.FunctionDef,
         args: List[Tuple[str, str, str, Optional[str]]],
         subscripted_args: Set[str],
         reassigned_vars: Set[str],
+        ptr_coll_names: Optional[Dict[str, str]] = None,
     ) -> Tuple[List[str], str]:
         self.scopes = [set()]
         self.var_types.clear()
+        self.active_ptr_lens = dict(ptr_coll_names) if ptr_coll_names else {}
+        self.ptr_np_tracking = bool(ptr_coll_names)
+        if self.ptr_np_tracking:
+            base_prefix = self.return_origins[func_def.name].prefix if func_def.name in self.return_origins else "_hotloop"
+            self.ptr_np_prefix = base_prefix + "_np_"
+            exclude_names = set(ptr_coll_names.keys())
+            scalar_params = {n for n, _, _, elem in args if elem is None}
+            self.ptr_np_vars = scalar_params | _collect_ptr_scalar_targets(func_def, exclude_names)
+        else:
+            self.ptr_np_prefix = ""
+            self.ptr_np_vars = set()
         self.primary_str_arg = next((name for name, py_t, _, _ in args if py_t == "str"), None)
+        fn_pystr_params = self.func_pystr_params.get(func_def.name, set())
+        fn_pystr_list_params = self.func_pystr_list_params.get(func_def.name, set())
+        self.pystr_list_arg_names = {
+            name for idx, (name, _, _, _) in enumerate(args) if idx in fn_pystr_list_params
+        }
+        plan_fn = self.return_origins.get(func_def.name)
+        slice_list_spec = None if ptr_coll_names else (plan_fn.slice_list_str if plan_fn is not None else None)
+        self.slice_list_ret_var = slice_list_spec[0] if slice_list_spec is not None else None
+        self.unicode_ptr_vars = set(slice_list_spec[1]) if slice_list_spec is not None else set()
+        self.unicode_ord_vars = set()
+        self.licm_expr_map = {}
+
         pystr_arg_names = {
-            name for name, _, mojo_type, _ in args
-            if name in subscripted_args and mojo_type == "String"
+            name for idx, (name, _, mojo_type, _) in enumerate(args)
+            if (idx in fn_pystr_params or name in subscripted_args) and mojo_type == "String" and name not in self.unicode_ptr_vars
         }
         self.codepoint_vars = _collect_codepoint_vars(func_def, pystr_arg_names)
+        if self.unicode_ptr_vars:
+            # Local single-char reads `ch = text[idx]` on PyObjectPtr strings only compared/ordered can stay Int ordinals
+            self.unicode_ord_vars = _collect_codepoint_vars(func_def, self.unicode_ptr_vars)
+            # Only keep vars that are NOT concatenated into String (i.e. pure compares/ord/int)
+            bad_ord: Set[str] = set()
+            body_mod_ord = ast.Module(body=func_def.body, type_ignores=[])
+            parent_map_ord: Dict[int, ast.AST] = {}
+            for _p in ast.walk(body_mod_ord):
+                for _c in ast.iter_child_nodes(_p):
+                    parent_map_ord[id(_c)] = _p
+            for _n in ast.walk(body_mod_ord):
+                if isinstance(_n, ast.Name) and _n.id in self.unicode_ord_vars and isinstance(_n.ctx, ast.Load):
+                    _par = parent_map_ord.get(id(_n))
+                    if isinstance(_par, ast.Compare):
+                        continue
+                    if isinstance(_par, ast.Call) and isinstance(_par.func, ast.Name) and _par.func.id in ("ord", "int"):
+                        continue
+                    bad_ord.add(_n.id)
+            self.unicode_ord_vars -= bad_ord
+        self.pystr_local_vars = set()
+        if self.pystr_list_arg_names:
+            for _st in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+                if (
+                    isinstance(_st, ast.AnnAssign)
+                    and isinstance(_st.target, ast.Name)
+                    and isinstance(_st.value, ast.Subscript)
+                    and isinstance(_st.value.value, ast.Name)
+                    and _st.value.value.id in self.pystr_list_arg_names
+                ):
+                    self.pystr_local_vars.add(_st.target.id)
+                elif (
+                    isinstance(_st, ast.Assign)
+                    and len(_st.targets) == 1
+                    and isinstance(_st.targets[0], ast.Name)
+                    and isinstance(_st.value, ast.Subscript)
+                    and isinstance(_st.value.value, ast.Name)
+                    and _st.value.value.id in self.pystr_list_arg_names
+                ):
+                    self.pystr_local_vars.add(_st.targets[0].id)
+                elif (
+                    isinstance(_st, ast.For)
+                    and isinstance(_st.target, ast.Name)
+                    and isinstance(_st.iter, ast.Name)
+                    and _st.iter.id in self.pystr_list_arg_names
+                ):
+                    self.pystr_local_vars.add(_st.target.id)
+
+        self.static_tuple_lists = _opt_analysis.collect_static_tuple_lists(func_def)
+        self.static_tuple_lens = {k: v[1] for k, v in self.static_tuple_lists.items()}
+        self.pure_int_vars, self.int_intervals = _opt_analysis.analyze_int_intervals(
+            func_def, args, self.static_tuple_lists
+        )
+        (
+            self.ro_seqs,
+            self.seq_len_vars,
+            self.fixed_seq_lens,
+            self.eq_len_groups,
+            self.plus_len_seqs,
+        ) = _opt_analysis.analyze_bounds_context(
+            func_def, args, self.active_ptr_lens, self.static_tuple_lists, self.pure_int_vars, self.int_intervals
+        )
+        for _lv, _lseqs in self.seq_len_vars.items():
+            for _ls in _lseqs:
+                if _ls in self.fixed_seq_lens and _lv in self.pure_int_vars:
+                    _fc = self.fixed_seq_lens[_ls]
+                    self.int_intervals[_lv] = (_fc, _fc)
+                    break
+        self.always_nonneg = {
+            v for v in self.pure_int_vars
+            if self.int_intervals.get(v, (None, None))[0] is not None
+            and self.int_intervals[v][0] >= 0  # type: ignore[operator]
+        }
+        for _up in self.unicode_ptr_vars:
+            self.ro_seqs.add(_up)
+        self.bound_facts = {}
+        self.var_min_val = {}
+        self.cse_ord_map = {}
+        self._proven_safe_int_depth = 0
         self._tmp_counter = 0
         # The existing provenance prefix excludes every source name.
         self._list_rhs_prefix = self.return_origins[func_def.name].prefix + "_list_rhs"
@@ -1135,12 +2116,30 @@ class MojoASTTranspiler:
         sig_args: List[str] = []
         body_prep: List[str] = []
 
-        for name, py_type, mojo_type, elem_type in args:
+        for idx, (name, py_type, mojo_type, elem_type) in enumerate(args):
             self.scopes[0].add(name)
             self.var_types[name] = mojo_type
-            if name in subscripted_args and mojo_type == "String":
-                sig_args.append(f"_arg_{name}: String")
-                body_prep.append(f"    var {name}: _PyStr = _PyStr(_arg_{name})")
+            if ptr_coll_names and name in ptr_coll_names:
+                inner_mojo = "Int" if elem_type == "int" else "Float64"
+                sig_args.append(f"{name}: UnsafePointer[{inner_mojo}, ImmUntrackedOrigin]")
+                sig_args.append(f"{ptr_coll_names[name]}: Int")
+                sig_args.append(f"_np_{name}: Bool")
+                self.var_types[name] = f"UnsafePointer[{inner_mojo}, ImmUntrackedOrigin]"
+            elif name in self.unicode_ptr_vars:
+                sig_args.append(f"{name}: PyObjectPtr")
+                self.borrowed_names.add(name)
+                self.var_types[name] = "_PyUnicodePtr"
+            elif idx in fn_pystr_list_params and elem_type == "str":
+                sig_args.append(f"{name}: List[_PyStr]")
+                self.borrowed_names.add(name)
+                self.var_types[name] = "List[_PyStr]"
+            elif (idx in fn_pystr_params or name in subscripted_args) and mojo_type == "String":
+                if name in reassigned_vars:
+                    sig_args.append(f"_arg_{name}: _PyStr")
+                    body_prep.append(f"    var {name}: _PyStr = _arg_{name}.copy()")
+                else:
+                    sig_args.append(f"{name}: _PyStr")
+                    self.borrowed_names.add(name)
                 self.var_types[name] = "_PyStr"
             elif name in reassigned_vars:
                 sig_args.append(f"_arg_{name}: {mojo_type}")
@@ -1158,6 +2157,9 @@ class MojoASTTranspiler:
                 initial = self.origin_plan.arguments.get(name, -1)
                 body_prep.append(f"    var {tag}: Int = {initial}")
                 body_prep.append(f"    var {self.origin_plan.slots[name]}: Int = -1")
+        if self.ptr_np_tracking:
+            for vname in sorted(self.ptr_np_vars):
+                body_prep.append(f"    var {self.ptr_np_prefix}{vname}: Bool = False")
         body_lines = list(body_prep)
         for stmt in func_def.body:
             body_lines.append(self.visit_stmt(stmt))
@@ -1201,75 +2203,275 @@ class MojoASTTranspiler:
         reassigned_vars = _collect_reassigned_vars(func_def)
 
         # 3. Transpile standard native implementation
-        native_args, body_code = self._transpile_body(func_def, args, subscripted_args, reassigned_vars)
+        native_args, body_code = self._transpile_body(copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
 
-        # Copy qualified Python lists through Python indexing. No borrowed addresses.
+        safe_coll_args = [
+            (name, py_type, mojo_type, elem_type, i)
+            for i, (name, py_type, mojo_type, elem_type) in enumerate(args)
+            if elem_type in ("float", "int") and _is_ptr_safe_arg(func_def, name)
+        ]
+        plan = self.return_origins.get(func_def.name)
+        coll_indices = {i for _, _, _, _, i in safe_coll_args}
+        returns_coll = plan is not None and bool(plan.returned & coll_indices)
+        can_use_ptr = (
+            bool(safe_coll_args)
+            and ret_elem_type is None
+            and ret_mojo_type in ("Float64", "Int", "Bool")
+            and (plan is None or not plan.reason)
+            and not returns_coll
+        )
+        safe_ptr_names = {name: f"_len_{name}" for name, _, _, _, _ in safe_coll_args} if can_use_ptr else {}
+        np_ptr_unsafe = _np_ptr_has_unsafe_ops(func_def, set(safe_ptr_names.keys()), self.known_funcs, plan) if can_use_ptr else False
+        ptr_native_code = ""
+        if can_use_ptr:
+            use_origin_on_ptr = plan is not None and bool(plan.scalar and plan.returned)
+            if use_origin_on_ptr:
+                self.origin_plan = plan
+            try:
+                ptr_args_def, ptr_body_code = self._transpile_body(
+                    copy.deepcopy(func_def), args, subscripted_args, reassigned_vars, safe_ptr_names
+                )
+            finally:
+                self.origin_plan = None
+                self.ptr_np_tracking = False
+                self.ptr_np_prefix = ""
+                self.ptr_np_vars = set()
+            ptr_native_code = f"""def _ptr_{func_def.name}({", ".join(ptr_args_def)}) raises -> Tuple[{ret_mojo_type}, Int, Int, Bool]:
+{ptr_body_code}"""
+
         context_name = self.return_origins[func_def.name].prefix + "_context"
         wrapper_args_def = ", ".join([f"{context_name}: PythonObject", *[f"arg{i}: PythonObject" for i in range(len(args))]])
 
-        def _build_list_unbox(idx: int, name: str, mojo_type: str, elem_type: str, indent: str) -> str:
+        fn_pystr_params = self.func_pystr_params.get(func_def.name, set())
+        fn_pystr_list_params = self.func_pystr_list_params.get(func_def.name, set())
+        fn_slice_list_str = plan.slice_list_str if plan is not None else None
+        fn_unicode_ptr_names = fn_slice_list_str[1] if fn_slice_list_str is not None else set()
+
+        def _build_legacy_list_unbox(idx: int, name: str, mojo_type: str, elem_type: str, indent: str) -> str:
             inner_mojo = "Float64" if elem_type == "float" else ("Int" if elem_type == "int" else ("String" if elem_type == "str" else "Bool"))
+            is_ps_list = idx in fn_pystr_list_params and elem_type == "str"
+            use_mojo_type = "List[_PyStr]" if is_ps_list else mojo_type
+            conv = f"_PyStr(String(py=_input{idx}[_i]))" if is_ps_list else (f"String(py=_input{idx}[_i])" if elem_type == "str" else f"{inner_mojo}(py=_input{idx}[_i])")
             return (
                 f"{indent}var _n_{name} = Int(py=_input{idx}.__len__())\n"
-                f"{indent}var {name} = {mojo_type}(capacity=_n_{name})\n"
+                f"{indent}var {name} = {use_mojo_type}(capacity=_n_{name})\n"
                 f"{indent}for _i in range(_n_{name}):\n"
-                f"{indent}    {name}.append({inner_mojo}(py=_input{idx}[_i]))"
+                f"{indent}    {name}.append({conv})"
             )
 
-        wrapper_conversions = ['    var _guard = Python.import_module("hotloop._arguments")'] if args else []
+        def _build_capi_unbox_stmt(i: int, name: str, py_type: str, mojo_type: str, elem_type: Optional[str], indent: str) -> str:
+            if elem_type is None:
+                if py_type == "int":
+                    return f"{indent}var {name} = _capi_check_int(arg{i}, _htp.int_tp)"
+                elif py_type == "float":
+                    return f"{indent}var {name} = _capi_check_float(arg{i}, _htp.float_tp)"
+                elif py_type == "bool":
+                    return f"{indent}var {name} = _capi_check_bool(arg{i}, _htp.bool_tp, _htp.true_ptr)"
+                elif py_type == "str":
+                    if name in fn_unicode_ptr_names:
+                        return f"{indent}var {name} = _capi_check_str_ptr(arg{i}, _htp.str_tp)"
+                    if i in fn_pystr_params or name in subscripted_args:
+                        return f"{indent}var {name} = _capi_unbox_pystr(arg{i}, _htp.str_tp)"
+                    return f"{indent}var {name} = _capi_check_str(arg{i}, _htp.str_tp)"
+            else:
+                if elem_type == "float":
+                    return f"{indent}var {name} = _capi_unbox_float_list(arg{i}, _htp.list_tp, _htp.float_tp)"
+                elif elem_type == "int":
+                    return f"{indent}var {name} = _capi_unbox_int_list(arg{i}, _htp.list_tp, _htp.int_tp)"
+                elif elem_type == "bool":
+                    return f"{indent}var {name} = _capi_unbox_bool_list(arg{i}, _htp.list_tp, _htp.bool_tp, _htp.true_ptr)"
+                elif elem_type == "str":
+                    if i in fn_pystr_list_params:
+                        return f"{indent}var {name} = _capi_unbox_pystr_list(arg{i}, _htp.list_tp, _htp.str_tp)"
+                    return f"{indent}var {name} = _capi_unbox_str_list(arg{i}, _htp.list_tp, _htp.str_tp)"
+            raise ASTTranspileError(f"Unsupported C-API unbox type: {py_type}")
+
+        legacy_convs = ['    var _guard = Python.import_module("hotloop._arguments")'] if args else []
+        capi_convs = []
         call_args = []
         for i, (name, py_type, mojo_type, elem_type) in enumerate(args):
-            wrapper_conversions.append(f'    var _input{i} = _guard.checked_argument(arg{i}, "{py_type}")')
+            legacy_convs.append(f'    var _input{i} = _guard.checked_argument(arg{i}, "{py_type}")')
             if elem_type is not None:
-                wrapper_conversions.append(_build_list_unbox(i, name, mojo_type, elem_type, "    "))
+                legacy_convs.append(_build_legacy_list_unbox(i, name, mojo_type, elem_type, "    "))
+            elif name in fn_unicode_ptr_names:
+                legacy_convs.append(f"    var {name} = _input{i}._obj_ptr")
+            elif py_type == "str" and (i in fn_pystr_params or name in subscripted_args):
+                legacy_convs.append(f"    var {name} = _PyStr(String(py=_input{i}))")
             else:
-                wrapper_conversions.append(f"    var {name} = {mojo_type}(py=_input{i})")
+                legacy_convs.append(f"    var {name} = {mojo_type}(py=_input{i})")
+            capi_convs.append(_build_capi_unbox_stmt(i, name, py_type, mojo_type, elem_type, "        "))
             call_args.append(name)
 
-        call_block = self._box_return_block(f"_native_{func_def.name}({', '.join(call_args)})", "    ", has_builtins=False)
-        native_code = f"""def _native_{func_def.name}({", ".join(native_args)}) raises -> {ret_mojo_type}:
+        native_ret_type = "PythonObject" if fn_slice_list_str is not None else ret_mojo_type
+        native_code = f"""def _native_{func_def.name}({", ".join(native_args)}) raises -> {native_ret_type}:
 {body_code}"""
-        plan = self.return_origins.get(func_def.name)
-        if plan is not None and (plan.scalar and plan.returned or plan.reason):
-            if plan.reason:
-                call_block = '    raise Error("HOTLOOP_PYTHON_SEMANTICS: return-object provenance is unproven")'
-                wrapper_conversions = []
-                # Internal callers are restricted transitively as well. Do not
-                # leave a value-only native path around this semantic gate.
-                native_code = (f"def _native_{func_def.name}({', '.join(native_args)}) raises -> {ret_mojo_type}:\n"
-                               '    raise Error("HOTLOOP_PYTHON_SEMANTICS: return-object provenance is unproven")')
-            else:
-                tagged_name = self.tagged_names[func_def.name]
-                self.origin_plan = plan
-                try:
-                    tagged_args, tagged_body = self._transpile_body(
-                        func_def, args, subscripted_args, reassigned_vars)
-                finally:
-                    self.origin_plan = None
-                native_code += f"""
+
+        if plan is not None and plan.reason:
+            wrapper_code = f"""def _pywrap_{func_def.name}({wrapper_args_def}) raises -> PythonObject:
+    raise Error("HOTLOOP_PYTHON_SEMANTICS: return-object provenance is unproven")"""
+            native_code = (f"def _native_{func_def.name}({', '.join(native_args)}) raises -> {ret_mojo_type}:\n"
+                           '    raise Error("HOTLOOP_PYTHON_SEMANTICS: return-object provenance is unproven")')
+            export_reg = f'        m.def_function[_pywrap_{func_def.name}]("{func_def.name}")'
+            return export_reg, wrapper_code, native_code
+
+        has_tagged = plan is not None and bool(plan.scalar and plan.returned)
+        if has_tagged:
+            tagged_name = self.tagged_names[func_def.name]
+            self.origin_plan = plan
+            try:
+                tagged_args, tagged_body = self._transpile_body(
+                    copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
+            finally:
+                self.origin_plan = None
+            native_code += f"""
 
 def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int, Int]:
 {tagged_body}"""
-                result = plan.prefix + "_result"
-                lines = [f"    var {result} = {tagged_name}({', '.join(call_args)})"]
-                lines += [f"    if {result}[1] == -2:", f"        return {context_name}[{result}[2]]"]
-                if ret_mojo_type=="String":
-                    lines += [f"    if {result}[1] == -3:",
-                              '        var _owners = Python.import_module("hotloop._provenance")',
-                              f"        return _owners.fresh_string(PythonObject({result}[0]))"]
-                for i, (_, _, _, element) in enumerate(args):
-                    lines.append(f"    if {result}[1] == {i}:")
-                    if element is not None:
-                        lines += [f"        if {result}[2] >= 0:",
-                                  f"            return _input{i}[{result}[2]]"]
-                    lines.append(f"        return arg{i}")
-                lines.append(self._box_return_block(f"{result}[0]", "    ", has_builtins=False))
-                call_block = "\n".join(lines)
+            result = plan.prefix + "_result"
 
-        conv_block_4 = "\n".join(wrapper_conversions)
-        wrapper_code = f"""def _pywrap_{func_def.name}({wrapper_args_def}) raises -> PythonObject:
-{conv_block_4}
-{call_block}"""
+            def _make_tagged_call_block(indent: str, use_capi_list_idx: bool) -> str:
+                lines = [f"{indent}var {result} = {tagged_name}({', '.join(call_args)})"]
+                lines += [f"{indent}if {result}[1] == -2:", f"{indent}    return {context_name}[{result}[2]]"]
+                if ret_mojo_type == "String":
+                    lines += [f"{indent}if {result}[1] == -3:",
+                              f'{indent}    var _owners = Python.import_module("hotloop._provenance")',
+                              f"{indent}    return _owners.fresh_string(PythonObject({result}[0]))"]
+                for i, (_, _, _, element) in enumerate(args):
+                    lines.append(f"{indent}if {result}[1] == {i}:")
+                    if element is not None:
+                        if use_capi_list_idx:
+                            lines += [
+                                f"{indent}    if {result}[2] >= 0:",
+                                f'{indent}        var _el_p = external_call["PyList_GetItem", PyObjectPtr](arg{i}._obj_ptr, {result}[2])',
+                                f'{indent}        external_call["Py_IncRef", NoneType](_el_p)',
+                                f"{indent}        return PythonObject(from_owned=_el_p)",
+                            ]
+                        else:
+                            lines += [f"{indent}    if {result}[2] >= 0:",
+                                      f"{indent}        return _input{i}[{result}[2]]"]
+                    lines.append(f"{indent}    return arg{i}")
+                lines.append(self._box_return_block(f"{result}[0]", indent, has_builtins=False))
+                return "\n".join(lines)
+
+            capi_call_block = _make_tagged_call_block("        ", True)
+            legacy_call_block = _make_tagged_call_block("    ", False)
+        elif fn_slice_list_str is not None:
+            capi_call_block = f"        return _native_{func_def.name}({', '.join(call_args)})"
+            legacy_call_block = f"    return _native_{func_def.name}({', '.join(call_args)})"
+        else:
+            capi_call_block = self._box_return_block(f"_native_{func_def.name}({', '.join(call_args)})", "        ", has_builtins=False)
+            legacy_call_block = self._box_return_block(f"_native_{func_def.name}({', '.join(call_args)})", "    ", has_builtins=False)
+
+        if can_use_ptr:
+            lease_decl = []
+            lease_acq = []
+            finally_rel = []
+            ptr_conds = []
+            boxed_conds = []
+            any_np_terms = []
+            incompat_conds = []
+            for name, py_type, mojo_type, elem_type, idx in safe_coll_args:
+                is_f64 = "True" if elem_type == "float" else "False"
+                lease_decl.extend([
+                    f"        var _pb_{name} = _PyCBuffer()",
+                    f"        var _plen_{name}: Int = -1",
+                    f"        var _pnp_{name}: Bool = False",
+                ])
+                lease_acq.append(
+                    f"            _plen_{name} = _capi_try_acquire_buffer(arg{idx}, {is_f64}, _htp, _pb_{name}, _pnp_{name})"
+                )
+                finally_rel.append(
+                    f'            if _pb_{name}.active: external_call["PyBuffer_Release", NoneType](Pointer(to=_pb_{name}))'
+                )
+                ptr_conds.append(f"_plen_{name} >= 0")
+                boxed_conds.append(f"_plen_{name} == -1")
+                any_np_terms.append(f"_pnp_{name}")
+                incompat_conds.append(
+                    f"(_plen_{name} == -2 and (_py_ob_type_addr(arg{idx}) == _htp.array_tp or _py_ob_type_addr(arg{idx}) == _htp.mv_tp or (_htp.ndarray_tp != 0 and _py_ob_type_addr(arg{idx}) == _htp.ndarray_tp)))"
+                )
+
+            ptr_cond = " and ".join(ptr_conds)
+            boxed_cond = " and ".join(boxed_conds)
+            any_np_cond = " or ".join(any_np_terms)
+            incompat_cond = " or ".join(incompat_conds)
+
+            ptr_prep = []
+            if np_ptr_unsafe:
+                ptr_prep.extend([
+                    f"                if {any_np_cond}:",
+                    '                    raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar semantics require Python")',
+                ])
+            ptr_call_args = []
+            for j, (name, py_type, mojo_type, elem_type) in enumerate(args):
+                if name in safe_ptr_names:
+                    inner_mojo = "Int" if elem_type == "int" else "Float64"
+                    dummy_val = "0" if elem_type == "int" else "0.0"
+                    ptr_prep.extend([
+                        f"                var _dummy_{name}: {inner_mojo} = {dummy_val}",
+                        f"                var _ptr_{name}: UnsafePointer[{inner_mojo}, ImmUntrackedOrigin] = Pointer(to=_dummy_{name}).unsafe_bitcast[UnsafePointer[{inner_mojo}, ImmUntrackedOrigin]]()[] if _plen_{name} == 0 else Pointer(to=_pb_{name}.buf).unsafe_bitcast[UnsafePointer[{inner_mojo}, ImmUntrackedOrigin]]()[]",
+                    ])
+                    ptr_call_args.extend([f"_ptr_{name}", f"_plen_{name}", f"_pnp_{name}"])
+                else:
+                    ptr_prep.append(_build_capi_unbox_stmt(j, f"_p_{name}", py_type, mojo_type, elem_type, "                "))
+                    ptr_call_args.append(f"_p_{name}")
+
+            ptr_ret_lines = [
+                f"                var _ptr_res = _ptr_{func_def.name}({', '.join(ptr_call_args)})",
+                "                if _ptr_res[1] == -2:",
+                f"                    return {context_name}[_ptr_res[2]]",
+            ]
+            for j, (_, _, _, element) in enumerate(args):
+                if element is None:
+                    ptr_ret_lines.extend([
+                        f"                if _ptr_res[1] == {j}:",
+                        f"                    return arg{j}",
+                    ])
+            ptr_ret_lines.extend([
+                "                if _ptr_res[3]:",
+                '                    var _buf_mod = Python.import_module("hotloop._buffer")',
+                f'                    return _buf_mod.box_numpy_scalar("{ret_mojo_type}", PythonObject(_ptr_res[0]))',
+                "                return PythonObject(_ptr_res[0])",
+            ])
+
+            capi_boxed_convs = [
+                _build_capi_unbox_stmt(j, name, py_type, mojo_type, elem_type, "                ")
+                for j, (name, py_type, mojo_type, elem_type) in enumerate(args)
+            ]
+            capi_boxed_call = "\n".join("        " + line for line in capi_call_block.splitlines())
+            wrapper_code = f"""def _pywrap_{func_def.name}({wrapper_args_def}) raises -> PythonObject:
+    var _htp = _extract_hotloop_types({context_name}, {self.meta_idx})
+    if _htp.valid:
+{chr(10).join(lease_decl)}
+        try:
+{chr(10).join(lease_acq)}
+            if {ptr_cond}:
+{chr(10).join(ptr_prep)}
+{chr(10).join(ptr_ret_lines)}
+            elif {boxed_cond}:
+{chr(10).join(capi_boxed_convs)}
+{capi_boxed_call}
+            elif {incompat_cond}:
+                raise Error("HOTLOOP_INCOMPATIBLE_LAYOUT: incompatible buffer or mixed layout")
+            else:
+                raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        finally:
+{chr(10).join(finally_rel)}
+{chr(10).join(legacy_convs)}
+{legacy_call_block}"""
+            native_code = ptr_native_code + "\n\n" + native_code
+        else:
+            if not args:
+                wrapper_code = f"""def _pywrap_{func_def.name}({wrapper_args_def}) raises -> PythonObject:
+{legacy_call_block}"""
+            else:
+                wrapper_code = f"""def _pywrap_{func_def.name}({wrapper_args_def}) raises -> PythonObject:
+    var _htp = _extract_hotloop_types({context_name}, {self.meta_idx})
+    if _htp.valid:
+{chr(10).join(capi_convs)}
+{capi_call_block}
+{chr(10).join(legacy_convs)}
+{legacy_call_block}"""
+
         export_reg = f'        m.def_function[_pywrap_{func_def.name}]("{func_def.name}")'
 
         return export_reg, wrapper_code, native_code
@@ -1310,8 +2512,10 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
         if kind=="item":
             index=plan.temporary()
             container=source.value.id
-            lines=[emit(f"var {index} = _checked_list_index({self.visit_expr(source.slice)}, len({container}))")]
-            return lines,f"{container}[{index}]",str(plan.arguments[container]),index
+            len_expr = self.active_ptr_lens.get(container, f"len({container})")
+            elem_acc = f"{container}[unsafe_offset={index}]" if container in self.active_ptr_lens else f"{container}[{index}]"
+            lines=[emit(f"var {index} = _checked_list_index({self.visit_expr(source.slice)}, {len_expr})")]
+            return lines,elem_acc,str(plan.arguments[container]),index
         if kind=="slice":
             container=node.value.id
             sl=node.slice
@@ -1360,11 +2564,16 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
             lines=[]
             values=[]
             owners=[]
-            for arg in node.args:
+            callee_pystr = self.func_pystr_params.get(callee, set())
+            for arg_idx, arg in enumerate(node.args):
                 prep,value,tag,slot=self._origin_expr(arg)
                 lines.extend(prep)
                 tmp=plan.temporary()
-                value=value+".to_string()" if self.var_types.get(value)=="_PyStr" else value
+                val_type = self.var_types.get(value)
+                if arg_idx in callee_pystr:
+                    value = value if val_type == "_PyStr" else f"_PyStr({value})"
+                else:
+                    value=value+".to_string()" if val_type=="_PyStr" else value
                 lines.append(emit(f"var {tmp} = {value}"))
                 values.append(tmp)
                 owners.append((tag,slot))
@@ -1382,10 +2591,55 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
             return lines,value,tag,slot
         raise ASTTranspileError("Unproven return expression")
 
+    def _emit_ptr_np_update(self, node: ast.stmt) -> Optional[str]:
+        if not self.ptr_np_tracking:
+            return None
+        targets = _return_origin._targets(node)
+        upds = []
+        if isinstance(node, ast.AnnAssign) and targets:
+            tname = targets[0]
+            if tname in self.ptr_np_vars:
+                rhs_np = self._emit_is_np(node.value) if node.value is not None else "False"
+                upds.append(f"{self.indent()}{self.ptr_np_prefix}{tname} = {rhs_np}")
+        elif isinstance(node, ast.Assign) and targets:
+            rhs_np = self._emit_is_np(node.value)
+            for tname in targets:
+                if tname in self.ptr_np_vars:
+                    upds.append(f"{self.indent()}{self.ptr_np_prefix}{tname} = {rhs_np}")
+        elif isinstance(node, ast.AugAssign) and targets:
+            tname = targets[0]
+            if tname in self.ptr_np_vars:
+                lhs_np = f"{self.ptr_np_prefix}{tname}"
+                rhs_np = self._emit_is_np(node.value)
+                upds.append(f"{self.indent()}{lhs_np} = {self._or_np_expr(lhs_np, rhs_np)}")
+        elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+            tname = node.target.id
+            if tname in self.ptr_np_vars:
+                upds.append(f"{self.indent()}{self.ptr_np_prefix}{tname} = False")
+        return "\n".join(upds) if upds else None
+
     def visit_stmt(self, node: ast.stmt) -> str:
         plan=self.origin_plan
+        ptr_np_upd = self._emit_ptr_np_update(node)
         if plan is None:
-            return self._visit_stmt(node)
+            if not self.ptr_np_tracking:
+                return self._visit_stmt(node)
+            if isinstance(node, ast.Return):
+                val_stmt = self._visit_stmt(node)
+                np_flag = self._emit_is_np(node.value) if node.value is not None else "False"
+                prefix = self.indent() + "return "
+                if val_stmt.startswith(prefix):
+                    return prefix + f"({val_stmt[len(prefix):]}, -1, -1, {np_flag})"
+                return val_stmt
+            res = self._visit_stmt(node)
+            if ptr_np_upd is not None:
+                if isinstance(node, ast.For):
+                    lines_f = res.splitlines()
+                    if lines_f:
+                        lines_f.insert(1, "    " + ptr_np_upd)
+                        return "\n".join(lines_f)
+                return res + "\n" + ptr_np_upd
+            return res
         targets=_return_origin._targets(node)
         tracked=[name for name in targets if name in plan.tags]
         if isinstance(node,ast.AugAssign) and tracked and isinstance(node.op,ast.Mod) and self.var_types.get(targets[0])=="Int":
@@ -1443,20 +2697,46 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                         self.var_types.setdefault(name,"String" if source_type=="_PyStr" else source_type)
             if isinstance(node,ast.Return):
                 prefix=self.indent()+"return "
-                result=prefix+f"({result[len(prefix):]}, {tag}, {slot})"
+                if self.ptr_np_tracking:
+                    np_flag = self._emit_is_np(value)
+                    result=prefix+f"({result[len(prefix):]}, {tag}, {slot}, {np_flag})"
+                else:
+                    result=prefix+f"({result[len(prefix):]}, {tag}, {slot})"
             else:
                 for name in tracked:
                     result+=f"\n{self.indent()}{plan.tags[name]} = {tag}\n{self.indent()}{plan.slots[name]} = {slot}"
+                if ptr_np_upd is not None:
+                    result+=f"\n{ptr_np_upd}"
             return "\n".join([*lines,result])
         result=self._visit_stmt(node)
         for name in tracked:
             result+=f"\n{self.indent()}{plan.tags[name]} = -1\n{self.indent()}{plan.slots[name]} = -1"
+        if ptr_np_upd is not None:
+            if isinstance(node, ast.For):
+                lines_f = result.splitlines()
+                if lines_f:
+                    for_idx = next((k for k, ln in enumerate(lines_f) if ln.lstrip().startswith("for ")), 0)
+                    lines_f.insert(for_idx + 1, "    " + ptr_np_upd)
+                    return "\n".join(lines_f)
+            result += f"\n{ptr_np_upd}"
         return result
 
     def _visit_stmt(self, node: ast.stmt) -> str:
         if isinstance(node, ast.Return):
             if node.value is None:
                 return f"{self.indent()}return"
+            if self.slice_list_ret_var is not None:
+                if isinstance(node.value, ast.List) and len(node.value.elts) == 0:
+                    ind = self.indent()
+                    tmp_e = self._next_tmp("_empty_l")
+                    return (
+                        f'{ind}var {tmp_e} = external_call["PyList_New", PyObjectPtr](0)\n'
+                        f'{ind}if not {tmp_e}:\n'
+                        f'{ind}    raise Error("MemoryError")\n'
+                        f'{ind}return PythonObject(from_owned={tmp_e})'
+                    )
+                if isinstance(node.value, ast.Name) and node.value.id == self.slice_list_ret_var:
+                    return f"{self.indent()}return {node.value.id}^"
             if isinstance(node.value, ast.List) and len(node.value.elts) == 0:
                 return f"{self.indent()}return {self.ret_mojo_type}()"
             val = self.visit_expr(node.value)
@@ -1479,12 +2759,104 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                 self.scopes[-1].add(var_name)
                 return f"{self.indent()}var {var_name}: {mojo_type}"
 
+            if var_name in self.static_tuple_lists:
+                st_elem, st_len, st_node = self.static_tuple_lists[var_name]
+                st_type = f"StaticTuple[{st_elem}, {st_len}]"
+                self.var_types[var_name] = st_type
+                elts = [self.visit_expr(e) for e in st_node.elts]
+                is_declared = any(var_name in s for s in self.scopes)
+                if not is_declared:
+                    self.scopes[-1].add(var_name)
+                    res_line = f"{self.indent()}var {var_name} = {st_type}({', '.join(elts)})"
+                else:
+                    res_line = f"{self.indent()}{var_name} = {st_type}({', '.join(elts)})"
+                return res_line
+
+            # Handle boolean OR-assign CSE (`boundary_after: bool = (cond0 or expr_with_repeated_sub)`)
+            is_declared = any(var_name in s for s in self.scopes)
+            if (
+                not is_declared
+                and mojo_type == "Bool"
+                and isinstance(node.value, ast.BoolOp)
+                and isinstance(node.value.op, ast.Or)
+                and len(node.value.values) == 2
+            ):
+                pystr_vars = {k for k, vt in self.var_types.items() if vt == "_PyStr"}
+                rep = _opt_analysis.find_repeated_pystr_ord(node.value.values[1], pystr_vars)
+                if rep is not None:
+                    r_seq, r_idx, r_dump = rep
+                    self.scopes[-1].add(var_name)
+                    c0_code = self._emit_cond_expr(node.value.values[0])
+                    snap = self._snapshot_bounds()
+                    # If first disjunct is `v + K == len_var`, false branch adds `v + K != len_var` widening `<= len` -> `< len`
+                    d0 = node.value.values[0]
+                    if isinstance(d0, ast.Compare) and len(d0.ops) == 1 and isinstance(d0.ops[0], ast.Eq):
+                        dec0 = _opt_analysis.decompose_affine_index(d0.left)
+                        if dec0 is not None and dec0[0] is not None:
+                            bv0, c0_off = dec0
+                            r0 = d0.comparators[0]
+                            c0_rhs = _opt_analysis._is_exact_int_const(r0)
+                            if c0_off == 0 and c0_rhs == 0:
+                                self.var_min_val[bv0] = max(self.var_min_val.get(bv0, 0), 1)
+                            elif isinstance(r0, ast.Name) and r0.id in self.seq_len_vars and r_seq in self.seq_len_vars[r0.id]:
+                                self.bound_facts.setdefault(bv0, []).append((r_seq, 0, c0_off))
+                    cse_var = self._next_tmp("_cse_ord")
+                    r_safety = self._check_subscript_safety(r_seq, r_idx)
+                    r_idx_code = self._emit_index_for_safety(r_idx, r_safety)
+                    ord_fn = "get_ord_unchecked" if r_safety == "inbounds" else "get_ord"
+                    rhs_rep = self._replace_cse_sub(node.value.values[1], r_seq, r_dump, cse_var)
+                    self.cse_ord_map[cse_var] = cse_var
+                    try:
+                        c1_code = self._emit_cond_expr(rhs_rep)
+                    finally:
+                        self.cse_ord_map.pop(cse_var, None)
+                        self._restore_bounds(snap)
+                    ind = self.indent()
+                    return (
+                        f"{ind}var {var_name}: Bool = True\n"
+                        f"{ind}if not ({c0_code}):\n"
+                        f"{ind}    var {cse_var}: Int = {r_seq}.{ord_fn}({r_idx_code})\n"
+                        f"{ind}    {var_name} = {c1_code}"
+                    )
+
+            if self.slice_list_ret_var is not None and var_name == self.slice_list_ret_var:
+                self.scopes[-1].add(var_name)
+                self.var_types[var_name] = "_PyListObj"
+                ind = self.indent()
+                return (
+                    f'{ind}var {var_name} = PythonObject(from_owned=external_call["PyList_New", PyObjectPtr](0))\n'
+                    f'{ind}if not {var_name}._obj_ptr:\n'
+                    f'{ind}    raise Error("MemoryError")'
+                )
+            elif var_name in self.unicode_ord_vars and isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Name):
+                src_name = node.value.value.id
+                safety = self._check_subscript_safety(src_name, node.value.slice)
+                idx_code = self._emit_index_for_safety(node.value.slice, safety)
+                mojo_type = "Int"
+                self.var_types[var_name] = "_UnicodeOrd"
+                if safety == "inbounds":
+                    expr_code = f'external_call["PyUnicode_ReadChar", Int]({src_name}, {idx_code})'
+                else:
+                    expr_code = f'external_call["PyUnicode_ReadChar", Int]({src_name}, _checked_index({idx_code}, external_call["PyUnicode_GetLength", Int]({src_name})))'
+            elif var_name in self.pystr_local_vars and isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Name):
+                src_name = node.value.value.id
+                safety = self._check_subscript_safety(src_name, node.value.slice)
+                idx_code = self._emit_index_for_safety(node.value.slice, safety)
+                mojo_type = "_PyStr"
+                self.var_types[var_name] = "_PyStr"
+                if safety == "inbounds":
+                    expr_code = f"{src_name}[{idx_code}].copy()"
+                else:
+                    hlp = "_checked_pos_list_index" if safety == "nonneg" else "_checked_list_index"
+                    expr_code = f"{src_name}[{hlp}({idx_code}, len({src_name}))].copy()"
             elif var_name in self.codepoint_vars and isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Name):
                 src_name = node.value.value.id
-                idx_code = self.visit_expr(node.value.slice)
+                safety = self._check_subscript_safety(src_name, node.value.slice)
+                idx_code = self._emit_index_for_safety(node.value.slice, safety)
                 mojo_type = "Codepoint"
                 self.var_types[var_name] = "Codepoint"
-                expr_code = f"{src_name}.get_cp({idx_code})"
+                get_fn = "get_cp_unchecked" if safety == "inbounds" else "get_cp"
+                expr_code = f"{src_name}.{get_fn}({idx_code})"
             elif isinstance(node.value, ast.List) and len(node.value.elts) == 0:
                 expr_code = f"{mojo_type}()"
             elif mojo_type == "String" and isinstance(node.value, ast.Constant) and node.value.value == "":
@@ -1495,12 +2867,12 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
             else:
                 expr_code = self.visit_expr(node.value)
 
-            is_declared = any(var_name in s for s in self.scopes)
-            if not is_declared:
+            if is_declared:
+                self._invalidate_bounds({var_name})
+                return f"{self.indent()}{var_name} = {expr_code}"
+            else:
                 self.scopes[-1].add(var_name)
                 return f"{self.indent()}var {var_name}: {mojo_type} = {expr_code}"
-            else:
-                return f"{self.indent()}{var_name} = {expr_code}"
 
         elif isinstance(node, ast.Assign):
             if len(node.targets) != 1:
@@ -1519,12 +2891,96 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                 var_name = target.id
                 is_declared = any(var_name in s for s in self.scopes)
                 inferred_annot = ""
-                if var_name in self.codepoint_vars and isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Name):
+                if var_name in self.static_tuple_lists:
+                    st_elem, st_len, st_node = self.static_tuple_lists[var_name]
+                    st_type = f"StaticTuple[{st_elem}, {st_len}]"
+                    self.var_types[var_name] = st_type
+                    elts = [self.visit_expr(e) for e in st_node.elts]
+                    if not is_declared:
+                        self.scopes[-1].add(var_name)
+                        return f"{self.indent()}var {var_name} = {st_type}({', '.join(elts)})"
+                    return f"{self.indent()}{var_name} = {st_type}({', '.join(elts)})"
+                if (
+                    not is_declared
+                    and isinstance(node.value, ast.BoolOp)
+                    and isinstance(node.value.op, ast.Or)
+                    and len(node.value.values) == 2
+                ):
+                    pystr_vars = {k for k, vt in self.var_types.items() if vt == "_PyStr"}
+                    rep = _opt_analysis.find_repeated_pystr_ord(node.value.values[1], pystr_vars)
+                    if rep is not None:
+                        r_seq, r_idx, r_dump = rep
+                        self.scopes[-1].add(var_name)
+                        self.var_types[var_name] = "Bool"
+                        c0_code = self._emit_cond_expr(node.value.values[0])
+                        snap = self._snapshot_bounds()
+                        d0 = node.value.values[0]
+                        if isinstance(d0, ast.Compare) and len(d0.ops) == 1 and isinstance(d0.ops[0], ast.Eq):
+                            dec0 = _opt_analysis.decompose_affine_index(d0.left)
+                            if dec0 is not None and dec0[0] is not None:
+                                bv0, c0_off = dec0
+                                r0 = d0.comparators[0]
+                                c0_rhs = _opt_analysis._is_exact_int_const(r0)
+                                if c0_off == 0 and c0_rhs == 0:
+                                    self.var_min_val[bv0] = max(self.var_min_val.get(bv0, 0), 1)
+                                elif isinstance(r0, ast.Name) and r0.id in self.seq_len_vars and r_seq in self.seq_len_vars[r0.id]:
+                                    self.bound_facts.setdefault(bv0, []).append((r_seq, 0, c0_off))
+                        cse_var = self._next_tmp("_cse_ord")
+                        r_safety = self._check_subscript_safety(r_seq, r_idx)
+                        r_idx_code = self._emit_index_for_safety(r_idx, r_safety)
+                        ord_fn = "get_ord_unchecked" if r_safety == "inbounds" else "get_ord"
+                        rhs_rep = self._replace_cse_sub(node.value.values[1], r_seq, r_dump, cse_var)
+                        self.cse_ord_map[cse_var] = cse_var
+                        try:
+                            c1_code = self._emit_cond_expr(rhs_rep)
+                        finally:
+                            self.cse_ord_map.pop(cse_var, None)
+                            self._restore_bounds(snap)
+                        ind = self.indent()
+                        return (
+                            f"{ind}var {var_name}: Bool = True\n"
+                            f"{ind}if not ({c0_code}):\n"
+                            f"{ind}    var {cse_var}: Int = {r_seq}.{ord_fn}({r_idx_code})\n"
+                            f"{ind}    {var_name} = {c1_code}"
+                        )
+                if self.slice_list_ret_var is not None and var_name == self.slice_list_ret_var:
+                    self.scopes[-1].add(var_name)
+                    self.var_types[var_name] = "_PyListObj"
+                    ind = self.indent()
+                    return (
+                        f'{ind}var {var_name} = PythonObject(from_owned=external_call["PyList_New", PyObjectPtr](0))\n'
+                        f'{ind}if not {var_name}._obj_ptr:\n'
+                        f'{ind}    raise Error("MemoryError")'
+                    )
+                if var_name in self.unicode_ord_vars and isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Name):
                     src_name = node.value.value.id
-                    idx_code = self.visit_expr(node.value.slice)
+                    safety = self._check_subscript_safety(src_name, node.value.slice)
+                    idx_code = self._emit_index_for_safety(node.value.slice, safety)
+                    self.var_types[var_name] = "_UnicodeOrd"
+                    inferred_annot = ": Int"
+                    if safety == "inbounds":
+                        expr_code = f'external_call["PyUnicode_ReadChar", Int]({src_name}, {idx_code})'
+                    else:
+                        expr_code = f'external_call["PyUnicode_ReadChar", Int]({src_name}, _checked_index({idx_code}, external_call["PyUnicode_GetLength", Int]({src_name})))'
+                elif var_name in self.pystr_local_vars and isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Name):
+                    src_name = node.value.value.id
+                    safety = self._check_subscript_safety(src_name, node.value.slice)
+                    idx_code = self._emit_index_for_safety(node.value.slice, safety)
+                    self.var_types[var_name] = "_PyStr"
+                    inferred_annot = ": _PyStr"
+                    if safety == "inbounds":
+                        expr_code = f"{src_name}[{idx_code}].copy()"
+                    else:
+                        hlp = "_checked_pos_list_index" if safety == "nonneg" else "_checked_list_index"
+                        expr_code = f"{src_name}[{hlp}({idx_code}, len({src_name}))].copy()"
+                elif var_name in self.codepoint_vars and isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Name):
+                    src_name = node.value.value.id
+                    safety = self._check_subscript_safety(src_name, node.value.slice)
+                    idx_code = self._emit_index_for_safety(node.value.slice, safety)
                     self.var_types[var_name] = "Codepoint"
                     inferred_annot = ": Codepoint"
-                    expr_code = f"{src_name}.get_cp({idx_code})"
+                    get_fn = "get_cp_unchecked" if safety == "inbounds" else "get_cp"
+                    expr_code = f"{src_name}.{get_fn}({idx_code})"
                 elif isinstance(node.value, ast.List) and len(node.value.elts) == 0:
                     inferred_type = self.var_types.get(var_name, self.ret_mojo_type)
                     self.var_types.setdefault(var_name, inferred_type)
@@ -1559,6 +3015,7 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                     self.scopes[-1].add(var_name)
                     return f"{self.indent()}var {var_name}{inferred_annot} = {expr_code}"
                 else:
+                    self._invalidate_bounds({var_name})
                     return f"{self.indent()}{var_name} = {expr_code}"
             else:
                 raise ASTTranspileError(f"Unsupported assignment target: {type(target).__name__}")
@@ -1584,11 +3041,11 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                 arr_type = self.var_types.get(arr_name)
                 idx_code = self.visit_expr(node.target.slice)
                 val_code = self.visit_expr(node.value)
-                len_expr = f"len({arr_name})"
+                len_expr = self.active_ptr_lens.get(arr_name, f"len({arr_name})")
                 tmp_idx = self._next_tmp("_hot_idx")
-                index_helper = "_checked_list_index" if self._is_python_list(node.target.value) else "_checked_index"
+                index_helper = "_checked_list_index" if (self._is_python_list(node.target.value) or arr_name in self.active_ptr_lens) else "_checked_index"
                 lines = [f"{self.indent()}var {tmp_idx} = {index_helper}({idx_code}, {len_expr})"]
-                target_elem = f"{arr_name}[{tmp_idx}]"
+                target_elem = f"{arr_name}[unsafe_offset={tmp_idx}]" if arr_name in self.active_ptr_lens else f"{arr_name}[{tmp_idx}]"
                 helper = next((h for cls, h in op_helper_map.items() if isinstance(node.op, cls)), None)
                 if helper and arr_type in ("List[Int]", "List[Float64]"):
                     lines.append(f"{self.indent()}{target_elem} = {helper}({target_elem}, {val_code})")
@@ -1614,32 +3071,92 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                 return f"{self.indent()}{var_name}.write({expr_code})"
 
             expr_code = self.visit_expr(node.value)
+            if self.ptr_np_tracking and isinstance(node.op, ast.Div):
+                l_np = f"{self.ptr_np_prefix}{var_name}" if var_name in self.ptr_np_vars else "False"
+                r_np = self._emit_is_np(node.value)
+                if l_np != "False" or r_np != "False":
+                    self._invalidate_bounds({var_name})
+                    return f"{self.indent()}{var_name} = _checked_np_div({var_name}, {l_np}, {expr_code}, {r_np})"
+            if isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+                _lv_iv = _opt_analysis.eval_int_interval(ast.Name(id=var_name, ctx=ast.Load()), self.int_intervals, self.pure_int_vars)
+                _rv_iv = _opt_analysis.eval_int_interval(node.value, self.int_intervals, self.pure_int_vars)
+                if _lv_iv is not None and _rv_iv is not None:
+                    _fake_b = ast.BinOp(left=ast.Name(id=var_name, ctx=ast.Load()), op=node.op, right=node.value)
+                    if _opt_analysis.eval_int_interval(_fake_b, self.int_intervals, self.pure_int_vars) is not None:
+                        op_sym = self.visit_op(node.op)
+                        self._invalidate_bounds({var_name})
+                        return f"{self.indent()}{var_name} {op_sym}= {expr_code}"
             helper = next((h for cls, h in op_helper_map.items() if isinstance(node.op, cls)), None)
+            self._invalidate_bounds({var_name})
             if helper:
                 return f"{self.indent()}{var_name} = {helper}({var_name}, {expr_code})"
             op = self.visit_op(node.op)
             return f"{self.indent()}{var_name} {op}= {expr_code}"
 
         elif isinstance(node, ast.If):
+            # Detect single-branch `if A and ... and OrExprWithRepeatedSub:` -> nested guarded CSE
+            pystr_vars = {k for k, vt in self.var_types.items() if vt == "_PyStr"}
+            if not node.orelse and isinstance(node.test, ast.BoolOp) and isinstance(node.test.op, ast.And) and len(node.test.values) >= 2:
+                last_conj = node.test.values[-1]
+                rep = _opt_analysis.find_repeated_pystr_ord(last_conj, pystr_vars)
+                if rep is not None:
+                    r_seq, r_idx, r_dump = rep
+                    lead_expr = node.test.values[0] if len(node.test.values) == 2 else ast.BoolOp(op=ast.And(), values=node.test.values[:-1])
+                    lead_code = self._emit_cond_expr(lead_expr)
+                    snap = self._snapshot_bounds()
+                    self._add_cond_bounds(lead_expr, self.bound_facts, self.var_min_val)
+                    cse_var = self._next_tmp("_cse_ord")
+                    r_safety = self._check_subscript_safety(r_seq, r_idx)
+                    r_idx_code = self._emit_index_for_safety(r_idx, r_safety)
+                    ord_fn = "get_ord_unchecked" if r_safety == "inbounds" else "get_ord"
+                    last_rep = self._replace_cse_sub(last_conj, r_seq, r_dump, cse_var)
+                    self.cse_ord_map[cse_var] = cse_var
+                    try:
+                        last_code = self._emit_cond_expr(last_rep)
+                    finally:
+                        self.cse_ord_map.pop(cse_var, None)
+                    ind0 = self.indent()
+                    lines = [
+                        f"{ind0}if {lead_code}:",
+                        f"{ind0}    var {cse_var}: Int = {r_seq}.{ord_fn}({r_idx_code})",
+                        f"{ind0}    if {last_code}:",
+                    ]
+                    self.indent_level += 2
+                    self.scopes.append(set())
+                    self._add_cond_bounds(last_conj, self.bound_facts, self.var_min_val)
+                    for s in node.body:
+                        lines.append(self.visit_stmt(s))
+                    self.scopes.pop()
+                    self.indent_level -= 2
+                    self._restore_bounds(snap)
+                    self._invalidate_bounds(_opt_analysis.collect_assigned_names(node))
+                    return "\n".join(lines)
+
             test_code = self._emit_cond_expr(node.test)
+            snap = self._snapshot_bounds()
             lines = [f"{self.indent()}if {test_code}:"]
             self.indent_level += 1
             self.scopes.append(set())
+            self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
             for s in node.body:
                 lines.append(self.visit_stmt(s))
             self.scopes.pop()
             self.indent_level -= 1
+            self._restore_bounds(snap)
             curr_orelse = node.orelse
             while curr_orelse:
                 if len(curr_orelse) == 1 and isinstance(curr_orelse[0], ast.If):
                     elif_stmt = curr_orelse[0]
                     lines.append(f"{self.indent()}elif {self._emit_cond_expr(elif_stmt.test)}:")
+                    snap_el = self._snapshot_bounds()
                     self.indent_level += 1
                     self.scopes.append(set())
+                    self._add_cond_bounds(elif_stmt.test, self.bound_facts, self.var_min_val)
                     for s in elif_stmt.body:
                         lines.append(self.visit_stmt(s))
                     self.scopes.pop()
                     self.indent_level -= 1
+                    self._restore_bounds(snap_el)
                     curr_orelse = elif_stmt.orelse
                 else:
                     lines.append(f"{self.indent()}else:")
@@ -1650,17 +3167,62 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                     self.scopes.pop()
                     self.indent_level -= 1
                     break
+            self._invalidate_bounds(_opt_analysis.collect_assigned_names(node))
             return "\n".join(lines)
 
         elif isinstance(node, ast.For):
             if not isinstance(node.target, ast.Name):
                 raise ASTTranspileError("Only simple variable loop targets are supported")
             var_name = node.target.id
+            body_mutated = set()
+            for b in node.body:
+                body_mutated |= _opt_analysis.collect_assigned_names(b)
+            # Outer bounds on variables mutated in the loop cannot hold across iterations
+            self._invalidate_bounds(body_mutated)
+            snap = self._snapshot_bounds()
+
             if isinstance(node.iter, ast.Call) and isinstance(node.iter.func, ast.Name) and node.iter.func.id == "range":
                 range_args = [self.visit_expr(a) for a in node.iter.args]
                 iter_code = f"range({', '.join(range_args)})"
                 loop_var_type = "Int"
 
+                if var_name not in body_mutated:
+                    rargs = node.iter.args
+                    start_min = 0
+                    stop_node = None
+                    if len(rargs) == 1:
+                        stop_node = rargs[0]
+                    elif len(rargs) == 2:
+                        c0 = _opt_analysis._is_exact_int_const(rargs[0])
+                        if c0 is not None and c0 >= 0:
+                            start_min = c0
+                            stop_node = rargs[1]
+                    if stop_node is not None and start_min >= 0:
+                        self.var_min_val[var_name] = start_min
+                        lst = self.bound_facts.setdefault(var_name, [])
+                        c_stop = _opt_analysis._is_exact_int_const(stop_node)
+                        if c_stop is not None and c_stop > 0:
+                            for seq_n, flen in self.fixed_seq_lens.items():
+                                if flen >= c_stop:
+                                    lst.append((seq_n, -start_min, flen - c_stop))
+                        elif isinstance(stop_node, ast.Name) and stop_node.id in self.seq_len_vars:
+                            for seq_n in self.seq_len_vars[stop_node.id]:
+                                lst.append((seq_n, -start_min, 0))
+                        elif isinstance(stop_node, ast.Call) and isinstance(stop_node.func, ast.Name) and stop_node.func.id == "len" and len(stop_node.args) == 1 and isinstance(stop_node.args[0], ast.Name):
+                            sn0 = stop_node.args[0].id
+                            if sn0 in self.ro_seqs:
+                                for seq_n in self.eq_len_groups.get(sn0, {sn0}):
+                                    lst.append((seq_n, -start_min, 0))
+                        elif isinstance(stop_node, ast.BinOp) and isinstance(stop_node.op, ast.Add):
+                            c_add = _opt_analysis._is_exact_int_const(stop_node.right)
+                            if isinstance(stop_node.left, ast.Name) and c_add is not None and c_add >= 0:
+                                bv = stop_node.left.id
+                                if bv in self.seq_len_vars:
+                                    for seq_n in self.seq_len_vars[bv]:
+                                        lst.append((seq_n, -start_min, -c_add))
+                                for pl_seq, (pl_v, pl_off) in self.plus_len_seqs.items():
+                                    if pl_v == bv and pl_off >= c_add:
+                                        lst.append((pl_seq, -start_min, pl_off - c_add))
             else:
                 iter_expr = self.visit_expr(node.iter)
                 iter_t = self.var_types.get(iter_expr)
@@ -1674,10 +3236,20 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                         "List[Float64]": "Float64",
                         "List[Bool]": "Bool",
                         "List[String]": "String",
+                        "List[_PyStr]": "_PyStr",
                     }
                     loop_var_type = elem_t_map.get(iter_t or "", "")
 
+            licm_cands = self._collect_float_licm(node.body, body_mutated | {var_name})
             lines = []
+            prev_licm = dict(self.licm_expr_map)
+            for l_node, l_dk in licm_cands:
+                l_val = self.visit_expr(l_node)
+                l_tmp = self._next_tmp("_licm")
+                lines.append(f"{self.indent()}var {l_tmp}: Float64 = {l_val}")
+                self.var_types[l_tmp] = "Float64"
+                self.licm_expr_map[l_dk] = l_tmp
+
             lines.append(f"{self.indent()}for {var_name} in {iter_code}:")
             self.indent_level += 1
             self.scopes.append({var_name})
@@ -1692,18 +3264,76 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                 self.var_types.pop(var_name, None)
             self.scopes.pop()
             self.indent_level -= 1
+            self.licm_expr_map = prev_licm
+            self._restore_bounds(snap)
+            self._invalidate_bounds(body_mutated | {var_name})
             return "\n".join(lines)
 
         elif isinstance(node, ast.While):
-            lines = []
+            body_mutated = set()
+            for b in node.body:
+                body_mutated |= _opt_analysis.collect_assigned_names(b)
+            self._invalidate_bounds(body_mutated)
+            snap = self._snapshot_bounds()
+
+            licm_cands = self._collect_float_licm(node.body, body_mutated)
+            pre_licm_lines = []
+            prev_licm = dict(self.licm_expr_map)
+            for l_node, l_dk in licm_cands:
+                l_val = self.visit_expr(l_node)
+                l_tmp = self._next_tmp("_licm")
+                pre_licm_lines.append(f"{self.indent()}var {l_tmp}: Float64 = {l_val}")
+                self.var_types[l_tmp] = "Float64"
+                self.licm_expr_map[l_dk] = l_tmp
+
+            pystr_vars = {k for k, vt in self.var_types.items() if vt == "_PyStr"}
+            if isinstance(node.test, ast.BoolOp) and isinstance(node.test.op, ast.And) and len(node.test.values) >= 2:
+                last_conj = node.test.values[-1]
+                rep = _opt_analysis.find_repeated_pystr_ord(last_conj, pystr_vars)
+                if rep is not None:
+                    r_seq, r_idx, r_dump = rep
+                    lead_expr = node.test.values[0] if len(node.test.values) == 2 else ast.BoolOp(op=ast.And(), values=node.test.values[:-1])
+                    lead_code = self._emit_cond_expr(lead_expr)
+                    lines = [*pre_licm_lines, f"{self.indent()}while {lead_code}:"]
+                    self.indent_level += 1
+                    self.scopes.append(set())
+                    self._add_cond_bounds(lead_expr, self.bound_facts, self.var_min_val)
+                    cse_var = self._next_tmp("_cse_ord")
+                    r_safety = self._check_subscript_safety(r_seq, r_idx)
+                    r_idx_code = self._emit_index_for_safety(r_idx, r_safety)
+                    ord_fn = "get_ord_unchecked" if r_safety == "inbounds" else "get_ord"
+                    last_rep = self._replace_cse_sub(last_conj, r_seq, r_dump, cse_var)
+                    self.cse_ord_map[cse_var] = cse_var
+                    try:
+                        last_code = self._emit_cond_expr(last_rep)
+                    finally:
+                        self.cse_ord_map.pop(cse_var, None)
+                    lines.append(f"{self.indent()}var {cse_var}: Int = {r_seq}.{ord_fn}({r_idx_code})")
+                    lines.append(f"{self.indent()}if not ({last_code}):")
+                    lines.append(f"{self.indent()}    break")
+                    self._add_cond_bounds(last_conj, self.bound_facts, self.var_min_val)
+                    for s in node.body:
+                        lines.append(self.visit_stmt(s))
+                    self.scopes.pop()
+                    self.indent_level -= 1
+                    self.licm_expr_map = prev_licm
+                    self._restore_bounds(snap)
+                    self._invalidate_bounds(body_mutated)
+                    return "\n".join(lines)
+
+            lines = list(pre_licm_lines)
             test_code = self._emit_cond_expr(node.test)
             lines.append(f"{self.indent()}while {test_code}:")
             self.indent_level += 1
             self.scopes.append(set())
+            self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
             for s in node.body:
                 lines.append(self.visit_stmt(s))
             self.scopes.pop()
             self.indent_level -= 1
+            self.licm_expr_map = prev_licm
+            self._restore_bounds(snap)
+            self._invalidate_bounds(body_mutated)
             return "\n".join(lines)
 
         elif isinstance(node, ast.Pass):
@@ -1716,6 +3346,39 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
             return f"{self.indent()}continue"
 
         elif isinstance(node, ast.Expr):
+            if (
+                self.slice_list_ret_var is not None
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Attribute)
+                and node.value.func.attr == "append"
+                and isinstance(node.value.func.value, ast.Name)
+                and node.value.func.value.id == self.slice_list_ret_var
+                and len(node.value.args) == 1
+                and isinstance(node.value.args[0], ast.Subscript)
+                and isinstance(node.value.args[0].value, ast.Name)
+                and isinstance(node.value.args[0].slice, ast.Slice)
+            ):
+                sub_node = node.value.args[0]
+                src_p = sub_node.value.id  # type: ignore[attr-defined]
+                sl = sub_node.slice  # type: ignore[attr-defined]
+                ind = self.indent()
+                tn = self._next_tmp("_sln")
+                tb = self._next_tmp("_slb")
+                ts = self._next_tmp("_subp")
+                trc = self._next_tmp("_apprc")
+                s_code = self.visit_expr(sl.lower) if sl.lower is not None else "0"
+                e_code = self.visit_expr(sl.upper) if sl.upper is not None else tn
+                return (
+                    f'{ind}var {tn} = external_call["PyUnicode_GetLength", Int]({src_p})\n'
+                    f'{ind}var {tb} = _py_slice_clamp({s_code}, {e_code}, {tn})\n'
+                    f'{ind}var {ts} = external_call["PyUnicode_Substring", PyObjectPtr]({src_p}, {tb}[0], {tb}[1])\n'
+                    f'{ind}if not {ts}:\n'
+                    f'{ind}    raise Error("MemoryError")\n'
+                    f'{ind}var {trc} = external_call["PyList_Append", c_int]({self.slice_list_ret_var}._obj_ptr, {ts})\n'
+                    f'{ind}external_call["Py_DecRef", NoneType]({ts})\n'
+                    f'{ind}if {trc} != 0:\n'
+                    f'{ind}    raise Error("MemoryError")'
+                )
             expr_code = self.visit_expr(node.value)
             return f"{self.indent()}{expr_code}"
 
@@ -1723,6 +3386,10 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
             raise ASTTranspileError(f"Unsupported statement type: {type(node).__name__}")
 
     def visit_expr(self, node: ast.expr) -> str:
+        if self.licm_expr_map and isinstance(node, ast.BinOp):
+            _licm_hit = self.licm_expr_map.get(ast.dump(node))
+            if _licm_hit is not None:
+                return _licm_hit
         if not isinstance(node, ast.Constant):
             c_val = _eval_constant_expr(node)
             if c_val is not None:
@@ -1744,12 +3411,38 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
             return node.id
 
         elif isinstance(node, ast.Subscript):
+            if isinstance(node.value, ast.Name) and node.value.id in self.active_ptr_lens:
+                if isinstance(node.slice, ast.Slice):
+                    raise ASTTranspileError("Pointer buffer slicing is not supported in native AST compilation")
+                seq_n = node.value.id
+                ptr_len = self.active_ptr_lens[seq_n]
+                safety = self._check_subscript_safety(seq_n, node.slice)
+                idx = self._emit_index_for_safety(node.slice, safety)
+                if safety == "inbounds":
+                    return f"{seq_n}[unsafe_offset={idx}]"
+                if safety == "nonneg":
+                    return f"{seq_n}[unsafe_offset=_checked_pos_list_index({idx}, {ptr_len})]"
+                return f"{seq_n}[unsafe_offset=_checked_list_index({idx}, {ptr_len})]"
+            if isinstance(node.value, ast.Name) and node.value.id in self.static_tuple_lens:
+                if isinstance(node.slice, ast.Slice):
+                    raise ASTTranspileError("List slicing is not supported in native AST compilation")
+                seq_n = node.value.id
+                slen = self.static_tuple_lens[seq_n]
+                safety = self._check_subscript_safety(seq_n, node.slice)
+                idx = self._emit_index_for_safety(node.slice, safety)
+                if safety == "inbounds":
+                    return f"{seq_n}[{idx}]"
+                hlp = "_checked_pos_list_index" if safety == "nonneg" else "_checked_list_index"
+                return f"{seq_n}[{hlp}({idx}, {slen})]"
             val = self.visit_expr(node.value)
             val_type = self.var_types.get(node.value.id) if isinstance(node.value, ast.Name) else None
             if val_type == "_PyStr":
                 if isinstance(node.slice, ast.Slice):
                     return self._emit_slice_expr(val, node.slice, as_method=True)
-                idx = self.visit_expr(node.slice)
+                safety = self._check_subscript_safety(node.value.id, node.slice)  # type: ignore[arg-type]
+                idx = self._emit_index_for_safety(node.slice, safety)
+                if safety == "inbounds":
+                    return f"String({val}.get_cp_unchecked({idx}))"
                 return f"{val}[{idx}]"
             elif val_type == "String":
                 if isinstance(node.slice, ast.Slice):
@@ -1759,12 +3452,19 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
             else:
                 if isinstance(node.slice, ast.Slice):
                     raise ASTTranspileError("List slicing is not supported in native AST compilation")
-                idx = self.visit_expr(node.slice)
+                safety = self._check_subscript_safety(node.value.id, node.slice) if isinstance(node.value, ast.Name) else "checked"
+                idx = self._emit_index_for_safety(node.slice, safety)
+                if safety == "inbounds":
+                    return f"{val}[{idx}]"
 
                 helper = "_checked_index"
                 if self._is_python_list(node.value):
-                    helper = ("_checked_list_assignment_index" if isinstance(node.ctx, ast.Store)
-                              else "_checked_list_index")
+                    if isinstance(node.ctx, ast.Store):
+                        helper = "_checked_list_assignment_index"
+                    elif safety == "nonneg":
+                        helper = "_checked_pos_list_index"
+                    else:
+                        helper = "_checked_list_index"
                 return f"{val}[{helper}({idx}, len({val}))]"
 
         elif isinstance(node, ast.List):
@@ -1776,6 +3476,15 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
         elif isinstance(node, ast.BinOp):
             left = self.visit_expr(node.left)
             right = self.visit_expr(node.right)
+            if isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+                op_sym = self.visit_op(node.op)
+                if self._proven_safe_int_depth > 0 and _opt_analysis.is_pure_int_expr(node, self.pure_int_vars):
+                    return f"({left} {op_sym} {right})"
+                _liv = _opt_analysis.eval_int_interval(node.left, self.int_intervals, self.pure_int_vars)
+                _riv = _opt_analysis.eval_int_interval(node.right, self.int_intervals, self.pure_int_vars)
+                if _liv is not None and _riv is not None:
+                    if _opt_analysis.eval_int_interval(node, self.int_intervals, self.pure_int_vars) is not None:
+                        return f"({left} {op_sym} {right})"
             if isinstance(node.op, ast.Add):
                 return f"_checked_add({left}, {right})"
             elif isinstance(node.op, ast.Sub):
@@ -1783,6 +3492,28 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
             elif isinstance(node.op, ast.Mult):
                 return f"_checked_mul({left}, {right})"
             elif isinstance(node.op, ast.Div):
+                if isinstance(node.right, ast.Constant) and type(node.right.value) in (int, float) and float(node.right.value) != 0.0:
+                    _rv = float(node.right.value)
+                    _is_pow2 = False
+                    if _py_math.isfinite(_rv):
+                        _m, _exp = _py_math.frexp(abs(_rv))
+                        _is_pow2 = (_m == 0.5 and -1021 <= _exp <= 1023)
+                    if _is_pow2:
+                        _inv_rv = repr(1.0 / _rv)
+                        if _opt_analysis.is_pure_int_expr(node.left, self.pure_int_vars):
+                            return f"(Float64({left}) * {_inv_rv})"
+                        if self._expr_is_float64(node.left):
+                            return f"({left} * {_inv_rv})"
+                    else:
+                        if _opt_analysis.is_pure_int_expr(node.left, self.pure_int_vars):
+                            return f"(Float64({left}) / {repr(_rv)})"
+                        if self._expr_is_float64(node.left):
+                            return f"({left} / {repr(_rv)})"
+                if self.ptr_np_tracking:
+                    l_np = self._emit_is_np(node.left)
+                    r_np = self._emit_is_np(node.right)
+                    if l_np != "False" or r_np != "False":
+                        return f"_checked_np_div({left}, {l_np}, {right}, {r_np})"
                 return f"_checked_div({left}, {right})"
             elif isinstance(node.op, ast.FloorDiv):
                 return f"_checked_floordiv({left}, {right})"
@@ -1826,18 +3557,41 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
             def _is_cp_var(n: ast.expr) -> bool:
                 return isinstance(n, ast.Name) and self.var_types.get(n.id) == "Codepoint"
 
+            def _is_cse_ord_var(n: ast.expr) -> bool:
+                return isinstance(n, ast.Name) and (n.id in self.cse_ord_map or self.var_types.get(n.id) == "_UnicodeOrd")
+
+            def _is_unicode_sub(n: ast.expr) -> bool:
+                return (
+                    isinstance(n, ast.Subscript)
+                    and isinstance(n.value, ast.Name)
+                    and self.var_types.get(n.value.id) == "_PyUnicodePtr"
+                    and not isinstance(n.slice, ast.Slice)
+                )
+
             def _is_single_char_const(n: ast.expr) -> bool:
                 return isinstance(n, ast.Constant) and isinstance(n.value, str) and len(n.value) == 1
 
             all_items = [node.left] + list(node.comparators)
-            has_char_subj = any(_is_pystr_sub(x) or _is_cp_var(x) for x in all_items)
-            all_char_compat = all(_is_pystr_sub(x) or _is_cp_var(x) or _is_single_char_const(x) for x in all_items)
+            has_char_subj = any(_is_pystr_sub(x) or _is_unicode_sub(x) or _is_cp_var(x) or _is_cse_ord_var(x) for x in all_items)
+            all_char_compat = all(_is_pystr_sub(x) or _is_unicode_sub(x) or _is_cp_var(x) or _is_cse_ord_var(x) or _is_single_char_const(x) for x in all_items)
 
             if has_char_subj and all_char_compat:
                 def _as_ord(n: ast.expr) -> str:
+                    if _is_cse_ord_var(n):
+                        return n.id  # type: ignore[attr-defined]
+                    if _is_unicode_sub(n):
+                        vname = n.value.id  # type: ignore[attr-defined]
+                        safety = self._check_subscript_safety(vname, n.slice)  # type: ignore[attr-defined]
+                        idx_c = self._emit_index_for_safety(n.slice, safety)  # type: ignore[attr-defined]
+                        if safety == "inbounds":
+                            return f'external_call["PyUnicode_ReadChar", Int]({vname}, {idx_c})'
+                        return f'external_call["PyUnicode_ReadChar", Int]({vname}, _checked_index({idx_c}, external_call["PyUnicode_GetLength", Int]({vname})))'
                     if _is_pystr_sub(n):
                         vname = n.value.id  # type: ignore[attr-defined]
-                        return f"{vname}.get_ord({self.visit_expr(n.slice)})"  # type: ignore[attr-defined]
+                        safety = self._check_subscript_safety(vname, n.slice)  # type: ignore[attr-defined]
+                        idx_c = self._emit_index_for_safety(n.slice, safety)  # type: ignore[attr-defined]
+                        ord_fn = "get_ord_unchecked" if safety == "inbounds" else "get_ord"
+                        return f"{vname}.{ord_fn}({idx_c})"
                     if _is_cp_var(n):
                         return f"Int({self.visit_expr(n)})"
                     return str(ord(n.value))  # type: ignore[attr-defined]
@@ -1880,15 +3634,32 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
             return f"({' '.join(parts)})"
 
         elif isinstance(node, ast.BoolOp):
-            op = "and" if isinstance(node.op, ast.And) else "or"
+            if isinstance(node.op, ast.And):
+                snap = self._snapshot_bounds()
+                values = []
+                try:
+                    for v in node.values:
+                        values.append(self._emit_cond_expr(v))
+                        self._add_cond_bounds(v, self.bound_facts, self.var_min_val)
+                finally:
+                    self._restore_bounds(snap)
+                return f"({' and '.join(values)})"
             values = [self._emit_cond_expr(v) for v in node.values]
-            return f"({(' ' + op + ' ').join(values)})"
+            return f"({' or '.join(values)})"
 
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 fn_name = node.func.id
                 args = [self.visit_expr(a) for a in node.args]
                 if fn_name == "len":
+                    if len(node.args) == 1 and isinstance(node.args[0], ast.Name):
+                        aname = node.args[0].id
+                        if aname in self.unicode_ptr_vars:
+                            return f'external_call["PyUnicode_GetLength", Int]({aname})'
+                        if aname in self.active_ptr_lens:
+                            return self.active_ptr_lens[aname]
+                        if aname in self.static_tuple_lens:
+                            return str(self.static_tuple_lens[aname])
                     return f"_len({', '.join(args)})"
                 elif fn_name == "ord":
                     if len(node.args) != 1:
@@ -1897,12 +3668,28 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                     if (
                         isinstance(a0, ast.Subscript)
                         and isinstance(a0.value, ast.Name)
+                        and self.var_types.get(a0.value.id) == "_PyUnicodePtr"
+                        and not isinstance(a0.slice, ast.Slice)
+                    ):
+                        safety = self._check_subscript_safety(a0.value.id, a0.slice)
+                        idx_c = self._emit_index_for_safety(a0.slice, safety)
+                        if safety == "inbounds":
+                            return f'external_call["PyUnicode_ReadChar", Int]({a0.value.id}, {idx_c})'
+                        return f'external_call["PyUnicode_ReadChar", Int]({a0.value.id}, _checked_index({idx_c}, external_call["PyUnicode_GetLength", Int]({a0.value.id})))'
+                    if (
+                        isinstance(a0, ast.Subscript)
+                        and isinstance(a0.value, ast.Name)
                         and self.var_types.get(a0.value.id) == "_PyStr"
                         and not isinstance(a0.slice, ast.Slice)
                     ):
-                        return f"{a0.value.id}.get_ord({self.visit_expr(a0.slice)})"
+                        safety = self._check_subscript_safety(a0.value.id, a0.slice)
+                        idx_c = self._emit_index_for_safety(a0.slice, safety)
+                        ord_fn = "get_ord_unchecked" if safety == "inbounds" else "get_ord"
+                        return f"{a0.value.id}.{ord_fn}({idx_c})"
                     if isinstance(a0, ast.Constant) and isinstance(a0.value, str) and len(a0.value) == 1:
                         return str(ord(a0.value))
+                    if isinstance(a0, ast.Name) and self.var_types.get(a0.id) == "_UnicodeOrd":
+                        return args[0]
                     if isinstance(a0, ast.Name) and self.var_types.get(a0.id) == "Codepoint":
                         return f"Int({args[0]})"
                     return f"_py_ord({args[0]})"
@@ -1918,6 +3705,8 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                     return f"String({', '.join(args)})"
                 elif fn_name in ("min", "max", "int", "float"):
                     if fn_name == "int":
+                        if len(node.args) == 1 and isinstance(node.args[0], ast.Name) and self.var_types.get(node.args[0].id) == "Codepoint":
+                            return f"_py_int_cp({args[0]})"
                         return f"Int({', '.join(args)})"
                     if fn_name == "float":
                         return f"Float64({', '.join(args)})"
@@ -1925,10 +3714,14 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{ret_mojo_type}, Int
                 elif fn_name == "range":
                     return f"range({', '.join(args)})"
                 elif fn_name in self.known_funcs:
-                    conv_args = [
-                        f"{a_str}.to_string()" if isinstance(a_node, ast.Name) and self.var_types.get(a_node.id) == "_PyStr" else a_str
-                        for a_node, a_str in zip(node.args, args)
-                    ]
+                    callee_pystr = self.func_pystr_params.get(fn_name, set())
+                    conv_args = []
+                    for idx_a, (a_node, a_str) in enumerate(zip(node.args, args)):
+                        is_ps = isinstance(a_node, ast.Name) and self.var_types.get(a_node.id) == "_PyStr"
+                        if idx_a in callee_pystr:
+                            conv_args.append(a_str if is_ps else f"_PyStr({a_str})")
+                        else:
+                            conv_args.append(f"{a_str}.to_string()" if is_ps else a_str)
                     return f"_native_{fn_name}({', '.join(conv_args)})"
                 else:
                     return f"{fn_name}({', '.join(args)})"
@@ -2096,7 +3889,21 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         for name in callers:
             return_origins[name].reason = "callee return semantics are unproven"
         unproven.update(callers)
-    transpiler = MojoASTTranspiler(mod_name, known_funcs=all_func_names, return_origins=return_origins)
+    func_pystr_params, func_pystr_list_params = _opt_analysis.collect_pystr_params_and_lists(
+        [*helper_nodes, *target_nodes],
+        parse_type_annotation,
+        return_origins,
+        _borrowed_list_is_read_only,
+    )
+
+    transpiler = MojoASTTranspiler(
+        mod_name,
+        known_funcs=all_func_names,
+        return_origins=return_origins,
+        meta_idx=len(layout.constants),
+        func_pystr_params=func_pystr_params,
+        func_pystr_list_params=func_pystr_list_params,
+    )
     export_regs = []
     wrappers = []
     native_funcs = []
@@ -2126,8 +3933,12 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
     native_block = "\n\n".join(native_funcs)
 
     mojo_source = f"""from std.python import Python, PythonObject
+from std.python._cpython import PyObjectPtr
 from std.python.bindings import PythonModuleBuilder
 from std.collections import List
+from std.utils import StaticTuple
+from std.ffi import c_int
+from std.memory import Pointer, UnsafePointer
 from std.os import abort
 import std.math as math
 

@@ -1,8 +1,18 @@
 {
+  "compiler_version": "Mojo 1.2.0 (2016d0cd)",
+  "context": {
+    "abi": "4ec8604f24ecbf151ced44ed6dd05a1822fc0e81dcb955d55781f70815d2ccb7",
+    "compiler_version": "Mojo 1.2.0 (2016d0cd)",
+    "implementation": "eb979497716d77627a2403c6f8c88b86d3e20f6c6b6290e23e6ddb0c4a60522a",
+    "launcher": "/home/gaurav/mojo-hotloop/.venv/bin/mojo",
+    "settings": "5c23e166b1f1cd395d037e5b668c60f3e48c181dbe7fbc5a2b9700dc7482c5ab",
+    "toolchain": "3a59b45400ee1726e18507644e1429bc246b47625a179f86e44a29f398b074e2"
+  },
+  "generated_sha256": "4ad87b7cbfcccb2759dc97bed6a3ef7e424f25e2454550ef73aebcc2db652f2e",
+  "module": "fast",
+  "schema": 4,
+  "so_sha256": "f5032a63a77cb96ef58eb7d94322f0d6e058f2dc9c5972abf3cf8487153793ec",
   "source_file": "original.py",
   "source_sha256": "a7f6ea07b4b74ff699c2b0463f59135ca84231d45ac06027650ec5ad26dba767",
-  "so_sha256": "6b95992cfde2e7a5946a1f44bd24e59a207c67f99a593419f0c2636d498df342",
-  "compiler_version": "Mojo 1.2.0 (2016d0cd)",
-  "transpiler_version": "0.2.0-ast",
-  "build_timestamp": 1794930605.4763932
+  "transpiler_version": "0.2.1-ast"
 }

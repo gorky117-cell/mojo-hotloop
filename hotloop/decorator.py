@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import array
+import ast
 import functools
 import hashlib
 import importlib.machinery
@@ -20,6 +22,7 @@ import importlib.util
 import inspect
 import os
 import sys
+import textwrap
 import threading
 import time
 import types
@@ -191,36 +194,196 @@ def _find_and_load_native_fn(fn: Callable):
 def _is_strict_active(explicit_strict: bool) -> bool:
     if explicit_strict:
         return True
-    val = os.environ.get("HOTLOOP_STRICT", "").strip().lower()
+    if "HOTLOOP_STRICT" not in os.environ:
+        return False
+    val = os.environ["HOTLOOP_STRICT"].strip().lower()
     return val in ("1", "true", "yes")
 
 def _is_force_native(explicit_force: bool, explicit_strict: bool) -> bool:
     if explicit_force or explicit_strict:
         return True
-    val = os.environ.get("HOTLOOP_FORCE_NATIVE", "").strip().lower()
+    if "HOTLOOP_FORCE_NATIVE" not in os.environ:
+        return False
+    val = os.environ["HOTLOOP_FORCE_NATIVE"].strip().lower()
     return val in ("1", "true", "yes")
 
-def _is_slower_workload(args: Tuple, kwargs: Dict, fn: Optional[Callable] = None) -> bool:
-    """
-    Checks if any input argument is a standard Python collection (list/set),
-    or if the function returns a list of strings (list[str]),
-    which incurs per-element PythonObject FFI conversion overhead that makes
-    native Mojo execution slower than pure Python loops.
-    """
-    if fn is not None:
+_SCALAR_EXACT_TYPES = frozenset((int, float, str, bool))
+_BASE_ALLOWED_TUPLE = (int, float, str, bool, list, array.array, memoryview)
+_BASE_BUF_TYPES = (array.array, memoryview)
+_CACHED_ND_CLS = None
+_CACHED_ALLOWED_TUPLE = _BASE_ALLOWED_TUPLE
+_CACHED_BUF_TYPES = _BASE_BUF_TYPES
+_BUILTIN_INTRINSICS = frozenset({"len", "range", "ord", "chr", "abs", "min", "max", "int", "float", "str", "bool"})
+
+def _get_allowed_types():
+    global _CACHED_ND_CLS, _CACHED_ALLOWED_TUPLE, _CACHED_BUF_TYPES
+    if _CACHED_ND_CLS is None and "numpy" in sys.modules:
+        nd = getattr(sys.modules["numpy"], "ndarray", None)
+        if nd is not None:
+            _CACHED_ND_CLS = nd
+            _CACHED_ALLOWED_TUPLE = (int, float, str, bool, list, array.array, memoryview, nd)
+            _CACHED_BUF_TYPES = (array.array, memoryview, nd)
+    return _CACHED_ALLOWED_TUPLE, _CACHED_BUF_TYPES, _CACHED_ND_CLS
+
+
+def _is_valid_native_buffer(value: Any, nd_cls: Any) -> bool:
+    t = type(value)
+    if nd_cls is not None and t is nd_cls:
+        dt = value.dtype
+        return (
+            value.ndim == 1
+            and value.flags.c_contiguous
+            and value.flags.aligned
+            and value.itemsize == 8
+            and dt.isnative
+            and dt.kind in ("f", "i")
+        )
+    if t is array.array:
+        return value.itemsize == 8 and value.typecode in ("d", "l", "q")
+    if t is memoryview:
         try:
-            ret_type = getattr(fn, "__annotations__", {}).get("return")
-            if ret_type in (list[str], "list[str]"):
+            return (
+                value.ndim == 1
+                and value.c_contiguous
+                and value.itemsize == 8
+                and value.format in ("d", "q", "l", "@d", "@q", "@l")
+            )
+        except ValueError:
+            return False
+    return False
+
+_PERF_PROFILE_CACHE: Dict[Any, Tuple[bool, int, int]] = {}
+
+
+def _compute_perf_profile(fn: Callable) -> Tuple[bool, int, int]:
+    """
+    Derive collection admission thresholds statically from the function AST:
+    (returns_list_str, min_buffer_len, min_list_len).
+    Zero workload names; solely inspects loop nesting and per-element work.
+    """
+    code_key = getattr(fn, "__code__", None)
+    if code_key is not None:
+        cached = _PERF_PROFILE_CACHE.get(code_key)
+        if cached is not None:
+            return cached
+    returns_list_str = False
+    try:
+        ret_type = getattr(fn, "__annotations__", {}).get("return")
+        if ret_type in (list[str], "list[str]"):
+            returns_list_str = True
+    except Exception:
+        pass
+
+    has_loop = False
+    heavy_loop = False
+    try:
+        src = textwrap.dedent(inspect.getsource(fn))
+        tree = ast.parse(src)
+        fdef = next((n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)), None)
+        if returns_list_str:
+            from . import _return_origin
+            if fdef is None or _return_origin.is_slice_list_str_eligible(fdef) is None:
+                res = (True, 1_000_000_000, 1_000_000_000)
+                if code_key is not None:
+                    if len(_PERF_PROFILE_CACHE) > 512:
+                        _PERF_PROFILE_CACHE.clear()
+                    _PERF_PROFILE_CACHE[code_key] = res
+                return res
+        if fdef is not None:
+            def _walk_loop(stmts, depth):
+                nonlocal has_loop, heavy_loop
+                for st in stmts:
+                    if isinstance(st, (ast.For, ast.While)):
+                        has_loop = True
+                        if depth >= 1:
+                            heavy_loop = True
+                        _walk_loop(st.body, depth + 1)
+                        _walk_loop(st.orelse, depth + 1)
+                    else:
+                        if depth >= 1:
+                            for node in ast.walk(st):
+                                if isinstance(node, ast.Call):
+                                    if isinstance(node.func, ast.Name) and node.func.id not in _BUILTIN_INTRINSICS:
+                                        heavy_loop = True
+                                    elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
+                                        heavy_loop = True
+                        for child_attr in ("body", "orelse", "handlers", "finalbody"):
+                            sub = getattr(st, child_attr, None)
+                            if isinstance(sub, list):
+                                _walk_loop(sub, depth)
+            _walk_loop(fdef.body, 0)
+    except Exception:
+        return False, 16, 1_000_000_000
+
+    if heavy_loop:
+        res = (False, 4, 8)
+    elif has_loop:
+        res = (False, 16, 32)
+    else:
+        res = (False, 1_000_000_000, 1_000_000_000)
+    if code_key is not None:
+        if len(_PERF_PROFILE_CACHE) > 512:
+            _PERF_PROFILE_CACHE.clear()
+        _PERF_PROFILE_CACHE[code_key] = res
+    return res
+
+def _is_slower_workload(
+    args: Tuple,
+    kwargs: Dict,
+    fn: Optional[Callable] = None,
+    perf_profile: Optional[Tuple[bool, int, int]] = None,
+    buf_types: Tuple[type, ...] = (array.array, memoryview),
+) -> bool:
+    """
+    Checks whether collection arguments or return types have insufficient work
+    to amortize FFI/copy overhead compared to pure Python.
+    """
+    if perf_profile is None:
+        if fn is not None:
+            try:
+                ret_type = getattr(fn, "__annotations__", {}).get("return")
+                if ret_type in (list[str], "list[str]"):
+                    return True
+            except Exception:
+                pass
+        for a in args:
+            if isinstance(a, (list, set)):
                 return True
-        except Exception:
-            pass
+        for v in kwargs.values():
+            if isinstance(v, (list, set)):
+                return True
+        return False
+
+    returns_list_str, min_buf_len, min_list_len = perf_profile
+    if returns_list_str:
+        return True
 
     for a in args:
-        if isinstance(a, (list, set)):
+        t = type(a)
+        if t is list:
+            if len(a) < min_list_len:
+                return True
+        elif t is set:
             return True
+        elif t in buf_types:
+            try:
+                if len(a) < min_buf_len:
+                    return True
+            except TypeError:
+                return True
     for v in kwargs.values():
-        if isinstance(v, (list, set)):
+        t = type(v)
+        if t is list:
+            if len(v) < min_list_len:
+                return True
+        elif t is set:
             return True
+        elif t in buf_types:
+            try:
+                if len(v) < min_buf_len:
+                    return True
+            except TypeError:
+                return True
     return False
 
 def _has_unsupported_surrogates(args: Tuple, kwargs: Dict) -> bool:
@@ -282,6 +445,8 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
         _param_count = -1
 
     last_check_time = 0.0
+    _returns_list_str, _min_buf_len, _min_list_len = _compute_perf_profile(fn)
+    _warned_slower = False
 
     def python_semantics(args, kwargs, reason):
         if _is_strict_active(strict):
@@ -294,93 +459,88 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
-        if wrapper._compiled is not None and provenance_entry is not None and not provenance_entry.root_valid():
-            return python_semantics(args,kwargs,"callable code/default ownership changed")
-        if wrapper._compiled is not None and not _can_bind_sig:
-            return python_semantics(args, kwargs, "callable signature requires Python execution")
-        if _can_bind_sig and (kwargs or len(args) != _param_count):
-            try:
-                bound = _sig.bind(*args, **kwargs)
-                bound.apply_defaults()
-                call_args = bound.args
-                call_kwargs: Dict = {}
-            except TypeError:
+        nonlocal last_check_time, _warned_slower
+        comp = wrapper._compiled
+        if comp is not None:
+            if provenance_entry is not None and not provenance_entry.root_valid():
+                return python_semantics(args, kwargs, "callable code/default ownership changed")
+            if not _can_bind_sig:
+                return python_semantics(args, kwargs, "callable signature requires Python execution")
+            if kwargs or len(args) != _param_count:
+                try:
+                    bound = _sig.bind(*args, **kwargs)
+                    bound.apply_defaults()
+                    call_args = bound.args
+                    call_kwargs: Dict = {}
+                except TypeError:
+                    return wrapper._original(*args, **kwargs)
+            else:
+                call_args = args
+                call_kwargs = kwargs
+
+            allowed_tuple, buf_types, nd_cls = _get_allowed_types()
+            is_forced = (
+                wrapper._force_native
+                or strict
+                or ("HOTLOOP_FORCE_NATIVE" in os.environ and os.environ["HOTLOOP_FORCE_NATIVE"].strip().lower() in ("1", "true", "yes"))
+                or ("HOTLOOP_STRICT" in os.environ and os.environ["HOTLOOP_STRICT"].strip().lower() in ("1", "true", "yes"))
+            )
+            needs_slower = (not is_forced) and _returns_list_str
+            for value in call_args:
+                vt = type(value)
+                if vt in _SCALAR_EXACT_TYPES:
+                    continue
+                if vt is list:
+                    if not is_forced and not needs_slower and len(value) < _min_list_len:
+                        needs_slower = True
+                    continue
+                if vt in buf_types:
+                    if not _is_valid_native_buffer(value, nd_cls):
+                        return python_semantics(args, kwargs, "buffer layout requires Python semantics")
+                    if not is_forced and not needs_slower and len(value) < _min_buf_len:
+                        needs_slower = True
+                    continue
+                return python_semantics(args, kwargs, "input requires Python object semantics")
+
+            if needs_slower:
+                if "HOTLOOP_STRICT_PERF" in os.environ and os.environ["HOTLOOP_STRICT_PERF"].strip().lower() in ("1", "true", "yes"):
+                    wrapper._last_backend = "performance_not_qualified"
+                    raise HotloopNativeExecutionError(
+                        f"Strict performance mode enabled: native Mojo backend for '{fn.__name__}' is not "
+                        f"qualified as faster than pure Python for standard collection inputs."
+                    )
+                wrapper._last_backend = "python_fallback_slower"
+                wrapper._call_count_fallback += 1
+                if not _warned_slower:
+                    _warned_slower = True
+                    _warn_once(
+                        (f"{fn.__module__}.{fn.__qualname__}", "slower_than_python"),
+                        f"[mojo-hotloop] Python collection input/output detected for '{fn.__name__}'; "
+                        f"per-element FFI conversion overhead makes native execution slower than pure Python. "
+                        f"Safely executing pure Python implementation. "
+                        f"(force_native=True may enable a qualified read-only list kernel.)"
+                    )
                 return wrapper._original(*args, **kwargs)
+
+            # Check for runtime modification of the source file (if runtime checking is active)
+            if check_interval is not None and wrapper._mod_file:
+                now = time.monotonic() if check_interval > 0.0 else 0.0
+                if check_interval == 0.0 or (now - last_check_time) >= check_interval:
+                    last_check_time = now
+                    current_stamp = file_stamp(wrapper._mod_file)
+                    if current_stamp != wrapper._source_stamp:
+                        curr_hash = _compute_file_hash(wrapper._mod_file)
+                        if curr_hash != wrapper._source_hash:
+                            wrapper._compiled = None
+                            wrapper._fallback_reason = "Stale native binary detected: Source file modified during runtime"
+                        else:
+                            wrapper._source_stamp = current_stamp
         else:
             call_args = args
             call_kwargs = kwargs
 
         if wrapper._compiled is not None:
-            for value in call_args:
-                kind = type(value)
-                if all(kind is not allowed for allowed in (int, float, str, bool, list)):
-                    return python_semantics(args, kwargs, "input requires Python object semantics")
-
-        # Performance-aware qualification check:
-        # Standard Python lists/sets have high FFI boxing/unboxing overhead that is slower
-        # than pure Python. Fall back to Python unless explicitly forced by user.
-        is_forced = _is_force_native(wrapper._force_native, _is_strict_active(strict))
-        if wrapper._compiled is not None and not is_forced and _is_slower_workload(call_args, call_kwargs, fn):
-            strict_perf = os.environ.get("HOTLOOP_STRICT_PERF", "").strip().lower() in ("1", "true", "yes")
-            if strict_perf:
-                wrapper._last_backend = "performance_not_qualified"
-                raise HotloopNativeExecutionError(
-                    f"Strict performance mode enabled: native Mojo backend for '{fn.__name__}' is not "
-                    f"qualified as faster than pure Python for standard collection inputs."
-                )
-
-            wrapper._last_backend = "python_fallback_slower"
-            wrapper._call_count_fallback += 1
-            cache_sig = (f"{fn.__module__}.{fn.__qualname__}", tuple(type(a) for a in call_args))
-            _DISPATCH_QUALIFIER_CACHE[cache_sig] = ("fallback", "python_fallback_slower")
-            _warn_once(
-                (f"{fn.__module__}.{fn.__qualname__}", "slower_than_python"),
-                f"[mojo-hotloop] Python collection input/output detected for '{fn.__name__}'; "
-                f"per-element FFI conversion overhead makes native execution slower than pure Python. "
-                f"Safely executing pure Python implementation. "
-                f"(force_native=True may enable a qualified read-only list kernel.)"
-            )
-            return wrapper._original(*args, **kwargs)
-
-        # Check for runtime modification of the source file (if runtime checking is active)
-        nonlocal last_check_time
-        if check_interval is not None and wrapper._compiled is not None and wrapper._mod_file:
-            now = time.monotonic() if check_interval > 0.0 else 0.0
-            if check_interval == 0.0 or (now - last_check_time) >= check_interval:
-                last_check_time = now
-                current_stamp = file_stamp(wrapper._mod_file)
-                if current_stamp != wrapper._source_stamp:
-                    curr_hash = _compute_file_hash(wrapper._mod_file)
-                    if curr_hash != wrapper._source_hash:
-                        wrapper._compiled = None
-                        wrapper._fallback_reason = "Stale native binary detected: Source file modified during runtime"
-                    else:
-                        wrapper._source_stamp = current_stamp
-
-        # Check for lone surrogate codepoints which cannot cross UTF-8 C-ABI boundary safely
-        if wrapper._compiled is not None and _has_unsupported_surrogates(call_args, call_kwargs):
-            is_strict = _is_strict_active(strict)
-            if is_strict:
-                wrapper._last_backend = "native_error"
-                raise HotloopNativeExecutionError(
-                    f"Strict native mode enabled: input contains lone surrogate codepoints (U+D800 - U+DFFF) "
-                    f"which cannot be converted across UTF-8 C-ABI boundary."
-                )
-            wrapper._last_backend = "python_fallback_surrogate"
-            wrapper._call_count_fallback += 1
-            cache_sig = (f"{fn.__module__}.{fn.__qualname__}", tuple(type(a) for a in call_args))
-            _DISPATCH_QUALIFIER_CACHE[cache_sig] = ("fallback", "python_fallback_surrogate")
-            _warn_once(
-                (f"{fn.__module__}.{fn.__qualname__}", "surrogate_fallback"),
-                f"[mojo-hotloop] Input contains lone surrogate codepoints for '{fn.__name__}'; "
-                f"UTF-8 C-ABI boundary cannot represent surrogates. Safely executing pure Python implementation."
-            )
-            return wrapper._original(*args, **kwargs)
-
-        if wrapper._compiled is not None:
             wrapper._last_backend = "native"
-            cache_sig = (f"{fn.__module__}.{fn.__qualname__}", tuple(type(a) for a in call_args))
-            _DISPATCH_QUALIFIER_CACHE[cache_sig] = ("native", "qualified_faster")
             try:
                 res = wrapper._compiled(*call_args, **call_kwargs)
                 wrapper._call_count_native += 1
@@ -390,6 +550,30 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
                 err_str = str(e)
                 if "HOTLOOP_PYTHON_SEMANTICS" in err_str:
                     return python_semantics(args, kwargs, "native conversion cannot preserve Python semantics")
+                if "HOTLOOP_SURROGATE_ERROR" in err_str:
+                    if is_strict:
+                        wrapper._last_backend = "native_error"
+                        raise HotloopNativeExecutionError(
+                            f"Strict native mode enabled: input contains lone surrogate codepoints (U+D800 - U+DFFF) "
+                            f"which cannot be converted across UTF-8 C-ABI boundary."
+                        ) from e
+                    wrapper._last_backend = "python_fallback_surrogate"
+                    wrapper._call_count_fallback += 1
+                    _warn_once(
+                        (f"{fn.__module__}.{fn.__qualname__}", "surrogate_fallback"),
+                        f"[mojo-hotloop] Input contains lone surrogate codepoints for '{fn.__name__}'; "
+                        f"UTF-8 C-ABI boundary cannot represent surrogates. Safely executing pure Python implementation."
+                    )
+                    return wrapper._original(*args, **kwargs)
+                if "HOTLOOP_INCOMPATIBLE_LAYOUT" in err_str:
+                    if is_strict:
+                        wrapper._last_backend = "native_error"
+                        raise HotloopNativeExecutionError(
+                            f"Strict native mode enabled: {err_str}"
+                        ) from e
+                    wrapper._last_backend = "python_fallback_incompatible_layout"
+                    wrapper._call_count_fallback += 1
+                    return wrapper._original(*args, **kwargs)
                 # Check for integer overflow (either at C-ABI conversion or intermediate calculations)
                 if ("HOTLOOP_INTEGER_OVERFLOW" in err_str or
                     "Python int too large to convert to C ssize_t" in err_str):
@@ -402,8 +586,6 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
                     # Pure scalar function fallback: safe to re-execute in arbitrary-precision Python
                     wrapper._last_backend = "python_fallback_overflow"
                     wrapper._call_count_fallback += 1
-                    cache_sig = (f"{fn.__module__}.{fn.__qualname__}", tuple(type(a) for a in call_args))
-                    _DISPATCH_QUALIFIER_CACHE[cache_sig] = ("fallback", "python_fallback_overflow")
                     _warn_once(
                         (f"{fn.__module__}.{fn.__qualname__}", "integer_overflow"),
                         f"[mojo-hotloop] Integer overflow in native execution for '{fn.__name__}'; "

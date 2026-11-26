@@ -154,6 +154,8 @@ class Entry:
         self.guards = ()
         self.builtin_guards=()
         self.math_guards=()
+        self._has_ndarray_type = False
+        self._types_tuple = ()
     def root_valid(self):
         fn=self.fn
         return (fn.__code__ is self.code and fn.__defaults__ is self.defaults
@@ -222,25 +224,45 @@ class Entry:
         self.builtin_guards=tuple(builtin_guards.values())
         self.math_guards=tuple(math_guards.values())
         # Keep actual owners/code and constants alive; never retain just object ids.
+        import array as _array_mod
         self.owners=owners
         self.guards=tuple(guards)
-        self.context=tuple(pool)
+        self._pool=tuple(pool)
+        self._pool_len=len(pool)
+        _np_mod = sys.modules.get("numpy")
+        _nd_type = getattr(_np_mod, "ndarray", None) if _np_mod is not None else None
+        self._has_ndarray_type = _nd_type is not None
+        self._types_tuple = (
+            int, float, bool, str, list,
+            _array_mod.array, memoryview, _nd_type, True,
+        )
+        self.context = self._pool + (self._types_tuple,)
     def __call__(self,*args):
         if not self.root_valid():
             raise ValueError(ERROR)
         if self.context is None:
             self._prepare()
-        for namespace,name,bound,inner,bcode,code,defaults,kwdefaults in self.guards:
-            if (namespace.get(name) is not bound or _unwrap(bound) is not inner
-                or bound.__code__ is not bcode or inner.__code__ is not code
-                or inner.__defaults__ is not defaults or inner.__kwdefaults__ is not kwdefaults):
-                raise ValueError(ERROR)
+        elif not self._has_ndarray_type:
+            _np_mod = sys.modules.get("numpy")
+            if _np_mod is not None:
+                _nd_type = getattr(_np_mod, "ndarray", None)
+                if _nd_type is not None:
+                    self._has_ndarray_type = True
+                    self._types_tuple = (*self._types_tuple[:7], _nd_type, True)
+                    self.context = self._pool + (self._types_tuple,)
+        if self.guards:
+            for namespace,name,bound,inner,bcode,code,defaults,kwdefaults in self.guards:
+                if (namespace.get(name) is not bound or _unwrap(bound) is not inner
+                    or bound.__code__ is not bcode or inner.__code__ is not code
+                    or inner.__defaults__ is not defaults or inner.__kwdefaults__ is not kwdefaults):
+                    raise ValueError(ERROR)
         for namespace,source,name,expected in self.builtin_guards:
             if namespace.get(name,source.get(name)) is not expected:
                 raise ValueError(ERROR)
-        for namespace,name,expected in self.math_guards:
-            if namespace.get("math") is not math or math.__dict__.get(name) is not expected:
-                raise ValueError(ERROR)
+        if self.math_guards:
+            for namespace,name,expected in self.math_guards:
+                if namespace.get("math") is not math or math.__dict__.get(name) is not expected:
+                    raise ValueError(ERROR)
         return self.raw(self.context,*args)
 
 def bind(fn,raw,module):

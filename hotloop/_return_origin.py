@@ -25,6 +25,129 @@ def _targets(node):
     return []
 
 
+def is_slice_list_str_eligible(fn):
+    """
+    Identify pure AST `-> list[str]` functions whose only returned list is a newly
+    created local list populated exclusively with 2-index `str_param[start:end]`
+    slices (step=None) of unmutated `str` parameters. Such functions can execute
+    natively via CPython `PyUnicode_Substring` / `PyUnicode_ReadChar` preserving exact
+    CPython identity (`chunks[0] is text`, interned singletons) and Unicode semantics.
+    """
+    if fn.returns is None or ast.unparse(fn.returns) not in ("list[str]", "List[str]"):
+        return None
+    if fn.args.posonlyargs or fn.args.kwonlyargs or fn.args.vararg or fn.args.kwarg:
+        return None
+    str_params = set()
+    for a in fn.args.args:
+        if not a.annotation:
+            return None
+        if ast.unparse(a.annotation) == "str":
+            str_params.add(a.arg)
+    if not str_params:
+        return None
+
+    returns = [n for n in ast.walk(fn) if isinstance(n, ast.Return)]
+    if not returns or any(r.value is None for r in returns):
+        return None
+    ret_vars = set()
+    for r in returns:
+        if isinstance(r.value, ast.List) and len(r.value.elts) == 0:
+            continue
+        if isinstance(r.value, ast.Name) and r.value.id not in {a.arg for a in fn.args.args}:
+            ret_vars.add(r.value.id)
+        else:
+            return None
+    if len(ret_vars) != 1:
+        return None
+    ret_var = next(iter(ret_vars))
+
+    parent_map = {}
+    for parent in ast.walk(fn):
+        for child in ast.iter_child_nodes(parent):
+            parent_map[id(child)] = parent
+
+    sliced_params = set()
+    for node in ast.walk(fn):
+        if isinstance(node, (ast.For, ast.While)) and node.orelse:
+            return None
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "print":
+                return None
+            if (
+                isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "math"
+                and not native_math_call(node)
+            ):
+                return None
+        if isinstance(node, ast.Name) and node.id == ret_var:
+            parent = parent_map.get(id(node))
+            if isinstance(node.ctx, ast.Store):
+                if isinstance(parent, ast.AnnAssign) and parent.target is node and isinstance(parent.value, ast.List) and len(parent.value.elts) == 0:
+                    continue
+                if isinstance(parent, ast.Assign) and len(parent.targets) == 1 and parent.targets[0] is node and isinstance(parent.value, ast.List) and len(parent.value.elts) == 0:
+                    continue
+                return None
+            if isinstance(node.ctx, ast.Load):
+                if isinstance(parent, ast.Return) and parent.value is node:
+                    continue
+                if (
+                    isinstance(parent, ast.Attribute)
+                    and parent.value is node
+                    and parent.attr == "append"
+                ):
+                    call = parent_map.get(id(parent))
+                    stmt = parent_map.get(id(call))
+                    if (
+                        isinstance(call, ast.Call)
+                        and call.func is parent
+                        and len(call.args) == 1
+                        and not call.keywords
+                        and isinstance(stmt, ast.Expr)
+                        and stmt.value is call
+                    ):
+                        arg0 = call.args[0]
+                        if (
+                            isinstance(arg0, ast.Subscript)
+                            and isinstance(arg0.value, ast.Name)
+                            and arg0.value.id in str_params
+                            and isinstance(arg0.slice, ast.Slice)
+                            and arg0.slice.step is None
+                            and isinstance(arg0.ctx, ast.Load)
+                        ):
+                            sliced_params.add(arg0.value.id)
+                            continue
+                return None
+
+    if not sliced_params:
+        return None
+
+    for node in ast.walk(fn):
+        if isinstance(node, ast.Name) and node.id in sliced_params:
+            if isinstance(node.ctx, ast.Store):
+                return None
+            parent = parent_map.get(id(node))
+            if isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name) and parent.func.id == "len" and len(parent.args) == 1 and parent.args[0] is node:
+                continue
+            if isinstance(parent, ast.Subscript) and parent.value is node and isinstance(parent.ctx, ast.Load):
+                if isinstance(parent.slice, ast.Slice):
+                    call = parent_map.get(id(parent))
+                    if (
+                        parent.slice.step is None
+                        and isinstance(call, ast.Call)
+                        and isinstance(call.func, ast.Attribute)
+                        and isinstance(call.func.value, ast.Name)
+                        and call.func.value.id == ret_var
+                        and call.func.attr == "append"
+                    ):
+                        continue
+                    return None
+                continue
+            return None
+
+    return (ret_var, sliced_params)
+
+
 class ReturnOrigin:
     def __init__(self, fn, summaries, layout):
         self.fn = fn
@@ -72,8 +195,9 @@ class ReturnOrigin:
             changed = previous != self.needed
         self.needed = {name for name in self.needed if self.sources.get(name)}
         self.assigned = {name for node in ast.walk(fn) for name in _targets(node)}
+        self.slice_list_str = is_slice_list_str_eligible(fn)
         self.reason = self._restriction()
-        self.scalar = self.fn.returns is not None and not ast.unparse(self.fn.returns).startswith("list[")
+        self.scalar = (self.fn.returns is not None and not ast.unparse(self.fn.returns).startswith("list[")) and (self.slice_list_str is None)
         occupied = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)} | set(self.arguments)
         prefix = "_hotloop_origin"
         while any(name.startswith(prefix) for name in occupied):
@@ -331,6 +455,8 @@ class ReturnOrigin:
                 return "Python strings do not support native builder methods"
         if self.fn.args.posonlyargs or self.fn.args.kwonlyargs or self.fn.args.vararg or self.fn.args.kwarg:
             return "return provenance for this signature is unproven"
+        if self.slice_list_str is not None:
+            return None
         if ast.unparse(self.fn.returns).startswith("list["):
             canonical = self.layout.canonical_tokens
             if any(token not in canonical for token in self.returned):

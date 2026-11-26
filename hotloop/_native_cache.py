@@ -107,15 +107,18 @@ def build_environment():
 
 
 def find_mojo():
-    candidates = (
-        os.environ.get("MOJO_BIN", "").strip(),
-        Path(sys.executable).absolute().with_name("mojo"),
-        shutil.which("mojo"),
-        Path.home() / ".modular/bin/mojo",
-    )
-    for path in candidates:
-        if path and os.path.isfile(path) and os.access(path, os.X_OK):
-            return str(Path(path).absolute())
+    env_bin = os.environ.get("MOJO_BIN", "").strip()
+    if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
+        return str(Path(env_bin).absolute())
+    venv_mojo = Path(sys.executable).absolute().with_name("mojo")
+    if os.path.isfile(venv_mojo) and os.access(venv_mojo, os.X_OK):
+        return str(venv_mojo)
+    which_mojo = shutil.which("mojo")
+    if which_mojo and os.path.isfile(which_mojo) and os.access(which_mojo, os.X_OK):
+        return str(Path(which_mojo).absolute())
+    home_mojo = Path.home() / ".modular/bin/mojo"
+    if os.path.isfile(home_mojo) and os.access(home_mojo, os.X_OK):
+        return str(home_mojo.absolute())
     return None
 
 
