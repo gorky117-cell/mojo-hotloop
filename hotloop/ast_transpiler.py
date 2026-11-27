@@ -1196,6 +1196,49 @@ def _py_slice_clamp(s_in: Int, e_in: Int, n: Int) -> Tuple[Int, Int]:
     return (s, e)
 
 @always_inline
+def _capi_push_slice_item(dst: PyObjectPtr, k: Int, src: PyObjectPtr, s: Int, e: Int) raises:
+    var sub = external_call["PyUnicode_Substring", PyObjectPtr](src, s, e)
+    if not sub:
+        external_call["Py_DecRef", NoneType](dst)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var rc = external_call["PyList_SetItem", c_int](dst, k, sub)
+    if rc != 0:
+        external_call["Py_DecRef", NoneType](dst)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+
+@always_inline
+def _capi_materialize_slice_list_1(
+    src: PyObjectPtr,
+    cnt: Int,
+    buf: Pointer[Int, _],
+) raises -> PyObjectPtr:
+    var out = external_call["PyList_New", PyObjectPtr](cnt)
+    if not out:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    for k in range(cnt):
+        var off = k * 2
+        _capi_push_slice_item(out, k, src, buf[unsafe_offset=off], buf[unsafe_offset=off + 1])
+    return out
+
+@always_inline
+def _capi_materialize_slice_list_n[M: Int](
+    srcs: StaticTuple[PyObjectPtr, M],
+    cnt: Int,
+    buf: Pointer[Int, _],
+) raises -> PyObjectPtr:
+    var out = external_call["PyList_New", PyObjectPtr](cnt)
+    if not out:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    for k in range(cnt):
+        var off = k * 3
+        _capi_push_slice_item(out, k, srcs[buf[unsafe_offset=off]], buf[unsafe_offset=off + 1], buf[unsafe_offset=off + 2])
+    return out
+
+@always_inline
 def _capi_unbox_float_list_ptr(p: PyObjectPtr, list_tp: Int, float_tp: Int) raises -> List[Float64]:
     if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
@@ -2144,10 +2187,98 @@ class MojoASTTranspiler:
         self.dp_ascii_ptrs: Dict[str, str] = {}
         self.dp_swap_loops: Dict[int, Tuple[str, str]] = {}
         self.dp_bound_code: str = ""
+        self.dp_ptr_pool: Optional[str] = None
+        self.dp_ptr_base: Optional[str] = None
+        self.dp_ptr_slots: Dict[str, int] = {}
         self.pystr_unmutated_locals: Set[str] = set()
         self._last_simd_emitted: bool = False
         self._proven_safe_int_depth: int = 0
         self._tmp_counter: int = 0
+
+    def _slice_list_meta(self, var_name: str):
+        srcs = sorted(self.unicode_ptr_vars)
+        multi = len(srcs) > 1
+        stack_pairs = 128 if multi else 256
+        stride = 3 if multi else 2
+        return (
+            srcs,
+            multi,
+            stack_pairs,
+            stride,
+            stack_pairs * stride,
+            f"_sl_st_{var_name}",
+            f"_sl_hp_{var_name}",
+            f"_sl_cnt_{var_name}",
+        )
+
+    def _emit_slice_list_init(self, var_name: str, is_declared: bool) -> str:
+        srcs, _, _, _, stack_cap, st_v, hp_v, cnt_v = self._slice_list_meta(var_name)
+        ind = self.indent()
+        if not srcs:
+            if not is_declared:
+                self.scopes[-1].add(var_name)
+                self.var_types[var_name] = "_PyListObj"
+                return (
+                    f'{ind}var {var_name} = PythonObject(from_owned=external_call["PyList_New", PyObjectPtr](0))\n'
+                    f'{ind}if not {var_name}._obj_ptr:\n'
+                    f'{ind}    raise Error("MemoryError")'
+                )
+            return (
+                f'{ind}{var_name} = PythonObject(from_owned=external_call["PyList_New", PyObjectPtr](0))\n'
+                f'{ind}if not {var_name}._obj_ptr:\n'
+                f'{ind}    raise Error("MemoryError")'
+            )
+        self.var_types[var_name] = "_SliceListAcc"
+        if not is_declared:
+            self.scopes[-1].add(var_name)
+            return (
+                f"{ind}var {st_v} = stack_allocation[{stack_cap}, Int]()\n"
+                f"{ind}var {hp_v} = List[Int]()\n"
+                f"{ind}var {cnt_v}: Int = 0"
+            )
+        return (
+            f"{ind}{cnt_v} = 0\n"
+            f"{ind}{hp_v}.clear()"
+        )
+
+    def _emit_slice_list_return(self, var_name: str) -> str:
+        srcs, multi, stack_pairs, _, _, st_v, hp_v, cnt_v = self._slice_list_meta(var_name)
+        ind = self.indent()
+        if not srcs:
+            return f"{ind}return {var_name}^"
+        tout = self._next_tmp("_slout")
+        tsrc = self._next_tmp("_slsrcs")
+        lines = [
+            f"{ind}var {tout}: PyObjectPtr",
+            f"{ind}if {cnt_v} == 0:",
+            f'{ind}    {tout} = external_call["PyList_New", PyObjectPtr](0)',
+            f"{ind}    if not {tout}:",
+            f'{ind}        external_call["PyErr_Clear", NoneType]()',
+            f'{ind}        raise Error("MemoryError")',
+        ]
+        if not multi:
+            src0 = srcs[0]
+            lines.extend([
+                f"{ind}elif {cnt_v} <= {stack_pairs}:",
+                f"{ind}    {tout} = _capi_materialize_slice_list_1({src0}, {cnt_v}, {st_v})",
+                f"{ind}else:",
+                f"{ind}    {tout} = _capi_materialize_slice_list_1({src0}, {cnt_v}, {hp_v}.unsafe_ptr())",
+                f"{ind}    _ = {hp_v}",
+            ])
+        else:
+            lit_srcs = ", ".join(srcs)
+            lines.extend([
+                f"{ind}else:",
+                f"{ind}    var {tsrc} = StaticTuple[PyObjectPtr, {len(srcs)}]({lit_srcs})",
+                f"{ind}    if {cnt_v} <= {stack_pairs}:",
+                f"{ind}        {tout} = _capi_materialize_slice_list_n({tsrc}, {cnt_v}, {st_v})",
+                f"{ind}    else:",
+                f"{ind}        {tout} = _capi_materialize_slice_list_n({tsrc}, {cnt_v}, {hp_v}.unsafe_ptr())",
+                f"{ind}        _ = {hp_v}",
+                f"{ind}    _ = {tsrc}",
+            ])
+        lines.append(f"{ind}return PythonObject(from_owned={tout})")
+        return "\n".join(lines)
 
     def _emit_static_tuple_decl(self, var_name: str, is_declared: bool) -> str:
         st_elem, st_len, st_node = self.static_tuple_lists[var_name]
@@ -2375,6 +2506,21 @@ class MojoASTTranspiler:
             self.bound_facts.pop(n, None)
             self.var_min_val.pop(n, None)
 
+    def _is_nonfloat_cmp_expr(self, expr: ast.expr) -> bool:
+        for node in ast.walk(expr):
+            if isinstance(node, ast.Constant) and isinstance(node.value, (float, complex)):
+                return False
+            if isinstance(node, ast.Name) and self.var_types.get(node.id) in ("Float64", "Float32"):
+                return False
+            if isinstance(node, ast.Div):
+                return False
+            if isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id == "float":
+                    return False
+                if isinstance(node.func, ast.Attribute):
+                    return False
+        return True
+
     def _add_neg_cond_bounds(
         self,
         cond: ast.expr,
@@ -2400,6 +2546,19 @@ class MojoASTTranspiler:
                 cur_m = min_vals.get(rhs.id, 0 if rhs.id in self.always_nonneg else -1)
                 if cur_m >= 0:
                     min_vals[rhs.id] = max(cur_m, 1)
+            return
+        if isinstance(cond, ast.Compare) and len(cond.ops) == 1:
+            neg_map = {
+                ast.Lt: ast.GtE,
+                ast.LtE: ast.Gt,
+                ast.Gt: ast.LtE,
+                ast.GtE: ast.Lt,
+                ast.NotEq: ast.Eq,
+            }
+            op_cls = neg_map.get(type(cond.ops[0]))
+            if op_cls is not None and self._is_nonfloat_cmp_expr(cond.left) and self._is_nonfloat_cmp_expr(cond.comparators[0]):
+                inv_cmp = ast.Compare(left=cond.left, ops=[op_cls()], comparators=[cond.comparators[0]])
+                self._add_cond_bounds(inv_cmp, facts, min_vals)
 
     def _effective_int_intervals(self) -> Dict[str, Tuple[Optional[int], Optional[int]]]:
         if not self.bound_facts:
@@ -2750,6 +2909,9 @@ class MojoASTTranspiler:
         self.dp_ascii_ptrs = {}
         self.dp_swap_loops = {}
         self.dp_bound_code = ""
+        self.dp_ptr_pool = None
+        self.dp_ptr_base = None
+        self.dp_ptr_slots = {}
         self._last_simd_emitted = False
         # The existing provenance prefix excludes every source name.
         self._list_rhs_prefix = self.return_origins[func_def.name].prefix + "_list_rhs"
@@ -2905,16 +3067,36 @@ class MojoASTTranspiler:
                 self.dp_stack_mode = True
                 self.dp_stack_size = stack_sz
                 self.dp_ascii_ptrs = {p: f"_dp_aptr_{p}_{stack_sz}" for p in dp_ascii_params} if use_ascii else {}
+                dp_lvs = sorted(self.dp_plan["list_vars"]) if self.dp_plan is not None else []
+                if dp_lvs:
+                    sfx = "a" if use_ascii else "u"
+                    base_name = f"_dp_base_{stack_sz}_{sfx}"
+                    total_slots = len(dp_lvs) * stack_sz
+                    body_lines.append(f"{self.indent()}var {base_name} = stack_allocation[{total_slots}, Int]()")
+                    body_lines.append(f"{self.indent()}for _dp_zi_{stack_sz}_{sfx} in range({total_slots}):")
+                    body_lines.append(f"{self.indent()}    {base_name}[unsafe_offset=_dp_zi_{stack_sz}_{sfx}] = 0")
+                    self.dp_ptr_pool = None
+                    self.dp_ptr_base = base_name
+                    self.dp_ptr_slots = {lv: i for i, lv in enumerate(dp_lvs)}
+                else:
+                    self.dp_ptr_pool = None
+                    self.dp_ptr_base = None
+                    self.dp_ptr_slots = {}
                 if use_ascii:
                     for p in dp_ascii_params:
                         body_lines.append(f"{self.indent()}var _dp_aptr_{p}_{stack_sz} = {p}._ext_ptr.unsafe_value()")
                 self._proven_safe_int_depth += 1
-                for s_idx in range(min_decl, len(func_def.body)):
-                    body_lines.append(self.visit_stmt(func_def.body[s_idx]))
-                self._proven_safe_int_depth -= 1
-                self.dp_ascii_ptrs = {}
-                self.dp_stack_mode = False
-                self.dp_stack_size = 128
+                try:
+                    for s_idx in range(min_decl, len(func_def.body)):
+                        body_lines.append(self.visit_stmt(func_def.body[s_idx]))
+                finally:
+                    self._proven_safe_int_depth -= 1
+                    self.dp_ascii_ptrs = {}
+                    self.dp_stack_mode = False
+                    self.dp_stack_size = 128
+                    self.dp_ptr_pool = None
+                    self.dp_ptr_base = None
+                    self.dp_ptr_slots = {}
 
             for _tier_i, _stack_sz in enumerate((32, 128)):
                 _kw = "if" if _tier_i == 0 else "elif"
@@ -3960,6 +4142,8 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
     def _visit_stmt(self, node: ast.stmt) -> str:
         if isinstance(node, ast.Return):
             if node.value is None:
+                if self.dp_ptr_pool is not None:
+                    return f"{self.indent()}_ = {self.dp_ptr_pool}\n{self.indent()}return"
                 return f"{self.indent()}return"
             if self.slice_list_ret_var is not None:
                 if isinstance(node.value, ast.List) and len(node.value.elts) == 0:
@@ -3972,8 +4156,10 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                         f'{ind}return PythonObject(from_owned={tmp_e})'
                     )
                 if isinstance(node.value, ast.Name) and node.value.id == self.slice_list_ret_var:
-                    return f"{self.indent()}return {node.value.id}^"
+                    return self._emit_slice_list_return(node.value.id)
             if isinstance(node.value, ast.List) and len(node.value.elts) == 0:
+                if self.dp_ptr_pool is not None:
+                    return f"{self.indent()}_ = {self.dp_ptr_pool}\n{self.indent()}return {self.ret_mojo_type}()"
                 return f"{self.indent()}return {self.ret_mojo_type}()"
             val = self.visit_expr(node.value)
             if self.ret_mojo_type == "String" and isinstance(node.value, ast.Name) and self.var_types.get(node.value.id) == "_ByteBuf":
@@ -3984,6 +4170,10 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                 if node.value.id in self.borrowed_names:
                     return f"{self.indent()}return {val}.copy()"
                 return f"{self.indent()}return {val}^"
+            if self.dp_ptr_pool is not None:
+                rv = self._next_tmp("_dp_rv")
+                ind = self.indent()
+                return f"{ind}var {rv} = {val}\n{ind}_ = {self.dp_ptr_pool}\n{ind}return {rv}"
             return f"{self.indent()}return {val}"
 
         elif isinstance(node, ast.AnnAssign):
@@ -4048,14 +4238,7 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                     )
 
             if self.slice_list_ret_var is not None and var_name == self.slice_list_ret_var:
-                self.scopes[-1].add(var_name)
-                self.var_types[var_name] = "_PyListObj"
-                ind = self.indent()
-                return (
-                    f'{ind}var {var_name} = PythonObject(from_owned=external_call["PyList_New", PyObjectPtr](0))\n'
-                    f'{ind}if not {var_name}._obj_ptr:\n'
-                    f'{ind}    raise Error("MemoryError")'
-                )
+                return self._emit_slice_list_init(var_name, is_declared)
             elif var_name in self.reused_list_vars and isinstance(node.value, ast.List) and len(node.value.elts) == 0:
                 self.var_types[var_name] = mojo_type
                 return f"{self.indent()}{var_name}.clear()"
@@ -4116,6 +4299,20 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                         st_sz = self.dp_stack_size
                         self.static_tuple_lens[var_name] = st_sz
                         self.ro_seqs.add(var_name)
+                        if self.dp_ptr_base is not None and var_name in self.dp_ptr_slots:
+                            slot = self.dp_ptr_slots[var_name]
+                            ptr_expr = self.dp_ptr_base if slot == 0 else f"{self.dp_ptr_base}.unsafe_offset({slot * st_sz})"
+                            self.var_types[var_name] = f"Pointer[Int, MutAnyOrigin]"
+                            if not is_declared:
+                                self.scopes[-1].add(var_name)
+                                return f"{self.indent()}var {var_name} = {ptr_expr}"
+                            zi = self._next_tmp("_zi")
+                            ind = self.indent()
+                            return (
+                                f"{ind}{var_name} = {ptr_expr}\n"
+                                f"{ind}for {zi} in range({st_sz}):\n"
+                                f"{ind}    {var_name}[unsafe_offset={zi}] = 0"
+                            )
                         self.var_types[var_name] = f"StaticTuple[Int, {st_sz}]"
                         if not is_declared:
                             self.scopes[-1].add(var_name)
@@ -4208,14 +4405,7 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                             f"{ind}    {var_name} = {c1_code}"
                         )
                 if self.slice_list_ret_var is not None and var_name == self.slice_list_ret_var:
-                    self.scopes[-1].add(var_name)
-                    self.var_types[var_name] = "_PyListObj"
-                    ind = self.indent()
-                    return (
-                        f'{ind}var {var_name} = PythonObject(from_owned=external_call["PyList_New", PyObjectPtr](0))\n'
-                        f'{ind}if not {var_name}._obj_ptr:\n'
-                        f'{ind}    raise Error("MemoryError")'
-                    )
+                    return self._emit_slice_list_init(var_name, is_declared)
                 if var_name in self.byte_ord_vars and isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Name) and not isinstance(node.value.slice, ast.Slice):
                     src_name = node.value.value.id
                     safety = self._check_subscript_safety(src_name, node.value.slice)
@@ -4524,6 +4714,8 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                     self.indent_level -= 1
                     break
             self._invalidate_bounds(mutated_on_fall)
+            if not node.orelse and self._stmts_always_exit(node.body) and not _opt_analysis.collect_assigned_names(node.test):
+                self._add_neg_cond_bounds(node.test, self.bound_facts, self.var_min_val)
             return "\n".join(lines)
 
         elif isinstance(node, ast.For):
@@ -4531,6 +4723,10 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                 raise ASTTranspileError("Only simple variable loop targets are supported")
             if id(node) in self.dp_swap_loops:
                 dst_v, src_v = self.dp_swap_loops[id(node)]
+                if self.dp_ptr_base is not None and dst_v in self.dp_ptr_slots and src_v in self.dp_ptr_slots:
+                    ind = self.indent()
+                    tsw = self._next_tmp("_dpsw")
+                    return f"{ind}var {tsw} = {dst_v}\n{ind}{dst_v} = {src_v}\n{ind}{src_v} = {tsw}"
                 return f"{self.indent()}swap({dst_v}, {src_v})"
             if self.active_ptr_lens and not self.dp_stack_mode:
                 _p_floats = {k for k, t in self.var_types.items() if t == "UnsafePointer[Float64, ImmUntrackedOrigin]"}
@@ -4803,12 +4999,39 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                 src_p = sub_node.value.id  # type: ignore[attr-defined]
                 sl = sub_node.slice  # type: ignore[attr-defined]
                 ind = self.indent()
-                tn = self._next_tmp("_sln")
                 tb = self._next_tmp("_slb")
-                ts = self._next_tmp("_subp")
-                trc = self._next_tmp("_apprc")
                 s_code = self.visit_expr(sl.lower) if sl.lower is not None else "0"
                 e_code = self.visit_expr(sl.upper) if sl.upper is not None else f"_py_len_{src_p}"
+                srcs, multi, stack_pairs, stride, stack_cap, st_v, hp_v, cnt_v = self._slice_list_meta(self.slice_list_ret_var)
+                if src_p in srcs:
+                    tbase = self._next_tmp("_slpos")
+                    tsw = self._next_tmp("_slsp")
+                    sid = srcs.index(src_p)
+                    store_st = (
+                        f"{ind}    {st_v}[unsafe_offset={tbase}] = {sid}\n{ind}    {st_v}[unsafe_offset={tbase} + 1] = {tb}[0]\n{ind}    {st_v}[unsafe_offset={tbase} + 2] = {tb}[1]"
+                        if multi
+                        else f"{ind}    {st_v}[unsafe_offset={tbase}] = {tb}[0]\n{ind}    {st_v}[unsafe_offset={tbase} + 1] = {tb}[1]"
+                    )
+                    store_hp = (
+                        f"{ind}    {hp_v}.append({sid})\n{ind}    {hp_v}.append({tb}[0])\n{ind}    {hp_v}.append({tb}[1])"
+                        if multi
+                        else f"{ind}    {hp_v}.append({tb}[0])\n{ind}    {hp_v}.append({tb}[1])"
+                    )
+                    return (
+                        f"{ind}var {tb} = _py_slice_clamp({s_code}, {e_code}, _py_len_{src_p})\n"
+                        f"{ind}if {cnt_v} < {stack_pairs}:\n"
+                        f"{ind}    var {tbase} = {cnt_v} * {stride}\n"
+                        f"{store_st}\n"
+                        f"{ind}else:\n"
+                        f"{ind}    if {cnt_v} == {stack_pairs}:\n"
+                        f"{ind}        {hp_v}.reserve({stack_cap + 64})\n"
+                        f"{ind}        for {tsw} in range({stack_cap}):\n"
+                        f"{ind}            {hp_v}.append({st_v}[unsafe_offset={tsw}])\n"
+                        f"{store_hp}\n"
+                        f"{ind}{cnt_v} += 1"
+                    )
+                ts = self._next_tmp("_subp")
+                trc = self._next_tmp("_apprc")
                 return (
                     f'{ind}var {tb} = _py_slice_clamp({s_code}, {e_code}, _py_len_{src_p})\n'
                     f'{ind}var {ts} = external_call["PyUnicode_Substring", PyObjectPtr]({src_p}, {tb}[0], {tb}[1])\n'
@@ -4831,6 +5054,8 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
             ):
                 ln = node.value.func.value.id
                 arg_c = self.visit_expr(node.value.args[0])
+                if self.dp_ptr_base is not None and ln in self.dp_ptr_slots:
+                    return f"{self.indent()}{ln}[unsafe_offset={self._dp_init_ivar}] = {arg_c}"
                 return f"{self.indent()}{ln}[{self._dp_init_ivar}] = {arg_c}"
             expr_code = self.visit_expr(node.value)
             return f"{self.indent()}{expr_code}"
@@ -4885,13 +5110,15 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                 idx = self._emit_index_for_safety(node.slice, safety)
                 u8_sym = self.compact_u8_static_tuples.get(seq_n)
                 acc_tgt = u8_sym if u8_sym is not None else seq_n
+                use_uoff = (u8_sym is None and self.dp_ptr_base is not None and seq_n in self.dp_ptr_slots)
                 if safety == "inbounds":
-                    raw_acc = f"{acc_tgt}[{idx}]"
+                    idx_expr = idx
                 elif isinstance(node.ctx, ast.Store) and self.dp_stack_mode and self.dp_plan is not None and seq_n in self.dp_plan["list_vars"]:
-                    raw_acc = f"{acc_tgt}[_checked_list_assignment_index({idx}, {slen})]"
+                    idx_expr = f"_checked_list_assignment_index({idx}, {slen})"
                 else:
                     hlp = "_checked_pos_list_index" if safety == "nonneg" else "_checked_list_index"
-                    raw_acc = f"{acc_tgt}[{hlp}({idx}, {slen})]"
+                    idx_expr = f"{hlp}({idx}, {slen})"
+                raw_acc = f"{acc_tgt}[unsafe_offset={idx_expr}]" if use_uoff else f"{acc_tgt}[{idx_expr}]"
                 return f"Int({raw_acc})" if u8_sym is not None else raw_acc
             val = self.visit_expr(node.value)
             val_type = self.var_types.get(node.value.id) if isinstance(node.value, ast.Name) else None
@@ -5533,7 +5760,7 @@ from std.bit import count_trailing_zeros
 from std.collections import List
 from std.utils import StaticTuple
 from std.ffi import c_int
-from std.memory import Pointer, UnsafePointer
+from std.memory import Pointer, UnsafePointer, stack_allocation
 from std.os import abort
 from std.sys import llvm_intrinsic
 from std.sys.info import CompilationTarget

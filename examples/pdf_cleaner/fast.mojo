@@ -5,7 +5,7 @@ from std.bit import count_trailing_zeros
 from std.collections import List
 from std.utils import StaticTuple
 from std.ffi import c_int
-from std.memory import Pointer, UnsafePointer
+from std.memory import Pointer, UnsafePointer, stack_allocation
 from std.os import abort
 from std.sys import llvm_intrinsic
 from std.sys.info import CompilationTarget
@@ -1091,6 +1091,49 @@ def _py_slice_clamp(s_in: Int, e_in: Int, n: Int) -> Tuple[Int, Int]:
     if e < s:
         e = s
     return (s, e)
+
+@always_inline
+def _capi_push_slice_item(dst: PyObjectPtr, k: Int, src: PyObjectPtr, s: Int, e: Int) raises:
+    var sub = external_call["PyUnicode_Substring", PyObjectPtr](src, s, e)
+    if not sub:
+        external_call["Py_DecRef", NoneType](dst)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var rc = external_call["PyList_SetItem", c_int](dst, k, sub)
+    if rc != 0:
+        external_call["Py_DecRef", NoneType](dst)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+
+@always_inline
+def _capi_materialize_slice_list_1(
+    src: PyObjectPtr,
+    cnt: Int,
+    buf: Pointer[Int, _],
+) raises -> PyObjectPtr:
+    var out = external_call["PyList_New", PyObjectPtr](cnt)
+    if not out:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    for k in range(cnt):
+        var off = k * 2
+        _capi_push_slice_item(out, k, src, buf[unsafe_offset=off], buf[unsafe_offset=off + 1])
+    return out
+
+@always_inline
+def _capi_materialize_slice_list_n[M: Int](
+    srcs: StaticTuple[PyObjectPtr, M],
+    cnt: Int,
+    buf: Pointer[Int, _],
+) raises -> PyObjectPtr:
+    var out = external_call["PyList_New", PyObjectPtr](cnt)
+    if not out:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    for k in range(cnt):
+        var off = k * 3
+        _capi_push_slice_item(out, k, srcs[buf[unsafe_offset=off]], buf[unsafe_offset=off + 1], buf[unsafe_offset=off + 2])
+    return out
 
 @always_inline
 def _capi_unbox_float_list_ptr(p: PyObjectPtr, list_tp: Int, float_tp: Int) raises -> List[Float64]:

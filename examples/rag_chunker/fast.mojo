@@ -5,7 +5,7 @@ from std.bit import count_trailing_zeros
 from std.collections import List
 from std.utils import StaticTuple
 from std.ffi import c_int
-from std.memory import Pointer, UnsafePointer
+from std.memory import Pointer, UnsafePointer, stack_allocation
 from std.os import abort
 from std.sys import llvm_intrinsic
 from std.sys.info import CompilationTarget
@@ -1093,6 +1093,49 @@ def _py_slice_clamp(s_in: Int, e_in: Int, n: Int) -> Tuple[Int, Int]:
     return (s, e)
 
 @always_inline
+def _capi_push_slice_item(dst: PyObjectPtr, k: Int, src: PyObjectPtr, s: Int, e: Int) raises:
+    var sub = external_call["PyUnicode_Substring", PyObjectPtr](src, s, e)
+    if not sub:
+        external_call["Py_DecRef", NoneType](dst)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var rc = external_call["PyList_SetItem", c_int](dst, k, sub)
+    if rc != 0:
+        external_call["Py_DecRef", NoneType](dst)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+
+@always_inline
+def _capi_materialize_slice_list_1(
+    src: PyObjectPtr,
+    cnt: Int,
+    buf: Pointer[Int, _],
+) raises -> PyObjectPtr:
+    var out = external_call["PyList_New", PyObjectPtr](cnt)
+    if not out:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    for k in range(cnt):
+        var off = k * 2
+        _capi_push_slice_item(out, k, src, buf[unsafe_offset=off], buf[unsafe_offset=off + 1])
+    return out
+
+@always_inline
+def _capi_materialize_slice_list_n[M: Int](
+    srcs: StaticTuple[PyObjectPtr, M],
+    cnt: Int,
+    buf: Pointer[Int, _],
+) raises -> PyObjectPtr:
+    var out = external_call["PyList_New", PyObjectPtr](cnt)
+    if not out:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    for k in range(cnt):
+        var off = k * 3
+        _capi_push_slice_item(out, k, srcs[buf[unsafe_offset=off]], buf[unsafe_offset=off + 1], buf[unsafe_offset=off + 2])
+    return out
+
+@always_inline
 def _capi_unbox_float_list_ptr(p: PyObjectPtr, list_tp: Int, float_tp: Int) raises -> List[Float64]:
     if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
@@ -1694,12 +1737,23 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
             _raw_ptr_text = _utf8_opt_text.unsafe_value()
     else:
         external_call["PyErr_Clear", NoneType]()
-    var chunks = PythonObject(from_owned=external_call["PyList_New", PyObjectPtr](0))
-    if not chunks._obj_ptr:
-        raise Error("MemoryError")
+    var _sl_st_chunks = stack_allocation[512, Int]()
+    var _sl_hp_chunks = List[Int]()
+    var _sl_cnt_chunks: Int = 0
     var n: Int = _py_len_text
     if ((n == 0) or (chunk_size <= 0)):
-        return chunks^
+        var _slout_1: PyObjectPtr
+        if _sl_cnt_chunks == 0:
+            _slout_1 = external_call["PyList_New", PyObjectPtr](0)
+            if not _slout_1:
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("MemoryError")
+        elif _sl_cnt_chunks <= 256:
+            _slout_1 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks)
+        else:
+            _slout_1 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr())
+            _ = _sl_hp_chunks
+        return PythonObject(from_owned=_slout_1)
     var step: Int = _checked_sub(chunk_size, chunk_overlap)
     if (step <= 0):
         step = 1
@@ -1707,14 +1761,19 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
     while (start < n):
         var ideal_end: Int = _checked_add(start, chunk_size)
         if (ideal_end >= n):
-            var _slb_2 = _py_slice_clamp(start, n, _py_len_text)
-            var _subp_3 = external_call["PyUnicode_Substring", PyObjectPtr](text, _slb_2[0], _slb_2[1])
-            if not _subp_3:
-                raise Error("MemoryError")
-            var _apprc_4 = external_call["PyList_Append", c_int](chunks._obj_ptr, _subp_3)
-            external_call["Py_DecRef", NoneType](_subp_3)
-            if _apprc_4 != 0:
-                raise Error("MemoryError")
+            var _slb_3 = _py_slice_clamp(start, n, _py_len_text)
+            if _sl_cnt_chunks < 256:
+                var _slpos_4 = _sl_cnt_chunks * 2
+                _sl_st_chunks[unsafe_offset=_slpos_4] = _slb_3[0]
+                _sl_st_chunks[unsafe_offset=_slpos_4 + 1] = _slb_3[1]
+            else:
+                if _sl_cnt_chunks == 256:
+                    _sl_hp_chunks.reserve(576)
+                    for _slsp_5 in range(512):
+                        _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_5])
+                _sl_hp_chunks.append(_slb_3[0])
+                _sl_hp_chunks.append(_slb_3[1])
+            _sl_cnt_chunks += 1
             break
         var lookback_limit: Int = _checked_sub(ideal_end, chunk_overlap)
         if (lookback_limit < start):
@@ -1731,20 +1790,36 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
         if (boundary > start):
             end = boundary
         var _slb_6 = _py_slice_clamp(start, end, _py_len_text)
-        var _subp_7 = external_call["PyUnicode_Substring", PyObjectPtr](text, _slb_6[0], _slb_6[1])
-        if not _subp_7:
-            raise Error("MemoryError")
-        var _apprc_8 = external_call["PyList_Append", c_int](chunks._obj_ptr, _subp_7)
-        external_call["Py_DecRef", NoneType](_subp_7)
-        if _apprc_8 != 0:
-            raise Error("MemoryError")
+        if _sl_cnt_chunks < 256:
+            var _slpos_7 = _sl_cnt_chunks * 2
+            _sl_st_chunks[unsafe_offset=_slpos_7] = _slb_6[0]
+            _sl_st_chunks[unsafe_offset=_slpos_7 + 1] = _slb_6[1]
+        else:
+            if _sl_cnt_chunks == 256:
+                _sl_hp_chunks.reserve(576)
+                for _slsp_8 in range(512):
+                    _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_8])
+            _sl_hp_chunks.append(_slb_6[0])
+            _sl_hp_chunks.append(_slb_6[1])
+        _sl_cnt_chunks += 1
         var next_start: Int = _checked_sub(end, chunk_overlap)
         if (next_start <= start):
             next_start = _checked_add(start, step)
             if (next_start <= start):
                 next_start = _checked_add(start, 1)
         start = next_start
-    return chunks^
+    var _slout_9: PyObjectPtr
+    if _sl_cnt_chunks == 0:
+        _slout_9 = external_call["PyList_New", PyObjectPtr](0)
+        if not _slout_9:
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+    elif _sl_cnt_chunks <= 256:
+        _slout_9 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks)
+    else:
+        _slout_9 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr())
+        _ = _sl_hp_chunks
+    return PythonObject(from_owned=_slout_9)
 
 def _native_chunk_document_offsets(text: _PyStr, chunk_size: Int, chunk_overlap: Int) raises -> List[Int]:
     '\n    Computes [start_0, end_0, start_1, end_1, ...] offsets.\n    Returning paired integer offsets eliminates the per-chunk string object allocation\n    across the FFI boundary. Slices can be viewed or materialized in Python as text[s:e].\n    '

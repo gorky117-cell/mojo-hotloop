@@ -5,7 +5,7 @@ from std.bit import count_trailing_zeros
 from std.collections import List
 from std.utils import StaticTuple
 from std.ffi import c_int
-from std.memory import Pointer, UnsafePointer
+from std.memory import Pointer, UnsafePointer, stack_allocation
 from std.os import abort
 from std.sys import llvm_intrinsic
 from std.sys.info import CompilationTarget
@@ -1093,6 +1093,49 @@ def _py_slice_clamp(s_in: Int, e_in: Int, n: Int) -> Tuple[Int, Int]:
     return (s, e)
 
 @always_inline
+def _capi_push_slice_item(dst: PyObjectPtr, k: Int, src: PyObjectPtr, s: Int, e: Int) raises:
+    var sub = external_call["PyUnicode_Substring", PyObjectPtr](src, s, e)
+    if not sub:
+        external_call["Py_DecRef", NoneType](dst)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var rc = external_call["PyList_SetItem", c_int](dst, k, sub)
+    if rc != 0:
+        external_call["Py_DecRef", NoneType](dst)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+
+@always_inline
+def _capi_materialize_slice_list_1(
+    src: PyObjectPtr,
+    cnt: Int,
+    buf: Pointer[Int, _],
+) raises -> PyObjectPtr:
+    var out = external_call["PyList_New", PyObjectPtr](cnt)
+    if not out:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    for k in range(cnt):
+        var off = k * 2
+        _capi_push_slice_item(out, k, src, buf[unsafe_offset=off], buf[unsafe_offset=off + 1])
+    return out
+
+@always_inline
+def _capi_materialize_slice_list_n[M: Int](
+    srcs: StaticTuple[PyObjectPtr, M],
+    cnt: Int,
+    buf: Pointer[Int, _],
+) raises -> PyObjectPtr:
+    var out = external_call["PyList_New", PyObjectPtr](cnt)
+    if not out:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    for k in range(cnt):
+        var off = k * 3
+        _capi_push_slice_item(out, k, srcs[buf[unsafe_offset=off]], buf[unsafe_offset=off + 1], buf[unsafe_offset=off + 2])
+    return out
+
+@always_inline
 def _capi_unbox_float_list_ptr(p: PyObjectPtr, list_tp: Int, float_tp: Int) raises -> List[Float64]:
     if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
@@ -1695,126 +1738,146 @@ def _native_levenshtein_distance(s1: _PyStr, s2: _PyStr, max_dist: Int) raises -
     var _dp_m_2: Int = (m + 1)
     if (_dp_bnd_1 > 0) and (_dp_bnd_1 <= 32) and (_dp_m_2 < 1000000000):
         if s1._is_ascii and Bool(s1._ext_ptr) and s2._is_ascii and Bool(s2._ext_ptr):
+            var _dp_base_32_a = stack_allocation[64, Int]()
+            for _dp_zi_32_a in range(64):
+                _dp_base_32_a[unsafe_offset=_dp_zi_32_a] = 0
             var _dp_aptr_s1_32 = s1._ext_ptr.unsafe_value()
             var _dp_aptr_s2_32 = s2._ext_ptr.unsafe_value()
-            var prev = StaticTuple[Int, 32](fill=0)
-            var curr = StaticTuple[Int, 32](fill=0)
+            var prev = _dp_base_32_a.unsafe_offset(32)
+            var curr = _dp_base_32_a
             for j in range((n + 1)):
-                prev[j] = j
-                curr[j] = 0
+                prev[unsafe_offset=j] = j
+                curr[unsafe_offset=j] = 0
             for i in range(1, (m + 1)):
-                curr[0] = i
+                curr[unsafe_offset=0] = i
                 var min_row: Int = i
                 var ch1: Int = Int(_dp_aptr_s1_32[unsafe_offset=(i - 1)])
                 for j in range(1, (n + 1)):
                     var cost: Int = 1
                     if (ch1 == Int(_dp_aptr_s2_32[unsafe_offset=(j - 1)])):
                         cost = 0
-                    var del_cost: Int = (prev[j] + 1)
-                    var ins_cost: Int = (curr[(j - 1)] + 1)
-                    var sub_cost: Int = (prev[(j - 1)] + cost)
+                    var del_cost: Int = (prev[unsafe_offset=j] + 1)
+                    var ins_cost: Int = (curr[unsafe_offset=(j - 1)] + 1)
+                    var sub_cost: Int = (prev[unsafe_offset=(j - 1)] + cost)
                     var val: Int = del_cost
                     if (ins_cost < val):
                         val = ins_cost
                     if (sub_cost < val):
                         val = sub_cost
-                    curr[j] = val
+                    curr[unsafe_offset=j] = val
                     if (val < min_row):
                         min_row = val
                 if (min_row > max_dist):
                     return _checked_add(max_dist, 1)
-                swap(prev, curr)
-            return prev[_checked_pos_list_index(n, _dp_bnd_1)]
+                var _dpsw_3 = prev
+                prev = curr
+                curr = _dpsw_3
+            return prev[unsafe_offset=_checked_pos_list_index(n, _dp_bnd_1)]
         else:
-            var prev = StaticTuple[Int, 32](fill=0)
-            var curr = StaticTuple[Int, 32](fill=0)
+            var _dp_base_32_u = stack_allocation[64, Int]()
+            for _dp_zi_32_u in range(64):
+                _dp_base_32_u[unsafe_offset=_dp_zi_32_u] = 0
+            var prev = _dp_base_32_u.unsafe_offset(32)
+            var curr = _dp_base_32_u
             for j in range((n + 1)):
-                prev[j] = j
-                curr[j] = 0
+                prev[unsafe_offset=j] = j
+                curr[unsafe_offset=j] = 0
             for i in range(1, (m + 1)):
-                curr[0] = i
+                curr[unsafe_offset=0] = i
                 var min_row: Int = i
                 var ch1: Codepoint = s1.get_cp_unchecked((i - 1))
                 for j in range(1, (n + 1)):
                     var cost: Int = 1
                     if (Int(ch1) == s2.get_ord_unchecked((j - 1))):
                         cost = 0
-                    var del_cost: Int = (prev[j] + 1)
-                    var ins_cost: Int = (curr[(j - 1)] + 1)
-                    var sub_cost: Int = (prev[(j - 1)] + cost)
+                    var del_cost: Int = (prev[unsafe_offset=j] + 1)
+                    var ins_cost: Int = (curr[unsafe_offset=(j - 1)] + 1)
+                    var sub_cost: Int = (prev[unsafe_offset=(j - 1)] + cost)
                     var val: Int = del_cost
                     if (ins_cost < val):
                         val = ins_cost
                     if (sub_cost < val):
                         val = sub_cost
-                    curr[j] = val
+                    curr[unsafe_offset=j] = val
                     if (val < min_row):
                         min_row = val
                 if (min_row > max_dist):
                     return _checked_add(max_dist, 1)
-                swap(prev, curr)
-            return prev[_checked_pos_list_index(n, _dp_bnd_1)]
+                var _dpsw_4 = prev
+                prev = curr
+                curr = _dpsw_4
+            return prev[unsafe_offset=_checked_pos_list_index(n, _dp_bnd_1)]
     elif (_dp_bnd_1 > 0) and (_dp_bnd_1 <= 128) and (_dp_m_2 < 1000000000):
         if s1._is_ascii and Bool(s1._ext_ptr) and s2._is_ascii and Bool(s2._ext_ptr):
+            var _dp_base_128_a = stack_allocation[256, Int]()
+            for _dp_zi_128_a in range(256):
+                _dp_base_128_a[unsafe_offset=_dp_zi_128_a] = 0
             var _dp_aptr_s1_128 = s1._ext_ptr.unsafe_value()
             var _dp_aptr_s2_128 = s2._ext_ptr.unsafe_value()
-            var prev = StaticTuple[Int, 128](fill=0)
-            var curr = StaticTuple[Int, 128](fill=0)
+            var prev = _dp_base_128_a.unsafe_offset(128)
+            var curr = _dp_base_128_a
             for j in range((n + 1)):
-                prev[j] = j
-                curr[j] = 0
+                prev[unsafe_offset=j] = j
+                curr[unsafe_offset=j] = 0
             for i in range(1, (m + 1)):
-                curr[0] = i
+                curr[unsafe_offset=0] = i
                 var min_row: Int = i
                 var ch1: Int = Int(_dp_aptr_s1_128[unsafe_offset=(i - 1)])
                 for j in range(1, (n + 1)):
                     var cost: Int = 1
                     if (ch1 == Int(_dp_aptr_s2_128[unsafe_offset=(j - 1)])):
                         cost = 0
-                    var del_cost: Int = (prev[j] + 1)
-                    var ins_cost: Int = (curr[(j - 1)] + 1)
-                    var sub_cost: Int = (prev[(j - 1)] + cost)
+                    var del_cost: Int = (prev[unsafe_offset=j] + 1)
+                    var ins_cost: Int = (curr[unsafe_offset=(j - 1)] + 1)
+                    var sub_cost: Int = (prev[unsafe_offset=(j - 1)] + cost)
                     var val: Int = del_cost
                     if (ins_cost < val):
                         val = ins_cost
                     if (sub_cost < val):
                         val = sub_cost
-                    curr[j] = val
+                    curr[unsafe_offset=j] = val
                     if (val < min_row):
                         min_row = val
                 if (min_row > max_dist):
                     return _checked_add(max_dist, 1)
-                swap(prev, curr)
-            return prev[_checked_pos_list_index(n, _dp_bnd_1)]
+                var _dpsw_5 = prev
+                prev = curr
+                curr = _dpsw_5
+            return prev[unsafe_offset=_checked_pos_list_index(n, _dp_bnd_1)]
         else:
-            var prev = StaticTuple[Int, 128](fill=0)
-            var curr = StaticTuple[Int, 128](fill=0)
+            var _dp_base_128_u = stack_allocation[256, Int]()
+            for _dp_zi_128_u in range(256):
+                _dp_base_128_u[unsafe_offset=_dp_zi_128_u] = 0
+            var prev = _dp_base_128_u.unsafe_offset(128)
+            var curr = _dp_base_128_u
             for j in range((n + 1)):
-                prev[j] = j
-                curr[j] = 0
+                prev[unsafe_offset=j] = j
+                curr[unsafe_offset=j] = 0
             for i in range(1, (m + 1)):
-                curr[0] = i
+                curr[unsafe_offset=0] = i
                 var min_row: Int = i
                 var ch1: Codepoint = s1.get_cp_unchecked((i - 1))
                 for j in range(1, (n + 1)):
                     var cost: Int = 1
                     if (Int(ch1) == s2.get_ord_unchecked((j - 1))):
                         cost = 0
-                    var del_cost: Int = (prev[j] + 1)
-                    var ins_cost: Int = (curr[(j - 1)] + 1)
-                    var sub_cost: Int = (prev[(j - 1)] + cost)
+                    var del_cost: Int = (prev[unsafe_offset=j] + 1)
+                    var ins_cost: Int = (curr[unsafe_offset=(j - 1)] + 1)
+                    var sub_cost: Int = (prev[unsafe_offset=(j - 1)] + cost)
                     var val: Int = del_cost
                     if (ins_cost < val):
                         val = ins_cost
                     if (sub_cost < val):
                         val = sub_cost
-                    curr[j] = val
+                    curr[unsafe_offset=j] = val
                     if (val < min_row):
                         min_row = val
                 if (min_row > max_dist):
                     return _checked_add(max_dist, 1)
-                swap(prev, curr)
-            return prev[_checked_pos_list_index(n, _dp_bnd_1)]
+                var _dpsw_6 = prev
+                prev = curr
+                curr = _dpsw_6
+            return prev[unsafe_offset=_checked_pos_list_index(n, _dp_bnd_1)]
     else:
         var prev: List[Int] = List[Int](capacity=max(0, _dp_bnd_1))
         var curr: List[Int] = List[Int](capacity=max(0, _dp_bnd_1))
@@ -1822,8 +1885,8 @@ def _native_levenshtein_distance(s1: _PyStr, s2: _PyStr, max_dist: Int) raises -
             prev.append(j)
             curr.append(0)
         for i in range(1, (m + 1)):
-            var _hotloop_origin_list_rhs_3 = i
-            curr[_checked_list_assignment_index(0, len(curr))] = _hotloop_origin_list_rhs_3
+            var _hotloop_origin_list_rhs_7 = i
+            curr[_checked_list_assignment_index(0, len(curr))] = _hotloop_origin_list_rhs_7
             var min_row: Int = i
             var ch1: Codepoint = s1.get_cp_unchecked((i - 1))
             for j in range(1, (n + 1)):
@@ -1838,8 +1901,8 @@ def _native_levenshtein_distance(s1: _PyStr, s2: _PyStr, max_dist: Int) raises -
                     val = ins_cost
                 if (sub_cost < val):
                     val = sub_cost
-                var _hotloop_origin_list_rhs_4 = val
-                curr[j] = _hotloop_origin_list_rhs_4
+                var _hotloop_origin_list_rhs_8 = val
+                curr[j] = _hotloop_origin_list_rhs_8
                 if (val < min_row):
                     min_row = val
             if (min_row > max_dist):
