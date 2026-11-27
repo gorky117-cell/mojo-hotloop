@@ -206,6 +206,266 @@ class ReturnOrigin:
         self.counter = 0
         self.tags = {name: f"{prefix}_{i}" for i, name in enumerate(sorted(self.needed & self.assigned))}
         self.slots = {name: tag + "_item" for name, tag in self.tags.items()}
+        self.static_returns = self._solve_static_returns()
+        if self.static_returns is not None:
+            # Proven static per-return origins: no runtime tag/slot locals needed.
+            self.tags = {}
+            self.slots = {}
+
+    def _solve_static_returns(self):
+        """Prove static per-Return (tag, slot) across <=4 bool flag variables."""
+        if self.reason or not self.scalar or not self.tags:
+            return None
+        if any(isinstance(n, (ast.NamedExpr, ast.Delete, ast.Global, ast.Nonlocal)) for n in ast.walk(self.fn)):
+            return None
+        simple_kinds = ("constant", "format_int", "value", "string_identity", "name")
+        ret_stmts = [n for n in ast.walk(self.fn) if isinstance(n, ast.Return)]
+        if not ret_stmts:
+            return None
+        ret_keys = []
+        for rnode in ret_stmts:
+            if rnode.value is None or self.descriptor(rnode.value)[0] not in simple_kinds:
+                return None
+            rk = (getattr(rnode, "lineno", -1), getattr(rnode, "col_offset", -1))
+            if rk[0] < 0 or rk[1] < 0 or rk in ret_keys:
+                return None
+            ret_keys.append(rk)
+
+        # Identify pure local boolean flags: never parameters, never loop targets,
+        # and only assigned literal Python bools (True/False).
+        non_bool_targets = set(self.arguments)
+        for node in ast.walk(self.fn):
+            if isinstance(node, ast.For):
+                non_bool_targets.update(_targets(node.target))
+            elif isinstance(node, ast.AugAssign):
+                non_bool_targets.update(_targets(node.target))
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                ts = _targets(node)
+                val = node.value
+                if (
+                    len(ts) != 1
+                    or val is None
+                    or not (isinstance(val, ast.Constant) and type(val.value) is bool)
+                ):
+                    non_bool_targets.update(ts)
+        bool_vars = tuple(sorted(
+            name for name in self.assigned if name not in non_bool_targets
+        ))
+        if len(bool_vars) > 4:
+            return None
+        bool_idx = {name: i for i, name in enumerate(bool_vars)}
+        tracked = tuple(sorted((self.needed & self.assigned) | set(self.arguments)))
+        tr_idx = {name: i for i, name in enumerate(tracked)}
+
+        _DYN = ("__DYN__", "__DYN__")
+        _UNSET = None
+        MAX_STATES = 64
+
+        def eval_bool(test, b_tuple):
+            if isinstance(test, ast.Constant) and type(test.value) is bool:
+                return test.value
+            if isinstance(test, ast.Name) and test.id in bool_idx:
+                return b_tuple[bool_idx[test.id]]
+            if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+                sub = eval_bool(test.operand, b_tuple)
+                return None if sub is None else (not sub)
+            if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+                vals = [eval_bool(v, b_tuple) for v in test.values]
+                if any(v is False for v in vals):
+                    return False
+                if all(v is True for v in vals):
+                    return True
+                return None
+            if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or):
+                vals = [eval_bool(v, b_tuple) for v in test.values]
+                if any(v is True for v in vals):
+                    return True
+                if all(v is False for v in vals):
+                    return False
+                return None
+            return None
+
+        def eval_expr_origin(expr, o_tuple):
+            kind, src = self.descriptor(expr)
+            if kind == "constant":
+                return ("-2", str(src))
+            if kind == "format_int":
+                return ("-3", "-1")
+            if kind == "value":
+                return ("-1", "-1")
+            if kind == "string_identity":
+                return eval_expr_origin(src, o_tuple)
+            if kind == "name":
+                if src in tr_idx:
+                    return o_tuple[tr_idx[src]]
+                if src in self.arguments:
+                    return (str(self.arguments[src]), "-1")
+                return _UNSET
+            return _DYN
+
+        def filter_states(states, test, want_true):
+            out = set()
+            for b_t, o_t in states:
+                ev = eval_bool(test, b_t)
+                if ev is None or ev is want_true:
+                    out.add((b_t, o_t))
+            return out
+
+        def kill_names(states, names):
+            kills = [tr_idx[n] for n in names if n in tr_idx]
+            if not kills:
+                return states
+            out = set()
+            for b_t, o_t in states:
+                nl = list(o_t)
+                for idx in kills:
+                    nl[idx] = _DYN
+                out.add((b_t, tuple(nl)))
+            return out
+
+        ret_map = {rk: set() for rk in ret_keys}
+
+        def exec_stmts(stmts, states):
+            cur = set(states)
+            brk = set()
+            cont = set()
+            for stmt in stmts:
+                if not cur:
+                    break
+                if len(cur) > MAX_STATES:
+                    raise ValueError("state limit exceeded")
+                if isinstance(stmt, ast.Pass):
+                    continue
+                if isinstance(stmt, ast.Expr):
+                    continue
+                if isinstance(stmt, ast.Break):
+                    brk |= cur
+                    cur = set()
+                    continue
+                if isinstance(stmt, ast.Continue):
+                    cont |= cur
+                    cur = set()
+                    continue
+                if isinstance(stmt, ast.Raise):
+                    cur = set()
+                    continue
+                if isinstance(stmt, ast.Assert):
+                    cur = filter_states(cur, stmt.test, True)
+                    continue
+                if isinstance(stmt, ast.Return):
+                    rid = (stmt.lineno, stmt.col_offset)
+                    for _b_t, o_t in cur:
+                        orig = eval_expr_origin(stmt.value, o_t)
+                        if orig is _UNSET or orig == _DYN:
+                            raise ValueError("dynamic return")
+                        ret_map[rid].add(orig)
+                    cur = set()
+                    continue
+                if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                    if isinstance(stmt, ast.AnnAssign):
+                        if stmt.value is None or not isinstance(stmt.target, ast.Name):
+                            cur = kill_names(cur, _targets(stmt))
+                            continue
+                        t_names = [stmt.target.id]
+                        rhs = stmt.value
+                    else:
+                        if not all(isinstance(t, ast.Name) for t in stmt.targets):
+                            cur = kill_names(cur, _targets(stmt))
+                            continue
+                        t_names = [t.id for t in stmt.targets]
+                        rhs = stmt.value
+                    nxt = set()
+                    is_lit_bool = isinstance(rhs, ast.Constant) and type(rhs.value) is bool
+                    for b_t, o_t in cur:
+                        bl = list(b_t)
+                        ol = list(o_t)
+                        rhs_orig = eval_expr_origin(rhs, o_t)
+                        for tname in t_names:
+                            if is_lit_bool and tname in bool_idx:
+                                bl[bool_idx[tname]] = rhs.value
+                            if tname in tr_idx:
+                                ol[tr_idx[tname]] = rhs_orig if rhs_orig is not None else _DYN
+                        nxt.add((tuple(bl), tuple(ol)))
+                    cur = nxt
+                    continue
+                if isinstance(stmt, ast.AugAssign):
+                    if not isinstance(stmt.target, ast.Name):
+                        cur = kill_names(cur, _targets(stmt))
+                        continue
+                    tname = stmt.target.id
+                    if tname in tr_idx:
+                        idx = tr_idx[tname]
+                        is_scalar_num = (
+                            self.types.get(tname) in ("int", "float", "bool")
+                            and not isinstance(stmt.op, ast.Mod)
+                        )
+                        new_val = ("-1", "-1") if is_scalar_num else _DYN
+                        cur = {
+                            (b_t, o_t[:idx] + (new_val,) + o_t[idx + 1:])
+                            for b_t, o_t in cur
+                        }
+                    continue
+                if isinstance(stmt, ast.If):
+                    t_in = filter_states(cur, stmt.test, True)
+                    f_in = filter_states(cur, stmt.test, False)
+                    t_ft, t_brk, t_cont = exec_stmts(stmt.body, t_in) if t_in else (set(), set(), set())
+                    f_ft, f_brk, f_cont = exec_stmts(stmt.orelse, f_in) if f_in else (set(), set(), set())
+                    cur = t_ft | f_ft
+                    brk |= t_brk | f_brk
+                    cont |= t_cont | f_cont
+                    continue
+                if isinstance(stmt, (ast.For, ast.While)):
+                    if isinstance(stmt, ast.For) and stmt.orelse:
+                        raise ValueError("loop orelse")
+                    if isinstance(stmt, ast.While) and stmt.orelse:
+                        raise ValueError("loop orelse")
+                    head = set(cur)
+                    all_brk = set()
+                    t_names = _targets(stmt.target) if isinstance(stmt, ast.For) else []
+                    for _ in range(32):
+                        if isinstance(stmt, ast.While):
+                            b_in = filter_states(head, stmt.test, True)
+                        else:
+                            b_in = kill_names(head, t_names)
+                        b_ft, b_brk, b_cont = exec_stmts(stmt.body, b_in) if b_in else (set(), set(), set())
+                        all_brk |= b_brk
+                        next_head = head | b_ft | b_cont
+                        if len(next_head) > MAX_STATES:
+                            raise ValueError("loop state limit")
+                        if next_head == head:
+                            break
+                        head = next_head
+                    else:
+                        raise ValueError("loop did not converge")
+                    if isinstance(stmt, ast.While):
+                        cur = filter_states(head, stmt.test, False) | all_brk
+                    else:
+                        cur = head | all_brk
+                    continue
+                raise ValueError(f"unsupported stmt {type(stmt).__name__}")
+            return cur, brk, cont
+
+        init_bool = (None,) * len(bool_vars)
+        init_orig = tuple(
+            (str(self.arguments[name]), "-1") if name in self.arguments else _UNSET
+            for name in tracked
+        )
+        try:
+            exec_stmts(self.fn.body, {(init_bool, init_orig)})
+        except ValueError:
+            return None
+
+        result = {}
+        for rnode in ret_stmts:
+            rid = (rnode.lineno, rnode.col_offset)
+            pairs = ret_map[rid]
+            if len(pairs) != 1:
+                return None
+            pair = next(iter(pairs))
+            if pair == _DYN or pair[0] is None or pair[1] is None:
+                return None
+            result[rid] = pair
+        return result
 
     def expression_type(self,node):
         if isinstance(node,ast.Name):

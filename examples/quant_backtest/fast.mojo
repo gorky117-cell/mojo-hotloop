@@ -12,6 +12,18 @@ from std.sys.info import CompilationTarget
 import std.math as math
 
 # Checked Arithmetic and Error Signaling Helpers (Mojo 1.2.0)
+@no_inline
+def _raise_int_err(msg: StringLiteral) raises -> Int:
+    raise Error(msg)
+
+@no_inline
+def _raise_math_err(msg: StringLiteral) raises -> Float64:
+    raise Error(msg)
+
+@no_inline
+def _raise_pyobj_err(msg: StringLiteral) raises -> PyObjectPtr:
+    raise Error(msg)
+
 @always_inline
 def _checked_add(a: Int, b: Int) raises -> Int:
     if (a ^ b) < 0:
@@ -20,12 +32,12 @@ def _checked_add(a: Int, b: Int) raises -> Int:
         if a <= 4611686018427387903 and b <= 4611686018427387903:
             return a + b
         if a > 9223372036854775807 - b:
-            raise Error("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")
+            return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")
         return a + b
     if a >= -4611686018427387904 and b >= -4611686018427387904:
         return a + b
     if a < -9223372036854775808 - b:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer addition underflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition underflow")
     return a + b
 
 @always_inline
@@ -45,9 +57,9 @@ def _checked_sub(a: Int, b: Int) raises -> Int:
     if (a >= 0 and b >= 0) or (a < 0 and b > -9223372036854775808 and b <= 0):
         return a - b
     if b > 0 and a < -9223372036854775808 + b:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer subtraction underflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer subtraction underflow")
     if b < 0 and a > 9223372036854775807 + b:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer subtraction overflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer subtraction overflow")
     return a - b
 
 @always_inline
@@ -70,8 +82,8 @@ def _checked_mul(a: Int, b: Int) raises -> Int:
     var result = Int(wide)
     if wide != Int128(result):
         if wide < Int128(0):
-            raise Error("HOTLOOP_INTEGER_OVERFLOW: integer multiplication underflow")
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer multiplication overflow")
+            return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer multiplication underflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer multiplication overflow")
     return result
 
 @always_inline
@@ -119,98 +131,98 @@ def _checked_neg(a: Float64) -> Float64:
 @always_inline
 def _checked_div(a: Float64, b: Float64) raises -> Float64:
     if b == 0.0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return a / b
 
 @always_inline
 def _checked_div(a: Int, b: Int) raises -> Float64:
     if b == 0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: division by zero")
     if a > 9007199254740992 or a < -9007199254740992 or b > 9007199254740992 or b < -9007199254740992:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: integer true division requires exact rounding")
+        return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: integer true division requires exact rounding")
     return Float64(a) / Float64(b)
 
 @always_inline
 def _checked_div(a: Float64, b: Int) raises -> Float64:
     if b == 0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return a / Float64(b)
 
 @always_inline
 def _checked_div(a: Int, b: Float64) raises -> Float64:
     if b == 0.0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return Float64(a) / b
 
 @always_inline
 def _checked_np_div(a: Float64, a_np: Bool, b: Float64, b_np: Bool) raises -> Float64:
     if b == 0.0:
         if a_np or b_np:
-            raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+            return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return a / b
 
 @always_inline
 def _checked_np_div(a: Float64, a_np: Bool, b: Int, b_np: Bool) raises -> Float64:
     if b == 0:
         if a_np or b_np:
-            raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+            return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return a / Float64(b)
 
 @always_inline
 def _checked_np_div(a: Int, a_np: Bool, b: Float64, b_np: Bool) raises -> Float64:
     if b == 0.0:
         if a_np or b_np:
-            raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+            return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return Float64(a) / b
 
 @always_inline
 def _checked_np_div(a: Int, a_np: Bool, b: Int, b_np: Bool) raises -> Float64:
     if a_np or b_np:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy integer true division requires Python")
+        return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: NumPy integer true division requires Python")
     return _checked_div(a, b)
 
 @always_inline
 def _checked_floordiv(a: Int, b: Int) raises -> Int:
     if b == 0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: integer division or modulo by zero")
+        return _raise_int_err("HOTLOOP_ZERO_DIVISION_ERROR: integer division or modulo by zero")
     if a == -9223372036854775808 and b == -1:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer division overflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer division overflow")
     return a // b
 
 @always_inline
 def _checked_floordiv(a: Float64, b: Float64) raises -> Float64:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
+    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
 def _checked_floordiv(a: Float64, b: Int) raises -> Float64:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
+    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
 def _checked_floordiv(a: Int, b: Float64) raises -> Float64:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
+    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
 def _checked_mod(a: Int, b: Int) raises -> Int:
     if b == 0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: integer division or modulo by zero")
+        return _raise_int_err("HOTLOOP_ZERO_DIVISION_ERROR: integer division or modulo by zero")
     if a == -9223372036854775808 and b == -1:
         return 0
     return a % b
 
 @always_inline
 def _checked_mod(a: Float64, b: Float64) raises -> Float64:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
+    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
 def _checked_mod(a: Float64, b: Int) raises -> Float64:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
+    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
 def _checked_mod(a: Int, b: Float64) raises -> Float64:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
+    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
 def _checked_pow(base: Int, exp: Int) raises -> Int:
@@ -275,7 +287,7 @@ def _checked_index(idx: Int, n: Int) raises -> Int:
         return idx
     if idx < 0 and idx >= -n:
         return idx + n
-    raise Error("HOTLOOP_INDEX_ERROR: index out of range")
+    return _raise_int_err("HOTLOOP_INDEX_ERROR: index out of range")
 
 @always_inline
 def _checked_list_index(idx: Int, n: Int) raises -> Int:
@@ -283,7 +295,7 @@ def _checked_list_index(idx: Int, n: Int) raises -> Int:
         return idx
     if idx < 0 and idx >= -n:
         return idx + n
-    raise Error("HOTLOOP_INDEX_ERROR: list index out of range")
+    return _raise_int_err("HOTLOOP_INDEX_ERROR: list index out of range")
 
 @always_inline
 def _checked_list_assignment_index(idx: Int, n: Int) raises -> Int:
@@ -291,12 +303,12 @@ def _checked_list_assignment_index(idx: Int, n: Int) raises -> Int:
         return idx
     if idx < 0 and idx >= -n:
         return idx + n
-    raise Error("HOTLOOP_INDEX_ERROR: list assignment index out of range")
+    return _raise_int_err("HOTLOOP_INDEX_ERROR: list assignment index out of range")
 
 @always_inline
 def _checked_pos_list_index(idx: Int, n: Int) raises -> Int:
     if idx >= n:
-        raise Error("HOTLOOP_INDEX_ERROR: list index out of range")
+        return _raise_int_err("HOTLOOP_INDEX_ERROR: list index out of range")
     return idx
 
 @always_inline
@@ -990,14 +1002,20 @@ def _capi_try_acquire_buffer(
         arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out
     )
 
+@no_inline
+def _capi_check_int_slow(p: PyObjectPtr, int_tp: Int) raises -> Int:
+    if _raw_ob_type_addr(p) != int_tp:
+        return _raise_int_err("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
+
 @always_inline
 def _capi_check_int_ptr(p: PyObjectPtr, int_tp: Int) raises -> Int:
     if _raw_ob_type_addr(p) != int_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        return _capi_check_int_slow(p, int_tp)
     var ovf = c_int(0)
     var val = external_call["PyLong_AsLongAndOverflow", Int](p, Pointer(to=ovf))
     if ovf != 0:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
     return val
 
 @always_inline
@@ -1007,17 +1025,21 @@ def _capi_check_int(arg: PythonObject, int_tp: Int) raises -> Int:
 @always_inline
 def _capi_check_float_ptr(p: PyObjectPtr, float_tp: Int) raises -> Float64:
     if _raw_ob_type_addr(p) != float_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
     return external_call["PyFloat_AsDouble", Float64](p)
 
 @always_inline
 def _capi_check_float(arg: PythonObject, float_tp: Int) raises -> Float64:
     return _capi_check_float_ptr(arg._obj_ptr, float_tp)
 
+@no_inline
+def _raise_bool_err(msg: StringLiteral) raises -> Bool:
+    raise Error(msg)
+
 @always_inline
 def _capi_check_bool_ptr(p: PyObjectPtr, bool_tp: Int, true_ptr: Int) raises -> Bool:
     if _raw_ob_type_addr(p) != bool_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        return _raise_bool_err("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
     return Pointer(to=p).unsafe_bitcast[Int]()[] == true_ptr
 
 @always_inline
@@ -1058,12 +1080,31 @@ def _capi_unbox_pystr(arg: PythonObject, str_tp: Int) raises -> _PyStr:
 @always_inline
 def _capi_check_str_ptr_raw(p: PyObjectPtr, str_tp: Int) raises -> PyObjectPtr:
     if _raw_ob_type_addr(p) != str_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        return _raise_pyobj_err("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
     return p
 
 @always_inline
 def _capi_check_str_ptr(arg: PythonObject, str_tp: Int) raises -> PyObjectPtr:
     return _capi_check_str_ptr_raw(arg._obj_ptr, str_tp)
+
+@no_inline
+def _capi_init_unicode_uptr_fb(
+    p: PyObjectPtr,
+    mut out_kind: Int,
+    mut out_ptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
+) -> Int:
+    var ulen = external_call["PyUnicode_GetLength", Int](p)
+    var utf8_sz: Int = 0
+    var utf8_opt = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=utf8_sz))
+    if utf8_opt:
+        if utf8_sz == ulen:
+            out_kind = 1
+            out_ptr = utf8_opt.unsafe_value()
+            return ulen
+    else:
+        external_call["PyErr_Clear", NoneType]()
+    out_kind = 0
+    return ulen
 
 @always_inline
 def _capi_init_unicode_uptr(
@@ -1087,18 +1128,7 @@ def _capi_init_unicode_uptr(
             out_kind = meta[unsafe_offset=0]
             out_ptr = dslot[unsafe_offset=0]
             return ulen
-    var ulen = external_call["PyUnicode_GetLength", Int](p)
-    var utf8_sz: Int = 0
-    var utf8_opt = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=utf8_sz))
-    if utf8_opt:
-        if utf8_sz == ulen:
-            out_kind = 1
-            out_ptr = utf8_opt.unsafe_value()
-            return ulen
-    else:
-        external_call["PyErr_Clear", NoneType]()
-    out_kind = 0
-    return ulen
+    return _capi_init_unicode_uptr_fb(p, out_kind, out_ptr)
 
 @always_inline
 def _capi_read_char_uptr(
@@ -1171,22 +1201,20 @@ def _rl_ptr[T: Copyable & Deinitable](
         return st.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
     return hp.unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
 
-@always_inline
-def _capi_materialize_slice_list_1(
+@no_inline
+def _capi_empty_list_ptr() raises -> PyObjectPtr:
+    var out = external_call["PyList_New", PyObjectPtr](0)
+    if not out:
+        external_call["PyErr_Clear", NoneType]()
+        return _raise_pyobj_err("MemoryError")
+    return out
+
+@no_inline
+def _capi_materialize_slice_list_1_fb(
     src: PyObjectPtr,
     cnt: Int,
-    buf: Pointer[Int, _],
-    mat_addr: Int = 0,
+    buf: Pointer[Int, MutAnyOrigin],
 ) raises -> PyObjectPtr:
-    if mat_addr != 0:
-        var fn_ptr = Pointer(to=mat_addr).unsafe_bitcast[
-            def(PyObjectPtr, Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> PyObjectPtr
-        ]()[]
-        var mb = buf.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
-        var out_c = fn_ptr(src, cnt, mb)
-        if not out_c:
-            raise Error("MemoryError")
-        return out_c
     var out = external_call["PyList_New", PyObjectPtr](cnt)
     if not out:
         external_call["PyErr_Clear", NoneType]()
@@ -1197,22 +1225,29 @@ def _capi_materialize_slice_list_1(
     return out
 
 @always_inline
-def _capi_materialize_slice_list_n[M: Int](
-    srcs: StaticTuple[PyObjectPtr, M],
+def _capi_materialize_slice_list_1(
+    src: PyObjectPtr,
     cnt: Int,
     buf: Pointer[Int, _],
     mat_addr: Int = 0,
 ) raises -> PyObjectPtr:
+    var mb = buf.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
     if mat_addr != 0:
         var fn_ptr = Pointer(to=mat_addr).unsafe_bitcast[
-            def(Pointer[PyObjectPtr, MutAnyOrigin], Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> PyObjectPtr
+            def(PyObjectPtr, Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> PyObjectPtr
         ]()[]
-        var ms = Pointer(to=srcs).unsafe_bitcast[Pointer[PyObjectPtr, MutAnyOrigin]]()[]
-        var mb = buf.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
-        var out_c = fn_ptr(ms, cnt, mb)
+        var out_c = fn_ptr(src, cnt, mb)
         if not out_c:
-            raise Error("MemoryError")
+            return _raise_pyobj_err("MemoryError")
         return out_c
+    return _capi_materialize_slice_list_1_fb(src, cnt, mb)
+
+@no_inline
+def _capi_materialize_slice_list_n_fb[M: Int](
+    srcs: StaticTuple[PyObjectPtr, M],
+    cnt: Int,
+    buf: Pointer[Int, MutAnyOrigin],
+) raises -> PyObjectPtr:
     var out = external_call["PyList_New", PyObjectPtr](cnt)
     if not out:
         external_call["PyErr_Clear", NoneType]()
@@ -1221,6 +1256,25 @@ def _capi_materialize_slice_list_n[M: Int](
         var off = k * 3
         _capi_push_slice_item(out, k, srcs[buf[unsafe_offset=off]], buf[unsafe_offset=off + 1], buf[unsafe_offset=off + 2])
     return out
+
+@always_inline
+def _capi_materialize_slice_list_n[M: Int](
+    srcs: StaticTuple[PyObjectPtr, M],
+    cnt: Int,
+    buf: Pointer[Int, _],
+    mat_addr: Int = 0,
+) raises -> PyObjectPtr:
+    var mb = buf.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
+    if mat_addr != 0:
+        var fn_ptr = Pointer(to=mat_addr).unsafe_bitcast[
+            def(Pointer[PyObjectPtr, MutAnyOrigin], Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> PyObjectPtr
+        ]()[]
+        var ms = Pointer(to=srcs).unsafe_bitcast[Pointer[PyObjectPtr, MutAnyOrigin]]()[]
+        var out_c = fn_ptr(ms, cnt, mb)
+        if not out_c:
+            return _raise_pyobj_err("MemoryError")
+        return out_c
+    return _capi_materialize_slice_list_n_fb(srcs, cnt, mb)
 
 @always_inline
 def _capi_unbox_float_list_ptr(p: PyObjectPtr, list_tp: Int, float_tp: Int) raises -> List[Float64]:
@@ -1589,6 +1643,12 @@ struct _ByteBuf(Sized, Movable):
         if n <= 8:
             for k in range(n):
                 dst[unsafe_offset=k] = p[unsafe_offset=k]
+        elif n <= 16:
+            dst.unsafe_store[width=8](0, p.unsafe_load[width=8](0))
+            dst.unsafe_store[width=8](n - 8, p.unsafe_load[width=8](n - 8))
+        elif n <= 32:
+            dst.unsafe_store[width=16](0, p.unsafe_load[width=16](0))
+            dst.unsafe_store[width=16](n - 16, p.unsafe_load[width=16](n - 16))
         else:
             _ = external_call["memcpy", Int](dst, p, n)
         self._len += n
@@ -1645,18 +1705,24 @@ struct _ByteBuf(Sized, Movable):
         _ = self
         if not el:
             external_call["PyErr_Clear", NoneType]()
-            raise Error("MemoryError")
+            return _raise_pyobj_err("MemoryError")
         return el
+
+@no_inline
+def _capi_unbox_utf8_slow(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
+    if _raw_ob_type_addr(p) != str_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    external_call["PyErr_Clear", NoneType]()
+    raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
 
 @always_inline
 def _capi_unbox_utf8_ptr(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
     if _raw_ob_type_addr(p) != str_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        return _capi_unbox_utf8_slow(p, str_tp)
     var sz: Int = 0
     var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=sz))
     if not cptr:
-        external_call["PyErr_Clear", NoneType]()
-        raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+        return _capi_unbox_utf8_slow(p, str_tp)
     return _ByteSpan(cptr.unsafe_value(), 0, sz, sz)
 
 @always_inline
@@ -1669,7 +1735,7 @@ def _capi_box_str_ptr(s: String) raises -> PyObjectPtr:
     _ = s
     if not el:
         external_call["PyErr_Clear", NoneType]()
-        raise Error("MemoryError")
+        return _raise_pyobj_err("MemoryError")
     return el
 
 @always_inline
@@ -1850,15 +1916,11 @@ def _native_stateful_trailing_backtest(ticks: Int, start_price: Float64, stop_pc
         return cash
 
 def _native_return_origin_stateful_trailing_backtest(ticks: Int, start_price: Float64, stop_pct: Float64, fee_rate: Float64) raises -> Tuple[Float64, Int, Int]:
-    var _hotloop_origin_0: Int = -1
-    var _hotloop_origin_0_item: Int = -1
     if (ticks <= 0):
         return (start_price, 1, -1)
     var price = start_price
     var peak_price = start_price
     var cash = 0.0
-    _hotloop_origin_0 = -2
-    _hotloop_origin_0_item = 1
     var units = 1.0
     var in_position = True
     var cooldown = 0
@@ -1874,8 +1936,6 @@ def _native_return_origin_stateful_trailing_backtest(ticks: Int, start_price: Fl
                 peak_price = price
             elif ((stop_pct > 0.0) and (price <= _checked_mul(peak_price, _licm_1))):
                 cash = _checked_mul(_checked_mul(units, price), _licm_2)
-                _hotloop_origin_0 = -1
-                _hotloop_origin_0_item = -1
                 units = 0.0
                 in_position = False
                 cooldown = 5
@@ -1885,11 +1945,9 @@ def _native_return_origin_stateful_trailing_backtest(ticks: Int, start_price: Fl
             if (cooldown == 0):
                 units = _checked_div(_checked_mul(cash, _licm_2), price)
                 cash = 0.0
-                _hotloop_origin_0 = -2
-                _hotloop_origin_0_item = 23
                 in_position = True
                 peak_price = price
     if in_position:
         return (_checked_mul(units, price), -1, -1)
     else:
-        return (cash, _hotloop_origin_0, _hotloop_origin_0_item)
+        return (cash, -1, -1)

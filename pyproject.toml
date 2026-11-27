@@ -57,3 +57,6 @@ hotloop = "hotloop.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["hotloop*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

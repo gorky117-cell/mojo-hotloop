@@ -464,6 +464,394 @@ def analyze_int_intervals(
     return pure_int_vars, intervals
 
 
+def prove_bounded_int_ops(
+    func_def: ast.FunctionDef,
+    args: List[Tuple[str, str, str, Optional[str]]],
+    static_tuples: Dict[str, Tuple[str, int, ast.List]],
+    param_bound: int = 1 << 40,
+) -> Optional[Tuple[List[str], List[str], Set[Tuple[int, int]]]]:
+    """
+    Flow-sensitive interval proof assuming non-bool scalar `int` parameters lie in
+    `[-param_bound, param_bound]` and sequence lengths lie in `[0, param_bound]`.
+
+    Returns `(int_param_names, seq_param_names, safe_binop_locs)` if at least one
+    loop `BinOp(+, -, *)` not statically proven without parameter bounds becomes
+    proven within `[-2^58, 2^58]`; otherwise returns `None`.
+    """
+    int_params = [name for name, py_t, _, elem_t in args if elem_t is None and py_t == "int"]
+    seq_params = [name for name, py_t, _, elem_t in args if py_t == "str" or elem_t is not None]
+    if not (1 <= len(int_params) <= 4):
+        return None
+    body_mod = ast.Module(body=func_def.body, type_ignores=[])
+    if not any(isinstance(n, (ast.For, ast.While)) for n in ast.walk(body_mod)):
+        return None
+
+    pure_int_vars, base_ivs = analyze_int_intervals(func_def, args, static_tuples)
+    if not all(p in pure_int_vars for p in int_params):
+        return None
+
+    _SAFE = 1 << 58
+    _TOP = (None, None)
+
+    def _target_names(stmt_node) -> List[str]:
+        out_n: List[str] = []
+        raw_ts = (
+            [stmt_node.target]
+            if isinstance(stmt_node, (ast.AnnAssign, ast.AugAssign, ast.For))
+            else (stmt_node.targets if isinstance(stmt_node, ast.Assign) else [])
+        )
+        for root_t in raw_ts:
+            for sub_n in ast.walk(root_t):
+                if isinstance(sub_n, ast.Name):
+                    out_n.append(sub_n.id)
+        return out_n
+
+    def _join_iv(a, b):
+        if a is None:
+            return b
+        if b is None:
+            return a
+        lo = None if (a[0] is None or b[0] is None) else min(a[0], b[0])
+        hi = None if (a[1] is None or b[1] is None) else max(a[1], b[1])
+        return (lo, hi)
+
+    def _join_env(e1, e2):
+        if e1 is None:
+            return dict(e2) if e2 is not None else None
+        if e2 is None:
+            return dict(e1)
+        out = {}
+        for k in set(e1.keys()) | set(e2.keys()):
+            if k in e1 and k in e2:
+                out[k] = _join_iv(e1[k], e2[k])
+            elif k in e1:
+                out[k] = _TOP
+            else:
+                out[k] = _TOP
+        return out
+
+    def _eval_bounded(node: ast.expr, env) -> Optional[Tuple[Optional[int], Optional[int]]]:
+        c = _is_exact_int_const(node)
+        if c is not None:
+            return (c, c) if -_SAFE <= c <= _SAFE else _TOP
+        if isinstance(node, ast.Name):
+            if node.id not in pure_int_vars:
+                return _TOP
+            return env.get(node.id, _TOP)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id == "len" and len(node.args) == 1:
+                return (0, param_bound)
+            if node.func.id in ("min", "max") and len(node.args) >= 2:
+                subs = [_eval_bounded(a, env) for a in node.args]
+                los = [s[0] for s in subs]
+                his = [s[1] for s in subs]
+                if node.func.id == "min":
+                    lo = None if any(x is None for x in los) else min(los)  # type: ignore[type-var]
+                    hi_vals = [x for x in his if x is not None]
+                    hi = min(hi_vals) if hi_vals else None
+                else:
+                    lo_vals = [x for x in los if x is not None]
+                    lo = max(lo_vals) if lo_vals else None
+                    hi = None if any(x is None for x in his) else max(his)  # type: ignore[type-var]
+                return (lo, hi)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            s = _eval_bounded(node.operand, env)
+            return (None if s[1] is None else -s[1], None if s[0] is None else -s[0])
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+            return _eval_bounded(node.operand, env)
+        if isinstance(node, ast.BinOp):
+            l = _eval_bounded(node.left, env)
+            r = _eval_bounded(node.right, env)
+            if isinstance(node.op, ast.BitAnd):
+                c_r = _is_exact_int_const(node.right)
+                if c_r is not None and c_r >= 0:
+                    return (0, min(c_r, _SAFE))
+            if isinstance(node.op, ast.Add):
+                lo = None if (l[0] is None or r[0] is None) else l[0] + r[0]
+                hi = None if (l[1] is None or r[1] is None) else l[1] + r[1]
+                return (lo if (lo is not None and lo >= -_SAFE) else None, hi if (hi is not None and hi <= _SAFE) else None)
+            if isinstance(node.op, ast.Sub):
+                lo = None if (l[0] is None or r[1] is None) else l[0] - r[1]
+                hi = None if (l[1] is None or r[0] is None) else l[1] - r[0]
+                return (lo if (lo is not None and lo >= -_SAFE) else None, hi if (hi is not None and hi <= _SAFE) else None)
+            if isinstance(node.op, ast.Mult):
+                if None in (l[0], l[1], r[0], r[1]):
+                    return _TOP
+                ps = (l[0] * r[0], l[0] * r[1], l[1] * r[0], l[1] * r[1])  # type: ignore[operator]
+                lo, hi = min(ps), max(ps)
+                if -_SAFE <= lo and hi <= _SAFE:
+                    return (lo, hi)
+                return _TOP
+        return _TOP
+
+    def _narrow(env, cond: ast.expr, want_true: bool):
+        if env is None:
+            return None
+        out = dict(env)
+        if isinstance(cond, ast.UnaryOp) and isinstance(cond.op, ast.Not):
+            return _narrow(out, cond.operand, not want_true)
+        if isinstance(cond, ast.BoolOp):
+            if (isinstance(cond.op, ast.And) and want_true) or (isinstance(cond.op, ast.Or) and not want_true):
+                for v in cond.values:
+                    out = _narrow(out, v, want_true)
+                    if out is None:
+                        return None
+                return out
+            return out
+        if isinstance(cond, ast.Compare) and len(cond.ops) == 1:
+            op = cond.ops[0]
+            lhs, rhs = cond.left, cond.comparators[0]
+            if not want_true:
+                flip = {
+                    ast.Lt: ast.GtE, ast.LtE: ast.Gt,
+                    ast.Gt: ast.LtE, ast.GtE: ast.Lt,
+                    ast.Eq: ast.NotEq, ast.NotEq: ast.Eq,
+                }.get(type(op))
+                if flip is None:
+                    return out
+                op = flip()
+            liv = _eval_bounded(lhs, out)
+            riv = _eval_bounded(rhs, out)
+            if isinstance(lhs, ast.Name) and lhs.id in pure_int_vars:
+                lo, hi = out.get(lhs.id, _TOP)
+                if isinstance(op, ast.Lt) and riv[1] is not None:
+                    hi = riv[1] - 1 if hi is None else min(hi, riv[1] - 1)
+                elif isinstance(op, ast.LtE) and riv[1] is not None:
+                    hi = riv[1] if hi is None else min(hi, riv[1])
+                elif isinstance(op, ast.Gt) and riv[0] is not None:
+                    lo = riv[0] + 1 if lo is None else max(lo, riv[0] + 1)
+                elif isinstance(op, ast.GtE) and riv[0] is not None:
+                    lo = riv[0] if lo is None else max(lo, riv[0])
+                elif isinstance(op, ast.Eq):
+                    if riv[0] is not None:
+                        lo = riv[0] if lo is None else max(lo, riv[0])
+                    if riv[1] is not None:
+                        hi = riv[1] if hi is None else min(hi, riv[1])
+                if lo is not None and hi is not None and lo > hi:
+                    return None
+                out[lhs.id] = (lo, hi)
+            if isinstance(rhs, ast.Name) and rhs.id in pure_int_vars:
+                lo, hi = out.get(rhs.id, _TOP)
+                if isinstance(op, ast.Gt) and liv[1] is not None:
+                    hi = liv[1] - 1 if hi is None else min(hi, liv[1] - 1)
+                elif isinstance(op, ast.GtE) and liv[1] is not None:
+                    hi = liv[1] if hi is None else min(hi, liv[1])
+                elif isinstance(op, ast.Lt) and liv[0] is not None:
+                    lo = liv[0] + 1 if lo is None else max(lo, liv[0] + 1)
+                elif isinstance(op, ast.LtE) and liv[0] is not None:
+                    lo = liv[0] if lo is None else max(lo, liv[0])
+                elif isinstance(op, ast.Eq):
+                    if liv[0] is not None:
+                        lo = liv[0] if lo is None else max(lo, liv[0])
+                    if liv[1] is not None:
+                        hi = liv[1] if hi is None else min(hi, liv[1])
+                if lo is not None and hi is not None and lo > hi:
+                    return None
+                out[rhs.id] = (lo, hi)
+        return out
+
+    op_bounds: Dict[Tuple[int, int], bool] = {}
+    slice_bounds: Dict[Tuple[int, int], bool] = {}
+
+    def _check_expr_ops(expr: Optional[ast.AST], env, in_loop: bool) -> None:
+        if expr is None or env is None:
+            return
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub, ast.Mult)):
+            loc = (getattr(expr, "lineno", -1), getattr(expr, "col_offset", -1))
+            if loc[0] >= 0 and loc[1] >= 0:
+                l = _eval_bounded(expr.left, env)
+                r = _eval_bounded(expr.right, env)
+                w = _eval_bounded(expr, env)
+                ok = (
+                    l[0] is not None and l[1] is not None and -_SAFE <= l[0] and l[1] <= _SAFE
+                    and r[0] is not None and r[1] is not None and -_SAFE <= r[0] and r[1] <= _SAFE
+                    and w[0] is not None and w[1] is not None and -_SAFE <= w[0] and w[1] <= _SAFE
+                )
+                op_bounds[loc] = op_bounds.get(loc, True) and ok
+        elif isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice) and expr.slice.step is None:
+            loc = (getattr(expr, "lineno", -1), getattr(expr, "col_offset", -1))
+            if loc[0] >= 0 and loc[1] >= 0:
+                lo_s = (0, 0) if expr.slice.lower is None else _eval_bounded(expr.slice.lower, env)
+                hi_s = (0, 0) if expr.slice.upper is None else _eval_bounded(expr.slice.upper, env)
+                s_ok = (lo_s[0] is not None and lo_s[0] >= 0 and hi_s[0] is not None and hi_s[0] >= 0)
+                slice_bounds[loc] = slice_bounds.get(loc, True) and s_ok
+        for ch in ast.iter_child_nodes(expr):
+            _check_expr_ops(ch, env, in_loop)
+
+    def _run_stmts(stmts: List[ast.stmt], env, in_loop: bool, record: bool):
+        cur = dict(env) if env is not None else None
+        brk = None
+        cont = None
+        for st in stmts:
+            if cur is None:
+                break
+            if isinstance(st, ast.Pass):
+                continue
+            if isinstance(st, ast.Break):
+                brk = _join_env(brk, cur)
+                cur = None
+                continue
+            if isinstance(st, ast.Continue):
+                cont = _join_env(cont, cur)
+                cur = None
+                continue
+            if isinstance(st, (ast.Return, ast.Raise)):
+                if record and isinstance(st, ast.Return):
+                    _check_expr_ops(st.value, cur, in_loop)
+                cur = None
+                continue
+            if isinstance(st, ast.Expr):
+                if record:
+                    _check_expr_ops(st.value, cur, in_loop)
+                continue
+            if isinstance(st, ast.Assert):
+                if record:
+                    _check_expr_ops(st.test, cur, in_loop)
+                cur = _narrow(cur, st.test, True)
+                continue
+            if isinstance(st, (ast.Assign, ast.AnnAssign)):
+                rhs = st.value
+                if isinstance(st, ast.AnnAssign):
+                    if rhs is None:
+                        continue
+                    ts = [st.target] if isinstance(st.target, ast.Name) else []
+                else:
+                    ts = [t for t in st.targets if isinstance(t, ast.Name)] if all(isinstance(t, ast.Name) for t in st.targets) else []
+                if record:
+                    _check_expr_ops(rhs, cur, in_loop)
+                val_iv = _eval_bounded(rhs, cur)
+                if not ts:
+                    for t in _target_names(st):
+                        if t in pure_int_vars:
+                            cur[t] = _TOP
+                else:
+                    for t in ts:
+                        if t.id in pure_int_vars:
+                            cur[t.id] = val_iv
+                continue
+            if isinstance(st, ast.AugAssign):
+                if record:
+                    _check_expr_ops(st.value, cur, in_loop)
+                if isinstance(st.target, ast.Name) and st.target.id in pure_int_vars:
+                    fake = ast.BinOp(left=ast.Name(id=st.target.id, ctx=ast.Load()), op=st.op, right=st.value)
+                    cur[st.target.id] = _eval_bounded(fake, cur)
+                else:
+                    for t in _target_names(st):
+                        if t in pure_int_vars:
+                            cur[t] = _TOP
+                continue
+            if isinstance(st, ast.If):
+                if record:
+                    _check_expr_ops(st.test, cur, in_loop)
+                t_in = _narrow(cur, st.test, True)
+                f_in = _narrow(cur, st.test, False)
+                t_ft, t_b, t_c = _run_stmts(st.body, t_in, in_loop, record)
+                f_ft, f_b, f_c = _run_stmts(st.orelse, f_in, in_loop, record)
+                cur = _join_env(t_ft, f_ft)
+                brk = _join_env(brk, _join_env(t_b, f_b))
+                cont = _join_env(cont, _join_env(t_c, f_c))
+                continue
+            if isinstance(st, ast.While):
+                if st.orelse:
+                    return None, None, None
+                head = dict(cur)
+                all_brk = None
+                for it in range(6):
+                    b_in = _narrow(head, st.test, True)
+                    b_ft, b_b, b_c = _run_stmts(st.body, b_in, True, False)
+                    all_brk = _join_env(all_brk, b_b)
+                    back = _join_env(b_ft, b_c)
+                    nxt = _join_env(cur, back)
+                    if it >= 3 and nxt is not None:
+                        for k in list(nxt.keys()):
+                            olo, ohi = head.get(k, _TOP)
+                            nlo, nhi = nxt[k]
+                            wlo = None if (olo is None or (nlo is not None and nlo < olo)) else nlo
+                            whi = None if (ohi is None or (nhi is not None and nhi > ohi)) else nhi
+                            nxt[k] = (wlo, whi)
+                    if nxt == head:
+                        break
+                    head = nxt
+                else:
+                    head = {k: _TOP for k in pure_int_vars}
+                if record:
+                    _check_expr_ops(st.test, head, True)
+                    b_in = _narrow(head, st.test, True)
+                    _run_stmts(st.body, b_in, True, True)
+                cur = _join_env(_narrow(head, st.test, False), all_brk)
+                continue
+            if isinstance(st, ast.For) and isinstance(st.target, ast.Name):
+                if st.orelse:
+                    return None, None, None
+                tname = st.target.id
+                head = dict(cur)
+                all_brk = None
+                r_iv = _TOP
+                if isinstance(st.iter, ast.Call) and isinstance(st.iter.func, ast.Name) and st.iter.func.id == "range":
+                    rargs = st.iter.args
+                    if len(rargs) == 1:
+                        s_iv = _eval_bounded(rargs[0], cur)
+                        r_iv = (0, (s_iv[1] - 1) if s_iv[1] is not None else None)
+                    elif len(rargs) == 2:
+                        s_iv = _eval_bounded(rargs[0], cur)
+                        e_iv = _eval_bounded(rargs[1], cur)
+                        r_iv = (s_iv[0], (e_iv[1] - 1) if e_iv[1] is not None else None)
+                for it in range(6):
+                    b_in = dict(head)
+                    if tname in pure_int_vars:
+                        b_in[tname] = r_iv
+                    b_ft, b_b, b_c = _run_stmts(st.body, b_in, True, False)
+                    all_brk = _join_env(all_brk, b_b)
+                    back = _join_env(b_ft, b_c)
+                    nxt = _join_env(cur, back)
+                    if it >= 3 and nxt is not None:
+                        for k in list(nxt.keys()):
+                            olo, ohi = head.get(k, _TOP)
+                            nlo, nhi = nxt[k]
+                            wlo = None if (olo is None or (nlo is not None and nlo < olo)) else nlo
+                            whi = None if (ohi is None or (nhi is not None and nhi > ohi)) else nhi
+                            nxt[k] = (wlo, whi)
+                    if nxt == head:
+                        break
+                    head = nxt
+                else:
+                    head = {k: _TOP for k in pure_int_vars}
+                if record:
+                    b_in = dict(head)
+                    if tname in pure_int_vars:
+                        b_in[tname] = r_iv
+                    _run_stmts(st.body, b_in, True, True)
+                cur = _join_env(head, all_brk)
+                continue
+            return None, None, None
+        return cur, brk, cont
+
+    init_env = {v: _TOP for v in pure_int_vars}
+    for p in int_params:
+        init_env[p] = (-param_bound, param_bound)
+    _run_stmts(func_def.body, init_env, False, True)
+
+    newly_safe: Set[Tuple[int, int]] = set()
+    for loc, is_ok in op_bounds.items():
+        if is_ok:
+            # Verify it isn't already statically proven in base_ivs? If base_ivs proved it, no need to trigger guard.
+            newly_safe.add(loc)
+    # Only enable entry guard if at least one loop op was NOT statically bounded by base_ivs
+    if not newly_safe:
+        return None
+    need_guard = False
+    for node in ast.walk(body_mod):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+            loc = (getattr(node, "lineno", -1), getattr(node, "col_offset", -1))
+            if loc in newly_safe and eval_int_interval(node, base_ivs, pure_int_vars) is None:
+                need_guard = True
+                break
+    if not need_guard:
+        return None
+    nonneg_slices = {loc for loc, is_ok in slice_bounds.items() if is_ok}
+    return (int_params, seq_params, newly_safe, nonneg_slices)
+
+
 def analyze_bounds_context(
     func_def: ast.FunctionDef,
     args: List[Tuple[str, str, str, Optional[str]]],

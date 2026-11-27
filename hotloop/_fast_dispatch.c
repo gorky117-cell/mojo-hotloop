@@ -84,6 +84,9 @@ typedef struct {
     Py_ssize_t call_count_fallback;
     int64_t check_interval_ns;
     int64_t last_check_ns;
+    uint64_t validated_epoch;
+    PyObject **guard_bdicts;
+    Py_ssize_t n_guard_bdicts;
     int64_t type_ptrs[13];
 
     char strict_flag;
@@ -92,7 +95,107 @@ typedef struct {
     char returns_list_str;
     char has_ndarray_type;
     char prepared;
+    char watchers_armed;
 } HotloopDispatcherObject;
+
+static int g_dict_wid = -1;
+static int g_func_wid = -1;
+static uint64_t g_guard_epoch = 1;
+static PyInterpreterState *g_watcher_interp = NULL;
+
+static int
+hl_dict_watch_cb(PyDict_WatchEvent event, PyObject *dict, PyObject *key, PyObject *new_value)
+{
+    (void)event;
+    (void)dict;
+    (void)key;
+    (void)new_value;
+    g_guard_epoch++;
+    return 0;
+}
+
+static int
+hl_func_watch_cb(PyFunction_WatchEvent event, PyFunctionObject *func, PyObject *new_value)
+{
+    (void)func;
+    (void)new_value;
+    if (event != PyFunction_EVENT_CREATE && event != PyFunction_EVENT_DESTROY) {
+        g_guard_epoch++;
+    }
+    return 0;
+}
+
+static inline int
+hl_watch_dict(PyObject *d)
+{
+    if (g_dict_wid >= 0 && d != NULL && PyDict_CheckExact(d)) {
+        if (PyDict_Watch(g_dict_wid, d) < 0) {
+            PyErr_Clear();
+            return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static inline void
+hl_clear_guard_bdicts(HotloopDispatcherObject *d)
+{
+    if (d->guard_bdicts) {
+        for (Py_ssize_t i = 0; i < d->n_guard_bdicts; i++) {
+            Py_CLEAR(d->guard_bdicts[i]);
+        }
+        PyMem_Free(d->guard_bdicts);
+        d->guard_bdicts = NULL;
+        d->n_guard_bdicts = 0;
+    }
+}
+
+static inline int
+hl_sync_guard_bdicts(HotloopDispatcherObject *d)
+{
+    if (!d->guards_tuple) {
+        hl_clear_guard_bdicts(d);
+        return 1;
+    }
+    Py_ssize_t ng = PyTuple_GET_SIZE(d->guards_tuple);
+    if (d->n_guard_bdicts != ng) {
+        hl_clear_guard_bdicts(d);
+        if (ng > 0) {
+            d->guard_bdicts = (PyObject **)PyMem_Calloc((size_t)ng, sizeof(PyObject *));
+            if (!d->guard_bdicts) {
+                PyErr_NoMemory();
+                PyErr_Clear();
+                return 0;
+            }
+            d->n_guard_bdicts = ng;
+        }
+    }
+    for (Py_ssize_t i = 0; i < ng; i++) {
+        PyObject *item = PyTuple_GET_ITEM(d->guards_tuple, i);
+        if (!hl_watch_dict(PyTuple_GET_ITEM(item, 0))) {
+            return 0;
+        }
+        PyObject *bound = PyTuple_GET_ITEM(item, 2);
+        if (!PyFunction_Check(bound)) {
+            return 0;
+        }
+#if PY_VERSION_HEX >= 0x030c0000 && PY_VERSION_HEX < 0x030d0000
+        PyObject *bdict = ((PyFunctionObject *)bound)->func_dict;
+        if (bdict != NULL) {
+            if (!hl_watch_dict(bdict)) {
+                return 0;
+            }
+            Py_XSETREF(d->guard_bdicts[i], Py_NewRef(bdict));
+        } else {
+            Py_CLEAR(d->guard_bdicts[i]);
+        }
+#else
+        return 0;
+#endif
+    }
+    return 1;
+}
 
 static PyObject *g_str_native = NULL;
 static PyObject *g_str_environ = NULL;
@@ -523,11 +626,42 @@ HotloopDispatcher_vectorcall(
     }
 
     if (!hl_check_root_valid(d)) {
+        d->validated_epoch = 0;
         return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SEMANTICS, g_str_reason_ownership);
     }
 
-    if (!hl_check_guards(d)) {
-        return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SEMANTICS, g_str_reason_provenance);
+    int watchers_ok = d->watchers_armed && (g_watcher_interp == PyInterpreterState_Get());
+    int need_full_guards = !watchers_ok || (d->validated_epoch != g_guard_epoch);
+    if (!need_full_guards && d->guards_tuple) {
+#if PY_VERSION_HEX >= 0x030c0000 && PY_VERSION_HEX < 0x030d0000
+        Py_ssize_t ng = PyTuple_GET_SIZE(d->guards_tuple);
+        if (ng != d->n_guard_bdicts) {
+            need_full_guards = 1;
+        } else {
+            for (Py_ssize_t i = 0; i < ng; i++) {
+                PyObject *item = PyTuple_GET_ITEM(d->guards_tuple, i);
+                PyObject *bound = PyTuple_GET_ITEM(item, 2);
+                if (!PyFunction_Check(bound) || ((PyFunctionObject *)bound)->func_dict != d->guard_bdicts[i]) {
+                    need_full_guards = 1;
+                    break;
+                }
+            }
+        }
+#else
+        need_full_guards = 1;
+#endif
+    }
+    if (need_full_guards) {
+        uint64_t snap_epoch = g_guard_epoch;
+        if (!hl_check_guards(d)) {
+            d->validated_epoch = 0;
+            return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SEMANTICS, g_str_reason_provenance);
+        }
+        if (watchers_ok && hl_sync_guard_bdicts(d) && snap_epoch == g_guard_epoch) {
+            d->validated_epoch = snap_epoch;
+        } else {
+            d->validated_epoch = 0;
+        }
     }
 
     int is_forced = -1;
@@ -715,6 +849,11 @@ HotloopDispatcher_traverse(HotloopDispatcherObject *self, visitproc visit, void 
     Py_VISIT(self->stale_checker);
     Py_VISIT(self->buf_validator);
     Py_VISIT(self->prep_helper);
+    if (self->guard_bdicts) {
+        for (Py_ssize_t i = 0; i < self->n_guard_bdicts; i++) {
+            Py_VISIT(self->guard_bdicts[i]);
+        }
+    }
     return 0;
 }
 
@@ -756,6 +895,7 @@ HotloopDispatcher_clear(HotloopDispatcherObject *self)
     Py_CLEAR(self->stale_checker);
     Py_CLEAR(self->buf_validator);
     Py_CLEAR(self->prep_helper);
+    hl_clear_guard_bdicts(self);
     self->fast_fn = NULL;
     self->pool_items = NULL;
     return 0;
@@ -818,6 +958,33 @@ HotloopDispatcher_set_prepared(PyObject *self_obj, PyObject *const *args, Py_ssi
     }
     Py_XSETREF(d->buf_mod, Py_NewRef(buf_mod));
     d->prepared = 1;
+    d->validated_epoch = 0;
+    d->watchers_armed = 0;
+    hl_clear_guard_bdicts(d);
+    if (g_dict_wid >= 0 && g_func_wid >= 0 && g_watcher_interp == PyInterpreterState_Get()) {
+        int ok = hl_sync_guard_bdicts(d);
+        if (ok && d->bg_tuple) {
+            Py_ssize_t nb = PyTuple_GET_SIZE(d->bg_tuple);
+            for (Py_ssize_t i = 0; i < nb; i++) {
+                PyObject *item = PyTuple_GET_ITEM(d->bg_tuple, i);
+                if (!hl_watch_dict(PyTuple_GET_ITEM(item, 0)) || !hl_watch_dict(PyTuple_GET_ITEM(item, 1))) {
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        if (ok && d->mg_tuple) {
+            Py_ssize_t nm = PyTuple_GET_SIZE(d->mg_tuple);
+            for (Py_ssize_t i = 0; i < nm; i++) {
+                PyObject *item = PyTuple_GET_ITEM(d->mg_tuple, i);
+                if (!hl_watch_dict(PyTuple_GET_ITEM(item, 0)) || !hl_watch_dict(PyTuple_GET_ITEM(item, 2))) {
+                    ok = 0;
+                    break;
+                }
+            }
+        }
+        d->watchers_armed = ok ? 1 : 0;
+    }
     Py_RETURN_NONE;
 }
 
@@ -942,6 +1109,8 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     d->prep_helper = NULL;
     d->fast_fn = fast_fn;
     d->pool_items = NULL;
+    d->guard_bdicts = NULL;
+    d->n_guard_bdicts = 0;
     PyObject_GC_Track(d);
 
     d->fn = Py_NewRef(fn);
@@ -1022,6 +1191,8 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     d->type_ptrs[12] = (int64_t)(uintptr_t)&hl_materialize_slice_list_n;
     d->has_ndarray_type = d->nd_cls != NULL;
     d->prepared = 0;
+    d->watchers_armed = 0;
+    d->validated_epoch = 0;
 
     if (PyErr_Occurred()) {
         Py_DECREF(d);
@@ -1038,6 +1209,22 @@ static PyMethodDef FastDispatchMethods[] = {
 static void
 fastdispatch_free(void *m)
 {
+    (void)m;
+    if (g_watcher_interp != NULL && PyInterpreterState_Get() == g_watcher_interp) {
+        if (g_dict_wid >= 0) {
+            if (PyDict_ClearWatcher(g_dict_wid) < 0) {
+                PyErr_Clear();
+            }
+            g_dict_wid = -1;
+        }
+        if (g_func_wid >= 0) {
+            if (PyFunction_ClearWatcher(g_func_wid) < 0) {
+                PyErr_Clear();
+            }
+            g_func_wid = -1;
+        }
+        g_watcher_interp = NULL;
+    }
     Py_CLEAR(g_str_native);
     Py_CLEAR(g_str_environ);
     Py_CLEAR(g_str_get);
@@ -1137,6 +1324,28 @@ PyInit__fast_dispatch(void)
                 return NULL;
             }
             Py_DECREF(s);
+        }
+    }
+    if (g_watcher_interp == NULL) {
+        int dw = PyDict_AddWatcher(hl_dict_watch_cb);
+        if (dw < 0) {
+            PyErr_Clear();
+        }
+        int fw = PyFunction_AddWatcher(hl_func_watch_cb);
+        if (fw < 0) {
+            PyErr_Clear();
+        }
+        if (dw >= 0 && fw >= 0) {
+            g_dict_wid = dw;
+            g_func_wid = fw;
+            g_watcher_interp = PyInterpreterState_Get();
+        } else {
+            if (dw >= 0 && PyDict_ClearWatcher(dw) < 0) {
+                PyErr_Clear();
+            }
+            if (fw >= 0 && PyFunction_ClearWatcher(fw) < 0) {
+                PyErr_Clear();
+            }
         }
     }
     return m;

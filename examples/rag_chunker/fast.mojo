@@ -12,6 +12,18 @@ from std.sys.info import CompilationTarget
 import std.math as math
 
 # Checked Arithmetic and Error Signaling Helpers (Mojo 1.2.0)
+@no_inline
+def _raise_int_err(msg: StringLiteral) raises -> Int:
+    raise Error(msg)
+
+@no_inline
+def _raise_math_err(msg: StringLiteral) raises -> Float64:
+    raise Error(msg)
+
+@no_inline
+def _raise_pyobj_err(msg: StringLiteral) raises -> PyObjectPtr:
+    raise Error(msg)
+
 @always_inline
 def _checked_add(a: Int, b: Int) raises -> Int:
     if (a ^ b) < 0:
@@ -20,12 +32,12 @@ def _checked_add(a: Int, b: Int) raises -> Int:
         if a <= 4611686018427387903 and b <= 4611686018427387903:
             return a + b
         if a > 9223372036854775807 - b:
-            raise Error("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")
+            return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")
         return a + b
     if a >= -4611686018427387904 and b >= -4611686018427387904:
         return a + b
     if a < -9223372036854775808 - b:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer addition underflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition underflow")
     return a + b
 
 @always_inline
@@ -45,9 +57,9 @@ def _checked_sub(a: Int, b: Int) raises -> Int:
     if (a >= 0 and b >= 0) or (a < 0 and b > -9223372036854775808 and b <= 0):
         return a - b
     if b > 0 and a < -9223372036854775808 + b:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer subtraction underflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer subtraction underflow")
     if b < 0 and a > 9223372036854775807 + b:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer subtraction overflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer subtraction overflow")
     return a - b
 
 @always_inline
@@ -70,8 +82,8 @@ def _checked_mul(a: Int, b: Int) raises -> Int:
     var result = Int(wide)
     if wide != Int128(result):
         if wide < Int128(0):
-            raise Error("HOTLOOP_INTEGER_OVERFLOW: integer multiplication underflow")
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer multiplication overflow")
+            return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer multiplication underflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer multiplication overflow")
     return result
 
 @always_inline
@@ -119,98 +131,98 @@ def _checked_neg(a: Float64) -> Float64:
 @always_inline
 def _checked_div(a: Float64, b: Float64) raises -> Float64:
     if b == 0.0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return a / b
 
 @always_inline
 def _checked_div(a: Int, b: Int) raises -> Float64:
     if b == 0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: division by zero")
     if a > 9007199254740992 or a < -9007199254740992 or b > 9007199254740992 or b < -9007199254740992:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: integer true division requires exact rounding")
+        return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: integer true division requires exact rounding")
     return Float64(a) / Float64(b)
 
 @always_inline
 def _checked_div(a: Float64, b: Int) raises -> Float64:
     if b == 0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return a / Float64(b)
 
 @always_inline
 def _checked_div(a: Int, b: Float64) raises -> Float64:
     if b == 0.0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return Float64(a) / b
 
 @always_inline
 def _checked_np_div(a: Float64, a_np: Bool, b: Float64, b_np: Bool) raises -> Float64:
     if b == 0.0:
         if a_np or b_np:
-            raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+            return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return a / b
 
 @always_inline
 def _checked_np_div(a: Float64, a_np: Bool, b: Int, b_np: Bool) raises -> Float64:
     if b == 0:
         if a_np or b_np:
-            raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+            return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return a / Float64(b)
 
 @always_inline
 def _checked_np_div(a: Int, a_np: Bool, b: Float64, b_np: Bool) raises -> Float64:
     if b == 0.0:
         if a_np or b_np:
-            raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+            return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return Float64(a) / b
 
 @always_inline
 def _checked_np_div(a: Int, a_np: Bool, b: Int, b_np: Bool) raises -> Float64:
     if a_np or b_np:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy integer true division requires Python")
+        return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: NumPy integer true division requires Python")
     return _checked_div(a, b)
 
 @always_inline
 def _checked_floordiv(a: Int, b: Int) raises -> Int:
     if b == 0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: integer division or modulo by zero")
+        return _raise_int_err("HOTLOOP_ZERO_DIVISION_ERROR: integer division or modulo by zero")
     if a == -9223372036854775808 and b == -1:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer division overflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer division overflow")
     return a // b
 
 @always_inline
 def _checked_floordiv(a: Float64, b: Float64) raises -> Float64:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
+    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
 def _checked_floordiv(a: Float64, b: Int) raises -> Float64:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
+    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
 def _checked_floordiv(a: Int, b: Float64) raises -> Float64:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
+    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
 def _checked_mod(a: Int, b: Int) raises -> Int:
     if b == 0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: integer division or modulo by zero")
+        return _raise_int_err("HOTLOOP_ZERO_DIVISION_ERROR: integer division or modulo by zero")
     if a == -9223372036854775808 and b == -1:
         return 0
     return a % b
 
 @always_inline
 def _checked_mod(a: Float64, b: Float64) raises -> Float64:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
+    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
 def _checked_mod(a: Float64, b: Int) raises -> Float64:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
+    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
 def _checked_mod(a: Int, b: Float64) raises -> Float64:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
+    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
 def _checked_pow(base: Int, exp: Int) raises -> Int:
@@ -275,7 +287,7 @@ def _checked_index(idx: Int, n: Int) raises -> Int:
         return idx
     if idx < 0 and idx >= -n:
         return idx + n
-    raise Error("HOTLOOP_INDEX_ERROR: index out of range")
+    return _raise_int_err("HOTLOOP_INDEX_ERROR: index out of range")
 
 @always_inline
 def _checked_list_index(idx: Int, n: Int) raises -> Int:
@@ -283,7 +295,7 @@ def _checked_list_index(idx: Int, n: Int) raises -> Int:
         return idx
     if idx < 0 and idx >= -n:
         return idx + n
-    raise Error("HOTLOOP_INDEX_ERROR: list index out of range")
+    return _raise_int_err("HOTLOOP_INDEX_ERROR: list index out of range")
 
 @always_inline
 def _checked_list_assignment_index(idx: Int, n: Int) raises -> Int:
@@ -291,12 +303,12 @@ def _checked_list_assignment_index(idx: Int, n: Int) raises -> Int:
         return idx
     if idx < 0 and idx >= -n:
         return idx + n
-    raise Error("HOTLOOP_INDEX_ERROR: list assignment index out of range")
+    return _raise_int_err("HOTLOOP_INDEX_ERROR: list assignment index out of range")
 
 @always_inline
 def _checked_pos_list_index(idx: Int, n: Int) raises -> Int:
     if idx >= n:
-        raise Error("HOTLOOP_INDEX_ERROR: list index out of range")
+        return _raise_int_err("HOTLOOP_INDEX_ERROR: list index out of range")
     return idx
 
 @always_inline
@@ -990,14 +1002,20 @@ def _capi_try_acquire_buffer(
         arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out
     )
 
+@no_inline
+def _capi_check_int_slow(p: PyObjectPtr, int_tp: Int) raises -> Int:
+    if _raw_ob_type_addr(p) != int_tp:
+        return _raise_int_err("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
+
 @always_inline
 def _capi_check_int_ptr(p: PyObjectPtr, int_tp: Int) raises -> Int:
     if _raw_ob_type_addr(p) != int_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        return _capi_check_int_slow(p, int_tp)
     var ovf = c_int(0)
     var val = external_call["PyLong_AsLongAndOverflow", Int](p, Pointer(to=ovf))
     if ovf != 0:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
     return val
 
 @always_inline
@@ -1007,17 +1025,21 @@ def _capi_check_int(arg: PythonObject, int_tp: Int) raises -> Int:
 @always_inline
 def _capi_check_float_ptr(p: PyObjectPtr, float_tp: Int) raises -> Float64:
     if _raw_ob_type_addr(p) != float_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
     return external_call["PyFloat_AsDouble", Float64](p)
 
 @always_inline
 def _capi_check_float(arg: PythonObject, float_tp: Int) raises -> Float64:
     return _capi_check_float_ptr(arg._obj_ptr, float_tp)
 
+@no_inline
+def _raise_bool_err(msg: StringLiteral) raises -> Bool:
+    raise Error(msg)
+
 @always_inline
 def _capi_check_bool_ptr(p: PyObjectPtr, bool_tp: Int, true_ptr: Int) raises -> Bool:
     if _raw_ob_type_addr(p) != bool_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        return _raise_bool_err("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
     return Pointer(to=p).unsafe_bitcast[Int]()[] == true_ptr
 
 @always_inline
@@ -1058,12 +1080,31 @@ def _capi_unbox_pystr(arg: PythonObject, str_tp: Int) raises -> _PyStr:
 @always_inline
 def _capi_check_str_ptr_raw(p: PyObjectPtr, str_tp: Int) raises -> PyObjectPtr:
     if _raw_ob_type_addr(p) != str_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        return _raise_pyobj_err("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
     return p
 
 @always_inline
 def _capi_check_str_ptr(arg: PythonObject, str_tp: Int) raises -> PyObjectPtr:
     return _capi_check_str_ptr_raw(arg._obj_ptr, str_tp)
+
+@no_inline
+def _capi_init_unicode_uptr_fb(
+    p: PyObjectPtr,
+    mut out_kind: Int,
+    mut out_ptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
+) -> Int:
+    var ulen = external_call["PyUnicode_GetLength", Int](p)
+    var utf8_sz: Int = 0
+    var utf8_opt = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=utf8_sz))
+    if utf8_opt:
+        if utf8_sz == ulen:
+            out_kind = 1
+            out_ptr = utf8_opt.unsafe_value()
+            return ulen
+    else:
+        external_call["PyErr_Clear", NoneType]()
+    out_kind = 0
+    return ulen
 
 @always_inline
 def _capi_init_unicode_uptr(
@@ -1087,18 +1128,7 @@ def _capi_init_unicode_uptr(
             out_kind = meta[unsafe_offset=0]
             out_ptr = dslot[unsafe_offset=0]
             return ulen
-    var ulen = external_call["PyUnicode_GetLength", Int](p)
-    var utf8_sz: Int = 0
-    var utf8_opt = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=utf8_sz))
-    if utf8_opt:
-        if utf8_sz == ulen:
-            out_kind = 1
-            out_ptr = utf8_opt.unsafe_value()
-            return ulen
-    else:
-        external_call["PyErr_Clear", NoneType]()
-    out_kind = 0
-    return ulen
+    return _capi_init_unicode_uptr_fb(p, out_kind, out_ptr)
 
 @always_inline
 def _capi_read_char_uptr(
@@ -1171,22 +1201,20 @@ def _rl_ptr[T: Copyable & Deinitable](
         return st.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
     return hp.unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
 
-@always_inline
-def _capi_materialize_slice_list_1(
+@no_inline
+def _capi_empty_list_ptr() raises -> PyObjectPtr:
+    var out = external_call["PyList_New", PyObjectPtr](0)
+    if not out:
+        external_call["PyErr_Clear", NoneType]()
+        return _raise_pyobj_err("MemoryError")
+    return out
+
+@no_inline
+def _capi_materialize_slice_list_1_fb(
     src: PyObjectPtr,
     cnt: Int,
-    buf: Pointer[Int, _],
-    mat_addr: Int = 0,
+    buf: Pointer[Int, MutAnyOrigin],
 ) raises -> PyObjectPtr:
-    if mat_addr != 0:
-        var fn_ptr = Pointer(to=mat_addr).unsafe_bitcast[
-            def(PyObjectPtr, Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> PyObjectPtr
-        ]()[]
-        var mb = buf.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
-        var out_c = fn_ptr(src, cnt, mb)
-        if not out_c:
-            raise Error("MemoryError")
-        return out_c
     var out = external_call["PyList_New", PyObjectPtr](cnt)
     if not out:
         external_call["PyErr_Clear", NoneType]()
@@ -1197,22 +1225,29 @@ def _capi_materialize_slice_list_1(
     return out
 
 @always_inline
-def _capi_materialize_slice_list_n[M: Int](
-    srcs: StaticTuple[PyObjectPtr, M],
+def _capi_materialize_slice_list_1(
+    src: PyObjectPtr,
     cnt: Int,
     buf: Pointer[Int, _],
     mat_addr: Int = 0,
 ) raises -> PyObjectPtr:
+    var mb = buf.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
     if mat_addr != 0:
         var fn_ptr = Pointer(to=mat_addr).unsafe_bitcast[
-            def(Pointer[PyObjectPtr, MutAnyOrigin], Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> PyObjectPtr
+            def(PyObjectPtr, Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> PyObjectPtr
         ]()[]
-        var ms = Pointer(to=srcs).unsafe_bitcast[Pointer[PyObjectPtr, MutAnyOrigin]]()[]
-        var mb = buf.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
-        var out_c = fn_ptr(ms, cnt, mb)
+        var out_c = fn_ptr(src, cnt, mb)
         if not out_c:
-            raise Error("MemoryError")
+            return _raise_pyobj_err("MemoryError")
         return out_c
+    return _capi_materialize_slice_list_1_fb(src, cnt, mb)
+
+@no_inline
+def _capi_materialize_slice_list_n_fb[M: Int](
+    srcs: StaticTuple[PyObjectPtr, M],
+    cnt: Int,
+    buf: Pointer[Int, MutAnyOrigin],
+) raises -> PyObjectPtr:
     var out = external_call["PyList_New", PyObjectPtr](cnt)
     if not out:
         external_call["PyErr_Clear", NoneType]()
@@ -1221,6 +1256,25 @@ def _capi_materialize_slice_list_n[M: Int](
         var off = k * 3
         _capi_push_slice_item(out, k, srcs[buf[unsafe_offset=off]], buf[unsafe_offset=off + 1], buf[unsafe_offset=off + 2])
     return out
+
+@always_inline
+def _capi_materialize_slice_list_n[M: Int](
+    srcs: StaticTuple[PyObjectPtr, M],
+    cnt: Int,
+    buf: Pointer[Int, _],
+    mat_addr: Int = 0,
+) raises -> PyObjectPtr:
+    var mb = buf.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
+    if mat_addr != 0:
+        var fn_ptr = Pointer(to=mat_addr).unsafe_bitcast[
+            def(Pointer[PyObjectPtr, MutAnyOrigin], Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> PyObjectPtr
+        ]()[]
+        var ms = Pointer(to=srcs).unsafe_bitcast[Pointer[PyObjectPtr, MutAnyOrigin]]()[]
+        var out_c = fn_ptr(ms, cnt, mb)
+        if not out_c:
+            return _raise_pyobj_err("MemoryError")
+        return out_c
+    return _capi_materialize_slice_list_n_fb(srcs, cnt, mb)
 
 @always_inline
 def _capi_unbox_float_list_ptr(p: PyObjectPtr, list_tp: Int, float_tp: Int) raises -> List[Float64]:
@@ -1589,6 +1643,12 @@ struct _ByteBuf(Sized, Movable):
         if n <= 8:
             for k in range(n):
                 dst[unsafe_offset=k] = p[unsafe_offset=k]
+        elif n <= 16:
+            dst.unsafe_store[width=8](0, p.unsafe_load[width=8](0))
+            dst.unsafe_store[width=8](n - 8, p.unsafe_load[width=8](n - 8))
+        elif n <= 32:
+            dst.unsafe_store[width=16](0, p.unsafe_load[width=16](0))
+            dst.unsafe_store[width=16](n - 16, p.unsafe_load[width=16](n - 16))
         else:
             _ = external_call["memcpy", Int](dst, p, n)
         self._len += n
@@ -1645,18 +1705,24 @@ struct _ByteBuf(Sized, Movable):
         _ = self
         if not el:
             external_call["PyErr_Clear", NoneType]()
-            raise Error("MemoryError")
+            return _raise_pyobj_err("MemoryError")
         return el
+
+@no_inline
+def _capi_unbox_utf8_slow(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
+    if _raw_ob_type_addr(p) != str_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    external_call["PyErr_Clear", NoneType]()
+    raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
 
 @always_inline
 def _capi_unbox_utf8_ptr(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
     if _raw_ob_type_addr(p) != str_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        return _capi_unbox_utf8_slow(p, str_tp)
     var sz: Int = 0
     var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=sz))
     if not cptr:
-        external_call["PyErr_Clear", NoneType]()
-        raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+        return _capi_unbox_utf8_slow(p, str_tp)
     return _ByteSpan(cptr.unsafe_value(), 0, sz, sz)
 
 @always_inline
@@ -1669,7 +1735,7 @@ def _capi_box_str_ptr(s: String) raises -> PyObjectPtr:
     _ = s
     if not el:
         external_call["PyErr_Clear", NoneType]()
-        raise Error("MemoryError")
+        return _raise_pyobj_err("MemoryError")
     return el
 
 @always_inline
@@ -1807,23 +1873,21 @@ def _hotloop_capsules_v1_impl() raises -> PythonObject:
     caps['chunk_document_offsets'] = _capi_make_capsule(Pointer(to=_fv_1).unsafe_bitcast[UnsafePointer[NoneType, MutAnyOrigin]]()[])
     return caps^
 
-def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: Int, _hl_uraw: Int = 0, _hl_mat: Int = 0) raises -> PyObjectPtr:
+@no_inline
+def _native_chunk_document_slow(text: PyObjectPtr, chunk_size: Int, chunk_overlap: Int, _hl_uraw: Int = 0, _hl_mat: Int = 0) raises -> PyObjectPtr:
     var _ukind_text: Int = 0
     var _dummy_u8_text: UInt8 = 0
     var _udata_text = Pointer(to=_dummy_u8_text).unsafe_bitcast[UnsafePointer[UInt8, ImmUntrackedOrigin]]()[]
     var _py_len_text: Int = _capi_init_unicode_uptr(text, _hl_uraw, _ukind_text, _udata_text)
-    var _sl_st_chunks = stack_allocation[512, Int]()
+    var _sl_st_chunks = stack_allocation[256, Int]()
     var _sl_hp_chunks = List[Int]()
     var _sl_cnt_chunks: Int = 0
     var n: Int = _py_len_text
     if ((n == 0) or (chunk_size <= 0)):
         var _slout_1: PyObjectPtr
         if _sl_cnt_chunks == 0:
-            _slout_1 = external_call["PyList_New", PyObjectPtr](0)
-            if not _slout_1:
-                external_call["PyErr_Clear", NoneType]()
-                raise Error("MemoryError")
-        elif _sl_cnt_chunks <= 256:
+            _slout_1 = _capi_empty_list_ptr()
+        elif _sl_cnt_chunks <= 128:
             _slout_1 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks, _hl_mat)
         else:
             _slout_1 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr(), _hl_mat)
@@ -1836,18 +1900,23 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
     while (start < n):
         var ideal_end: Int = _checked_add(start, chunk_size)
         if (ideal_end >= n):
-            var _slb_3 = _py_slice_clamp(start, n, _py_len_text)
-            if _sl_cnt_chunks < 256:
-                var _slpos_4 = _sl_cnt_chunks * 2
-                _sl_st_chunks[unsafe_offset=_slpos_4] = _slb_3[0]
-                _sl_st_chunks[unsafe_offset=_slpos_4 + 1] = _slb_3[1]
+            var _sls_4 = start
+            var _sle_5 = n
+            if _sle_5 > _py_len_text:
+                _sle_5 = _py_len_text
+            if _sls_4 > _sle_5:
+                _sls_4 = _sle_5
+            if _sl_cnt_chunks < 128:
+                var _slpos_6 = _sl_cnt_chunks * 2
+                _sl_st_chunks[unsafe_offset=_slpos_6] = _sls_4
+                _sl_st_chunks[unsafe_offset=_slpos_6 + 1] = _sle_5
             else:
-                if _sl_cnt_chunks == 256:
-                    _sl_hp_chunks.reserve(576)
-                    for _slsp_5 in range(512):
-                        _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_5])
-                _sl_hp_chunks.append(_slb_3[0])
-                _sl_hp_chunks.append(_slb_3[1])
+                if _sl_cnt_chunks == 128:
+                    _sl_hp_chunks.reserve(320)
+                    for _slsp_7 in range(256):
+                        _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_7])
+                _sl_hp_chunks.append(_sls_4)
+                _sl_hp_chunks.append(_sle_5)
             _sl_cnt_chunks += 1
             break
         var lookback_limit: Int = _checked_sub(ideal_end, chunk_overlap)
@@ -1855,27 +1924,49 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
             lookback_limit = start
         var boundary: Int = -1
         var idx: Int = ideal_end
-        while (idx > lookback_limit):
-            var ch: Int = _capi_read_char_uptr(text, idx, _ukind_text, _udata_text)
-            if ((ch == 32) or (ch == 10) or (ch == 9)):
-                boundary = idx
-                break
-            idx -= 1
+        if _ukind_text == 1:
+            while (idx > lookback_limit):
+                var ch: Int = Int(_udata_text[unsafe_offset=idx])
+                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                    boundary = idx
+                    break
+                idx -= 1
+        elif _ukind_text == 2:
+            while (idx > lookback_limit):
+                var ch: Int = Int(_udata_text.unsafe_bitcast[UInt16]()[unsafe_offset=idx])
+                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                    boundary = idx
+                    break
+                idx -= 1
+        elif _ukind_text == 4:
+            while (idx > lookback_limit):
+                var ch: Int = Int(_udata_text.unsafe_bitcast[UInt32]()[unsafe_offset=idx])
+                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                    boundary = idx
+                    break
+                idx -= 1
+        else:
+            while (idx > lookback_limit):
+                var ch: Int = _capi_read_char_uptr(text, idx, _ukind_text, _udata_text)
+                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                    boundary = idx
+                    break
+                idx -= 1
         var end: Int = ideal_end
         if (boundary > start):
             end = boundary
-        var _slb_6 = _py_slice_clamp(start, end, _py_len_text)
-        if _sl_cnt_chunks < 256:
-            var _slpos_7 = _sl_cnt_chunks * 2
-            _sl_st_chunks[unsafe_offset=_slpos_7] = _slb_6[0]
-            _sl_st_chunks[unsafe_offset=_slpos_7 + 1] = _slb_6[1]
+        var _slb_8 = _py_slice_clamp(start, end, _py_len_text)
+        if _sl_cnt_chunks < 128:
+            var _slpos_9 = _sl_cnt_chunks * 2
+            _sl_st_chunks[unsafe_offset=_slpos_9] = _slb_8[0]
+            _sl_st_chunks[unsafe_offset=_slpos_9 + 1] = _slb_8[1]
         else:
-            if _sl_cnt_chunks == 256:
-                _sl_hp_chunks.reserve(576)
-                for _slsp_8 in range(512):
-                    _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_8])
-            _sl_hp_chunks.append(_slb_6[0])
-            _sl_hp_chunks.append(_slb_6[1])
+            if _sl_cnt_chunks == 128:
+                _sl_hp_chunks.reserve(320)
+                for _slsp_10 in range(256):
+                    _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_10])
+            _sl_hp_chunks.append(_slb_8[0])
+            _sl_hp_chunks.append(_slb_8[1])
         _sl_cnt_chunks += 1
         var next_start: Int = _checked_sub(end, chunk_overlap)
         if (next_start <= start):
@@ -1883,20 +1974,135 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
             if (next_start <= start):
                 next_start = (start + 1)
         start = next_start
-    var _slout_9: PyObjectPtr
+    var _slout_11: PyObjectPtr
     if _sl_cnt_chunks == 0:
-        _slout_9 = external_call["PyList_New", PyObjectPtr](0)
-        if not _slout_9:
-            external_call["PyErr_Clear", NoneType]()
-            raise Error("MemoryError")
-    elif _sl_cnt_chunks <= 256:
-        _slout_9 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks, _hl_mat)
+        _slout_11 = _capi_empty_list_ptr()
+    elif _sl_cnt_chunks <= 128:
+        _slout_11 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks, _hl_mat)
     else:
-        _slout_9 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr(), _hl_mat)
+        _slout_11 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr(), _hl_mat)
         _ = _sl_hp_chunks
-    return _slout_9
+    return _slout_11
 
-def _native_chunk_document_offsets(text: _PyStr, chunk_size: Int, chunk_overlap: Int) raises -> List[Int]:
+def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: Int, _hl_uraw: Int = 0, _hl_mat: Int = 0) raises -> PyObjectPtr:
+    var _ukind_text: Int = 0
+    var _dummy_u8_text: UInt8 = 0
+    var _udata_text = Pointer(to=_dummy_u8_text).unsafe_bitcast[UnsafePointer[UInt8, ImmUntrackedOrigin]]()[]
+    var _py_len_text: Int = _capi_init_unicode_uptr(text, _hl_uraw, _ukind_text, _udata_text)
+    if ((chunk_size < -1099511627776) or (chunk_size > 1099511627776) or (chunk_overlap < -1099511627776) or (chunk_overlap > 1099511627776) or (_py_len_text > 1099511627776)):
+        return _native_chunk_document_slow(text, chunk_size, chunk_overlap, _hl_uraw, _hl_mat)
+    var _sl_st_chunks = stack_allocation[256, Int]()
+    var _sl_hp_chunks = List[Int]()
+    var _sl_cnt_chunks: Int = 0
+    var n: Int = _py_len_text
+    if ((n == 0) or (chunk_size <= 0)):
+        var _slout_1: PyObjectPtr
+        if _sl_cnt_chunks == 0:
+            _slout_1 = _capi_empty_list_ptr()
+        elif _sl_cnt_chunks <= 128:
+            _slout_1 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks, _hl_mat)
+        else:
+            _slout_1 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr(), _hl_mat)
+            _ = _sl_hp_chunks
+        return _slout_1
+    var step: Int = (chunk_size - chunk_overlap)
+    if (step <= 0):
+        step = 1
+    var start: Int = 0
+    while (start < n):
+        var ideal_end: Int = (start + chunk_size)
+        if (ideal_end >= n):
+            var _sls_4 = start
+            var _sle_5 = n
+            if _sle_5 > _py_len_text:
+                _sle_5 = _py_len_text
+            if _sls_4 > _sle_5:
+                _sls_4 = _sle_5
+            if _sl_cnt_chunks < 128:
+                var _slpos_6 = _sl_cnt_chunks * 2
+                _sl_st_chunks[unsafe_offset=_slpos_6] = _sls_4
+                _sl_st_chunks[unsafe_offset=_slpos_6 + 1] = _sle_5
+            else:
+                if _sl_cnt_chunks == 128:
+                    _sl_hp_chunks.reserve(320)
+                    for _slsp_7 in range(256):
+                        _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_7])
+                _sl_hp_chunks.append(_sls_4)
+                _sl_hp_chunks.append(_sle_5)
+            _sl_cnt_chunks += 1
+            break
+        var lookback_limit: Int = (ideal_end - chunk_overlap)
+        if (lookback_limit < start):
+            lookback_limit = start
+        var boundary: Int = -1
+        var idx: Int = ideal_end
+        if _ukind_text == 1:
+            while (idx > lookback_limit):
+                var ch: Int = Int(_udata_text[unsafe_offset=idx])
+                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                    boundary = idx
+                    break
+                idx -= 1
+        elif _ukind_text == 2:
+            while (idx > lookback_limit):
+                var ch: Int = Int(_udata_text.unsafe_bitcast[UInt16]()[unsafe_offset=idx])
+                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                    boundary = idx
+                    break
+                idx -= 1
+        elif _ukind_text == 4:
+            while (idx > lookback_limit):
+                var ch: Int = Int(_udata_text.unsafe_bitcast[UInt32]()[unsafe_offset=idx])
+                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                    boundary = idx
+                    break
+                idx -= 1
+        else:
+            while (idx > lookback_limit):
+                var ch: Int = _capi_read_char_uptr(text, idx, _ukind_text, _udata_text)
+                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                    boundary = idx
+                    break
+                idx -= 1
+        var end: Int = ideal_end
+        if (boundary > start):
+            end = boundary
+        var _sls_9 = start
+        var _sle_10 = end
+        if _sle_10 > _py_len_text:
+            _sle_10 = _py_len_text
+        if _sls_9 > _sle_10:
+            _sls_9 = _sle_10
+        if _sl_cnt_chunks < 128:
+            var _slpos_11 = _sl_cnt_chunks * 2
+            _sl_st_chunks[unsafe_offset=_slpos_11] = _sls_9
+            _sl_st_chunks[unsafe_offset=_slpos_11 + 1] = _sle_10
+        else:
+            if _sl_cnt_chunks == 128:
+                _sl_hp_chunks.reserve(320)
+                for _slsp_12 in range(256):
+                    _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_12])
+            _sl_hp_chunks.append(_sls_9)
+            _sl_hp_chunks.append(_sle_10)
+        _sl_cnt_chunks += 1
+        var next_start: Int = (end - chunk_overlap)
+        if (next_start <= start):
+            next_start = (start + step)
+            if (next_start <= start):
+                next_start = (start + 1)
+        start = next_start
+    var _slout_13: PyObjectPtr
+    if _sl_cnt_chunks == 0:
+        _slout_13 = _capi_empty_list_ptr()
+    elif _sl_cnt_chunks <= 128:
+        _slout_13 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks, _hl_mat)
+    else:
+        _slout_13 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr(), _hl_mat)
+        _ = _sl_hp_chunks
+    return _slout_13
+
+@no_inline
+def _native_chunk_document_offsets_slow(text: _PyStr, chunk_size: Int, chunk_overlap: Int) raises -> List[Int]:
     '\n    Computes [start_0, end_0, start_1, end_1, ...] offsets.\n    Returning paired integer offsets eliminates the per-chunk string object allocation\n    across the FFI boundary. Slices can be viewed or materialized in Python as text[s:e].\n    '
     var offsets: List[Int] = List[Int]()
     var n: Int = _len(text)
@@ -1931,6 +2137,48 @@ def _native_chunk_document_offsets(text: _PyStr, chunk_size: Int, chunk_overlap:
         var next_start: Int = _checked_sub(end, chunk_overlap)
         if (next_start <= start):
             next_start = _checked_add(start, step)
+            if (next_start <= start):
+                next_start = (start + 1)
+        start = next_start
+    return offsets^
+
+def _native_chunk_document_offsets(text: _PyStr, chunk_size: Int, chunk_overlap: Int) raises -> List[Int]:
+    if ((chunk_size < -1099511627776) or (chunk_size > 1099511627776) or (chunk_overlap < -1099511627776) or (chunk_overlap > 1099511627776) or (_len(text) > 1099511627776)):
+        return _native_chunk_document_offsets_slow(text, chunk_size, chunk_overlap)
+    '\n    Computes [start_0, end_0, start_1, end_1, ...] offsets.\n    Returning paired integer offsets eliminates the per-chunk string object allocation\n    across the FFI boundary. Slices can be viewed or materialized in Python as text[s:e].\n    '
+    var offsets: List[Int] = List[Int]()
+    var n: Int = _len(text)
+    if ((n == 0) or (chunk_size <= 0)):
+        return offsets^
+    var step: Int = (chunk_size - chunk_overlap)
+    if (step <= 0):
+        step = 1
+    var start: Int = 0
+    while (start < n):
+        var ideal_end: Int = (start + chunk_size)
+        if (ideal_end >= n):
+            offsets.append(start)
+            offsets.append(n)
+            break
+        var lookback_limit: Int = (ideal_end - chunk_overlap)
+        if (lookback_limit < start):
+            lookback_limit = start
+        var boundary: Int = -1
+        var idx: Int = ideal_end
+        while (idx > lookback_limit):
+            var ch: Codepoint = text.get_cp_unchecked(idx)
+            if ((Int(ch) == 32) or (Int(ch) == 10) or (Int(ch) == 9)):
+                boundary = idx
+                break
+            idx -= 1
+        var end: Int = ideal_end
+        if (boundary > start):
+            end = boundary
+        offsets.append(start)
+        offsets.append(end)
+        var next_start: Int = (end - chunk_overlap)
+        if (next_start <= start):
+            next_start = (start + step)
             if (next_start <= start):
                 next_start = (start + 1)
         start = next_start

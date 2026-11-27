@@ -115,6 +115,18 @@ def parse_type_annotation(node: Optional[ast.AST]) -> Tuple[str, str, Optional[s
     raise ASTTranspileError(f"Unsupported type annotation expression: {type(node).__name__}")
 
 CHECKED_HELPERS_MOJO = """# Checked Arithmetic and Error Signaling Helpers (Mojo 1.2.0)
+@no_inline
+def _raise_int_err(msg: StringLiteral) raises -> Int:
+    raise Error(msg)
+
+@no_inline
+def _raise_math_err(msg: StringLiteral) raises -> Float64:
+    raise Error(msg)
+
+@no_inline
+def _raise_pyobj_err(msg: StringLiteral) raises -> PyObjectPtr:
+    raise Error(msg)
+
 @always_inline
 def _checked_add(a: Int, b: Int) raises -> Int:
     if (a ^ b) < 0:
@@ -123,12 +135,12 @@ def _checked_add(a: Int, b: Int) raises -> Int:
         if a <= 4611686018427387903 and b <= 4611686018427387903:
             return a + b
         if a > 9223372036854775807 - b:
-            raise Error("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")
+            return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")
         return a + b
     if a >= -4611686018427387904 and b >= -4611686018427387904:
         return a + b
     if a < -9223372036854775808 - b:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer addition underflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition underflow")
     return a + b
 
 @always_inline
@@ -148,9 +160,9 @@ def _checked_sub(a: Int, b: Int) raises -> Int:
     if (a >= 0 and b >= 0) or (a < 0 and b > -9223372036854775808 and b <= 0):
         return a - b
     if b > 0 and a < -9223372036854775808 + b:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer subtraction underflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer subtraction underflow")
     if b < 0 and a > 9223372036854775807 + b:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer subtraction overflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer subtraction overflow")
     return a - b
 
 @always_inline
@@ -173,8 +185,8 @@ def _checked_mul(a: Int, b: Int) raises -> Int:
     var result = Int(wide)
     if wide != Int128(result):
         if wide < Int128(0):
-            raise Error("HOTLOOP_INTEGER_OVERFLOW: integer multiplication underflow")
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer multiplication overflow")
+            return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer multiplication underflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer multiplication overflow")
     return result
 
 @always_inline
@@ -222,98 +234,98 @@ def _checked_neg(a: Float64) -> Float64:
 @always_inline
 def _checked_div(a: Float64, b: Float64) raises -> Float64:
     if b == 0.0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return a / b
 
 @always_inline
 def _checked_div(a: Int, b: Int) raises -> Float64:
     if b == 0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: division by zero")
     if a > 9007199254740992 or a < -9007199254740992 or b > 9007199254740992 or b < -9007199254740992:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: integer true division requires exact rounding")
+        return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: integer true division requires exact rounding")
     return Float64(a) / Float64(b)
 
 @always_inline
 def _checked_div(a: Float64, b: Int) raises -> Float64:
     if b == 0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return a / Float64(b)
 
 @always_inline
 def _checked_div(a: Int, b: Float64) raises -> Float64:
     if b == 0.0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return Float64(a) / b
 
 @always_inline
 def _checked_np_div(a: Float64, a_np: Bool, b: Float64, b_np: Bool) raises -> Float64:
     if b == 0.0:
         if a_np or b_np:
-            raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+            return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return a / b
 
 @always_inline
 def _checked_np_div(a: Float64, a_np: Bool, b: Int, b_np: Bool) raises -> Float64:
     if b == 0:
         if a_np or b_np:
-            raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+            return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return a / Float64(b)
 
 @always_inline
 def _checked_np_div(a: Int, a_np: Bool, b: Float64, b_np: Bool) raises -> Float64:
     if b == 0.0:
         if a_np or b_np:
-            raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+            return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar division by zero requires Python")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return Float64(a) / b
 
 @always_inline
 def _checked_np_div(a: Int, a_np: Bool, b: Int, b_np: Bool) raises -> Float64:
     if a_np or b_np:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy integer true division requires Python")
+        return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: NumPy integer true division requires Python")
     return _checked_div(a, b)
 
 @always_inline
 def _checked_floordiv(a: Int, b: Int) raises -> Int:
     if b == 0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: integer division or modulo by zero")
+        return _raise_int_err("HOTLOOP_ZERO_DIVISION_ERROR: integer division or modulo by zero")
     if a == -9223372036854775808 and b == -1:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer division overflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer division overflow")
     return a // b
 
 @always_inline
 def _checked_floordiv(a: Float64, b: Float64) raises -> Float64:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
+    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
 def _checked_floordiv(a: Float64, b: Int) raises -> Float64:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
+    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
 def _checked_floordiv(a: Int, b: Float64) raises -> Float64:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
+    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
 def _checked_mod(a: Int, b: Int) raises -> Int:
     if b == 0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: integer division or modulo by zero")
+        return _raise_int_err("HOTLOOP_ZERO_DIVISION_ERROR: integer division or modulo by zero")
     if a == -9223372036854775808 and b == -1:
         return 0
     return a % b
 
 @always_inline
 def _checked_mod(a: Float64, b: Float64) raises -> Float64:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
+    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
 def _checked_mod(a: Float64, b: Int) raises -> Float64:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
+    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
 def _checked_mod(a: Int, b: Float64) raises -> Float64:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
+    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
 def _checked_pow(base: Int, exp: Int) raises -> Int:
@@ -378,7 +390,7 @@ def _checked_index(idx: Int, n: Int) raises -> Int:
         return idx
     if idx < 0 and idx >= -n:
         return idx + n
-    raise Error("HOTLOOP_INDEX_ERROR: index out of range")
+    return _raise_int_err("HOTLOOP_INDEX_ERROR: index out of range")
 
 @always_inline
 def _checked_list_index(idx: Int, n: Int) raises -> Int:
@@ -386,7 +398,7 @@ def _checked_list_index(idx: Int, n: Int) raises -> Int:
         return idx
     if idx < 0 and idx >= -n:
         return idx + n
-    raise Error("HOTLOOP_INDEX_ERROR: list index out of range")
+    return _raise_int_err("HOTLOOP_INDEX_ERROR: list index out of range")
 
 @always_inline
 def _checked_list_assignment_index(idx: Int, n: Int) raises -> Int:
@@ -394,12 +406,12 @@ def _checked_list_assignment_index(idx: Int, n: Int) raises -> Int:
         return idx
     if idx < 0 and idx >= -n:
         return idx + n
-    raise Error("HOTLOOP_INDEX_ERROR: list assignment index out of range")
+    return _raise_int_err("HOTLOOP_INDEX_ERROR: list assignment index out of range")
 
 @always_inline
 def _checked_pos_list_index(idx: Int, n: Int) raises -> Int:
     if idx >= n:
-        raise Error("HOTLOOP_INDEX_ERROR: list index out of range")
+        return _raise_int_err("HOTLOOP_INDEX_ERROR: list index out of range")
     return idx
 
 @always_inline
@@ -1093,14 +1105,20 @@ def _capi_try_acquire_buffer(
         arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out
     )
 
+@no_inline
+def _capi_check_int_slow(p: PyObjectPtr, int_tp: Int) raises -> Int:
+    if _raw_ob_type_addr(p) != int_tp:
+        return _raise_int_err("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
+
 @always_inline
 def _capi_check_int_ptr(p: PyObjectPtr, int_tp: Int) raises -> Int:
     if _raw_ob_type_addr(p) != int_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        return _capi_check_int_slow(p, int_tp)
     var ovf = c_int(0)
     var val = external_call["PyLong_AsLongAndOverflow", Int](p, Pointer(to=ovf))
     if ovf != 0:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
     return val
 
 @always_inline
@@ -1110,17 +1128,21 @@ def _capi_check_int(arg: PythonObject, int_tp: Int) raises -> Int:
 @always_inline
 def _capi_check_float_ptr(p: PyObjectPtr, float_tp: Int) raises -> Float64:
     if _raw_ob_type_addr(p) != float_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
     return external_call["PyFloat_AsDouble", Float64](p)
 
 @always_inline
 def _capi_check_float(arg: PythonObject, float_tp: Int) raises -> Float64:
     return _capi_check_float_ptr(arg._obj_ptr, float_tp)
 
+@no_inline
+def _raise_bool_err(msg: StringLiteral) raises -> Bool:
+    raise Error(msg)
+
 @always_inline
 def _capi_check_bool_ptr(p: PyObjectPtr, bool_tp: Int, true_ptr: Int) raises -> Bool:
     if _raw_ob_type_addr(p) != bool_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        return _raise_bool_err("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
     return Pointer(to=p).unsafe_bitcast[Int]()[] == true_ptr
 
 @always_inline
@@ -1161,12 +1183,31 @@ def _capi_unbox_pystr(arg: PythonObject, str_tp: Int) raises -> _PyStr:
 @always_inline
 def _capi_check_str_ptr_raw(p: PyObjectPtr, str_tp: Int) raises -> PyObjectPtr:
     if _raw_ob_type_addr(p) != str_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        return _raise_pyobj_err("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
     return p
 
 @always_inline
 def _capi_check_str_ptr(arg: PythonObject, str_tp: Int) raises -> PyObjectPtr:
     return _capi_check_str_ptr_raw(arg._obj_ptr, str_tp)
+
+@no_inline
+def _capi_init_unicode_uptr_fb(
+    p: PyObjectPtr,
+    mut out_kind: Int,
+    mut out_ptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
+) -> Int:
+    var ulen = external_call["PyUnicode_GetLength", Int](p)
+    var utf8_sz: Int = 0
+    var utf8_opt = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=utf8_sz))
+    if utf8_opt:
+        if utf8_sz == ulen:
+            out_kind = 1
+            out_ptr = utf8_opt.unsafe_value()
+            return ulen
+    else:
+        external_call["PyErr_Clear", NoneType]()
+    out_kind = 0
+    return ulen
 
 @always_inline
 def _capi_init_unicode_uptr(
@@ -1190,18 +1231,7 @@ def _capi_init_unicode_uptr(
             out_kind = meta[unsafe_offset=0]
             out_ptr = dslot[unsafe_offset=0]
             return ulen
-    var ulen = external_call["PyUnicode_GetLength", Int](p)
-    var utf8_sz: Int = 0
-    var utf8_opt = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=utf8_sz))
-    if utf8_opt:
-        if utf8_sz == ulen:
-            out_kind = 1
-            out_ptr = utf8_opt.unsafe_value()
-            return ulen
-    else:
-        external_call["PyErr_Clear", NoneType]()
-    out_kind = 0
-    return ulen
+    return _capi_init_unicode_uptr_fb(p, out_kind, out_ptr)
 
 @always_inline
 def _capi_read_char_uptr(
@@ -1274,22 +1304,20 @@ def _rl_ptr[T: Copyable & Deinitable](
         return st.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
     return hp.unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
 
-@always_inline
-def _capi_materialize_slice_list_1(
+@no_inline
+def _capi_empty_list_ptr() raises -> PyObjectPtr:
+    var out = external_call["PyList_New", PyObjectPtr](0)
+    if not out:
+        external_call["PyErr_Clear", NoneType]()
+        return _raise_pyobj_err("MemoryError")
+    return out
+
+@no_inline
+def _capi_materialize_slice_list_1_fb(
     src: PyObjectPtr,
     cnt: Int,
-    buf: Pointer[Int, _],
-    mat_addr: Int = 0,
+    buf: Pointer[Int, MutAnyOrigin],
 ) raises -> PyObjectPtr:
-    if mat_addr != 0:
-        var fn_ptr = Pointer(to=mat_addr).unsafe_bitcast[
-            def(PyObjectPtr, Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> PyObjectPtr
-        ]()[]
-        var mb = buf.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
-        var out_c = fn_ptr(src, cnt, mb)
-        if not out_c:
-            raise Error("MemoryError")
-        return out_c
     var out = external_call["PyList_New", PyObjectPtr](cnt)
     if not out:
         external_call["PyErr_Clear", NoneType]()
@@ -1300,22 +1328,29 @@ def _capi_materialize_slice_list_1(
     return out
 
 @always_inline
-def _capi_materialize_slice_list_n[M: Int](
-    srcs: StaticTuple[PyObjectPtr, M],
+def _capi_materialize_slice_list_1(
+    src: PyObjectPtr,
     cnt: Int,
     buf: Pointer[Int, _],
     mat_addr: Int = 0,
 ) raises -> PyObjectPtr:
+    var mb = buf.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
     if mat_addr != 0:
         var fn_ptr = Pointer(to=mat_addr).unsafe_bitcast[
-            def(Pointer[PyObjectPtr, MutAnyOrigin], Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> PyObjectPtr
+            def(PyObjectPtr, Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> PyObjectPtr
         ]()[]
-        var ms = Pointer(to=srcs).unsafe_bitcast[Pointer[PyObjectPtr, MutAnyOrigin]]()[]
-        var mb = buf.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
-        var out_c = fn_ptr(ms, cnt, mb)
+        var out_c = fn_ptr(src, cnt, mb)
         if not out_c:
-            raise Error("MemoryError")
+            return _raise_pyobj_err("MemoryError")
         return out_c
+    return _capi_materialize_slice_list_1_fb(src, cnt, mb)
+
+@no_inline
+def _capi_materialize_slice_list_n_fb[M: Int](
+    srcs: StaticTuple[PyObjectPtr, M],
+    cnt: Int,
+    buf: Pointer[Int, MutAnyOrigin],
+) raises -> PyObjectPtr:
     var out = external_call["PyList_New", PyObjectPtr](cnt)
     if not out:
         external_call["PyErr_Clear", NoneType]()
@@ -1324,6 +1359,25 @@ def _capi_materialize_slice_list_n[M: Int](
         var off = k * 3
         _capi_push_slice_item(out, k, srcs[buf[unsafe_offset=off]], buf[unsafe_offset=off + 1], buf[unsafe_offset=off + 2])
     return out
+
+@always_inline
+def _capi_materialize_slice_list_n[M: Int](
+    srcs: StaticTuple[PyObjectPtr, M],
+    cnt: Int,
+    buf: Pointer[Int, _],
+    mat_addr: Int = 0,
+) raises -> PyObjectPtr:
+    var mb = buf.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
+    if mat_addr != 0:
+        var fn_ptr = Pointer(to=mat_addr).unsafe_bitcast[
+            def(Pointer[PyObjectPtr, MutAnyOrigin], Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> PyObjectPtr
+        ]()[]
+        var ms = Pointer(to=srcs).unsafe_bitcast[Pointer[PyObjectPtr, MutAnyOrigin]]()[]
+        var out_c = fn_ptr(ms, cnt, mb)
+        if not out_c:
+            return _raise_pyobj_err("MemoryError")
+        return out_c
+    return _capi_materialize_slice_list_n_fb(srcs, cnt, mb)
 
 @always_inline
 def _capi_unbox_float_list_ptr(p: PyObjectPtr, list_tp: Int, float_tp: Int) raises -> List[Float64]:
@@ -1692,6 +1746,12 @@ struct _ByteBuf(Sized, Movable):
         if n <= 8:
             for k in range(n):
                 dst[unsafe_offset=k] = p[unsafe_offset=k]
+        elif n <= 16:
+            dst.unsafe_store[width=8](0, p.unsafe_load[width=8](0))
+            dst.unsafe_store[width=8](n - 8, p.unsafe_load[width=8](n - 8))
+        elif n <= 32:
+            dst.unsafe_store[width=16](0, p.unsafe_load[width=16](0))
+            dst.unsafe_store[width=16](n - 16, p.unsafe_load[width=16](n - 16))
         else:
             _ = external_call["memcpy", Int](dst, p, n)
         self._len += n
@@ -1748,18 +1808,24 @@ struct _ByteBuf(Sized, Movable):
         _ = self
         if not el:
             external_call["PyErr_Clear", NoneType]()
-            raise Error("MemoryError")
+            return _raise_pyobj_err("MemoryError")
         return el
+
+@no_inline
+def _capi_unbox_utf8_slow(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
+    if _raw_ob_type_addr(p) != str_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    external_call["PyErr_Clear", NoneType]()
+    raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
 
 @always_inline
 def _capi_unbox_utf8_ptr(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
     if _raw_ob_type_addr(p) != str_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        return _capi_unbox_utf8_slow(p, str_tp)
     var sz: Int = 0
     var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=sz))
     if not cptr:
-        external_call["PyErr_Clear", NoneType]()
-        raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+        return _capi_unbox_utf8_slow(p, str_tp)
     return _ByteSpan(cptr.unsafe_value(), 0, sz, sz)
 
 @always_inline
@@ -1772,7 +1838,7 @@ def _capi_box_str_ptr(s: String) raises -> PyObjectPtr:
     _ = s
     if not el:
         external_call["PyErr_Clear", NoneType]()
-        raise Error("MemoryError")
+        return _raise_pyobj_err("MemoryError")
     return el
 
 @always_inline
@@ -2282,12 +2348,15 @@ class MojoASTTranspiler:
         self.pystr_unmutated_locals: Set[str] = set()
         self._last_simd_emitted: bool = False
         self._proven_safe_int_depth: int = 0
+        self.bounded_safe_binops: Set[Tuple[int, int]] = set()
+        self.bounded_nonneg_slices: Set[Tuple[int, int]] = set()
+        self.pinned_unicode_kinds: Dict[str, int] = {}
         self._tmp_counter: int = 0
 
     def _slice_list_meta(self, var_name: str):
         srcs = sorted(self.unicode_ptr_vars)
         multi = len(srcs) > 1
-        stack_pairs = 128 if multi else 256
+        stack_pairs = 128
         stride = 3 if multi else 2
         return (
             srcs,
@@ -2346,10 +2415,7 @@ class MojoASTTranspiler:
         lines = [
             f"{ind}var {tout}: PyObjectPtr",
             f"{ind}if {cnt_v} == 0:",
-            f'{ind}    {tout} = external_call["PyList_New", PyObjectPtr](0)',
-            f"{ind}    if not {tout}:",
-            f'{ind}        external_call["PyErr_Clear", NoneType]()',
-            f'{ind}        raise Error("MemoryError")',
+            f"{ind}    {tout} = _capi_empty_list_ptr()",
         ]
         if not multi:
             src0 = srcs[0]
@@ -2894,6 +2960,7 @@ class MojoASTTranspiler:
         reassigned_vars: Set[str],
         ptr_coll_names: Optional[Dict[str, str]] = None,
         bytespan_param: Optional[str] = None,
+        bounded_guard: Optional[Tuple[str, List[str], List[str], Set[Tuple[int, int]]]] = None,
     ) -> Tuple[List[str], str]:
         self.scopes = [set()]
         self.var_types.clear()
@@ -3275,8 +3342,33 @@ class MojoASTTranspiler:
                 body_lines.append(self.visit_stmt(func_def.body[s_idx]))
             self.indent_level -= 1
         else:
-            for stmt in func_def.body:
-                body_lines.append(self.visit_stmt(stmt))
+            if bounded_guard is not None:
+                slow_callee, b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices = bounded_guard
+                g_conds: List[str] = []
+                for bp in b_int_params:
+                    bname = f"_arg_{bp}" if bp in reassigned_vars else bp
+                    g_conds.append(f"({bname} < -1099511627776) or ({bname} > 1099511627776)")
+                for bs_n in b_seq_params:
+                    if bs_n in self.unicode_ptr_vars:
+                        g_conds.append(f"(_py_len_{bs_n} > 1099511627776)")
+                    elif bs_n in self.byte_stream_vars:
+                        g_conds.append(f"({bs_n}._len > 1099511627776)")
+                    else:
+                        g_conds.append(f"(_len({bs_n}) > 1099511627776)")
+                fwd_names = [sa.split(":")[0].strip() for sa in sig_args]
+                if self.slice_list_ret_var is not None:
+                    fwd_names.extend(["_hl_uraw", "_hl_mat"])
+                if g_conds:
+                    body_lines.append(f"    if ({' or '.join(g_conds)}):")
+                    body_lines.append(f"        return {slow_callee}({', '.join(fwd_names)})")
+                self.bounded_safe_binops = b_safe_ops
+                self.bounded_nonneg_slices = b_nonneg_slices
+            try:
+                for stmt in func_def.body:
+                    body_lines.append(self.visit_stmt(stmt))
+            finally:
+                self.bounded_safe_binops = set()
+                self.bounded_nonneg_slices = set()
         if self.slice_list_ret_var is not None:
             sig_args.append("_hl_uraw: Int = 0")
             sig_args.append("_hl_mat: Int = 0")
@@ -3319,8 +3411,36 @@ class MojoASTTranspiler:
                 subscripted_args.add(arg_name)
         reassigned_vars = _collect_reassigned_vars(func_def)
 
-        # 3. Transpile standard native implementation
-        native_args, body_code = self._transpile_body(copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
+        # 3. Transpile standard native implementation (with bounded-int fast path if proven)
+        fn_st_lists = _opt_analysis.collect_static_tuple_lists(func_def)
+        bounded_info = _opt_analysis.prove_bounded_int_ops(func_def, args, fn_st_lists)
+        plan_pre = self.return_origins.get(func_def.name)
+        is_str_kernel = bool(self.byte_stream_plans.get(func_def.name) is not None)
+        is_small_helper = (
+            func_def.name in self.called_funcs
+            and not fn_st_lists
+            and sum(1 for _ in ast.walk(func_def)) <= 120
+        )
+        slow_native_code = ""
+        if bounded_info is not None:
+            b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices = bounded_info
+            slow_fn_name = f"_native_{func_def.name}_slow"
+            slow_args, slow_body = self._transpile_body(copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
+            native_args, body_code = self._transpile_body(
+                copy.deepcopy(func_def),
+                args,
+                subscripted_args,
+                reassigned_vars,
+                bounded_guard=(slow_fn_name, b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices),
+            )
+            _slow_ret_t = "PyObjectPtr" if (plan_pre is not None and plan_pre.slice_list_str is not None) else ret_mojo_type
+            slow_native_code = f"""@no_inline
+def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
+{slow_body}
+
+"""
+        else:
+            native_args, body_code = self._transpile_body(copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
 
         safe_coll_args = [
             (name, py_type, mojo_type, elem_type, i)
@@ -3355,7 +3475,8 @@ class MojoASTTranspiler:
                 self.ptr_np_tracking = False
                 self.ptr_np_prefix = ""
                 self.ptr_np_vars = set()
-            ptr_native_code = f"""def _ptr_{func_def.name}({", ".join(ptr_args_def)}) raises -> Tuple[{ret_mojo_type}, Int, Int, Bool]:
+            _ptr_deco = "@always_inline\n" if is_small_helper else ""
+            ptr_native_code = f"""{_ptr_deco}def _ptr_{func_def.name}({", ".join(ptr_args_def)}) raises -> Tuple[{ret_mojo_type}, Int, Int, Bool]:
 {ptr_body_code}"""
 
         context_name = self.return_origins[func_def.name].prefix + "_context"
@@ -3448,7 +3569,8 @@ class MojoASTTranspiler:
             call_args.append(name)
 
         native_ret_type = "PyObjectPtr" if fn_slice_list_str is not None else ret_mojo_type
-        native_code = f"""def _native_{func_def.name}({", ".join(native_args)}) raises -> {native_ret_type}:
+        _nat_deco = "@always_inline\n" if (is_str_kernel or is_small_helper) else ""
+        native_code = f"""{slow_native_code}{_nat_deco}def _native_{func_def.name}({", ".join(native_args)}) raises -> {native_ret_type}:
 {body_code}"""
 
         if plan is not None and plan.reason:
@@ -3477,16 +3599,37 @@ class MojoASTTranspiler:
             )
             self.origin_plan = plan
             self.direct_pyobj_builder = use_direct_pyobj
+            tagged_slow_code = ""
             try:
-                tagged_args, tagged_body = self._transpile_body(
-                    copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
+                if bounded_info is not None:
+                    b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices = bounded_info
+                    tagged_slow_name = f"{tagged_name}_slow"
+                    ts_args, ts_body = self._transpile_body(
+                        copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
+                    tagged_args, tagged_body = self._transpile_body(
+                        copy.deepcopy(func_def),
+                        args,
+                        subscripted_args,
+                        reassigned_vars,
+                        bounded_guard=(tagged_slow_name, b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices),
+                    )
+                    _ts_ret_t = "PyObjectPtr" if use_direct_pyobj else ret_mojo_type
+                    tagged_slow_code = f"""
+
+@no_inline
+def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, Int]:
+{ts_body}"""
+                else:
+                    tagged_args, tagged_body = self._transpile_body(
+                        copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
             finally:
                 self.direct_pyobj_builder = False
                 self.origin_plan = None
             tagged_ret_t = "PyObjectPtr" if use_direct_pyobj else ret_mojo_type
-            native_code += f"""
+            _tag_deco = "@always_inline\n" if (is_str_kernel or is_small_helper) else ""
+            native_code += f"""{tagged_slow_code}
 
-def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int, Int]:
+{_tag_deco}def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int, Int]:
 {tagged_body}"""
             result = plan.prefix + "_result"
 
@@ -4006,6 +4149,10 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
             if value is None:
                 raise ASTTranspileError("Unproven annotation-only/empty return")
             lines,code,tag,slot=self._origin_expr(value)
+            if isinstance(node, ast.Return) and plan.static_returns is not None:
+                _rk = (getattr(node, "lineno", -1), getattr(node, "col_offset", -1))
+                if _rk in plan.static_returns:
+                    tag, slot = plan.static_returns[_rk]
             replacement=copy.deepcopy(node)
             # Simple aliases keep existing _PyStr/Codepoint-aware statement lowering.
             if lines or code!=self.visit_expr(value):
@@ -4068,6 +4215,13 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
 
     def _unicode_read(self, vname: str, safety: str, idx_code: str) -> str:
         safe_idx = idx_code if safety == "inbounds" else f"_checked_index({idx_code}, _py_len_{vname})"
+        k = self.pinned_unicode_kinds.get(vname)
+        if k == 1:
+            return f"Int(_udata_{vname}[unsafe_offset={safe_idx}])"
+        if k == 2:
+            return f"Int(_udata_{vname}.unsafe_bitcast[UInt16]()[unsafe_offset={safe_idx}])"
+        if k == 4:
+            return f"Int(_udata_{vname}.unsafe_bitcast[UInt32]()[unsafe_offset={safe_idx}])"
         return f"_capi_read_char_uptr({vname}, {safe_idx}, _ukind_{vname}, _udata_{vname})"
 
     def _emit_ptr_simd_for(self, node: ast.For, plan: Dict[str, Any]) -> str:
@@ -4295,15 +4449,7 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                 return f"{self.indent()}return"
             if self.slice_list_ret_var is not None:
                 if isinstance(node.value, ast.List) and len(node.value.elts) == 0:
-                    ind = self.indent()
-                    tmp_e = self._next_tmp("_empty_l")
-                    return (
-                        f'{ind}var {tmp_e} = external_call["PyList_New", PyObjectPtr](0)\n'
-                        f'{ind}if not {tmp_e}:\n'
-                        f'{ind}    external_call["PyErr_Clear", NoneType]()\n'
-                        f'{ind}    raise Error("MemoryError")\n'
-                        f'{ind}return {tmp_e}'
-                    )
+                    return f"{self.indent()}return _capi_empty_list_ptr()"
                 if isinstance(node.value, ast.Name) and node.value.id == self.slice_list_ret_var:
                     return self._emit_slice_list_return(node.value.id)
             if isinstance(node.value, ast.List) and len(node.value.elts) == 0:
@@ -5157,15 +5303,87 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
 
             lines = [*hoist_w_decls, *pre_licm_lines]
             test_code = self._emit_cond_expr(node.test)
-            lines.append(f"{self.indent()}while {test_code}:")
-            self.indent_level += 1
-            self.scopes.append(set())
-            self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
             bs_simd = (
                 self.byte_stream_plan.get("simd_loops", {}).get(id(node))
                 if (self.byte_stream_plan is not None and isinstance(self.byte_stream_plan.get("simd_loops"), dict))
                 else None
             )
+            unswitch_uvar: Optional[str] = None
+            if (
+                self.unicode_ptr_vars
+                and bs_simd is None
+                and not self.pinned_unicode_kinds
+                and not any(isinstance(n, (ast.For, ast.While)) for s in node.body for n in ast.walk(s))
+            ):
+                _u_subs = {
+                    n.value.id
+                    for s in node.body
+                    for n in ast.walk(s)
+                    if isinstance(n, ast.Subscript)
+                    and isinstance(n.value, ast.Name)
+                    and n.value.id in self.unicode_ptr_vars
+                    and not isinstance(n.slice, ast.Slice)
+                }
+                _has_bad_call = any(
+                    isinstance(n, ast.Call)
+                    and not (
+                        isinstance(n.func, ast.Name)
+                        and n.func.id in ("ord", "len", "int", "min", "max", "abs")
+                    )
+                    for s in node.body
+                    for n in ast.walk(s)
+                )
+                _test_uses_u = any(
+                    isinstance(n, ast.Subscript)
+                    and isinstance(n.value, ast.Name)
+                    and n.value.id in self.unicode_ptr_vars
+                    for n in ast.walk(node.test)
+                )
+                if len(_u_subs) == 1 and not _has_bad_call and not _test_uses_u:
+                    unswitch_uvar = next(iter(_u_subs))
+
+            if unswitch_uvar is not None:
+                u_ind = self.indent()
+                snap_scopes_u = [set(sc) for sc in self.scopes]
+                snap_vt_u = dict(self.var_types)
+                snap_u_b = self._snapshot_bounds()
+                snap_digs_u = set(self.guarded_ascii_digits)
+                w_digs = {v for v in (self.byte_ord_vars | self.unicode_ord_vars) if v not in self.guarded_ascii_digits and _opt_analysis._cond_guards_ascii_digit(node.test, v)}
+                for k_val, cond_kw in (
+                    (1, f"if _ukind_{unswitch_uvar} == 1:"),
+                    (2, f"elif _ukind_{unswitch_uvar} == 2:"),
+                    (4, f"elif _ukind_{unswitch_uvar} == 4:"),
+                    (None, "else:"),
+                ):
+                    self.scopes = [set(sc) for sc in snap_scopes_u]
+                    self.var_types = dict(snap_vt_u)
+                    self._restore_bounds(snap_u_b)
+                    self.guarded_ascii_digits = set(snap_digs_u) | w_digs
+                    lines.append(f"{u_ind}{cond_kw}")
+                    self.indent_level += 1
+                    lines.append(f"{self.indent()}while {test_code}:")
+                    self.indent_level += 1
+                    self.scopes.append(set())
+                    self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
+                    if k_val is not None:
+                        self.pinned_unicode_kinds[unswitch_uvar] = k_val
+                    try:
+                        for s in node.body:
+                            lines.append(self.visit_stmt(s))
+                    finally:
+                        self.pinned_unicode_kinds.pop(unswitch_uvar, None)
+                    self.scopes.pop()
+                    self.indent_level -= 2
+                self.guarded_ascii_digits -= w_digs
+                self.licm_expr_map = prev_licm
+                self._restore_bounds(snap)
+                self._invalidate_bounds(body_mutated)
+                return "\n".join(lines)
+
+            lines.append(f"{self.indent()}while {test_code}:")
+            self.indent_level += 1
+            self.scopes.append(set())
+            self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
             if bs_simd is not None and bs_simd["idx_var"] in self.always_nonneg:
                 idx_v = bs_simd["idx_var"]
                 lim_v = bs_simd["limit_var"]
@@ -5248,23 +5466,52 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                 tb = self._next_tmp("_slb")
                 s_code = self.visit_expr(sl.lower) if sl.lower is not None else "0"
                 e_code = self.visit_expr(sl.upper) if sl.upper is not None else f"_py_len_{src_p}"
+                _eff_ivs = self._effective_int_intervals()
+                def _expr_is_nonneg(ex: Optional[ast.expr]) -> bool:
+                    if ex is None:
+                        return True
+                    if isinstance(ex, ast.Constant) and type(ex.value) is int:
+                        return ex.value >= 0
+                    if isinstance(ex, ast.Name) and (ex.id in self.always_nonneg or self.var_min_val.get(ex.id, -1) >= 0):
+                        return True
+                    if isinstance(ex, ast.Call) and isinstance(ex.func, ast.Name) and ex.func.id == "len" and not ex.keywords:
+                        return True
+                    iv = _opt_analysis._eval_int_interval_with_cond_mins(ex, _eff_ivs, self.pure_int_vars, self.var_min_val)
+                    return iv is not None and iv[0] is not None and iv[0] >= 0
+                _sl_loc = (getattr(sub_node, "lineno", -1), getattr(sub_node, "col_offset", -1))
+                nonneg_bounds = (_sl_loc in self.bounded_nonneg_slices) or (_expr_is_nonneg(sl.lower) and _expr_is_nonneg(sl.upper))
+                if nonneg_bounds:
+                    tbs = self._next_tmp("_sls")
+                    tbe = self._next_tmp("_sle")
+                    clamp_lines = (
+                        f"{ind}var {tbs} = {s_code}\n"
+                        f"{ind}var {tbe} = {e_code}\n"
+                        f"{ind}if {tbe} > _py_len_{src_p}:\n"
+                        f"{ind}    {tbe} = _py_len_{src_p}\n"
+                        f"{ind}if {tbs} > {tbe}:\n"
+                        f"{ind}    {tbs} = {tbe}\n"
+                    )
+                    s_bound, e_bound = tbs, tbe
+                else:
+                    clamp_lines = f"{ind}var {tb} = _py_slice_clamp({s_code}, {e_code}, _py_len_{src_p})\n"
+                    s_bound, e_bound = f"{tb}[0]", f"{tb}[1]"
                 srcs, multi, stack_pairs, stride, stack_cap, st_v, hp_v, cnt_v = self._slice_list_meta(self.slice_list_ret_var)
                 if src_p in srcs:
                     tbase = self._next_tmp("_slpos")
                     tsw = self._next_tmp("_slsp")
                     sid = srcs.index(src_p)
                     store_st = (
-                        f"{ind}    {st_v}[unsafe_offset={tbase}] = {sid}\n{ind}    {st_v}[unsafe_offset={tbase} + 1] = {tb}[0]\n{ind}    {st_v}[unsafe_offset={tbase} + 2] = {tb}[1]"
+                        f"{ind}    {st_v}[unsafe_offset={tbase}] = {sid}\n{ind}    {st_v}[unsafe_offset={tbase} + 1] = {s_bound}\n{ind}    {st_v}[unsafe_offset={tbase} + 2] = {e_bound}"
                         if multi
-                        else f"{ind}    {st_v}[unsafe_offset={tbase}] = {tb}[0]\n{ind}    {st_v}[unsafe_offset={tbase} + 1] = {tb}[1]"
+                        else f"{ind}    {st_v}[unsafe_offset={tbase}] = {s_bound}\n{ind}    {st_v}[unsafe_offset={tbase} + 1] = {e_bound}"
                     )
                     store_hp = (
-                        f"{ind}    {hp_v}.append({sid})\n{ind}    {hp_v}.append({tb}[0])\n{ind}    {hp_v}.append({tb}[1])"
+                        f"{ind}    {hp_v}.append({sid})\n{ind}    {hp_v}.append({s_bound})\n{ind}    {hp_v}.append({e_bound})"
                         if multi
-                        else f"{ind}    {hp_v}.append({tb}[0])\n{ind}    {hp_v}.append({tb}[1])"
+                        else f"{ind}    {hp_v}.append({s_bound})\n{ind}    {hp_v}.append({e_bound})"
                     )
                     return (
-                        f"{ind}var {tb} = _py_slice_clamp({s_code}, {e_code}, _py_len_{src_p})\n"
+                        f"{clamp_lines}"
                         f"{ind}if {cnt_v} < {stack_pairs}:\n"
                         f"{ind}    var {tbase} = {cnt_v} * {stride}\n"
                         f"{store_st}\n"
@@ -5279,8 +5526,8 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                 ts = self._next_tmp("_subp")
                 trc = self._next_tmp("_apprc")
                 return (
-                    f'{ind}var {tb} = _py_slice_clamp({s_code}, {e_code}, _py_len_{src_p})\n'
-                    f'{ind}var {ts} = external_call["PyUnicode_Substring", PyObjectPtr]({src_p}, {tb}[0], {tb}[1])\n'
+                    f'{clamp_lines}'
+                    f'{ind}var {ts} = external_call["PyUnicode_Substring", PyObjectPtr]({src_p}, {s_bound}, {e_bound})\n'
                     f'{ind}if not {ts}:\n'
                     f'{ind}    raise Error("MemoryError")\n'
                     f'{ind}var {trc} = external_call["PyList_Append", c_int]({self.slice_list_ret_var}._obj_ptr, {ts})\n'
@@ -5466,6 +5713,9 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                     and _is_dp_int_node(node.left)
                     and _is_dp_int_node(node.right)
                 ):
+                    return f"({left} {op_sym} {right})"
+                _bin_loc = (getattr(node, "lineno", -1), getattr(node, "col_offset", -1))
+                if _bin_loc in self.bounded_safe_binops:
                     return f"({left} {op_sym} {right})"
                 _eff_ivs = self._effective_int_intervals()
                 _liv = _opt_analysis._eval_int_interval_with_cond_mins(node.left, _eff_ivs, self.pure_int_vars, self.var_min_val)
