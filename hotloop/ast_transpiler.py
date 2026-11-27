@@ -1416,28 +1416,50 @@ struct _ByteSpan(Sized, ImplicitlyCopyable, Copyable, Movable):
         return _ByteSpan(self._ptr, self._start + s_c, slen, self._total_len)
 
     @always_inline
-    def eq_slice(self, start_in: Int, end_in: Int, lit: String) -> Bool:
+    def eq_lit(self, start_in: Int, end_in: Int, lptr: UnsafePointer[UInt8, _], llen: Int) -> Bool:
         var n = self._len
         var start = start_in + n if start_in < 0 else start_in
         var end = end_in + n if end_in < 0 else end_in
         var s_c = max(0, min(n, start))
         var e_c = max(0, min(n, end))
-        var lraw = lit.as_bytes()
         if s_c >= e_c:
-            return len(lraw) == 0
-        if (e_c - s_c) != len(lraw):
+            return llen == 0
+        if (e_c - s_c) != llen:
             return False
         var base = self._start + s_c
-        for k in range(len(lraw)):
-            if self._ptr[unsafe_offset=base + k] != lraw[k]:
+        for k in range(llen):
+            if self._ptr[unsafe_offset=base + k] != lptr[unsafe_offset=k]:
                 return False
         return True
+
+    @always_inline
+    def eq_lit_nonneg(self, start: Int, end: Int, lptr: UnsafePointer[UInt8, _], llen: Int) -> Bool:
+        if end > self._len or (end - start) != llen:
+            return False
+        var base = self._start + start
+        for k in range(llen):
+            if self._ptr[unsafe_offset=base + k] != lptr[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def eq_slice(self, start_in: Int, end_in: Int, lit: String) -> Bool:
+        return self.eq_lit(start_in, end_in, lit.as_bytes().unsafe_ptr(), lit.byte_length())
 
     @always_inline
     def to_string(self) -> String:
         if self._len <= 0:
             return String()
         return String(unsafe_from_utf8=Span(unsafe_ptr=self._ptr.unsafe_offset(self._start), length=self._len))
+
+@always_inline
+def _bs_find_first_lane(m: SIMD[DType.bool, 32]) -> Int:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = m.select(SIMD[DType.int8, 32](-1), SIMD[DType.int8, 32](0))
+        var mask = llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+        return Int(count_trailing_zeros(mask))
+    else:
+        return Int(m.select(SIMD[DType.uint8, 32](0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31), SIMD[DType.uint8, 32](32)).reduce_min())
 
 @always_inline
 def _py_bool(x: _ByteSpan) -> Bool:
@@ -1454,17 +1476,25 @@ def _checked_digit_ord(c: Int) raises -> Int:
     raise Error("HOTLOOP_VALUE_ERROR: invalid literal for int() with base 10")
 
 struct _ByteBuf(Sized, Movable):
+    var _inline: StaticTuple[UInt8, 128]
     var _buf: List[UInt8]
     var _len: Int
     var _cap: Int
+    var _heap: Bool
 
     @always_inline
     def __init__(out self, init_cap: Int = 64):
-        var c = max(64, init_cap)
-        self._buf = List[UInt8](capacity=c)
-        self._buf.resize(unsafe_uninit_length=c)
+        self._inline = StaticTuple[UInt8, 128](fill=0)
         self._len = 0
-        self._cap = c
+        if init_cap <= 128:
+            self._buf = List[UInt8]()
+            self._cap = 128
+            self._heap = False
+        else:
+            self._buf = List[UInt8](capacity=init_cap)
+            self._buf.resize(unsafe_uninit_length=init_cap)
+            self._cap = init_cap
+            self._heap = True
 
     @always_inline
     def __len__(self) -> Int:
@@ -1477,25 +1507,49 @@ struct _ByteBuf(Sized, Movable):
     @no_inline
     def _grow(mut self, extra: Int):
         var need = self._len + extra
-        var new_cap = max(self._cap * 2, need + (need >> 1))
-        self._buf.resize(unsafe_uninit_length=new_cap)
-        self._cap = new_cap
+        var new_cap = max(max(256, self._cap * 2), need + (need >> 1))
+        if not self._heap:
+            self._buf = List[UInt8](capacity=new_cap)
+            self._buf.resize(unsafe_uninit_length=new_cap)
+            if self._len > 0:
+                var src = Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+                _ = external_call["memcpy", Int](self._buf.unsafe_ptr(), src, self._len)
+            self._heap = True
+            self._cap = new_cap
+        else:
+            self._buf.resize(unsafe_uninit_length=new_cap)
+            self._cap = new_cap
 
     @always_inline
     def write_byte(mut self, b: UInt8):
         if self._len >= self._cap:
             self._grow(1)
-        self._buf.unsafe_ptr()[unsafe_offset=self._len] = b
+        if self._heap:
+            self._buf.unsafe_ptr()[unsafe_offset=self._len] = b
+        else:
+            self._inline[self._len] = b
         self._len += 1
 
     @always_inline
     def write_byte2(mut self, b0: UInt8, b1: UInt8):
         if self._len + 2 > self._cap:
             self._grow(2)
-        var p = self._buf.unsafe_ptr()
-        p[unsafe_offset=self._len] = b0
-        p[unsafe_offset=self._len + 1] = b1
+        if self._heap:
+            var p = self._buf.unsafe_ptr()
+            p[unsafe_offset=self._len] = b0
+            p[unsafe_offset=self._len + 1] = b1
+        else:
+            self._inline[self._len] = b0
+            self._inline[self._len + 1] = b1
         self._len += 2
+
+    @always_inline
+    def write_simd32_prefix(mut self, v: SIMD[DType.uint8, 32], k: Int):
+        if self._len + 32 > self._cap:
+            self._grow(32)
+        var base = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        base.unsafe_store[width=32](self._len, v)
+        self._len += k
 
     @always_inline
     def write_bytes(mut self, p: UnsafePointer[UInt8, _], n: Int):
@@ -1503,10 +1557,18 @@ struct _ByteBuf(Sized, Movable):
             return
         if self._len + n > self._cap:
             self._grow(n)
-        var dst = self._buf.unsafe_ptr().unsafe_offset(self._len)
-        for k in range(n):
-            dst[unsafe_offset=k] = p[unsafe_offset=k]
+        var base = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var dst = base.unsafe_offset(self._len)
+        if n <= 8:
+            for k in range(n):
+                dst[unsafe_offset=k] = p[unsafe_offset=k]
+        else:
+            _ = external_call["memcpy", Int](dst, p, n)
         self._len += n
+
+    @always_inline
+    def write_lit(mut self, p: UnsafePointer[UInt8, _], n: Int):
+        self.write_bytes(p, n)
 
     @always_inline
     def write_span(mut self, s: _ByteSpan):
@@ -1544,11 +1606,16 @@ struct _ByteBuf(Sized, Movable):
     def to_string(self) -> String:
         if self._len == 0:
             return String()
-        return String(unsafe_from_utf8=Span(unsafe_ptr=self._buf.unsafe_ptr(), length=self._len))
+        var src = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var out = String(unsafe_from_utf8=Span(unsafe_ptr=src, length=self._len))
+        _ = self
+        return out^
 
     @always_inline
     def to_pyobject_ptr(self) raises -> PyObjectPtr:
-        var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](self._buf.unsafe_ptr(), self._len)
+        var src = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](src, self._len)
+        _ = self
         if not el:
             external_call["PyErr_Clear", NoneType]()
             raise Error("MemoryError")
@@ -2043,6 +2110,10 @@ class MojoASTTranspiler:
         self.ptr_np_vars: Set[str] = set()
         self.static_tuple_lists: Dict[str, Tuple[str, int, ast.List]] = {}
         self.static_tuple_lens: Dict[str, int] = {}
+        self.ro_u8_tables: Dict[Tuple[int, Tuple[int, ...]], str] = {}
+        self.ro_u8_table_order: List[Tuple[str, int, Tuple[int, ...]]] = []
+        self.compact_u8_static_tuples: Dict[str, str] = {}
+        self.guarded_ascii_digits: Set[str] = set()
         self.pure_int_vars: Set[str] = set()
         self.int_intervals: Dict[str, Tuple[Optional[int], Optional[int]]] = {}
         self.ro_seqs: Set[str] = set()
@@ -2077,6 +2148,73 @@ class MojoASTTranspiler:
         self._last_simd_emitted: bool = False
         self._proven_safe_int_depth: int = 0
         self._tmp_counter: int = 0
+
+    def _emit_static_tuple_decl(self, var_name: str, is_declared: bool) -> str:
+        st_elem, st_len, st_node = self.static_tuple_lists[var_name]
+        if not is_declared and st_elem == "Int":
+            rng = _opt_analysis.static_tuple_int_range(st_node)
+            if rng is not None and 0 <= rng[0] and rng[1] <= 255:
+                vals = tuple(_opt_analysis._is_exact_int_const(e) for e in st_node.elts)  # type: ignore[misc]
+                if all(v is not None for v in vals):
+                    cvals = tuple(int(v) for v in vals)  # type: ignore[arg-type]
+                    key = (st_len, cvals)
+                    sym = self.ro_u8_tables.get(key)
+                    if sym is None:
+                        sym = f"_ST_U8_{len(self.ro_u8_table_order)}"
+                        self.ro_u8_tables[key] = sym
+                        self.ro_u8_table_order.append((sym, st_len, cvals))
+                    self.compact_u8_static_tuples[var_name] = sym
+                    self.scopes[-1].add(var_name)
+                    self.var_types[var_name] = f"StaticTuple[UInt8, {st_len}]"
+                    return f"{self.indent()}pass"
+        st_type = f"StaticTuple[{st_elem}, {st_len}]"
+        self.var_types[var_name] = st_type
+        elts = [self.visit_expr(e) for e in st_node.elts]
+        if not is_declared:
+            self.scopes[-1].add(var_name)
+            return f"{self.indent()}var {var_name} = {st_type}({', '.join(elts)})"
+        return f"{self.indent()}{var_name} = {st_type}({', '.join(elts)})"
+
+    @staticmethod
+    def _stmts_always_exit(stmts: List[ast.stmt]) -> bool:
+        for st in stmts:
+            if isinstance(st, (ast.Return, ast.Break, ast.Continue, ast.Raise)):
+                return True
+            if isinstance(st, ast.If) and st.orelse:
+                if MojoASTTranspiler._stmts_always_exit(st.body) and MojoASTTranspiler._stmts_always_exit(st.orelse):
+                    return True
+        return False
+
+    @staticmethod
+    def _analyze_fallthrough_writes(stmts: List[ast.stmt]) -> Tuple[bool, Set[str]]:
+        """Return `(always_exits, names_modified_on_fallthrough)` for a statement sequence."""
+        writes: Set[str] = set()
+        for st in stmts:
+            if isinstance(st, (ast.Return, ast.Break, ast.Continue, ast.Raise)):
+                return True, set()
+            if isinstance(st, ast.If):
+                writes |= _opt_analysis.collect_assigned_names(st.test)
+                b_exit, b_writes = MojoASTTranspiler._analyze_fallthrough_writes(st.body)
+                if st.orelse:
+                    o_exit, o_writes = MojoASTTranspiler._analyze_fallthrough_writes(st.orelse)
+                    if b_exit and o_exit:
+                        return True, set()
+                    if not b_exit:
+                        writes |= b_writes
+                    if not o_exit:
+                        writes |= o_writes
+                else:
+                    if not b_exit:
+                        writes |= b_writes
+            else:
+                writes |= _opt_analysis.collect_assigned_names(st)
+        return False, writes
+
+    @staticmethod
+    def _fallthrough_assigned_names(stmts: List[ast.stmt]) -> Set[str]:
+        """Collect variable names potentially modified along any path that falls through `stmts`."""
+        always_exits, names = MojoASTTranspiler._analyze_fallthrough_writes(stmts)
+        return set() if always_exits else names
 
     def _or_np_expr(self, a: str, b: str) -> str:
         if a == "False":
@@ -2572,6 +2710,8 @@ class MojoASTTranspiler:
             }
         self.static_tuple_lists = _opt_analysis.collect_static_tuple_lists(func_def)
         self.static_tuple_lens = {k: v[1] for k, v in self.static_tuple_lists.items()}
+        self.compact_u8_static_tuples = {}
+        self.guarded_ascii_digits = set()
         self.pure_int_vars, self.int_intervals = _opt_analysis.analyze_int_intervals(
             func_def, args, self.static_tuple_lists
         )
@@ -3518,8 +3658,11 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
             if rhs_empty!="True":
                 outer=[] if rhs_empty=="False" else [self.indent()+f"if not ({rhs_empty}):"]
                 level=self.indent()+("" if rhs_empty=="False" else "    ")
-                lines+=outer+[level+f"if {empty_chk}:",level+f"    {target_tag} = {tag}",level+f"    {target_slot} = {slot}",
-                    level+"else:",level+f"    {target_tag} = -1",level+f"    {target_slot} = -1"]
+                if tag=="-1" and slot=="-1":
+                    lines+=outer+[level+f"{target_tag} = -1",level+f"{target_slot} = -1"]
+                else:
+                    lines+=outer+[level+f"if {empty_chk}:",level+f"    {target_tag} = {tag}",level+f"    {target_slot} = {slot}",
+                        level+"else:",level+f"    {target_tag} = -1",level+f"    {target_slot} = -1"]
             replacement=copy.deepcopy(node)
             if lines and not constant and typ!="_ByteSpan":
                 temp=plan.temporary()
@@ -3855,17 +3998,7 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                 return f"{self.indent()}var {var_name}: {mojo_type}"
 
             if var_name in self.static_tuple_lists:
-                st_elem, st_len, st_node = self.static_tuple_lists[var_name]
-                st_type = f"StaticTuple[{st_elem}, {st_len}]"
-                self.var_types[var_name] = st_type
-                elts = [self.visit_expr(e) for e in st_node.elts]
-                is_declared = any(var_name in s for s in self.scopes)
-                if not is_declared:
-                    self.scopes[-1].add(var_name)
-                    res_line = f"{self.indent()}var {var_name} = {st_type}({', '.join(elts)})"
-                else:
-                    res_line = f"{self.indent()}{var_name} = {st_type}({', '.join(elts)})"
-                return res_line
+                return self._emit_static_tuple_decl(var_name, any(var_name in s for s in self.scopes))
 
             # Handle boolean OR-assign CSE (`boundary_after: bool = (cond0 or expr_with_repeated_sub)`)
             is_declared = any(var_name in s for s in self.scopes)
@@ -4030,14 +4163,7 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                 is_declared = any(var_name in s for s in self.scopes)
                 inferred_annot = ""
                 if var_name in self.static_tuple_lists:
-                    st_elem, st_len, st_node = self.static_tuple_lists[var_name]
-                    st_type = f"StaticTuple[{st_elem}, {st_len}]"
-                    self.var_types[var_name] = st_type
-                    elts = [self.visit_expr(e) for e in st_node.elts]
-                    if not is_declared:
-                        self.scopes[-1].add(var_name)
-                        return f"{self.indent()}var {var_name} = {st_type}({', '.join(elts)})"
-                    return f"{self.indent()}{var_name} = {st_type}({', '.join(elts)})"
+                    return self._emit_static_tuple_decl(var_name, is_declared)
                 if (
                     not is_declared
                     and isinstance(node.value, ast.BoolOp)
@@ -4226,7 +4352,7 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                         return f"{self.indent()}{var_name}.write_byte(UInt8({bs[0]}))"
                     if len(bs) == 2:
                         return f"{self.indent()}{var_name}.write_byte2(UInt8({bs[0]}), UInt8({bs[1]}))"
-                    return f"{self.indent()}{var_name}.write_str(String({repr(node.value.value)}))"
+                    return f"{self.indent()}{var_name}.write_lit({repr(node.value.value)}.as_bytes().unsafe_ptr(), {len(bs)})"
                 if isinstance(node.value, ast.Name) and node.value.id in self.var_types:
                     rvt = self.var_types[node.value.id]
                     if rvt == "_ByteSpan":
@@ -4329,12 +4455,22 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                     self.indent_level += 2
                     self.scopes.append(set())
                     self._add_cond_bounds(last_conj, self.bound_facts, self.var_min_val)
-                    for s in node.body:
-                        lines.append(self.visit_stmt(s))
+                    added_digs = {v for v in (self.byte_ord_vars | self.unicode_ord_vars) if v not in self.guarded_ascii_digits and _opt_analysis._cond_guards_ascii_digit(node.test, v)}
+                    self.guarded_ascii_digits |= added_digs
+                    try:
+                        for s in node.body:
+                            lines.append(self.visit_stmt(s))
+                    finally:
+                        self.guarded_ascii_digits -= added_digs
                     self.scopes.pop()
                     self.indent_level -= 2
                     self._restore_bounds(snap)
-                    self._invalidate_bounds(_opt_analysis.collect_assigned_names(node))
+                    mutated_on_fall = (
+                        self._fallthrough_assigned_names(node.body)
+                        | self._fallthrough_assigned_names(node.orelse)
+                        | _opt_analysis.collect_assigned_names(node.test)
+                    )
+                    self._invalidate_bounds(mutated_on_fall)
                     return "\n".join(lines)
 
             test_code = self._emit_cond_expr(node.test)
@@ -4343,11 +4479,21 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
             self.indent_level += 1
             self.scopes.append(set())
             self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
-            for s in node.body:
-                lines.append(self.visit_stmt(s))
+            added_digs = {v for v in (self.byte_ord_vars | self.unicode_ord_vars) if v not in self.guarded_ascii_digits and _opt_analysis._cond_guards_ascii_digit(node.test, v)}
+            self.guarded_ascii_digits |= added_digs
+            try:
+                for s in node.body:
+                    lines.append(self.visit_stmt(s))
+            finally:
+                self.guarded_ascii_digits -= added_digs
             self.scopes.pop()
             self.indent_level -= 1
             self._restore_bounds(snap)
+            mutated_on_fall = (
+                self._fallthrough_assigned_names(node.body)
+                | self._fallthrough_assigned_names(node.orelse)
+                | _opt_analysis.collect_assigned_names(node.test)
+            )
             curr_orelse = node.orelse
             while curr_orelse:
                 if len(curr_orelse) == 1 and isinstance(curr_orelse[0], ast.If):
@@ -4357,8 +4503,13 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                     self.indent_level += 1
                     self.scopes.append(set())
                     self._add_cond_bounds(elif_stmt.test, self.bound_facts, self.var_min_val)
-                    for s in elif_stmt.body:
-                        lines.append(self.visit_stmt(s))
+                    el_digs = {v for v in (self.byte_ord_vars | self.unicode_ord_vars) if v not in self.guarded_ascii_digits and _opt_analysis._cond_guards_ascii_digit(elif_stmt.test, v)}
+                    self.guarded_ascii_digits |= el_digs
+                    try:
+                        for s in elif_stmt.body:
+                            lines.append(self.visit_stmt(s))
+                    finally:
+                        self.guarded_ascii_digits -= el_digs
                     self.scopes.pop()
                     self.indent_level -= 1
                     self._restore_bounds(snap_el)
@@ -4372,7 +4523,7 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                     self.scopes.pop()
                     self.indent_level -= 1
                     break
-            self._invalidate_bounds(_opt_analysis.collect_assigned_names(node))
+            self._invalidate_bounds(mutated_on_fall)
             return "\n".join(lines)
 
         elif isinstance(node, ast.For):
@@ -4568,8 +4719,57 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
             self.indent_level += 1
             self.scopes.append(set())
             self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
-            for s in node.body:
-                lines.append(self.visit_stmt(s))
+            bs_simd = (
+                self.byte_stream_plan.get("simd_loops", {}).get(id(node))
+                if (self.byte_stream_plan is not None and isinstance(self.byte_stream_plan.get("simd_loops"), dict))
+                else None
+            )
+            if bs_simd is not None and bs_simd["idx_var"] in self.always_nonneg:
+                idx_v = bs_simd["idx_var"]
+                lim_v = bs_simd["limit_var"]
+                sp_v = self.byte_stream_plan["str_param"]  # type: ignore[index]
+                bb_v = self.byte_stream_plan["builder_var"]  # type: ignore[index]
+                bs_ind = self.indent()
+                bs_vec = self._next_tmp("_bs_v")
+                bs_msk = self._next_tmp("_bs_m")
+                bs_k = self._next_tmp("_bs_k")
+                terms = [f"{bs_vec}.eq({b})" for b in bs_simd["eq_bytes"]]
+                for lo_b, hi_b in bs_simd["ranges"]:
+                    terms.append(f"({bs_vec} - {lo_b}).le({hi_b - lo_b})")
+                mask_expr = " | ".join(terms)
+                orig_lines_k = []
+                orig_lines_32 = []
+                if self.origin_plan is not None and bb_v in self.origin_plan.tags:
+                    otag, oslot = self.origin_plan.reference(bb_v)
+                    orig_lines_k.append(f"{bs_ind}                {otag} = -1")
+                    orig_lines_k.append(f"{bs_ind}                {oslot} = -1")
+                    orig_lines_32.append(f"{bs_ind}        {otag} = -1")
+                    orig_lines_32.append(f"{bs_ind}        {oslot} = -1")
+                lines.extend([
+                    f"{bs_ind}if ({idx_v} + 32) <= {lim_v}:",
+                    f"{bs_ind}    while ({idx_v} + 32) <= {lim_v}:",
+                    f"{bs_ind}        var {bs_vec} = {sp_v}._ptr.unsafe_load[width=32]({sp_v}._start + {idx_v})",
+                    f"{bs_ind}        var {bs_msk} = {mask_expr}",
+                    f"{bs_ind}        if any({bs_msk}):",
+                    f"{bs_ind}            var {bs_k} = _bs_find_first_lane({bs_msk})",
+                    f"{bs_ind}            if {bs_k} > 0:",
+                    f"{bs_ind}                {bb_v}.write_simd32_prefix({bs_vec}, {bs_k})",
+                    f"{bs_ind}                {idx_v} += {bs_k}",
+                    *orig_lines_k,
+                    f"{bs_ind}            break",
+                    f"{bs_ind}        {bb_v}.write_simd32_prefix({bs_vec}, 32)",
+                    f"{bs_ind}        {idx_v} += 32",
+                    *orig_lines_32,
+                    f"{bs_ind}    if {idx_v} >= {lim_v}:",
+                    f"{bs_ind}        break",
+                ])
+            w_digs = {v for v in (self.byte_ord_vars | self.unicode_ord_vars) if v not in self.guarded_ascii_digits and _opt_analysis._cond_guards_ascii_digit(node.test, v)}
+            self.guarded_ascii_digits |= w_digs
+            try:
+                for s in node.body:
+                    lines.append(self.visit_stmt(s))
+            finally:
+                self.guarded_ascii_digits -= w_digs
             self.scopes.pop()
             self.indent_level -= 1
             self.licm_expr_map = prev_licm
@@ -4683,12 +4883,16 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                 slen = self.dp_bound_code if (self.dp_stack_mode and self.dp_plan is not None and seq_n in self.dp_plan["list_vars"]) else str(self.static_tuple_lens[seq_n])
                 safety = self._check_subscript_safety(seq_n, node.slice)
                 idx = self._emit_index_for_safety(node.slice, safety)
+                u8_sym = self.compact_u8_static_tuples.get(seq_n)
+                acc_tgt = u8_sym if u8_sym is not None else seq_n
                 if safety == "inbounds":
-                    return f"{seq_n}[{idx}]"
-                if isinstance(node.ctx, ast.Store) and self.dp_stack_mode and self.dp_plan is not None and seq_n in self.dp_plan["list_vars"]:
-                    return f"{seq_n}[_checked_list_assignment_index({idx}, {slen})]"
-                hlp = "_checked_pos_list_index" if safety == "nonneg" else "_checked_list_index"
-                return f"{seq_n}[{hlp}({idx}, {slen})]"
+                    raw_acc = f"{acc_tgt}[{idx}]"
+                elif isinstance(node.ctx, ast.Store) and self.dp_stack_mode and self.dp_plan is not None and seq_n in self.dp_plan["list_vars"]:
+                    raw_acc = f"{acc_tgt}[_checked_list_assignment_index({idx}, {slen})]"
+                else:
+                    hlp = "_checked_pos_list_index" if safety == "nonneg" else "_checked_list_index"
+                    raw_acc = f"{acc_tgt}[{hlp}({idx}, {slen})]"
+                return f"Int({raw_acc})" if u8_sym is not None else raw_acc
             val = self.visit_expr(node.value)
             val_type = self.var_types.get(node.value.id) if isinstance(node.value, ast.Name) else None
             if val_type == "_ByteSpan":
@@ -4800,6 +5004,14 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
             elif isinstance(node.op, ast.FloorDiv):
                 return f"_checked_floordiv({left}, {right})"
             elif isinstance(node.op, ast.Mod):
+                _rc = _opt_analysis._is_exact_int_const(node.right)
+                if _rc is not None and _rc > 0:
+                    _eff_ivs = self._effective_int_intervals()
+                    _liv = _opt_analysis._eval_int_interval_with_cond_mins(node.left, _eff_ivs, self.pure_int_vars, self.var_min_val)
+                    if _liv is not None and _liv[0] >= 0:
+                        if (_rc & (_rc - 1)) == 0:
+                            return f"({left} & {_rc - 1})"
+                        return f"({left} % {_rc})"
                 return f"_checked_mod({left}, {right})"
             elif isinstance(node.op, ast.Pow):
                 return f"_checked_pow({left}, {right})"
@@ -4916,7 +5128,18 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                         vname = a.value.id
                         s_c = self.visit_expr(a.slice.lower) if a.slice.lower else "0"
                         e_c = self.visit_expr(a.slice.upper) if a.slice.upper else f"_len({vname})"
-                        eq_expr = f"{vname}.eq_slice({s_c}, {e_c}, String({repr(b.value)}))"
+                        if self.var_types.get(vname) == "_ByteSpan" and b.value.isascii() and len(b.value) > 0:
+                            blen = len(b.value)
+                            l_ptr = f"{repr(b.value)}.as_bytes().unsafe_ptr()"
+                            _eff_ivs = self._effective_int_intervals()
+                            _siv = _opt_analysis._eval_int_interval_with_cond_mins(a.slice.lower, _eff_ivs, self.pure_int_vars, self.var_min_val) if a.slice.lower else (0, 0)
+                            _eiv = _opt_analysis._eval_int_interval_with_cond_mins(a.slice.upper, _eff_ivs, self.pure_int_vars, self.var_min_val) if a.slice.upper else (0, 0)
+                            if _siv is not None and _siv[0] >= 0 and _eiv is not None and _eiv[0] >= 0:
+                                eq_expr = f"{vname}.eq_lit_nonneg({s_c}, {e_c}, {l_ptr}, {blen})"
+                            else:
+                                eq_expr = f"{vname}.eq_lit({s_c}, {e_c}, {l_ptr}, {blen})"
+                        else:
+                            eq_expr = f"{vname}.eq_slice({s_c}, {e_c}, String({repr(b.value)}))"
                         return f"(not {eq_expr})" if isinstance(node.ops[0], ast.NotEq) else eq_expr
                     return None
 
@@ -5024,6 +5247,8 @@ def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int,
                             if a0t == "Codepoint":
                                 return f"_py_int_cp({args[0]})"
                             if a0t in ("_UnicodeOrd", "_ByteOrd"):
+                                if node.args[0].id in self.guarded_ascii_digits:
+                                    return f"({args[0]} - 48)"
                                 return f"_checked_digit_ord({args[0]})"
                         return f"Int({', '.join(args)})"
                     if fn_name == "float":
@@ -5295,19 +5520,28 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
     wrappers_block = "\n\n".join(wrappers)
     native_block = "\n\n".join(native_funcs)
 
+    ro_u8_lines = [
+        f"comptime {sym} = StaticTuple[UInt8, {st_len}]({', '.join(str(v) for v in cvals)})"
+        for sym, st_len, cvals in transpiler.ro_u8_table_order
+    ]
+    ro_u8_block = ("\n".join(ro_u8_lines) + "\n\n") if ro_u8_lines else ""
+
     mojo_source = f"""from std.python import Python, PythonObject
 from std.python._cpython import PyObjectPtr
 from std.python.bindings import PythonModuleBuilder
+from std.bit import count_trailing_zeros
 from std.collections import List
 from std.utils import StaticTuple
 from std.ffi import c_int
 from std.memory import Pointer, UnsafePointer
 from std.os import abort
+from std.sys import llvm_intrinsic
+from std.sys.info import CompilationTarget
 import std.math as math
 
 {CHECKED_HELPERS_MOJO}
 
-# Python-only entries: {", ".join(sorted(restricted))}
+{ro_u8_block}# Python-only entries: {", ".join(sorted(restricted))}
 @export
 def PyInit_{mod_name}() abi("C") -> PythonObject:
     try:

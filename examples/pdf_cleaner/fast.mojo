@@ -1,11 +1,14 @@
 from std.python import Python, PythonObject
 from std.python._cpython import PyObjectPtr
 from std.python.bindings import PythonModuleBuilder
+from std.bit import count_trailing_zeros
 from std.collections import List
 from std.utils import StaticTuple
 from std.ffi import c_int
 from std.memory import Pointer, UnsafePointer
 from std.os import abort
+from std.sys import llvm_intrinsic
+from std.sys.info import CompilationTarget
 import std.math as math
 
 # Checked Arithmetic and Error Signaling Helpers (Mojo 1.2.0)
@@ -1310,28 +1313,50 @@ struct _ByteSpan(Sized, ImplicitlyCopyable, Copyable, Movable):
         return _ByteSpan(self._ptr, self._start + s_c, slen, self._total_len)
 
     @always_inline
-    def eq_slice(self, start_in: Int, end_in: Int, lit: String) -> Bool:
+    def eq_lit(self, start_in: Int, end_in: Int, lptr: UnsafePointer[UInt8, _], llen: Int) -> Bool:
         var n = self._len
         var start = start_in + n if start_in < 0 else start_in
         var end = end_in + n if end_in < 0 else end_in
         var s_c = max(0, min(n, start))
         var e_c = max(0, min(n, end))
-        var lraw = lit.as_bytes()
         if s_c >= e_c:
-            return len(lraw) == 0
-        if (e_c - s_c) != len(lraw):
+            return llen == 0
+        if (e_c - s_c) != llen:
             return False
         var base = self._start + s_c
-        for k in range(len(lraw)):
-            if self._ptr[unsafe_offset=base + k] != lraw[k]:
+        for k in range(llen):
+            if self._ptr[unsafe_offset=base + k] != lptr[unsafe_offset=k]:
                 return False
         return True
+
+    @always_inline
+    def eq_lit_nonneg(self, start: Int, end: Int, lptr: UnsafePointer[UInt8, _], llen: Int) -> Bool:
+        if end > self._len or (end - start) != llen:
+            return False
+        var base = self._start + start
+        for k in range(llen):
+            if self._ptr[unsafe_offset=base + k] != lptr[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def eq_slice(self, start_in: Int, end_in: Int, lit: String) -> Bool:
+        return self.eq_lit(start_in, end_in, lit.as_bytes().unsafe_ptr(), lit.byte_length())
 
     @always_inline
     def to_string(self) -> String:
         if self._len <= 0:
             return String()
         return String(unsafe_from_utf8=Span(unsafe_ptr=self._ptr.unsafe_offset(self._start), length=self._len))
+
+@always_inline
+def _bs_find_first_lane(m: SIMD[DType.bool, 32]) -> Int:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = m.select(SIMD[DType.int8, 32](-1), SIMD[DType.int8, 32](0))
+        var mask = llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+        return Int(count_trailing_zeros(mask))
+    else:
+        return Int(m.select(SIMD[DType.uint8, 32](0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31), SIMD[DType.uint8, 32](32)).reduce_min())
 
 @always_inline
 def _py_bool(x: _ByteSpan) -> Bool:
@@ -1348,17 +1373,25 @@ def _checked_digit_ord(c: Int) raises -> Int:
     raise Error("HOTLOOP_VALUE_ERROR: invalid literal for int() with base 10")
 
 struct _ByteBuf(Sized, Movable):
+    var _inline: StaticTuple[UInt8, 128]
     var _buf: List[UInt8]
     var _len: Int
     var _cap: Int
+    var _heap: Bool
 
     @always_inline
     def __init__(out self, init_cap: Int = 64):
-        var c = max(64, init_cap)
-        self._buf = List[UInt8](capacity=c)
-        self._buf.resize(unsafe_uninit_length=c)
+        self._inline = StaticTuple[UInt8, 128](fill=0)
         self._len = 0
-        self._cap = c
+        if init_cap <= 128:
+            self._buf = List[UInt8]()
+            self._cap = 128
+            self._heap = False
+        else:
+            self._buf = List[UInt8](capacity=init_cap)
+            self._buf.resize(unsafe_uninit_length=init_cap)
+            self._cap = init_cap
+            self._heap = True
 
     @always_inline
     def __len__(self) -> Int:
@@ -1371,25 +1404,49 @@ struct _ByteBuf(Sized, Movable):
     @no_inline
     def _grow(mut self, extra: Int):
         var need = self._len + extra
-        var new_cap = max(self._cap * 2, need + (need >> 1))
-        self._buf.resize(unsafe_uninit_length=new_cap)
-        self._cap = new_cap
+        var new_cap = max(max(256, self._cap * 2), need + (need >> 1))
+        if not self._heap:
+            self._buf = List[UInt8](capacity=new_cap)
+            self._buf.resize(unsafe_uninit_length=new_cap)
+            if self._len > 0:
+                var src = Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+                _ = external_call["memcpy", Int](self._buf.unsafe_ptr(), src, self._len)
+            self._heap = True
+            self._cap = new_cap
+        else:
+            self._buf.resize(unsafe_uninit_length=new_cap)
+            self._cap = new_cap
 
     @always_inline
     def write_byte(mut self, b: UInt8):
         if self._len >= self._cap:
             self._grow(1)
-        self._buf.unsafe_ptr()[unsafe_offset=self._len] = b
+        if self._heap:
+            self._buf.unsafe_ptr()[unsafe_offset=self._len] = b
+        else:
+            self._inline[self._len] = b
         self._len += 1
 
     @always_inline
     def write_byte2(mut self, b0: UInt8, b1: UInt8):
         if self._len + 2 > self._cap:
             self._grow(2)
-        var p = self._buf.unsafe_ptr()
-        p[unsafe_offset=self._len] = b0
-        p[unsafe_offset=self._len + 1] = b1
+        if self._heap:
+            var p = self._buf.unsafe_ptr()
+            p[unsafe_offset=self._len] = b0
+            p[unsafe_offset=self._len + 1] = b1
+        else:
+            self._inline[self._len] = b0
+            self._inline[self._len + 1] = b1
         self._len += 2
+
+    @always_inline
+    def write_simd32_prefix(mut self, v: SIMD[DType.uint8, 32], k: Int):
+        if self._len + 32 > self._cap:
+            self._grow(32)
+        var base = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        base.unsafe_store[width=32](self._len, v)
+        self._len += k
 
     @always_inline
     def write_bytes(mut self, p: UnsafePointer[UInt8, _], n: Int):
@@ -1397,10 +1454,18 @@ struct _ByteBuf(Sized, Movable):
             return
         if self._len + n > self._cap:
             self._grow(n)
-        var dst = self._buf.unsafe_ptr().unsafe_offset(self._len)
-        for k in range(n):
-            dst[unsafe_offset=k] = p[unsafe_offset=k]
+        var base = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var dst = base.unsafe_offset(self._len)
+        if n <= 8:
+            for k in range(n):
+                dst[unsafe_offset=k] = p[unsafe_offset=k]
+        else:
+            _ = external_call["memcpy", Int](dst, p, n)
         self._len += n
+
+    @always_inline
+    def write_lit(mut self, p: UnsafePointer[UInt8, _], n: Int):
+        self.write_bytes(p, n)
 
     @always_inline
     def write_span(mut self, s: _ByteSpan):
@@ -1438,11 +1503,16 @@ struct _ByteBuf(Sized, Movable):
     def to_string(self) -> String:
         if self._len == 0:
             return String()
-        return String(unsafe_from_utf8=Span(unsafe_ptr=self._buf.unsafe_ptr(), length=self._len))
+        var src = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var out = String(unsafe_from_utf8=Span(unsafe_ptr=src, length=self._len))
+        _ = self
+        return out^
 
     @always_inline
     def to_pyobject_ptr(self) raises -> PyObjectPtr:
-        var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](self._buf.unsafe_ptr(), self._len)
+        var src = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](src, self._len)
+        _ = self
         if not el:
             external_call["PyErr_Clear", NoneType]()
             raise Error("MemoryError")
@@ -1581,31 +1651,45 @@ def _native_clean_pdf_text(text: _ByteSpan) raises -> String:
     var result: _ByteBuf = _ByteBuf(max(64, _len(text) + (_len(text) >> 2)))
     var i: Int = 0
     while (i < n):
+        if (i + 32) <= n:
+            while (i + 32) <= n:
+                var _bs_v_1 = text._ptr.unsafe_load[width=32](text._start + i)
+                var _bs_m_2 = _bs_v_1.eq(9) | _bs_v_1.eq(10) | _bs_v_1.eq(12) | _bs_v_1.eq(32) | _bs_v_1.eq(45)
+                if any(_bs_m_2):
+                    var _bs_k_3 = _bs_find_first_lane(_bs_m_2)
+                    if _bs_k_3 > 0:
+                        result.write_simd32_prefix(_bs_v_1, _bs_k_3)
+                        i += _bs_k_3
+                    break
+                result.write_simd32_prefix(_bs_v_1, 32)
+                i += 32
+            if i >= n:
+                break
         var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
         if ((ch == 45) and ((i + 1) < n)):
-            var _cse_ord_1: Int = text.get_ord_unchecked((i + 1))
-            if ((_cse_ord_1 == 10) or (_cse_ord_1 == 13)):
+            var _cse_ord_4: Int = text.get_ord_unchecked((i + 1))
+            if ((_cse_ord_4 == 10) or (_cse_ord_4 == 13)):
                 if (i > 0):
-                    var _cse_ord_2: Int = text.get_ord_unchecked((i - 1))
-                    if (((_cse_ord_2 >= 97) and (_cse_ord_2 <= 122)) or ((_cse_ord_2 >= 65) and (_cse_ord_2 <= 90))):
+                    var _cse_ord_5: Int = text.get_ord_unchecked((i - 1))
+                    if (((_cse_ord_5 >= 97) and (_cse_ord_5 <= 122)) or ((_cse_ord_5 >= 65) and (_cse_ord_5 <= 90))):
                         i += 1
                         while (i < n):
-                            var _cse_ord_3: Int = text.get_ord_unchecked(i)
-                            if not (((_cse_ord_3 == 10) or (_cse_ord_3 == 13) or (_cse_ord_3 == 32) or (_cse_ord_3 == 9))):
+                            var _cse_ord_6: Int = text.get_ord_unchecked(i)
+                            if not (((_cse_ord_6 == 10) or (_cse_ord_6 == 13) or (_cse_ord_6 == 32) or (_cse_ord_6 == 9))):
                                 break
                             i += 1
                         continue
         if (ch == 12):
             result.write_byte2(UInt8(10), UInt8(10))
-            i = _checked_add(i, 1)
+            i += 1
             while (i < n):
-                var _cse_ord_4: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_4 == 32) or (_cse_ord_4 == 9) or (_cse_ord_4 == 10) or (_cse_ord_4 == 13))):
+                var _cse_ord_7: Int = text.get_ord_unchecked(i)
+                if not (((_cse_ord_7 == 32) or (_cse_ord_7 == 9) or (_cse_ord_7 == 10) or (_cse_ord_7 == 13))):
                     break
                 i += 1
             continue
-        if ((ch == 10) and (_checked_add(i, 1) < n)):
-            if (((i + 6) <= n) and text.eq_slice((i + 1), (i + 6), String('Page '))):
+        if ((ch == 10) and ((i + 1) < n)):
+            if (((i + 6) <= n) and text.eq_lit_nonneg((i + 1), (i + 6), 'Page '.as_bytes().unsafe_ptr(), 5)):
                 var j: Int = (i + 6)
                 while ((j < n) and (Int(text._ptr[unsafe_offset=text._start + j]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + j]) <= 57)):
                     j += 1
@@ -1614,18 +1698,18 @@ def _native_clean_pdf_text(text: _ByteSpan) raises -> String:
                     continue
         if ((ch == 32) or (ch == 9)):
             result.write_byte(UInt8(32))
-            i = _checked_add(i, 1)
+            i += 1
             while (i < n):
-                var _cse_ord_5: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_5 == 32) or (_cse_ord_5 == 9))):
+                var _cse_ord_8: Int = text.get_ord_unchecked(i)
+                if not (((_cse_ord_8 == 32) or (_cse_ord_8 == 9))):
                     break
                 i += 1
             continue
         if (ch == 10):
             var nl_count: Int = 0
             while (i < n):
-                var _cse_ord_6: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_6 == 10) or (_cse_ord_6 == 13))):
+                var _cse_ord_9: Int = text.get_ord_unchecked(i)
+                if not (((_cse_ord_9 == 10) or (_cse_ord_9 == 13))):
                     break
                 if (Int(text._ptr[unsafe_offset=text._start + i]) == 10):
                     nl_count = _checked_add(nl_count, 1)
@@ -1636,7 +1720,7 @@ def _native_clean_pdf_text(text: _ByteSpan) raises -> String:
                 result.write_byte(UInt8(10))
             continue
         result.write_byte(UInt8(ch))
-        i = _checked_add(i, 1)
+        i += 1
     return result.to_string()
 
 def _native_return_origin_clean_pdf_text(text: _ByteSpan) raises -> Tuple[PyObjectPtr, Int, Int]:
@@ -1652,17 +1736,35 @@ def _native_return_origin_clean_pdf_text(text: _ByteSpan) raises -> Tuple[PyObje
     _hotloop_origin_0_item = 2
     var i: Int = 0
     while (i < n):
+        if (i + 32) <= n:
+            while (i + 32) <= n:
+                var _bs_v_1 = text._ptr.unsafe_load[width=32](text._start + i)
+                var _bs_m_2 = _bs_v_1.eq(9) | _bs_v_1.eq(10) | _bs_v_1.eq(12) | _bs_v_1.eq(32) | _bs_v_1.eq(45)
+                if any(_bs_m_2):
+                    var _bs_k_3 = _bs_find_first_lane(_bs_m_2)
+                    if _bs_k_3 > 0:
+                        result.write_simd32_prefix(_bs_v_1, _bs_k_3)
+                        i += _bs_k_3
+                        _hotloop_origin_0 = -1
+                        _hotloop_origin_0_item = -1
+                    break
+                result.write_simd32_prefix(_bs_v_1, 32)
+                i += 32
+                _hotloop_origin_0 = -1
+                _hotloop_origin_0_item = -1
+            if i >= n:
+                break
         var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
         if ((ch == 45) and ((i + 1) < n)):
-            var _cse_ord_1: Int = text.get_ord_unchecked((i + 1))
-            if ((_cse_ord_1 == 10) or (_cse_ord_1 == 13)):
+            var _cse_ord_4: Int = text.get_ord_unchecked((i + 1))
+            if ((_cse_ord_4 == 10) or (_cse_ord_4 == 13)):
                 if (i > 0):
-                    var _cse_ord_2: Int = text.get_ord_unchecked((i - 1))
-                    if (((_cse_ord_2 >= 97) and (_cse_ord_2 <= 122)) or ((_cse_ord_2 >= 65) and (_cse_ord_2 <= 90))):
+                    var _cse_ord_5: Int = text.get_ord_unchecked((i - 1))
+                    if (((_cse_ord_5 >= 97) and (_cse_ord_5 <= 122)) or ((_cse_ord_5 >= 65) and (_cse_ord_5 <= 90))):
                         i += 1
                         while (i < n):
-                            var _cse_ord_3: Int = text.get_ord_unchecked(i)
-                            if not (((_cse_ord_3 == 10) or (_cse_ord_3 == 13) or (_cse_ord_3 == 32) or (_cse_ord_3 == 9))):
+                            var _cse_ord_6: Int = text.get_ord_unchecked(i)
+                            if not (((_cse_ord_6 == 10) or (_cse_ord_6 == 13) or (_cse_ord_6 == 32) or (_cse_ord_6 == 9))):
                                 break
                             i += 1
                         continue
@@ -1674,15 +1776,15 @@ def _native_return_origin_clean_pdf_text(text: _ByteSpan) raises -> Tuple[PyObje
                 _hotloop_origin_0 = -1
                 _hotloop_origin_0_item = -1
             result.write_byte2(UInt8(10), UInt8(10))
-            i = _checked_add(i, 1)
+            i += 1
             while (i < n):
-                var _cse_ord_4: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_4 == 32) or (_cse_ord_4 == 9) or (_cse_ord_4 == 10) or (_cse_ord_4 == 13))):
+                var _cse_ord_7: Int = text.get_ord_unchecked(i)
+                if not (((_cse_ord_7 == 32) or (_cse_ord_7 == 9) or (_cse_ord_7 == 10) or (_cse_ord_7 == 13))):
                     break
                 i += 1
             continue
-        if ((ch == 10) and (_checked_add(i, 1) < n)):
-            if (((i + 6) <= n) and text.eq_slice((i + 1), (i + 6), String('Page '))):
+        if ((ch == 10) and ((i + 1) < n)):
+            if (((i + 6) <= n) and text.eq_lit_nonneg((i + 1), (i + 6), 'Page '.as_bytes().unsafe_ptr(), 5)):
                 var j: Int = (i + 6)
                 while ((j < n) and (Int(text._ptr[unsafe_offset=text._start + j]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + j]) <= 57)):
                     j += 1
@@ -1697,18 +1799,18 @@ def _native_return_origin_clean_pdf_text(text: _ByteSpan) raises -> Tuple[PyObje
                 _hotloop_origin_0 = -1
                 _hotloop_origin_0_item = -1
             result.write_byte(UInt8(32))
-            i = _checked_add(i, 1)
+            i += 1
             while (i < n):
-                var _cse_ord_5: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_5 == 32) or (_cse_ord_5 == 9))):
+                var _cse_ord_8: Int = text.get_ord_unchecked(i)
+                if not (((_cse_ord_8 == 32) or (_cse_ord_8 == 9))):
                     break
                 i += 1
             continue
         if (ch == 10):
             var nl_count: Int = 0
             while (i < n):
-                var _cse_ord_6: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_6 == 10) or (_cse_ord_6 == 13))):
+                var _cse_ord_9: Int = text.get_ord_unchecked(i)
+                if not (((_cse_ord_9 == 10) or (_cse_ord_9 == 13))):
                     break
                 if (Int(text._ptr[unsafe_offset=text._start + i]) == 10):
                     nl_count = _checked_add(nl_count, 1)
@@ -1730,15 +1832,11 @@ def _native_return_origin_clean_pdf_text(text: _ByteSpan) raises -> Tuple[PyObje
                     _hotloop_origin_0_item = -1
                 result.write_byte(UInt8(10))
             continue
-        if result.is_empty():
-            _hotloop_origin_0 = -1
-            _hotloop_origin_0_item = -1
-        else:
-            _hotloop_origin_0 = -1
-            _hotloop_origin_0_item = -1
+        _hotloop_origin_0 = -1
+        _hotloop_origin_0_item = -1
         var _hotloop_origin_index_1 = ch
         result.write_byte(UInt8(_hotloop_origin_index_1))
-        i = _checked_add(i, 1)
+        i += 1
     if _hotloop_origin_0 != -1:
         return (PyObjectPtr(), _hotloop_origin_0, _hotloop_origin_0_item)
     return (result.to_pyobject_ptr(), -1, -1)

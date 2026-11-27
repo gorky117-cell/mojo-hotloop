@@ -1,11 +1,14 @@
 from std.python import Python, PythonObject
 from std.python._cpython import PyObjectPtr
 from std.python.bindings import PythonModuleBuilder
+from std.bit import count_trailing_zeros
 from std.collections import List
 from std.utils import StaticTuple
 from std.ffi import c_int
 from std.memory import Pointer, UnsafePointer
 from std.os import abort
+from std.sys import llvm_intrinsic
+from std.sys.info import CompilationTarget
 import std.math as math
 
 # Checked Arithmetic and Error Signaling Helpers (Mojo 1.2.0)
@@ -1310,28 +1313,50 @@ struct _ByteSpan(Sized, ImplicitlyCopyable, Copyable, Movable):
         return _ByteSpan(self._ptr, self._start + s_c, slen, self._total_len)
 
     @always_inline
-    def eq_slice(self, start_in: Int, end_in: Int, lit: String) -> Bool:
+    def eq_lit(self, start_in: Int, end_in: Int, lptr: UnsafePointer[UInt8, _], llen: Int) -> Bool:
         var n = self._len
         var start = start_in + n if start_in < 0 else start_in
         var end = end_in + n if end_in < 0 else end_in
         var s_c = max(0, min(n, start))
         var e_c = max(0, min(n, end))
-        var lraw = lit.as_bytes()
         if s_c >= e_c:
-            return len(lraw) == 0
-        if (e_c - s_c) != len(lraw):
+            return llen == 0
+        if (e_c - s_c) != llen:
             return False
         var base = self._start + s_c
-        for k in range(len(lraw)):
-            if self._ptr[unsafe_offset=base + k] != lraw[k]:
+        for k in range(llen):
+            if self._ptr[unsafe_offset=base + k] != lptr[unsafe_offset=k]:
                 return False
         return True
+
+    @always_inline
+    def eq_lit_nonneg(self, start: Int, end: Int, lptr: UnsafePointer[UInt8, _], llen: Int) -> Bool:
+        if end > self._len or (end - start) != llen:
+            return False
+        var base = self._start + start
+        for k in range(llen):
+            if self._ptr[unsafe_offset=base + k] != lptr[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def eq_slice(self, start_in: Int, end_in: Int, lit: String) -> Bool:
+        return self.eq_lit(start_in, end_in, lit.as_bytes().unsafe_ptr(), lit.byte_length())
 
     @always_inline
     def to_string(self) -> String:
         if self._len <= 0:
             return String()
         return String(unsafe_from_utf8=Span(unsafe_ptr=self._ptr.unsafe_offset(self._start), length=self._len))
+
+@always_inline
+def _bs_find_first_lane(m: SIMD[DType.bool, 32]) -> Int:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = m.select(SIMD[DType.int8, 32](-1), SIMD[DType.int8, 32](0))
+        var mask = llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+        return Int(count_trailing_zeros(mask))
+    else:
+        return Int(m.select(SIMD[DType.uint8, 32](0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31), SIMD[DType.uint8, 32](32)).reduce_min())
 
 @always_inline
 def _py_bool(x: _ByteSpan) -> Bool:
@@ -1348,17 +1373,25 @@ def _checked_digit_ord(c: Int) raises -> Int:
     raise Error("HOTLOOP_VALUE_ERROR: invalid literal for int() with base 10")
 
 struct _ByteBuf(Sized, Movable):
+    var _inline: StaticTuple[UInt8, 128]
     var _buf: List[UInt8]
     var _len: Int
     var _cap: Int
+    var _heap: Bool
 
     @always_inline
     def __init__(out self, init_cap: Int = 64):
-        var c = max(64, init_cap)
-        self._buf = List[UInt8](capacity=c)
-        self._buf.resize(unsafe_uninit_length=c)
+        self._inline = StaticTuple[UInt8, 128](fill=0)
         self._len = 0
-        self._cap = c
+        if init_cap <= 128:
+            self._buf = List[UInt8]()
+            self._cap = 128
+            self._heap = False
+        else:
+            self._buf = List[UInt8](capacity=init_cap)
+            self._buf.resize(unsafe_uninit_length=init_cap)
+            self._cap = init_cap
+            self._heap = True
 
     @always_inline
     def __len__(self) -> Int:
@@ -1371,25 +1404,49 @@ struct _ByteBuf(Sized, Movable):
     @no_inline
     def _grow(mut self, extra: Int):
         var need = self._len + extra
-        var new_cap = max(self._cap * 2, need + (need >> 1))
-        self._buf.resize(unsafe_uninit_length=new_cap)
-        self._cap = new_cap
+        var new_cap = max(max(256, self._cap * 2), need + (need >> 1))
+        if not self._heap:
+            self._buf = List[UInt8](capacity=new_cap)
+            self._buf.resize(unsafe_uninit_length=new_cap)
+            if self._len > 0:
+                var src = Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+                _ = external_call["memcpy", Int](self._buf.unsafe_ptr(), src, self._len)
+            self._heap = True
+            self._cap = new_cap
+        else:
+            self._buf.resize(unsafe_uninit_length=new_cap)
+            self._cap = new_cap
 
     @always_inline
     def write_byte(mut self, b: UInt8):
         if self._len >= self._cap:
             self._grow(1)
-        self._buf.unsafe_ptr()[unsafe_offset=self._len] = b
+        if self._heap:
+            self._buf.unsafe_ptr()[unsafe_offset=self._len] = b
+        else:
+            self._inline[self._len] = b
         self._len += 1
 
     @always_inline
     def write_byte2(mut self, b0: UInt8, b1: UInt8):
         if self._len + 2 > self._cap:
             self._grow(2)
-        var p = self._buf.unsafe_ptr()
-        p[unsafe_offset=self._len] = b0
-        p[unsafe_offset=self._len + 1] = b1
+        if self._heap:
+            var p = self._buf.unsafe_ptr()
+            p[unsafe_offset=self._len] = b0
+            p[unsafe_offset=self._len + 1] = b1
+        else:
+            self._inline[self._len] = b0
+            self._inline[self._len + 1] = b1
         self._len += 2
+
+    @always_inline
+    def write_simd32_prefix(mut self, v: SIMD[DType.uint8, 32], k: Int):
+        if self._len + 32 > self._cap:
+            self._grow(32)
+        var base = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        base.unsafe_store[width=32](self._len, v)
+        self._len += k
 
     @always_inline
     def write_bytes(mut self, p: UnsafePointer[UInt8, _], n: Int):
@@ -1397,10 +1454,18 @@ struct _ByteBuf(Sized, Movable):
             return
         if self._len + n > self._cap:
             self._grow(n)
-        var dst = self._buf.unsafe_ptr().unsafe_offset(self._len)
-        for k in range(n):
-            dst[unsafe_offset=k] = p[unsafe_offset=k]
+        var base = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var dst = base.unsafe_offset(self._len)
+        if n <= 8:
+            for k in range(n):
+                dst[unsafe_offset=k] = p[unsafe_offset=k]
+        else:
+            _ = external_call["memcpy", Int](dst, p, n)
         self._len += n
+
+    @always_inline
+    def write_lit(mut self, p: UnsafePointer[UInt8, _], n: Int):
+        self.write_bytes(p, n)
 
     @always_inline
     def write_span(mut self, s: _ByteSpan):
@@ -1438,11 +1503,16 @@ struct _ByteBuf(Sized, Movable):
     def to_string(self) -> String:
         if self._len == 0:
             return String()
-        return String(unsafe_from_utf8=Span(unsafe_ptr=self._buf.unsafe_ptr(), length=self._len))
+        var src = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var out = String(unsafe_from_utf8=Span(unsafe_ptr=src, length=self._len))
+        _ = self
+        return out^
 
     @always_inline
     def to_pyobject_ptr(self) raises -> PyObjectPtr:
-        var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](self._buf.unsafe_ptr(), self._len)
+        var src = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](src, self._len)
+        _ = self
         if not el:
             external_call["PyErr_Clear", NoneType]()
             raise Error("MemoryError")

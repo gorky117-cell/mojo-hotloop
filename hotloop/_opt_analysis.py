@@ -127,6 +127,21 @@ def collect_static_tuple_lists(func_def: ast.FunctionDef) -> Dict[str, Tuple[str
     return out
 
 
+def static_tuple_int_range(lst: ast.List) -> Optional[Tuple[int, int]]:
+    """If every element of `lst` is an exact integer constant, return `(min_val, max_val)`."""
+    lo: Optional[int] = None
+    hi: Optional[int] = None
+    for elt in lst.elts:
+        c = _is_exact_int_const(elt)
+        if c is None:
+            return None
+        lo = c if lo is None else min(lo, c)
+        hi = c if hi is None else max(hi, c)
+    if lo is None or hi is None:
+        return None
+    return (lo, hi)
+
+
 def is_pure_int_expr(node: ast.expr, pure_int_vars: Set[str]) -> bool:
     if _is_exact_int_const(node) is not None:
         return True
@@ -1991,6 +2006,10 @@ def analyze_utf8_byte_stream(
     if not _verify_stmts(func_def.body, set(), set()):
         return None
 
+    simd_loops = _analyze_utf8_byte_stream_triggers(
+        func_def, str_param, builder_var, len_vars, byte_ord_vars
+    )
+
     return {
         "str_param": str_param,
         "builder_var": builder_var,
@@ -1999,7 +2018,329 @@ def analyze_utf8_byte_stream(
         "byte_span_vars": byte_span_vars,
         "span_helpers_called": span_helpers_called,
         "int_digit_vars": int_digit_vars,
+        "simd_loops": simd_loops,
     }
+
+
+def _analyze_utf8_byte_stream_triggers(
+    func_def: ast.FunctionDef,
+    str_param: str,
+    builder_var: str,
+    len_vars: Set[str],
+    byte_ord_vars: Set[str],
+) -> Dict[int, Dict[str, Any]]:
+    """
+    Identify top-level `while idx < n:` UTF-8 byte-stream loops whose unguarded
+    fallthrough is `builder += ch; idx += 1` and where every intermediate `if` has no
+    `else` and triggers only on a small static set of ASCII bytes (`0..127`).
+    Returns `{id(while_node): {"idx_var", "limit_var", "ch_var", "eq_bytes", "ranges"}}`.
+    """
+    out: Dict[int, Dict[str, Any]] = {}
+
+    # Find top-level variables initialized to constant >= 0 before a loop and never assigned < 0
+    all_body_names: Set[str] = {a.arg for a in func_def.args.args}
+    for n in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+        if isinstance(n, ast.Name):
+            all_body_names.add(n.id)
+
+    def _is_nonneg_init_before(var_name: str, loop_idx: int) -> bool:
+        saw_nonneg = False
+        for k in range(loop_idx):
+            st = func_def.body[k]
+            if isinstance(st, (ast.AnnAssign, ast.Assign)):
+                tgt = st.target if isinstance(st, ast.AnnAssign) else (st.targets[0] if len(st.targets) == 1 else None)
+                if isinstance(tgt, ast.Name) and tgt.id == var_name and st.value is not None:
+                    c = _is_exact_int_const(st.value)
+                    saw_nonneg = c is not None and c >= 0
+                elif var_name in collect_assigned_names(st):
+                    saw_nonneg = False
+            elif var_name in collect_assigned_names(st):
+                saw_nonneg = False
+        return saw_nonneg
+
+    def _expr_is_safe_bounded_guard(expr: ast.expr, idx_var: str, limit_var: str, ch_var: str, pure_locals: Set[str]) -> bool:
+        """Return True if `expr` is pure and cannot raise IndexError when `0 <= idx_var < limit_var`."""
+        allowed_vars = pure_locals | {idx_var, limit_var, ch_var}
+
+        def _is_str_idx(sub: ast.Subscript, safe_offsets: Set[int]) -> bool:
+            if not (isinstance(sub.value, ast.Name) and sub.value.id == str_param and not isinstance(sub.slice, ast.Slice)):
+                return False
+            dec = decompose_affine_index(sub.slice)
+            if dec is None:
+                return False
+            bv, off = dec
+            return bv == idx_var and off in safe_offsets
+
+        def _check(e: ast.AST, safe_offsets: Set[int]) -> bool:
+            if isinstance(e, ast.Constant):
+                return isinstance(e.value, (int, bool, str))
+            if isinstance(e, ast.Name):
+                return e.id in allowed_vars
+            if isinstance(e, ast.BoolOp):
+                if isinstance(e.op, ast.And):
+                    cur_safe = set(safe_offsets)
+                    for val in e.values:
+                        if not _check(val, cur_safe):
+                            return False
+                        # Recognize `idx > 0` / `idx + K < limit` / `idx + K <= limit`
+                        if isinstance(val, ast.Compare) and len(val.ops) == 1:
+                            op = val.ops[0]
+                            l, r = val.left, val.comparators[0]
+                            if isinstance(op, ast.Gt) and isinstance(l, ast.Name) and l.id == idx_var:
+                                c0 = _is_exact_int_const(r)
+                                if c0 is not None and c0 >= 0:
+                                    cur_safe.add(-(c0 + 1))
+                            elif isinstance(op, ast.GtE) and isinstance(l, ast.Name) and l.id == idx_var:
+                                c0 = _is_exact_int_const(r)
+                                if c0 is not None and c0 >= 1:
+                                    cur_safe.add(-c0)
+                            elif isinstance(op, ast.Lt) and isinstance(r, ast.Name) and r.id == limit_var:
+                                dec = decompose_affine_index(l)
+                                if dec is not None and dec[0] == idx_var and 0 <= dec[1] <= 16:
+                                    for off in range(0, dec[1] + 1):
+                                        cur_safe.add(off)
+                            elif isinstance(op, ast.LtE) and isinstance(r, ast.Name) and r.id == limit_var:
+                                dec = decompose_affine_index(l)
+                                if dec is not None and dec[0] == idx_var and 1 <= dec[1] <= 16:
+                                    for off in range(0, dec[1]):
+                                        cur_safe.add(off)
+                    return True
+                if isinstance(e.op, ast.Or):
+                    cur_safe = set(safe_offsets)
+                    for val in e.values:
+                        if not _check(val, cur_safe):
+                            return False
+                        # Recognize `idx == 0 or ...` making `-1` safe in subsequent disjuncts
+                        if isinstance(val, ast.Compare) and len(val.ops) == 1 and isinstance(val.ops[0], ast.Eq):
+                            if isinstance(val.left, ast.Name) and val.left.id == idx_var and _is_exact_int_const(val.comparators[0]) == 0:
+                                cur_safe.add(-1)
+                    return True
+                return False
+            if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.Not):
+                return _check(e.operand, safe_offsets)
+            if isinstance(e, ast.Compare):
+                # Do not allow slice comparisons unless LHS bounds slice safely, ignore complex slices
+                all_parts = [e.left, *e.comparators]
+                return all(_check(p, safe_offsets) for p in all_parts)
+            if isinstance(e, ast.Subscript):
+                return _is_str_idx(e, safe_offsets)
+            if isinstance(e, ast.BinOp) and isinstance(e.op, (ast.Add, ast.Sub)):
+                return _check(e.left, safe_offsets) and _check(e.right, safe_offsets)
+            return False
+
+        return _check(expr, {0})
+
+    def _byte_mask_all(val: bool = True) -> List[bool]:
+        return [val] * 256
+
+    def _mask_may_true(
+        e: ast.expr, ch_var: str, local_masks: Dict[str, Tuple[List[bool], bool]]
+    ) -> Tuple[List[bool], bool]:
+        """Return `(may_be_true_for_byte_0..255, depends_only_on_ch)`."""
+        if isinstance(e, ast.Name):
+            if e.id in local_masks:
+                return list(local_masks[e.id][0]), local_masks[e.id][1]
+            return _byte_mask_all(True), False
+        if isinstance(e, ast.UnaryOp) and isinstance(e.op, ast.Not):
+            sub_m, pure_ch = _mask_may_true(e.operand, ch_var, local_masks)
+            if pure_ch:
+                return [not b for b in sub_m], True
+            return _byte_mask_all(True), False
+        if isinstance(e, ast.BoolOp):
+            if isinstance(e.op, ast.And):
+                acc = _byte_mask_all(True)
+                all_pure = True
+                for v in e.values:
+                    vm, vp = _mask_may_true(v, ch_var, local_masks)
+                    acc = [a and b for a, b in zip(acc, vm)]
+                    all_pure = all_pure and vp
+                return acc, all_pure
+            if isinstance(e.op, ast.Or):
+                acc = _byte_mask_all(False)
+                all_pure = True
+                for v in e.values:
+                    vm, vp = _mask_may_true(v, ch_var, local_masks)
+                    acc = [a or b for a, b in zip(acc, vm)]
+                    all_pure = all_pure and vp
+                return acc, all_pure
+            return _byte_mask_all(True), False
+        if isinstance(e, ast.Compare):
+            # Support single or chained comparison referencing `ch_var`
+            nodes = [e.left, *e.comparators]
+            acc = _byte_mask_all(True)
+            used_ch = False
+            for idx_op, op in enumerate(e.ops):
+                l_n, r_n = nodes[idx_op], nodes[idx_op + 1]
+                for subj, cmp_op, cst in ((l_n, op, r_n), (r_n, _flip_cmp_op(op), l_n)):
+                    if isinstance(subj, ast.Name) and subj.id == ch_var and _is_ascii_single_char_const(cst):
+                        av = ord(cst.value)  # type: ignore[arg-type]
+                        used_ch = True
+                        if isinstance(cmp_op, ast.Eq):
+                            acc = [a and (b == av) for b, a in enumerate(acc)]
+                        elif isinstance(cmp_op, ast.NotEq):
+                            acc = [a and (b != av) for b, a in enumerate(acc)]
+                        elif isinstance(cmp_op, ast.Lt):
+                            acc = [a and (b < av) for b, a in enumerate(acc)]
+                        elif isinstance(cmp_op, ast.LtE):
+                            acc = [a and (b <= av) for b, a in enumerate(acc)]
+                        elif isinstance(cmp_op, ast.Gt):
+                            acc = [a and (b > av) for b, a in enumerate(acc)]
+                        elif isinstance(cmp_op, ast.GtE):
+                            acc = [a and (b >= av) for b, a in enumerate(acc)]
+                        break
+            only_ch = used_ch and all(
+                (isinstance(n, ast.Name) and n.id == ch_var) or _is_ascii_single_char_const(n) for n in nodes
+            )
+            return acc, only_ch
+        return _byte_mask_all(True), False
+
+    def _flip_cmp_op(op: ast.cmpop) -> ast.cmpop:
+        if isinstance(op, ast.Lt):
+            return ast.Gt()
+        if isinstance(op, ast.LtE):
+            return ast.GtE()
+        if isinstance(op, ast.Gt):
+            return ast.Lt()
+        if isinstance(op, ast.GtE):
+            return ast.LtE()
+        return op
+
+    for top_idx, st in enumerate(func_def.body):
+        if not isinstance(st, ast.While) or st.orelse or len(st.body) < 4:
+            continue
+        t = st.test
+        if not (
+            isinstance(t, ast.Compare)
+            and len(t.ops) == 1
+            and isinstance(t.ops[0], ast.Lt)
+            and isinstance(t.left, ast.Name)
+            and isinstance(t.comparators[0], ast.Name)
+            and t.comparators[0].id in len_vars
+        ):
+            continue
+        idx_var = t.left.id
+        limit_var = t.comparators[0].id
+        if not _is_nonneg_init_before(idx_var, top_idx):
+            continue
+
+        # Expect body[0] = `ch_var = str_param[idx_var]`
+        b0 = st.body[0]
+        if isinstance(b0, ast.AnnAssign) and isinstance(b0.target, ast.Name):
+            ch_var, b0_val = b0.target.id, b0.value
+        elif isinstance(b0, ast.Assign) and len(b0.targets) == 1 and isinstance(b0.targets[0], ast.Name):
+            ch_var, b0_val = b0.targets[0].id, b0.value
+        else:
+            continue
+        if not (
+            ch_var in byte_ord_vars
+            and isinstance(b0_val, ast.Subscript)
+            and isinstance(b0_val.value, ast.Name)
+            and b0_val.value.id == str_param
+            and isinstance(b0_val.slice, ast.Name)
+            and b0_val.slice.id == idx_var
+        ):
+            continue
+
+        # Expect tail: `builder_var += ch_var` and `idx_var += 1`
+        t0, t1 = st.body[-2], st.body[-1]
+        if not (
+            isinstance(t0, ast.AugAssign)
+            and isinstance(t0.op, ast.Add)
+            and isinstance(t0.target, ast.Name)
+            and t0.target.id == builder_var
+            and isinstance(t0.value, ast.Name)
+            and t0.value.id == ch_var
+        ):
+            continue
+        if not (
+            isinstance(t1, ast.AugAssign)
+            and isinstance(t1.op, ast.Add)
+            and isinstance(t1.target, ast.Name)
+            and t1.target.id == idx_var
+            and _is_exact_int_const(t1.value) == 1
+        ):
+            continue
+
+        middle = st.body[1:-2]
+        if not middle:
+            continue
+
+        # Collect pure locals assigned cleanly in middle and never read after/outside middle
+        middle_locals: Set[str] = set()
+        for ms in middle:
+            if isinstance(ms, (ast.AnnAssign, ast.Assign)):
+                mt = ms.target if isinstance(ms, ast.AnnAssign) else (ms.targets[0] if len(ms.targets) == 1 else None)
+                if isinstance(mt, ast.Name) and mt.id not in (idx_var, limit_var, ch_var, builder_var, str_param):
+                    middle_locals.add(mt.id)
+
+        outside_nodes = func_def.body[:top_idx] + func_def.body[top_idx + 1 :] + [t0, t1]
+        escaped_local = False
+        for on in outside_nodes:
+            for sub in ast.walk(on):
+                if isinstance(sub, ast.Name) and sub.id in middle_locals:
+                    escaped_local = True
+                    break
+            if escaped_local:
+                break
+        if escaped_local:
+            continue
+
+        local_masks: Dict[str, Tuple[List[bool], bool]] = {}
+        total_mask = _byte_mask_all(False)
+        ok_mid = True
+        defined_mids: Set[str] = set()
+        for ms in middle:
+            if isinstance(ms, (ast.AnnAssign, ast.Assign)) and ms.value is not None:
+                mt = ms.target if isinstance(ms, ast.AnnAssign) else (ms.targets[0] if len(ms.targets) == 1 else None)
+                if not (isinstance(mt, ast.Name) and mt.id in middle_locals and mt.id not in defined_mids):
+                    ok_mid = False
+                    break
+                if not _expr_is_safe_bounded_guard(ms.value, idx_var, limit_var, ch_var, defined_mids):
+                    ok_mid = False
+                    break
+                local_masks[mt.id] = _mask_may_true(ms.value, ch_var, local_masks)
+                defined_mids.add(mt.id)
+            elif isinstance(ms, ast.If) and not ms.orelse:
+                if not _expr_is_safe_bounded_guard(ms.test, idx_var, limit_var, ch_var, defined_mids):
+                    ok_mid = False
+                    break
+                if_m, _ = _mask_may_true(ms.test, ch_var, local_masks)
+                total_mask = [a or b for a, b in zip(total_mask, if_m)]
+            else:
+                ok_mid = False
+                break
+
+        if not ok_mid or any(total_mask[128:]) or not any(total_mask[:128]):
+            continue
+
+        # Compress ASCII mask into minimal runs (ranges length >= 3, else single bytes)
+        eq_bytes: List[int] = []
+        ranges: List[Tuple[int, int]] = []
+        b_cur = 0
+        while b_cur < 128:
+            if not total_mask[b_cur]:
+                b_cur += 1
+                continue
+            b_end = b_cur
+            while b_end + 1 < 128 and total_mask[b_end + 1]:
+                b_end += 1
+            if (b_end - b_cur + 1) >= 3:
+                ranges.append((b_cur, b_end))
+            else:
+                for x in range(b_cur, b_end + 1):
+                    eq_bytes.append(x)
+            b_cur = b_end + 1
+
+        if (len(eq_bytes) + len(ranges)) <= 8:
+            out[id(st)] = {
+                "idx_var": idx_var,
+                "limit_var": limit_var,
+                "ch_var": ch_var,
+                "eq_bytes": eq_bytes,
+                "ranges": ranges,
+            }
+
+    return out
 
 
 def analyze_reusable_loop_lists(
