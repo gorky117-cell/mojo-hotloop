@@ -1,0 +1,8 @@
+include LICENSE
+include NOTICE
+include README.md
+include CHANGELOG.md
+include pyproject.toml
+include setup.py
+include hotloop/_fast_dispatch.c
+global-exclude *.so *.pyc *.pyo __pycache__ __mojocache__

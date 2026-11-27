@@ -17,7 +17,7 @@ from .._native_cache import (
     checked_binary, verify_cache_directory, file_hash, find_mojo, manifest_path, read_manifest,
 )
 
-TRANSPILER_VERSION = "0.2.1-ast"
+TRANSPILER_VERSION = "0.3.0-ast"
 
 
 def _atomic_publish(target: Path, data: bytes) -> None:

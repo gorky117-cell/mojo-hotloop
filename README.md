@@ -1,22 +1,22 @@
 # mojo-hotloop
 
-> **Corrective v0.2.1 release candidate — unreleased; awaiting owner review, DCO attestation, and legal clarification.** Earlier math domain/overflow (`sin`, `cos`, `log`, `exp`, operand-type admission, `isnan`/`isinf`) and list-bounds/assignment-order defects are repaired and verified locally against a clean offline wheel (`380` pytest checks, `129` frozen security checks, `7,220` application scenarios, `15` math parity checks, `390` list-exception checks, `1,095` operand/predicate checks). Disclosed performance regressions, narrow native platform scope, and `11` separately tracked historical `v0.2.0` compatibility failures remain documented below. No release tag, PyPI package, or hosted CI promotion is authorized.
+> **v0.3.0 release candidate — local branch (`v0.3.0/performance-engineering`); awaiting owner review, DCO attestation, and release authorization.** Extends the corrective v0.2.1 foundation with a CPython 3.12 C `vectorcall` dispatcher (`hotloop._fast_dispatch`), 6-argument `PyCapsule` ABI, safe PEP-3118 1D buffer pinning (`ndarray`, `array.array`, `memoryview`) with AVX2/SIMD reductions, UTF-8 byte-stream lowering + 128B stack `_ByteBuf`, preallocated two-pass `list[str]` slice-list return provenance, and `stack_allocation` DP pools — while preserving v0.2.1 math domain/overflow, bounds, refcount, and cache security checks. No public tag, PyPI release, or hosted promotion is implied.
 
 An offline deterministic Python-to-Mojo transpiler for a documented typed Python subset, with observable native execution and Python fallback.
 
-The published releases are `v0.1.0` and [v0.2.0 Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.0) on GitHub. The `v0.2.1` corrective candidate described here is **local and unreleased**, awaiting owner approval; no PyPI release is claimed. Historical native-array and maximum-speedup claims from `v0.1.0`/`v0.2.0` are not promises for `v0.2.1` (experimental Phase F.2 buffer work is kept separate and is not part of `v0.2.1`).
+The published releases are `v0.1.0` and [v0.2.0 Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.0) on GitHub. Both the reviewed `v0.2.1` corrective baseline (`reference/m0-v1`) and the current `v0.3.0` candidate (`reference/m0-v2`) are local and unreleased, awaiting owner approval.
 
 ## Supported environment and semantics
 
-The corrective `v0.2.1` candidate qualifies native execution only on **Linux x86-64, little endian, 64-bit GIL-enabled CPython 3.12.16 with 30-bit PyLong digits and Mojo 1.2.0 (`2016d0cd`)**. WSL2 on Ubuntu 24.04 is the verified local environment. Other CPython patch versions, architectures, free-threaded builds, and native Windows/macOS are not qualified for native execution and fall back to Python safely (or raise `HotloopNativeExecutionError` under `strict=True`).
+The `v0.3.0` candidate qualifies native execution on **Linux x86-64, little endian, 64-bit GIL-enabled CPython 3.12.16 with 30-bit PyLong digits and Mojo 1.2.0 (`2016d0cd`)**. WSL2 on Ubuntu 24.04 is the verified local environment. Other CPython patch versions, architectures, free-threaded builds, and native Windows/macOS are not qualified for native execution and fall back to Python safely (or raise `HotloopNativeExecutionError` under `strict=True`).
 
-Supported native inputs are exact built-in Python scalars (`int`, `float`, `bool`, `str`) and validated private copies of qualified `list[int|float|bool|str]` inputs on read-only/proven kernels. In `v0.2.1`, NumPy arrays and scalars (`numpy.ndarray`, `numpy.float64`, `numpy.int64`, `numpy.bool_`), `array.array`, `memoryview`, and arbitrary buffer exporters execute via Python fallback in both default and `force_native=True` modes (and raise `HotloopNativeExecutionError` in `strict=True`); no zero-copy pointer borrowing or SIMD vectorization is enabled in `v0.2.1`. Bounded/keyword `startswith`/`endswith` calls, variadic signatures, replaced stdlib bindings, unproven mutable/aliased containers, `math.floor`/`math.ceil`, and unsupported syntax also use Python fallback.
+Supported native inputs are exact built-in Python scalars (`int`, `float`, `bool`, `str`), append-only slice-list `list[str]` returns, qualified contiguous 1D PEP-3118 numeric buffers (`numpy.ndarray`, `array.array`, `memoryview` with 8-byte native float/int elements), and validated private copies of qualified `list[int|float|bool|str]` inputs on read-only/proven kernels. Bounded/keyword `startswith`/`endswith` calls, variadic signatures, replaced stdlib bindings, unproven mutable/aliased containers, `math.floor`/`math.ceil`, and unsupported syntax fall back safely to Python (or raise `HotloopNativeExecutionError` in `strict=True`).
 
 See [syntax and qualification](docs/SUPPORTED_SYNTAX.md). Language lowering support does not guarantee native admission for every value or a speedup.
 
 ## Install a reviewed candidate
 
-Obtain an owner-approved wheel and its SHA-256. No v0.2.1 publication is implied. Dependency installation may use the network; installed transpilation and execution are offline.
+Obtain an owner-approved wheel and its SHA-256. No public release is implied. Dependency installation may use the network; installed transpilation and execution are offline.
 
 ~~~bash
 python3.12 --version  # Must report 3.12.16 for native qualification
@@ -24,7 +24,7 @@ python3.12 -m venv .venv
 . .venv/bin/activate
 python -m pip install mojo==1.2.0
 mojo --version       # Mojo 1.2.0 (2016d0cd)
-python -m pip install --no-index --no-deps /path/to/approved/mojo_hotloop-0.2.1-py3-none-any.whl
+python -m pip install --no-index --no-deps /path/to/approved/mojo_hotloop-0.3.0-cp312-cp312-linux_x86_64.whl
 ~~~
 
 The SDK is an external prerequisite, not part of the Hotloop wheel. Review its own applicable terms; the project's Apache-2.0 license does not relicense external SDK components.

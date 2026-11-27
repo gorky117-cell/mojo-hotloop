@@ -7,6 +7,18 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## 0.3.0 — Performance & native dispatch release candidate (local)
+
+- Add CPython 3.12 C `vectorcall` dispatcher (`hotloop/_fast_dispatch.c`) with `tp_weaklistoffset`, GC traverse/clear, descriptor method binding, and a 6-argument `PyCapsule` native ABI.
+- Replace private `os.environ._data` access with safe CPython `os.environ` dict lookup so runtime `HOTLOOP_STRICT`, `HOTLOOP_FORCE_NATIVE`, and `HOTLOOP_STRICT_PERF` changes take effect immediately without stale caching.
+- Enable safe PEP-3118 1D contiguous native buffer qualification (`numpy.ndarray`, `array.array`, `memoryview` for aligned native 8-byte float/int buffers) with live lease/pinning, inequality/stride checks, and SIMD/AVX2 reductions.
+- Add UTF-8 byte-stream lowering (`_ByteSpan`, 256-bit AVX2 trigger skip, 128-byte stack `_ByteBuf` with lazy heap growth, `.rodata` `StaticTuple[UInt8]` lookup tables), bounds-proof propagation across negated exiting guards, and ASAP lifetime fixes.
+- Add safe preallocated two-pass `list[str]` slice-list return lowering (`stack_allocation` `(start, end)` pairs + single `PyList_New(cnt)` / `PyUnicode_Substring` / `PyList_SetItem` with `MemoryError` cleanup) preserving exact `chunks[0] is text` identity and surrogate safety.
+- Replace `StaticTuple` >64-element DP storage (which triggered a Mojo 1.2 silent write-drop bug for `>= 128` elements) with pointer-swapped `stack_allocation` DP row pools.
+- Preserve frozen `reference/m0-v1` as the `v0.2.1` historical corpus and introduce `reference/m0-v2` (25-function `v0.3.0` corpus promoting `M0-13`..`M0-15` buffer workloads to `forced`/`strict` native).
+
+---
+
 ## 0.2.1 — Corrective release candidate (unpublished)
 
 - Reject pre-import replacement of referenced math functions/constants and Python intrinsics before entering native user code; keep correct Python fallback and strict refusal.

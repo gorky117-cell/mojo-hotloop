@@ -79,7 +79,7 @@ def invoke(fn,args):
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument("--manifest",type=Path,default=Path(__file__).resolve().parents[1]/"reference/m0-v1/manifest.json")
+    parser.add_argument("--manifest",type=Path,default=Path(__file__).resolve().parents[1]/"reference/m0-v2/manifest.json")
     parser.add_argument("--output",type=Path,required=True)
     parser.add_argument("--no-build",action="store_true",help="Negative test: required-native cases must fail")
     parser.add_argument("--samples",type=int,default=7)

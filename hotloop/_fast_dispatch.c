@@ -32,6 +32,7 @@ typedef PyObject *(*hotloop_fast_fn_t)(
 typedef struct {
     PyObject_HEAD
     PyObject *dict;
+    PyObject *weakreflist;
     vectorcallfunc vectorcall;
 
     PyObject *fn;
@@ -683,6 +684,9 @@ static void
 HotloopDispatcher_dealloc(HotloopDispatcherObject *self)
 {
     PyObject_GC_UnTrack(self);
+    if (self->weakreflist != NULL) {
+        PyObject_ClearWeakRefs((PyObject *)self);
+    }
     HotloopDispatcher_clear(self);
     Py_TYPE(self)->tp_free((PyObject *)self);
 }
@@ -779,6 +783,7 @@ static PyTypeObject HotloopDispatcherType = {
     .tp_methods = HotloopDispatcher_methods,
     .tp_members = HotloopDispatcher_members,
     .tp_dictoffset = offsetof(HotloopDispatcherObject, dict),
+    .tp_weaklistoffset = offsetof(HotloopDispatcherObject, weakreflist),
     .tp_descr_get = HotloopDispatcher_descr_get,
     .tp_init = (initproc)HotloopDispatcher_init,
 };
@@ -818,6 +823,7 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
         return NULL;
     }
     d->dict = NULL;
+    d->weakreflist = NULL;
     d->vectorcall = HotloopDispatcher_vectorcall;
     d->fn = NULL;
     d->code = NULL;
