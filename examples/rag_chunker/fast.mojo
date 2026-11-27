@@ -1066,14 +1066,53 @@ def _capi_check_str_ptr(arg: PythonObject, str_tp: Int) raises -> PyObjectPtr:
     return _capi_check_str_ptr_raw(arg._obj_ptr, str_tp)
 
 @always_inline
+def _capi_init_unicode_uptr(
+    p: PyObjectPtr,
+    uraw_addr: Int,
+    mut out_kind: Int,
+    mut out_ptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
+) -> Int:
+    if uraw_addr != 0:
+        var fn_ptr = Pointer(to=uraw_addr).unsafe_bitcast[
+            def(
+                PyObjectPtr,
+                Pointer[Int, MutAnyOrigin],
+                Pointer[UnsafePointer[UInt8, ImmUntrackedOrigin], MutAnyOrigin],
+            ) thin abi("C") -> Int
+        ]()[]
+        var meta = stack_allocation[1, Int]().unsafe_origin_cast[MutAnyOrigin]()
+        var dslot = stack_allocation[1, UnsafePointer[UInt8, ImmUntrackedOrigin]]().unsafe_origin_cast[MutAnyOrigin]()
+        var ulen = fn_ptr(p, meta, dslot)
+        if ulen >= 0:
+            out_kind = meta[unsafe_offset=0]
+            out_ptr = dslot[unsafe_offset=0]
+            return ulen
+    var ulen = external_call["PyUnicode_GetLength", Int](p)
+    var utf8_sz: Int = 0
+    var utf8_opt = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=utf8_sz))
+    if utf8_opt:
+        if utf8_sz == ulen:
+            out_kind = 1
+            out_ptr = utf8_opt.unsafe_value()
+            return ulen
+    else:
+        external_call["PyErr_Clear", NoneType]()
+    out_kind = 0
+    return ulen
+
+@always_inline
 def _capi_read_char_uptr(
     p: PyObjectPtr,
     i: Int,
-    is_ascii: Bool,
+    ukind: Int,
     uptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
 ) -> Int:
-    if is_ascii:
+    if ukind == 1:
         return Int(uptr[unsafe_offset=i])
+    if ukind == 2:
+        return Int(uptr.unsafe_bitcast[UInt16]()[unsafe_offset=i])
+    if ukind == 4:
+        return Int(uptr.unsafe_bitcast[UInt32]()[unsafe_offset=i])
     return external_call["PyUnicode_ReadChar", Int](p, i)
 
 @always_inline
@@ -1106,11 +1145,48 @@ def _capi_push_slice_item(dst: PyObjectPtr, k: Int, src: PyObjectPtr, s: Int, e:
         raise Error("MemoryError")
 
 @always_inline
+def _rl_append[T: Copyable & Deinitable](
+    st: Pointer[T, MutAnyOrigin],
+    mut hp: List[T],
+    mut cnt: Int,
+    val: T,
+):
+    if cnt < 32:
+        st[unsafe_offset=cnt] = val.copy()
+    else:
+        if cnt == 32:
+            hp.reserve(64)
+            for k in range(32):
+                hp.append(st[unsafe_offset=k].copy())
+        hp.append(val.copy())
+    cnt += 1
+
+@always_inline
+def _rl_ptr[T: Copyable & Deinitable](
+    st: Pointer[T, MutAnyOrigin],
+    ref hp: List[T],
+    cnt: Int,
+) -> UnsafePointer[T, ImmUntrackedOrigin]:
+    if cnt <= 32:
+        return st.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
+    return hp.unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
+
+@always_inline
 def _capi_materialize_slice_list_1(
     src: PyObjectPtr,
     cnt: Int,
     buf: Pointer[Int, _],
+    mat_addr: Int = 0,
 ) raises -> PyObjectPtr:
+    if mat_addr != 0:
+        var fn_ptr = Pointer(to=mat_addr).unsafe_bitcast[
+            def(PyObjectPtr, Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> PyObjectPtr
+        ]()[]
+        var mb = buf.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
+        var out_c = fn_ptr(src, cnt, mb)
+        if not out_c:
+            raise Error("MemoryError")
+        return out_c
     var out = external_call["PyList_New", PyObjectPtr](cnt)
     if not out:
         external_call["PyErr_Clear", NoneType]()
@@ -1125,7 +1201,18 @@ def _capi_materialize_slice_list_n[M: Int](
     srcs: StaticTuple[PyObjectPtr, M],
     cnt: Int,
     buf: Pointer[Int, _],
+    mat_addr: Int = 0,
 ) raises -> PyObjectPtr:
+    if mat_addr != 0:
+        var fn_ptr = Pointer(to=mat_addr).unsafe_bitcast[
+            def(Pointer[PyObjectPtr, MutAnyOrigin], Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> PyObjectPtr
+        ]()[]
+        var ms = Pointer(to=srcs).unsafe_bitcast[Pointer[PyObjectPtr, MutAnyOrigin]]()[]
+        var mb = buf.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
+        var out_c = fn_ptr(ms, cnt, mb)
+        if not out_c:
+            raise Error("MemoryError")
+        return out_c
     var out = external_call["PyList_New", PyObjectPtr](cnt)
     if not out:
         external_call["PyErr_Clear", NoneType]()
@@ -1626,7 +1713,7 @@ def _pywrap_chunk_document(_hotloop_origin_context: PythonObject, arg0: PythonOb
         var text = _capi_check_str_ptr(arg0, _htp.str_tp)
         var chunk_size = _capi_check_int(arg1, _htp.int_tp)
         var chunk_overlap = _capi_check_int(arg2, _htp.int_tp)
-        return _native_chunk_document(text, chunk_size, chunk_overlap)
+        return PythonObject(from_owned=_native_chunk_document(text, chunk_size, chunk_overlap))
     var _guard = Python.import_module("hotloop._arguments")
     var _input0 = _guard.checked_argument(arg0, "str")
     var text = _input0._obj_ptr
@@ -1634,7 +1721,7 @@ def _pywrap_chunk_document(_hotloop_origin_context: PythonObject, arg0: PythonOb
     var chunk_size = Int(py=_input1)
     var _input2 = _guard.checked_argument(arg2, "int")
     var chunk_overlap = Int(py=_input2)
-    return _native_chunk_document(text, chunk_size, chunk_overlap)
+    return PythonObject(from_owned=_native_chunk_document(text, chunk_size, chunk_overlap))
 
 def _fc_chunk_document(
     pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
@@ -1657,11 +1744,7 @@ def _fc_chunk_document(
         var text = _capi_check_str_ptr_raw(args_ptr[unsafe_offset=0], _fc_tp_str_tp)
         var chunk_size = _capi_check_int_ptr(args_ptr[unsafe_offset=1], _fc_tp_int_tp)
         var chunk_overlap = _capi_check_int_ptr(args_ptr[unsafe_offset=2], _fc_tp_int_tp)
-        var _sl_res = _native_chunk_document(text, chunk_size, chunk_overlap)
-        var _sl_p = _sl_res._obj_ptr
-        external_call["Py_IncRef", NoneType](_sl_p)
-        _ = _sl_res^
-        return _sl_p
+        return _native_chunk_document(text, chunk_size, chunk_overlap, types_ptr[unsafe_offset=10], types_ptr[unsafe_offset=11])
     except e:
         var _err_s = String(e)
         err_out[] = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](_err_s.as_bytes().unsafe_ptr(), _err_s.byte_length())
@@ -1724,19 +1807,11 @@ def _hotloop_capsules_v1_impl() raises -> PythonObject:
     caps['chunk_document_offsets'] = _capi_make_capsule(Pointer(to=_fv_1).unsafe_bitcast[UnsafePointer[NoneType, MutAnyOrigin]]()[])
     return caps^
 
-def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: Int) raises -> PythonObject:
-    var _py_len_text: Int = external_call["PyUnicode_GetLength", Int](text)
-    var _utf8_sz_text: Int = 0
-    var _utf8_opt_text = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](text, Pointer(to=_utf8_sz_text))
-    var _is_ascii_text: Bool = False
+def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: Int, _hl_uraw: Int = 0, _hl_mat: Int = 0) raises -> PyObjectPtr:
+    var _ukind_text: Int = 0
     var _dummy_u8_text: UInt8 = 0
-    var _raw_ptr_text = Pointer(to=_dummy_u8_text).unsafe_bitcast[UnsafePointer[UInt8, ImmUntrackedOrigin]]()[]
-    if _utf8_opt_text:
-        if _utf8_sz_text == _py_len_text:
-            _is_ascii_text = True
-            _raw_ptr_text = _utf8_opt_text.unsafe_value()
-    else:
-        external_call["PyErr_Clear", NoneType]()
+    var _udata_text = Pointer(to=_dummy_u8_text).unsafe_bitcast[UnsafePointer[UInt8, ImmUntrackedOrigin]]()[]
+    var _py_len_text: Int = _capi_init_unicode_uptr(text, _hl_uraw, _ukind_text, _udata_text)
     var _sl_st_chunks = stack_allocation[512, Int]()
     var _sl_hp_chunks = List[Int]()
     var _sl_cnt_chunks: Int = 0
@@ -1749,11 +1824,11 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
                 external_call["PyErr_Clear", NoneType]()
                 raise Error("MemoryError")
         elif _sl_cnt_chunks <= 256:
-            _slout_1 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks)
+            _slout_1 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks, _hl_mat)
         else:
-            _slout_1 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr())
+            _slout_1 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr(), _hl_mat)
             _ = _sl_hp_chunks
-        return PythonObject(from_owned=_slout_1)
+        return _slout_1
     var step: Int = _checked_sub(chunk_size, chunk_overlap)
     if (step <= 0):
         step = 1
@@ -1781,11 +1856,11 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
         var boundary: Int = -1
         var idx: Int = ideal_end
         while (idx > lookback_limit):
-            var ch: Int = _capi_read_char_uptr(text, _checked_index(idx, _py_len_text), _is_ascii_text, _raw_ptr_text)
+            var ch: Int = _capi_read_char_uptr(text, idx, _ukind_text, _udata_text)
             if ((ch == 32) or (ch == 10) or (ch == 9)):
                 boundary = idx
                 break
-            idx = _checked_sub(idx, 1)
+            idx -= 1
         var end: Int = ideal_end
         if (boundary > start):
             end = boundary
@@ -1806,7 +1881,7 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
         if (next_start <= start):
             next_start = _checked_add(start, step)
             if (next_start <= start):
-                next_start = _checked_add(start, 1)
+                next_start = (start + 1)
         start = next_start
     var _slout_9: PyObjectPtr
     if _sl_cnt_chunks == 0:
@@ -1815,11 +1890,11 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
             external_call["PyErr_Clear", NoneType]()
             raise Error("MemoryError")
     elif _sl_cnt_chunks <= 256:
-        _slout_9 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks)
+        _slout_9 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks, _hl_mat)
     else:
-        _slout_9 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr())
+        _slout_9 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr(), _hl_mat)
         _ = _sl_hp_chunks
-    return PythonObject(from_owned=_slout_9)
+    return _slout_9
 
 def _native_chunk_document_offsets(text: _PyStr, chunk_size: Int, chunk_overlap: Int) raises -> List[Int]:
     '\n    Computes [start_0, end_0, start_1, end_1, ...] offsets.\n    Returning paired integer offsets eliminates the per-chunk string object allocation\n    across the FFI boundary. Slices can be viewed or materialized in Python as text[s:e].\n    '
@@ -1843,11 +1918,11 @@ def _native_chunk_document_offsets(text: _PyStr, chunk_size: Int, chunk_overlap:
         var boundary: Int = -1
         var idx: Int = ideal_end
         while (idx > lookback_limit):
-            var ch: Codepoint = text.get_cp(idx)
+            var ch: Codepoint = text.get_cp_unchecked(idx)
             if ((Int(ch) == 32) or (Int(ch) == 10) or (Int(ch) == 9)):
                 boundary = idx
                 break
-            idx = _checked_sub(idx, 1)
+            idx -= 1
         var end: Int = ideal_end
         if (boundary > start):
             end = boundary
@@ -1857,6 +1932,6 @@ def _native_chunk_document_offsets(text: _PyStr, chunk_size: Int, chunk_overlap:
         if (next_start <= start):
             next_start = _checked_add(start, step)
             if (next_start <= start):
-                next_start = _checked_add(start, 1)
+                next_start = (start + 1)
         start = next_start
     return offsets^

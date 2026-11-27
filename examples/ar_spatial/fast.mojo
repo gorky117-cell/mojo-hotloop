@@ -1066,14 +1066,53 @@ def _capi_check_str_ptr(arg: PythonObject, str_tp: Int) raises -> PyObjectPtr:
     return _capi_check_str_ptr_raw(arg._obj_ptr, str_tp)
 
 @always_inline
+def _capi_init_unicode_uptr(
+    p: PyObjectPtr,
+    uraw_addr: Int,
+    mut out_kind: Int,
+    mut out_ptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
+) -> Int:
+    if uraw_addr != 0:
+        var fn_ptr = Pointer(to=uraw_addr).unsafe_bitcast[
+            def(
+                PyObjectPtr,
+                Pointer[Int, MutAnyOrigin],
+                Pointer[UnsafePointer[UInt8, ImmUntrackedOrigin], MutAnyOrigin],
+            ) thin abi("C") -> Int
+        ]()[]
+        var meta = stack_allocation[1, Int]().unsafe_origin_cast[MutAnyOrigin]()
+        var dslot = stack_allocation[1, UnsafePointer[UInt8, ImmUntrackedOrigin]]().unsafe_origin_cast[MutAnyOrigin]()
+        var ulen = fn_ptr(p, meta, dslot)
+        if ulen >= 0:
+            out_kind = meta[unsafe_offset=0]
+            out_ptr = dslot[unsafe_offset=0]
+            return ulen
+    var ulen = external_call["PyUnicode_GetLength", Int](p)
+    var utf8_sz: Int = 0
+    var utf8_opt = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=utf8_sz))
+    if utf8_opt:
+        if utf8_sz == ulen:
+            out_kind = 1
+            out_ptr = utf8_opt.unsafe_value()
+            return ulen
+    else:
+        external_call["PyErr_Clear", NoneType]()
+    out_kind = 0
+    return ulen
+
+@always_inline
 def _capi_read_char_uptr(
     p: PyObjectPtr,
     i: Int,
-    is_ascii: Bool,
+    ukind: Int,
     uptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
 ) -> Int:
-    if is_ascii:
+    if ukind == 1:
         return Int(uptr[unsafe_offset=i])
+    if ukind == 2:
+        return Int(uptr.unsafe_bitcast[UInt16]()[unsafe_offset=i])
+    if ukind == 4:
+        return Int(uptr.unsafe_bitcast[UInt32]()[unsafe_offset=i])
     return external_call["PyUnicode_ReadChar", Int](p, i)
 
 @always_inline
@@ -1106,11 +1145,48 @@ def _capi_push_slice_item(dst: PyObjectPtr, k: Int, src: PyObjectPtr, s: Int, e:
         raise Error("MemoryError")
 
 @always_inline
+def _rl_append[T: Copyable & Deinitable](
+    st: Pointer[T, MutAnyOrigin],
+    mut hp: List[T],
+    mut cnt: Int,
+    val: T,
+):
+    if cnt < 32:
+        st[unsafe_offset=cnt] = val.copy()
+    else:
+        if cnt == 32:
+            hp.reserve(64)
+            for k in range(32):
+                hp.append(st[unsafe_offset=k].copy())
+        hp.append(val.copy())
+    cnt += 1
+
+@always_inline
+def _rl_ptr[T: Copyable & Deinitable](
+    st: Pointer[T, MutAnyOrigin],
+    ref hp: List[T],
+    cnt: Int,
+) -> UnsafePointer[T, ImmUntrackedOrigin]:
+    if cnt <= 32:
+        return st.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
+    return hp.unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
+
+@always_inline
 def _capi_materialize_slice_list_1(
     src: PyObjectPtr,
     cnt: Int,
     buf: Pointer[Int, _],
+    mat_addr: Int = 0,
 ) raises -> PyObjectPtr:
+    if mat_addr != 0:
+        var fn_ptr = Pointer(to=mat_addr).unsafe_bitcast[
+            def(PyObjectPtr, Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> PyObjectPtr
+        ]()[]
+        var mb = buf.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
+        var out_c = fn_ptr(src, cnt, mb)
+        if not out_c:
+            raise Error("MemoryError")
+        return out_c
     var out = external_call["PyList_New", PyObjectPtr](cnt)
     if not out:
         external_call["PyErr_Clear", NoneType]()
@@ -1125,7 +1201,18 @@ def _capi_materialize_slice_list_n[M: Int](
     srcs: StaticTuple[PyObjectPtr, M],
     cnt: Int,
     buf: Pointer[Int, _],
+    mat_addr: Int = 0,
 ) raises -> PyObjectPtr:
+    if mat_addr != 0:
+        var fn_ptr = Pointer(to=mat_addr).unsafe_bitcast[
+            def(Pointer[PyObjectPtr, MutAnyOrigin], Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> PyObjectPtr
+        ]()[]
+        var ms = Pointer(to=srcs).unsafe_bitcast[Pointer[PyObjectPtr, MutAnyOrigin]]()[]
+        var mb = buf.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
+        var out_c = fn_ptr(ms, cnt, mb)
+        if not out_c:
+            raise Error("MemoryError")
+        return out_c
     var out = external_call["PyList_New", PyObjectPtr](cnt)
     if not out:
         external_call["PyErr_Clear", NoneType]()

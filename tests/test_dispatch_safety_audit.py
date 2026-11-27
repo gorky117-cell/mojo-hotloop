@@ -290,3 +290,172 @@ def test_v030_compiler_edge_regressions():
     for s in ["-\nword", "\nPage 1", "a" * 40 + "\nPage 1", "x" * 40 + "-\nword", "\x0c   \t\n"]:
         assert clean_pdf_text(s) == clean_pdf_text._original(s)
         assert clean_pdf_text._last_backend == "native"
+
+
+def test_boundary_sizes_statictuple_stack_alloc_and_rl_spill(tmp_path):
+    """Independent regression suite proving Mojo 1.2 StaticTuple write-drop workaround
+    (stack_allocation DP pools, _ByteBuf, slice-list spill, and _rl_append stack->List spill)
+    is bit-accurate across boundaries 31/32/33, 63/64/65, 127/128/129, 255/256/257, 512.
+    """
+    from examples.ocr_matcher.original import find_closest_match
+    from examples.pdf_cleaner.original import clean_pdf_text
+    from examples.pii_scrubber.original import scrub_pii
+    from examples.rag_chunker.original import chunk_document
+
+    boundaries = (31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 512)
+
+    # 1. OCR DP stack_allocation pool across every boundary (forced native)
+    find_closest_match._force_native = True
+    try:
+        for n in boundaries:
+            q = ("abcd" * (n // 4 + 1))[:n]
+            c1 = ("abce" * (n // 4 + 1))[:n]
+            c2 = q[:-2] + "XY" if n >= 2 else "Z" * n
+            cands = [c1, c2, "z" * n]
+            got = find_closest_match(q, cands, n)
+            ref = find_closest_match._original(q, cands, n)
+            assert got == ref, f"DP boundary mismatch at n={n}"
+            assert find_closest_match._last_backend == "native"
+    finally:
+        find_closest_match._force_native = False
+
+    # 2. _ByteBuf across exact 31/32/33..512 lengths (inline 128B -> heap transition)
+    for n in boundaries:
+        s_pii = ("x" * max(0, n - 5)) + "12345" if n >= 5 else "a" * n
+        assert scrub_pii(s_pii) == scrub_pii._original(s_pii)
+        assert scrub_pii._last_backend == "native"
+        s_pdf = "a" * n
+        assert clean_pdf_text(s_pdf) == clean_pdf_text._original(s_pdf)
+        assert clean_pdf_text._last_backend == "native"
+
+    # 3. Slice-list stack_allocation[512] exact 255 / 256 / 257 / 300 chunk boundaries
+    for target_chunks in (31, 32, 33, 127, 128, 129, 255, 256, 257):
+        doc = ("word " * target_chunks).rstrip()
+        res = chunk_document(doc, 5, 0)
+        assert res == chunk_document._original(doc, 5, 0)
+        assert chunk_document._last_backend == "native"
+
+    # 4. Unseen holdout DP & reusable stack->List loop accumulator across 31/32/33/127/128/129
+    hold_mod = _build_and_load(
+        tmp_path,
+        "audit_boundary_holdout",
+        (
+            "from hotloop import hotloop\n"
+            "def _sum_slice(xs: list[int]) -> int:\n"
+            "    tot: int = 0\n"
+            "    for i in range(len(xs)):\n"
+            "        tot += xs[i]\n"
+            "    return tot\n"
+            "@hotloop\n"
+            "def dp_band_score(a: str, b: str, cap: int) -> int:\n"
+            "    m: int = len(a)\n"
+            "    n: int = len(b)\n"
+            "    if n > cap:\n"
+            "        return -1\n"
+            "    prev: list[int] = []\n"
+            "    curr: list[int] = []\n"
+            "    for j in range(n + 1):\n"
+            "        prev.append(j)\n"
+            "        curr.append(0)\n"
+            "    for i in range(1, m + 1):\n"
+            "        curr[0] = i\n"
+            "        for j in range(1, n + 1):\n"
+            "            cost: int = 1\n"
+            "            if a[i - 1] == b[j - 1]:\n"
+            "                cost = 0\n"
+            "            d1: int = prev[j] + 1\n"
+            "            d2: int = curr[j - 1] + 1\n"
+            "            d3: int = prev[j - 1] + cost\n"
+            "            best: int = d1\n"
+            "            if d2 < best:\n"
+            "                best = d2\n"
+            "            if d3 < best:\n"
+            "                best = d3\n"
+            "            curr[j] = best\n"
+            "        for k in range(n + 1):\n"
+            "            prev[k] = curr[k]\n"
+            "    return prev[n]\n"
+            "@hotloop\n"
+            "def chunked_rl_sum(data: str) -> int:\n"
+            "    acc: int = 0\n"
+            "    n: int = len(data)\n"
+            "    i: int = 0\n"
+            "    while i < n:\n"
+            "        buf: list[int] = []\n"
+            "        while i < n and data[i] != ',':\n"
+            "            buf.append(ord(data[i]) - 48)\n"
+            "            i += 1\n"
+            "        acc += _sum_slice(buf)\n"
+            "        i += 1\n"
+            "    return acc\n"
+        ),
+    )
+    for n in (31, 32, 33, 127, 128, 129, 140):
+        a = ("xyz" * (n // 3 + 1))[:n]
+        b = ("xyw" * (n // 3 + 1))[:n]
+        assert hold_mod.dp_band_score(a, b, 200) == hold_mod.dp_band_score._original(a, b, 200)
+        assert hold_mod.dp_band_score._last_backend == "native"
+    rl_payload = ",".join("1" * k for k in (1, 31, 32, 33, 64, 128, 129))
+    assert hold_mod.chunked_rl_sum(rl_payload) == hold_mod.chunked_rl_sum._original(rl_payload)
+    assert hold_mod.chunked_rl_sum._last_backend == "native"
+
+
+def test_interpreter_shutdown_and_blocked_extension_subprocess():
+    """Verify clean Py_FinalizeEx teardown under -X dev and observable PyWrapper fallback
+    when hotloop._fast_dispatch is absent/blocked at import time."""
+    import subprocess
+
+    shutdown_script = (
+        "import gc, sys\n"
+        "from examples.quant_backtest.original import stateful_trailing_backtest\n"
+        "from examples.rag_chunker.original import chunk_document\n"
+        "from examples.pii_scrubber.original import scrub_pii\n"
+        "for _ in range(50):\n"
+        "    assert stateful_trailing_backtest(50, 100.0, 0.05, 0.001) > 0\n"
+        "    assert len(chunk_document('hello world ' * 20, 20, 4)) > 1\n"
+        "    assert 'Notice' in scrub_pii('Notice card 4242')\n"
+        "sys.modules.pop('hotloop._fast_dispatch', None)\n"
+        "gc.collect()\n"
+        "assert stateful_trailing_backtest(10, 100.0, 0.05, 0.001) > 0\n"
+    )
+    env_dbg = os.environ.copy()
+    env_dbg["PYTHONMALLOC"] = "debug"
+    p1 = subprocess.run(
+        [sys.executable, "-X", "dev", "-c", shutdown_script],
+        cwd=str(ROOT),
+        env=env_dbg,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p1.returncode == 0, f"Shutdown failed: rc={p1.returncode}\n{p1.stderr}"
+
+    fallback_script = (
+        "import sys, warnings\n"
+        "sys.modules['hotloop._fast_dispatch'] = None\n"
+        "import hotloop, hotloop.decorator as dec\n"
+        "assert dec._fast_dispatch_mod is None\n"
+        "from examples.quant_backtest.original import stateful_trailing_backtest\n"
+        "assert type(stateful_trailing_backtest).__name__ != 'HotloopDispatcher'\n"
+        "assert callable(stateful_trailing_backtest)\n"
+        "info = hotloop.inspect_dispatch(stateful_trailing_backtest)\n"
+        "assert info['is_hotloop'] is True and info['backend_available'] is True and info['module_loaded'] is True\n"
+        "v = stateful_trailing_backtest(20, 100.0, 0.05, 0.001)\n"
+        "assert v == stateful_trailing_backtest._original(20, 100.0, 0.05, 0.001)\n"
+        "assert stateful_trailing_backtest._last_backend == 'native'\n"
+        "with warnings.catch_warnings(record=True) as w:\n"
+        "    warnings.simplefilter('always')\n"
+        "    try:\n"
+        "        stateful_trailing_backtest(20, 100.0, 0.05, 'bad')\n"
+        "    except TypeError:\n"
+        "        pass\n"
+        "    assert stateful_trailing_backtest._last_backend == 'python_fallback_semantics'\n"
+    )
+    p2 = subprocess.run(
+        [sys.executable, "-c", fallback_script],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert p2.returncode == 0, f"Fallback test failed: rc={p2.returncode}\n{p2.stdout}\n{p2.stderr}"

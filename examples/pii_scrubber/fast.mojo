@@ -1066,14 +1066,53 @@ def _capi_check_str_ptr(arg: PythonObject, str_tp: Int) raises -> PyObjectPtr:
     return _capi_check_str_ptr_raw(arg._obj_ptr, str_tp)
 
 @always_inline
+def _capi_init_unicode_uptr(
+    p: PyObjectPtr,
+    uraw_addr: Int,
+    mut out_kind: Int,
+    mut out_ptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
+) -> Int:
+    if uraw_addr != 0:
+        var fn_ptr = Pointer(to=uraw_addr).unsafe_bitcast[
+            def(
+                PyObjectPtr,
+                Pointer[Int, MutAnyOrigin],
+                Pointer[UnsafePointer[UInt8, ImmUntrackedOrigin], MutAnyOrigin],
+            ) thin abi("C") -> Int
+        ]()[]
+        var meta = stack_allocation[1, Int]().unsafe_origin_cast[MutAnyOrigin]()
+        var dslot = stack_allocation[1, UnsafePointer[UInt8, ImmUntrackedOrigin]]().unsafe_origin_cast[MutAnyOrigin]()
+        var ulen = fn_ptr(p, meta, dslot)
+        if ulen >= 0:
+            out_kind = meta[unsafe_offset=0]
+            out_ptr = dslot[unsafe_offset=0]
+            return ulen
+    var ulen = external_call["PyUnicode_GetLength", Int](p)
+    var utf8_sz: Int = 0
+    var utf8_opt = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=utf8_sz))
+    if utf8_opt:
+        if utf8_sz == ulen:
+            out_kind = 1
+            out_ptr = utf8_opt.unsafe_value()
+            return ulen
+    else:
+        external_call["PyErr_Clear", NoneType]()
+    out_kind = 0
+    return ulen
+
+@always_inline
 def _capi_read_char_uptr(
     p: PyObjectPtr,
     i: Int,
-    is_ascii: Bool,
+    ukind: Int,
     uptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
 ) -> Int:
-    if is_ascii:
+    if ukind == 1:
         return Int(uptr[unsafe_offset=i])
+    if ukind == 2:
+        return Int(uptr.unsafe_bitcast[UInt16]()[unsafe_offset=i])
+    if ukind == 4:
+        return Int(uptr.unsafe_bitcast[UInt32]()[unsafe_offset=i])
     return external_call["PyUnicode_ReadChar", Int](p, i)
 
 @always_inline
@@ -1106,11 +1145,48 @@ def _capi_push_slice_item(dst: PyObjectPtr, k: Int, src: PyObjectPtr, s: Int, e:
         raise Error("MemoryError")
 
 @always_inline
+def _rl_append[T: Copyable & Deinitable](
+    st: Pointer[T, MutAnyOrigin],
+    mut hp: List[T],
+    mut cnt: Int,
+    val: T,
+):
+    if cnt < 32:
+        st[unsafe_offset=cnt] = val.copy()
+    else:
+        if cnt == 32:
+            hp.reserve(64)
+            for k in range(32):
+                hp.append(st[unsafe_offset=k].copy())
+        hp.append(val.copy())
+    cnt += 1
+
+@always_inline
+def _rl_ptr[T: Copyable & Deinitable](
+    st: Pointer[T, MutAnyOrigin],
+    ref hp: List[T],
+    cnt: Int,
+) -> UnsafePointer[T, ImmUntrackedOrigin]:
+    if cnt <= 32:
+        return st.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
+    return hp.unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
+
+@always_inline
 def _capi_materialize_slice_list_1(
     src: PyObjectPtr,
     cnt: Int,
     buf: Pointer[Int, _],
+    mat_addr: Int = 0,
 ) raises -> PyObjectPtr:
+    if mat_addr != 0:
+        var fn_ptr = Pointer(to=mat_addr).unsafe_bitcast[
+            def(PyObjectPtr, Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> PyObjectPtr
+        ]()[]
+        var mb = buf.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
+        var out_c = fn_ptr(src, cnt, mb)
+        if not out_c:
+            raise Error("MemoryError")
+        return out_c
     var out = external_call["PyList_New", PyObjectPtr](cnt)
     if not out:
         external_call["PyErr_Clear", NoneType]()
@@ -1125,7 +1201,18 @@ def _capi_materialize_slice_list_n[M: Int](
     srcs: StaticTuple[PyObjectPtr, M],
     cnt: Int,
     buf: Pointer[Int, _],
+    mat_addr: Int = 0,
 ) raises -> PyObjectPtr:
+    if mat_addr != 0:
+        var fn_ptr = Pointer(to=mat_addr).unsafe_bitcast[
+            def(Pointer[PyObjectPtr, MutAnyOrigin], Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> PyObjectPtr
+        ]()[]
+        var ms = Pointer(to=srcs).unsafe_bitcast[Pointer[PyObjectPtr, MutAnyOrigin]]()[]
+        var mb = buf.unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
+        var out_c = fn_ptr(ms, cnt, mb)
+        if not out_c:
+            raise Error("MemoryError")
+        return out_c
     var out = external_call["PyList_New", PyObjectPtr](cnt)
     if not out:
         external_call["PyErr_Clear", NoneType]()
@@ -1881,7 +1968,9 @@ def _native_scrub_pii(text: _ByteSpan) raises -> String:
     var result: _ByteBuf = _ByteBuf(max(64, _len(text) + (_len(text) >> 2)))
     var n: Int = text._len
     var i: Int = 0
-    var digits: List[Int] = List[Int](capacity=24)
+    var _rl_st_digits = stack_allocation[32, Int]()
+    var _rl_hp_digits = List[Int]()
+    var _rl_cnt_digits: Int = 0
     while (i < n):
         if (i + 32) <= n:
             while (i + 32) <= n:
@@ -1916,11 +2005,13 @@ def _native_scrub_pii(text: _ByteSpan) raises -> String:
             boundary_before = (not (((_cse_ord_5 >= 65) and (_cse_ord_5 <= 90)) or ((_cse_ord_5 >= 97) and (_cse_ord_5 <= 122)) or ((_cse_ord_5 >= 48) and (_cse_ord_5 <= 57))))
         if (is_num_start and boundary_before):
             var start_idx: Int = i
-            digits.clear()
+            _rl_cnt_digits = 0
+            if len(_rl_hp_digits) > 0:
+                _rl_hp_digits.clear()
             while (i < n):
                 var curr: Int = Int(text._ptr[unsafe_offset=text._start + i])
                 if ((curr >= 48) and (curr <= 57)):
-                    digits.append((curr - 48))
+                    _rl_append(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits, (curr - 48))
                     i += 1
                 elif ((curr == 43) and (i == start_idx)):
                     i += 1
@@ -1933,11 +2024,11 @@ def _native_scrub_pii(text: _ByteSpan) raises -> String:
             if not ((i == n)):
                 var _cse_ord_6: Int = text.get_ord_unchecked(i)
                 boundary_after_num = (not (((_cse_ord_6 >= 65) and (_cse_ord_6 <= 90)) or ((_cse_ord_6 >= 97) and (_cse_ord_6 <= 122)) or ((_cse_ord_6 >= 48) and (_cse_ord_6 <= 57))))
-            if (boundary_after_num and _py_bool(_native_check_luhn(digits))):
+            if (boundary_after_num and _py_bool(_ptr_check_luhn(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
                 result.write_lit('[REDACTED_CC]'.as_bytes().unsafe_ptr(), 13)
-            elif (boundary_after_num and _py_bool(_native_check_verhoeff(digits))):
+            elif (boundary_after_num and _py_bool(_ptr_check_verhoeff(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
                 result.write_lit('[REDACTED_AADHAAR]'.as_bytes().unsafe_ptr(), 18)
-            elif (boundary_after_num and _py_bool(_native_check_phone(digits))):
+            elif (boundary_after_num and _py_bool(_ptr_check_phone(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
                 result.write_lit('[REDACTED_PHONE]'.as_bytes().unsafe_ptr(), 16)
             else:
                 result.write_span(candidate_num)
@@ -1956,7 +2047,9 @@ def _native_return_origin_scrub_pii(text: _ByteSpan) raises -> Tuple[PyObjectPtr
     _hotloop_origin_1_item = 52
     var n: Int = text._len
     var i: Int = 0
-    var digits: List[Int] = List[Int](capacity=24)
+    var _rl_st_digits = stack_allocation[32, Int]()
+    var _rl_hp_digits = List[Int]()
+    var _rl_cnt_digits: Int = 0
     while (i < n):
         if (i + 32) <= n:
             while (i + 32) <= n:
@@ -2001,11 +2094,13 @@ def _native_return_origin_scrub_pii(text: _ByteSpan) raises -> Tuple[PyObjectPtr
             boundary_before = (not (((_cse_ord_5 >= 65) and (_cse_ord_5 <= 90)) or ((_cse_ord_5 >= 97) and (_cse_ord_5 <= 122)) or ((_cse_ord_5 >= 48) and (_cse_ord_5 <= 57))))
         if (is_num_start and boundary_before):
             var start_idx: Int = i
-            digits.clear()
+            _rl_cnt_digits = 0
+            if len(_rl_hp_digits) > 0:
+                _rl_hp_digits.clear()
             while (i < n):
                 var curr: Int = Int(text._ptr[unsafe_offset=text._start + i])
                 if ((curr >= 48) and (curr <= 57)):
-                    digits.append((curr - 48))
+                    _rl_append(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits, (curr - 48))
                     i += 1
                 elif ((curr == 43) and (i == start_idx)):
                     i += 1
@@ -2030,7 +2125,7 @@ def _native_return_origin_scrub_pii(text: _ByteSpan) raises -> Tuple[PyObjectPtr
             if not ((i == n)):
                 var _cse_ord_6: Int = text.get_ord_unchecked(i)
                 boundary_after_num = (not (((_cse_ord_6 >= 65) and (_cse_ord_6 <= 90)) or ((_cse_ord_6 >= 97) and (_cse_ord_6 <= 122)) or ((_cse_ord_6 >= 48) and (_cse_ord_6 <= 57))))
-            if (boundary_after_num and _py_bool(_native_check_luhn(digits))):
+            if (boundary_after_num and _py_bool(_ptr_check_luhn(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
                 if result.is_empty():
                     _hotloop_origin_1 = -2
                     _hotloop_origin_1_item = 118
@@ -2038,7 +2133,7 @@ def _native_return_origin_scrub_pii(text: _ByteSpan) raises -> Tuple[PyObjectPtr
                     _hotloop_origin_1 = -1
                     _hotloop_origin_1_item = -1
                 result.write_lit('[REDACTED_CC]'.as_bytes().unsafe_ptr(), 13)
-            elif (boundary_after_num and _py_bool(_native_check_verhoeff(digits))):
+            elif (boundary_after_num and _py_bool(_ptr_check_verhoeff(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
                 if result.is_empty():
                     _hotloop_origin_1 = -2
                     _hotloop_origin_1_item = 119
@@ -2046,7 +2141,7 @@ def _native_return_origin_scrub_pii(text: _ByteSpan) raises -> Tuple[PyObjectPtr
                     _hotloop_origin_1 = -1
                     _hotloop_origin_1_item = -1
                 result.write_lit('[REDACTED_AADHAAR]'.as_bytes().unsafe_ptr(), 18)
-            elif (boundary_after_num and _py_bool(_native_check_phone(digits))):
+            elif (boundary_after_num and _py_bool(_ptr_check_phone(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
                 if result.is_empty():
                     _hotloop_origin_1 = -2
                     _hotloop_origin_1_item = 120

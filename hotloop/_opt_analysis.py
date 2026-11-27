@@ -2440,3 +2440,151 @@ def analyze_reusable_loop_lists(
                 reused_vars.add(vn)
 
     return hoisted, reused_vars
+
+
+def analyze_unit_step_var(stmts: List[ast.stmt], var_name: str) -> Optional[int]:
+    """
+    If every mutation of `var_name` inside `stmts` is strictly a unit increment
+    (`v += 1`, `v = v + 1`, `v = 1 + v`) or strictly a unit decrement
+    (`v -= 1`, `v = v - 1`), return +1 or -1 respectively; otherwise None.
+    """
+    step_seen: Optional[int] = None
+    mod = ast.Module(body=stmts, type_ignores=[])
+    for n in ast.walk(mod):
+        if isinstance(n, ast.For):
+            for t in ast.walk(n.target):
+                if isinstance(t, ast.Name) and t.id == var_name:
+                    return None
+        elif isinstance(n, ast.AugAssign):
+            if isinstance(n.target, ast.Name) and n.target.id == var_name:
+                if _is_exact_int_const(n.value) != 1:
+                    return None
+                if isinstance(n.op, ast.Add):
+                    cur = 1
+                elif isinstance(n.op, ast.Sub):
+                    cur = -1
+                else:
+                    return None
+                if step_seen is None:
+                    step_seen = cur
+                elif step_seen != cur:
+                    return None
+        elif isinstance(n, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == var_name for t in n.targets):
+                if len(n.targets) != 1 or not isinstance(n.value, ast.BinOp):
+                    return None
+                b = n.value
+                if isinstance(b.op, ast.Add):
+                    is_v_left = isinstance(b.left, ast.Name) and b.left.id == var_name and _is_exact_int_const(b.right) == 1
+                    is_v_right = isinstance(b.right, ast.Name) and b.right.id == var_name and _is_exact_int_const(b.left) == 1
+                    if not (is_v_left or is_v_right):
+                        return None
+                    cur = 1
+                elif isinstance(b.op, ast.Sub):
+                    if not (isinstance(b.left, ast.Name) and b.left.id == var_name and _is_exact_int_const(b.right) == 1):
+                        return None
+                    cur = -1
+                else:
+                    return None
+                if step_seen is None:
+                    step_seen = cur
+                elif step_seen != cur:
+                    return None
+        elif isinstance(n, ast.AnnAssign):
+            if isinstance(n.target, ast.Name) and n.target.id == var_name:
+                return None
+        elif isinstance(n, ast.NamedExpr) and isinstance(n.target, ast.Name) and n.target.id == var_name:
+            return None
+        elif isinstance(n, ast.Delete):
+            for t in n.targets:
+                if isinstance(t, ast.Name) and t.id == var_name:
+                    return None
+    return step_seen
+
+
+def _is_nonneg_guard_or_assign_var(
+    stmts: List[ast.stmt],
+    var_name: str,
+    known_nonneg: Set[str],
+) -> bool:
+    """
+    Conservative intra-loop monotonicity check: return True if `var_name` starts >= 0
+    at loop entry (caller checks) and every path through `stmts` can only update
+    `var_name` to values guaranteed >= 0 (`var_name += pos`, `var_name = expr_nonneg`,
+    or `next_v = ...; if next_v <= var_name: next_v = var_name + pos; ...; var_name = next_v`).
+    """
+    # Require top-level linear statement sequence for var_name updates (or AugAssign += nonneg)
+    has_other_nested_mut = False
+    top_assigns: List[int] = []
+    for idx_s, st in enumerate(stmts):
+        if isinstance(st, (ast.Assign, ast.AnnAssign)):
+            t = st.targets[0] if (isinstance(st, ast.Assign) and len(st.targets) == 1) else (st.target if isinstance(st, ast.AnnAssign) else None)
+            if isinstance(t, ast.Name) and t.id == var_name:
+                top_assigns.append(idx_s)
+                continue
+        if isinstance(st, ast.AugAssign) and isinstance(st.target, ast.Name) and st.target.id == var_name:
+            if isinstance(st.op, ast.Add) and ((isinstance(st.value, ast.Name) and st.value.id in known_nonneg) or ((_is_exact_int_const(st.value) or -1) >= 0)):
+                continue
+            return False
+        if var_name in collect_assigned_names(st):
+            has_other_nested_mut = True
+            break
+    if has_other_nested_mut:
+        return False
+    for idx_s in top_assigns:
+        st = stmts[idx_s]
+        val = st.value  # type: ignore[union-attr]
+        if isinstance(val, ast.Name) and val.id in known_nonneg:
+            continue
+        c0 = _is_exact_int_const(val) if val is not None else None
+        if c0 is not None and c0 >= 0:
+            continue
+        if isinstance(val, ast.Name) and idx_s >= 1:
+            nv = val.id
+            # Accept a preceding `if nv <= var_name: nv = var_name + pos_or_1` (optionally with nested fallback `if nv <= var_name: ...`)
+            prev_st = stmts[idx_s - 1]
+            if (
+                isinstance(prev_st, ast.If)
+                and not prev_st.orelse
+                and isinstance(prev_st.test, ast.Compare)
+                and len(prev_st.test.ops) == 1
+            ):
+                op = prev_st.test.ops[0]
+                lhs, rhs = prev_st.test.left, prev_st.test.comparators[0]
+                is_lb_chk = (
+                    (isinstance(op, (ast.LtE, ast.Lt)) and isinstance(lhs, ast.Name) and lhs.id == nv and isinstance(rhs, ast.Name) and rhs.id == var_name)
+                    or (isinstance(op, (ast.GtE, ast.Gt)) and isinstance(rhs, ast.Name) and rhs.id == nv and isinstance(lhs, ast.Name) and lhs.id == var_name)
+                )
+                if is_lb_chk and prev_st.body:
+                    first_b = prev_st.body[0]
+                    fv = first_b.value if isinstance(first_b, (ast.Assign, ast.AnnAssign)) else None
+                    ft = (first_b.targets[0] if (isinstance(first_b, ast.Assign) and len(first_b.targets) == 1) else (first_b.target if isinstance(first_b, ast.AnnAssign) else None))
+                    if isinstance(ft, ast.Name) and ft.id == nv and isinstance(fv, ast.BinOp) and isinstance(fv.op, ast.Add):
+                        is_v_plus_nonneg = (
+                            isinstance(fv.left, ast.Name) and fv.left.id == var_name
+                            and ((isinstance(fv.right, ast.Name) and fv.right.id in known_nonneg) or ((_is_exact_int_const(fv.right) or -1) >= 0))
+                        )
+                        if is_v_plus_nonneg:
+                            # If there are further statements in prev_st.body, allow nested lower-bound clamp `if nv <= var_name: nv = var_name + const>=0`
+                            rest_ok = True
+                            for extra_s in prev_st.body[1:]:
+                                if (
+                                    isinstance(extra_s, ast.If)
+                                    and not extra_s.orelse
+                                    and len(extra_s.body) == 1
+                                    and isinstance(extra_s.test, ast.Compare)
+                                    and len(extra_s.test.ops) == 1
+                                    and isinstance(extra_s.test.ops[0], (ast.LtE, ast.Lt))
+                                    and isinstance(extra_s.test.left, ast.Name) and extra_s.test.left.id == nv
+                                    and isinstance(extra_s.test.comparators[0], ast.Name) and extra_s.test.comparators[0].id == var_name
+                                ):
+                                    eb = extra_s.body[0]
+                                    ev = eb.value if isinstance(eb, (ast.Assign, ast.AnnAssign)) else None
+                                    if isinstance(ev, ast.BinOp) and isinstance(ev.op, ast.Add) and isinstance(ev.left, ast.Name) and ev.left.id == var_name and ((_is_exact_int_const(ev.right) or -1) >= 0):
+                                        continue
+                                rest_ok = False
+                                break
+                            if rest_ok:
+                                continue
+        return False
+    return True

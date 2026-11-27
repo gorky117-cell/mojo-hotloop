@@ -68,6 +68,7 @@ typedef struct {
     PyObject *buf_mod;
     PyObject *array_cls;
     PyObject *nd_cls;
+    PyObject *dispatch_mod;
 
     PyObject *slow_handler;
     PyObject *stale_checker;
@@ -83,7 +84,7 @@ typedef struct {
     Py_ssize_t call_count_fallback;
     int64_t check_interval_ns;
     int64_t last_check_ns;
-    int64_t type_ptrs[10];
+    int64_t type_ptrs[13];
 
     char strict_flag;
     char force_native;
@@ -115,9 +116,16 @@ static PyObject *g_set_truthy = NULL;
 static PyObject *g_set_falsy = NULL;
 
 static inline int64_t
-hl_monotonic_ns(void)
+hl_monotonic_ns(int use_coarse)
 {
     struct timespec ts;
+#ifdef CLOCK_MONOTONIC_COARSE
+    if (use_coarse && clock_gettime(CLOCK_MONOTONIC_COARSE, &ts) == 0) {
+        return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+    }
+#else
+    (void)use_coarse;
+#endif
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
         return 0;
     }
@@ -194,6 +202,77 @@ hl_compute_is_forced(HotloopDispatcherObject *d)
         return 1;
     }
     return hl_env_truthy(d->os_mod, g_str_force_env) || hl_env_truthy(d->os_mod, g_str_strict_env);
+}
+
+static int64_t
+hl_unicode_raw(PyObject *u, int64_t *out_meta, const void **out_data)
+{
+    if (!u || !PyUnicode_Check(u)) {
+        if (out_meta) {
+            out_meta[0] = 0;
+        }
+        if (out_data) {
+            *out_data = NULL;
+        }
+        return -1;
+    }
+    if (out_meta) {
+        out_meta[0] = (int64_t)PyUnicode_KIND(u);
+    }
+    if (out_data) {
+        *out_data = PyUnicode_DATA(u);
+    }
+    return (int64_t)PyUnicode_GET_LENGTH(u);
+}
+
+static PyObject *
+hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
+{
+    if (cnt < 0 || !src || (cnt > 0 && !buf)) {
+        return NULL;
+    }
+    PyObject *out = PyList_New((Py_ssize_t)cnt);
+    if (!out) {
+        PyErr_Clear();
+        return NULL;
+    }
+    for (Py_ssize_t k = 0; k < (Py_ssize_t)cnt; k++) {
+        PyObject *sub = PyUnicode_Substring(src, (Py_ssize_t)buf[k * 2], (Py_ssize_t)buf[k * 2 + 1]);
+        if (!sub) {
+            Py_DECREF(out);
+            PyErr_Clear();
+            return NULL;
+        }
+        PyList_SET_ITEM(out, k, sub);
+    }
+    return out;
+}
+
+static PyObject *
+hl_materialize_slice_list_n(PyObject *const *srcs, int64_t cnt, const int64_t *buf)
+{
+    if (cnt < 0 || (cnt > 0 && (!srcs || !buf))) {
+        return NULL;
+    }
+    PyObject *out = PyList_New((Py_ssize_t)cnt);
+    if (!out) {
+        PyErr_Clear();
+        return NULL;
+    }
+    for (Py_ssize_t k = 0; k < (Py_ssize_t)cnt; k++) {
+        PyObject *sub = PyUnicode_Substring(
+            srcs[buf[k * 3]],
+            (Py_ssize_t)buf[k * 3 + 1],
+            (Py_ssize_t)buf[k * 3 + 2]
+        );
+        if (!sub) {
+            Py_DECREF(out);
+            PyErr_Clear();
+            return NULL;
+        }
+        PyList_SET_ITEM(out, k, sub);
+    }
+    return out;
 }
 
 static PyObject *
@@ -542,7 +621,7 @@ HotloopDispatcher_vectorcall(
     }
 
     if (d->check_interval_ns >= 0 && d->mod_file != Py_None) {
-        int64_t now_ns = (d->check_interval_ns > 0) ? hl_monotonic_ns() : 0;
+        int64_t now_ns = (d->check_interval_ns > 0) ? hl_monotonic_ns(d->check_interval_ns >= 10000000LL) : 0;
         if (d->check_interval_ns == 0 || (now_ns - d->last_check_ns) >= d->check_interval_ns) {
             d->last_check_ns = now_ns;
             PyObject *stale_res = PyObject_CallNoArgs(d->stale_checker);
@@ -631,6 +710,7 @@ HotloopDispatcher_traverse(HotloopDispatcherObject *self, visitproc visit, void 
     Py_VISIT(self->buf_mod);
     Py_VISIT(self->array_cls);
     Py_VISIT(self->nd_cls);
+    Py_VISIT(self->dispatch_mod);
     Py_VISIT(self->slow_handler);
     Py_VISIT(self->stale_checker);
     Py_VISIT(self->buf_validator);
@@ -671,6 +751,7 @@ HotloopDispatcher_clear(HotloopDispatcherObject *self)
     Py_CLEAR(self->buf_mod);
     Py_CLEAR(self->array_cls);
     Py_CLEAR(self->nd_cls);
+    Py_CLEAR(self->dispatch_mod);
     Py_CLEAR(self->slow_handler);
     Py_CLEAR(self->stale_checker);
     Py_CLEAR(self->buf_validator);
@@ -854,6 +935,7 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     d->buf_mod = NULL;
     d->array_cls = NULL;
     d->nd_cls = NULL;
+    d->dispatch_mod = NULL;
     d->slow_handler = NULL;
     d->stale_checker = NULL;
     d->buf_validator = NULL;
@@ -896,6 +978,7 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     d->array_cls = Py_NewRef(args[19]);
     d->nd_cls = args[20] != Py_None ? Py_NewRef(args[20]) : NULL;
     d->buf_mod = NULL;
+    d->dispatch_mod = Py_NewRef(self);
 
     d->slow_handler = Py_NewRef(PyTuple_GET_ITEM(helpers, 0));
     d->stale_checker = Py_NewRef(PyTuple_GET_ITEM(helpers, 1));
@@ -934,6 +1017,9 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     d->type_ptrs[7] = d->nd_cls ? (int64_t)(uintptr_t)d->nd_cls : 0;
     d->type_ptrs[8] = (int64_t)(uintptr_t)Py_True;
     d->type_ptrs[9] = (int64_t)(uintptr_t)Py_False;
+    d->type_ptrs[10] = (int64_t)(uintptr_t)&hl_unicode_raw;
+    d->type_ptrs[11] = (int64_t)(uintptr_t)&hl_materialize_slice_list_1;
+    d->type_ptrs[12] = (int64_t)(uintptr_t)&hl_materialize_slice_list_n;
     d->has_ndarray_type = d->nd_cls != NULL;
     d->prepared = 0;
 
@@ -949,16 +1035,39 @@ static PyMethodDef FastDispatchMethods[] = {
     {NULL, NULL, 0, NULL}
 };
 
+static void
+fastdispatch_free(void *m)
+{
+    Py_CLEAR(g_str_native);
+    Py_CLEAR(g_str_environ);
+    Py_CLEAR(g_str_get);
+    Py_CLEAR(g_str_strip);
+    Py_CLEAR(g_str_lower);
+    Py_CLEAR(g_str_original);
+    Py_CLEAR(g_str_dict);
+    Py_CLEAR(g_str_math);
+    Py_CLEAR(g_str_numpy);
+    Py_CLEAR(g_str_ndarray);
+    Py_CLEAR(g_str_strict_env);
+    Py_CLEAR(g_str_force_env);
+    Py_CLEAR(g_str_reason_ownership);
+    Py_CLEAR(g_str_reason_provenance);
+    Py_CLEAR(g_str_reason_buf);
+    Py_CLEAR(g_str_reason_obj);
+    Py_CLEAR(g_set_truthy);
+    Py_CLEAR(g_set_falsy);
+}
+
 static struct PyModuleDef fastdispatchmodule = {
     PyModuleDef_HEAD_INIT,
     "_fast_dispatch",
     NULL,
-    -1,
+    0,
     FastDispatchMethods,
     NULL,
     NULL,
     NULL,
-    NULL
+    fastdispatch_free
 };
 
 PyMODINIT_FUNC
@@ -978,41 +1087,57 @@ PyInit__fast_dispatch(void)
         return NULL;
     }
 
-    g_str_native = PyUnicode_InternFromString("native");
-    g_str_environ = PyUnicode_InternFromString("environ");
-    g_str_get = PyUnicode_InternFromString("get");
-    g_str_strip = PyUnicode_InternFromString("strip");
-    g_str_lower = PyUnicode_InternFromString("lower");
-    g_str_original = PyUnicode_InternFromString("_original");
-    g_str_dict = PyUnicode_InternFromString("__dict__");
-    g_str_math = PyUnicode_InternFromString("math");
-    g_str_numpy = PyUnicode_InternFromString("numpy");
-    g_str_ndarray = PyUnicode_InternFromString("ndarray");
-    g_str_strict_env = PyUnicode_InternFromString("HOTLOOP_STRICT");
-    g_str_force_env = PyUnicode_InternFromString("HOTLOOP_FORCE_NATIVE");
+    if (!g_str_native) g_str_native = PyUnicode_InternFromString("native");
+    if (!g_str_environ) g_str_environ = PyUnicode_InternFromString("environ");
+    if (!g_str_get) g_str_get = PyUnicode_InternFromString("get");
+    if (!g_str_strip) g_str_strip = PyUnicode_InternFromString("strip");
+    if (!g_str_lower) g_str_lower = PyUnicode_InternFromString("lower");
+    if (!g_str_original) g_str_original = PyUnicode_InternFromString("_original");
+    if (!g_str_dict) g_str_dict = PyUnicode_InternFromString("__dict__");
+    if (!g_str_math) g_str_math = PyUnicode_InternFromString("math");
+    if (!g_str_numpy) g_str_numpy = PyUnicode_InternFromString("numpy");
+    if (!g_str_ndarray) g_str_ndarray = PyUnicode_InternFromString("ndarray");
+    if (!g_str_strict_env) g_str_strict_env = PyUnicode_InternFromString("HOTLOOP_STRICT");
+    if (!g_str_force_env) g_str_force_env = PyUnicode_InternFromString("HOTLOOP_FORCE_NATIVE");
 
-    g_str_reason_ownership = PyUnicode_InternFromString("callable code/default ownership changed");
-    g_str_reason_provenance = PyUnicode_InternFromString("return owner cannot be proven");
-    g_str_reason_buf = PyUnicode_InternFromString("buffer layout requires Python semantics");
-    g_str_reason_obj = PyUnicode_InternFromString("input requires Python object semantics");
+    if (!g_str_reason_ownership) g_str_reason_ownership = PyUnicode_InternFromString("callable code/default ownership changed");
+    if (!g_str_reason_provenance) g_str_reason_provenance = PyUnicode_InternFromString("return owner cannot be proven");
+    if (!g_str_reason_buf) g_str_reason_buf = PyUnicode_InternFromString("buffer layout requires Python semantics");
+    if (!g_str_reason_obj) g_str_reason_obj = PyUnicode_InternFromString("input requires Python object semantics");
 
     const char *truthy_vals[5] = {"1", "true", "yes", "TRUE", "YES"};
     const char *falsy_vals[6] = {"0", "false", "no", "", "FALSE", "NO"};
-    g_set_truthy = PySet_New(NULL);
-    g_set_falsy = PySet_New(NULL);
-    if (!g_set_truthy || !g_set_falsy) {
-        Py_DECREF(m);
-        return NULL;
+    if (!g_set_truthy) {
+        g_set_truthy = PySet_New(NULL);
+        if (!g_set_truthy) {
+            Py_DECREF(m);
+            return NULL;
+        }
+        for (int i = 0; i < 5; i++) {
+            PyObject *s = PyUnicode_InternFromString(truthy_vals[i]);
+            if (!s || PySet_Add(g_set_truthy, s) < 0) {
+                Py_XDECREF(s);
+                Py_DECREF(m);
+                return NULL;
+            }
+            Py_DECREF(s);
+        }
     }
-    for (int i = 0; i < 5; i++) {
-        PyObject *s = PyUnicode_InternFromString(truthy_vals[i]);
-        PySet_Add(g_set_truthy, s);
-        Py_DECREF(s);
-    }
-    for (int i = 0; i < 6; i++) {
-        PyObject *s = PyUnicode_InternFromString(falsy_vals[i]);
-        PySet_Add(g_set_falsy, s);
-        Py_DECREF(s);
+    if (!g_set_falsy) {
+        g_set_falsy = PySet_New(NULL);
+        if (!g_set_falsy) {
+            Py_DECREF(m);
+            return NULL;
+        }
+        for (int i = 0; i < 6; i++) {
+            PyObject *s = PyUnicode_InternFromString(falsy_vals[i]);
+            if (!s || PySet_Add(g_set_falsy, s) < 0) {
+                Py_XDECREF(s);
+                Py_DECREF(m);
+                return NULL;
+            }
+            Py_DECREF(s);
+        }
     }
     return m;
 }
