@@ -1557,7 +1557,7 @@ def _checked_digit_ord(c: Int) raises -> Int:
     raise Error("HOTLOOP_VALUE_ERROR: invalid literal for int() with base 10")
 
 struct _ByteBuf(Sized, Movable):
-    var _inline: StaticTuple[UInt8, 128]
+    var _inline: UnsafePointer[UInt8, MutUntrackedOrigin]
     var _buf: List[UInt8]
     var _len: Int
     var _cap: Int
@@ -1565,7 +1565,7 @@ struct _ByteBuf(Sized, Movable):
 
     @always_inline
     def __init__(out self, init_cap: Int = 64):
-        self._inline = StaticTuple[UInt8, 128](fill=0)
+        self._inline = stack_allocation[128, UInt8]().unsafe_origin_cast[MutUntrackedOrigin]()
         self._len = 0
         if init_cap <= 128:
             self._buf = List[UInt8]()
@@ -1593,8 +1593,7 @@ struct _ByteBuf(Sized, Movable):
             self._buf = List[UInt8](capacity=new_cap)
             self._buf.resize(unsafe_uninit_length=new_cap)
             if self._len > 0:
-                var src = Pointer(to=self._inline).unsafe_bitcast[UInt8]()
-                _ = external_call["memcpy", Int](self._buf.unsafe_ptr(), src, self._len)
+                _ = external_call["memcpy", Int](self._buf.unsafe_ptr(), self._inline, self._len)
             self._heap = True
             self._cap = new_cap
         else:
@@ -1608,7 +1607,7 @@ struct _ByteBuf(Sized, Movable):
         if self._heap:
             self._buf.unsafe_ptr()[unsafe_offset=self._len] = b
         else:
-            self._inline[self._len] = b
+            self._inline[unsafe_offset=self._len] = b
         self._len += 1
 
     @always_inline
@@ -1620,15 +1619,15 @@ struct _ByteBuf(Sized, Movable):
             p[unsafe_offset=self._len] = b0
             p[unsafe_offset=self._len + 1] = b1
         else:
-            self._inline[self._len] = b0
-            self._inline[self._len + 1] = b1
+            self._inline[unsafe_offset=self._len] = b0
+            self._inline[unsafe_offset=self._len + 1] = b1
         self._len += 2
 
     @always_inline
     def write_simd32_prefix(mut self, v: SIMD[DType.uint8, 32], k: Int):
         if self._len + 32 > self._cap:
             self._grow(32)
-        var base = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var base = self._buf.unsafe_ptr() if self._heap else self._inline
         base.unsafe_store[width=32](self._len, v)
         self._len += k
 
@@ -1638,7 +1637,7 @@ struct _ByteBuf(Sized, Movable):
             return
         if self._len + n > self._cap:
             self._grow(n)
-        var base = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var base = self._buf.unsafe_ptr() if self._heap else self._inline
         var dst = base.unsafe_offset(self._len)
         if n <= 8:
             for k in range(n):
@@ -1693,20 +1692,62 @@ struct _ByteBuf(Sized, Movable):
     def to_string(self) -> String:
         if self._len == 0:
             return String()
-        var src = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var src = self._buf.unsafe_ptr() if self._heap else self._inline
         var out = String(unsafe_from_utf8=Span(unsafe_ptr=src, length=self._len))
         _ = self
         return out^
 
     @always_inline
     def to_pyobject_ptr(self) raises -> PyObjectPtr:
-        var src = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var src = self._buf.unsafe_ptr() if self._heap else self._inline
         var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](src, self._len)
         _ = self
         if not el:
             external_call["PyErr_Clear", NoneType]()
             return _raise_pyobj_err("MemoryError")
         return el
+
+@always_inline
+def _str_join(sep: String, parts: List[String]) -> String:
+    var n = _len(parts)
+    if n == 0:
+        return String()
+    if n == 1:
+        return parts[0]
+    var sep_len = sep.byte_length()
+    var cap = sep_len * (n - 1)
+    for k in range(n):
+        cap += parts[k].byte_length()
+    var buf = _ByteBuf(cap)
+    var sep_ptr = sep.as_bytes().unsafe_ptr()
+    buf.write_str(parts[0])
+    for k in range(1, n):
+        if sep_len > 0:
+            buf.write_bytes(sep_ptr, sep_len)
+        buf.write_str(parts[k])
+    _ = sep
+    return buf.to_string()
+
+@always_inline
+def _str_join(sep: String, parts: List[_PyStr]) -> String:
+    var n = _len(parts)
+    if n == 0:
+        return String()
+    if n == 1:
+        return parts[0].to_string()
+    var sep_len = sep.byte_length()
+    var cap = sep_len * (n - 1)
+    for k in range(n):
+        cap += parts[k]._ext_len if parts[k]._ext_ptr else parts[k]._s.byte_length()
+    var buf = _ByteBuf(cap)
+    var sep_ptr = sep.as_bytes().unsafe_ptr()
+    buf.write_pystr(parts[0])
+    for k in range(1, n):
+        if sep_len > 0:
+            buf.write_bytes(sep_ptr, sep_len)
+        buf.write_pystr(parts[k])
+    _ = sep
+    return buf.to_string()
 
 @no_inline
 def _capi_unbox_utf8_slow(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:

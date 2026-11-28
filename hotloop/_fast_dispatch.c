@@ -6,6 +6,7 @@
 #include <Python.h>
 #include <structmember.h>
 #include <stdint.h>
+#include <string.h>
 #include <time.h>
 
 #if PY_VERSION_HEX < 0x030c0000
@@ -328,6 +329,37 @@ hl_unicode_raw(PyObject *u, int64_t *out_meta, const void **out_data)
     return (int64_t)PyUnicode_GET_LENGTH(u);
 }
 
+static inline PyObject *
+hl_fast_unicode_substr_ascii(
+    PyObject *src,
+    const Py_UCS1 *data,
+    Py_ssize_t src_len,
+    int exact,
+    int64_t raw_s,
+    int64_t raw_e
+)
+{
+    if ((uint64_t)raw_s <= (uint64_t)raw_e && (uint64_t)raw_e <= (uint64_t)src_len) {
+        Py_ssize_t len = (Py_ssize_t)(raw_e - raw_s);
+        if (len >= 2 && (len != src_len || !exact)) {
+            PyObject *sub = PyUnicode_New(len, 127);
+            if (!sub) {
+                return NULL;
+            }
+            memcpy(PyUnicode_1BYTE_DATA(sub), data + raw_s, (size_t)len);
+            return sub;
+        }
+        if (len == src_len && exact) {
+            return Py_NewRef(src);
+        }
+        if (len == 1) {
+            return PyUnicode_FromKindAndData(PyUnicode_1BYTE_KIND, data + raw_s, 1);
+        }
+        return PyUnicode_New(0, 0);
+    }
+    return PyUnicode_Substring(src, (Py_ssize_t)raw_s, (Py_ssize_t)raw_e);
+}
+
 static PyObject *
 hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
 {
@@ -338,6 +370,23 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
     if (!out) {
         PyErr_Clear();
         return NULL;
+    }
+    if (PyUnicode_Check(src) && PyUnicode_IS_COMPACT_ASCII(src)) {
+        const Py_UCS1 *data = PyUnicode_1BYTE_DATA(src);
+        Py_ssize_t src_len = PyUnicode_GET_LENGTH(src);
+        int exact = PyUnicode_CheckExact(src);
+        for (Py_ssize_t k = 0; k < (Py_ssize_t)cnt; k++) {
+            PyObject *sub = hl_fast_unicode_substr_ascii(
+                src, data, src_len, exact, buf[k * 2], buf[k * 2 + 1]
+            );
+            if (!sub) {
+                Py_DECREF(out);
+                PyErr_Clear();
+                return NULL;
+            }
+            PyList_SET_ITEM(out, k, sub);
+        }
+        return out;
     }
     for (Py_ssize_t k = 0; k < (Py_ssize_t)cnt; k++) {
         PyObject *sub = PyUnicode_Substring(src, (Py_ssize_t)buf[k * 2], (Py_ssize_t)buf[k * 2 + 1]);
@@ -363,11 +412,19 @@ hl_materialize_slice_list_n(PyObject *const *srcs, int64_t cnt, const int64_t *b
         return NULL;
     }
     for (Py_ssize_t k = 0; k < (Py_ssize_t)cnt; k++) {
-        PyObject *sub = PyUnicode_Substring(
-            srcs[buf[k * 3]],
-            (Py_ssize_t)buf[k * 3 + 1],
-            (Py_ssize_t)buf[k * 3 + 2]
-        );
+        PyObject *src = srcs[buf[k * 3]];
+        int64_t raw_s = buf[k * 3 + 1];
+        int64_t raw_e = buf[k * 3 + 2];
+        PyObject *sub = (PyUnicode_Check(src) && PyUnicode_IS_COMPACT_ASCII(src))
+            ? hl_fast_unicode_substr_ascii(
+                src,
+                PyUnicode_1BYTE_DATA(src),
+                PyUnicode_GET_LENGTH(src),
+                PyUnicode_CheckExact(src),
+                raw_s,
+                raw_e
+            )
+            : PyUnicode_Substring(src, (Py_ssize_t)raw_s, (Py_ssize_t)raw_e);
         if (!sub) {
             Py_DECREF(out);
             PyErr_Clear();

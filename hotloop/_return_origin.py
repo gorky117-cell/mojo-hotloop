@@ -540,6 +540,37 @@ class ReturnOrigin:
                     return constants
                 return set().union(*(self.origins(n) for n in
                                          [*node.args, *(kw.value for kw in node.keywords)]))
+            if isinstance(node.func, ast.Attribute):
+                if node.func.attr == "join" and len(node.args) == 1 and not node.keywords:
+                    arg0 = node.args[0]
+                    if isinstance(arg0, ast.List):
+                        if len(arg0.elts) == 0:
+                            return set()
+                        if len(arg0.elts) == 1:
+                            return self.origins(arg0.elts[0])
+                        # CPython "".join(parts) for len >= 2 creates a fresh string unless empty/1-char interned.
+                        return {x for x in self.origins(arg0) if x >= 0}
+                    raw_o = self.origins(arg0)
+                    if not any(x >= 0 for x in raw_o) and isinstance(arg0, ast.Name):
+                        all_fresh_appends = True
+                        for st in ast.walk(self.fn):
+                            if isinstance(st, (ast.Assign, ast.AnnAssign)) and arg0.id in _targets(st):
+                                if not (isinstance(st.value, ast.List) and len(st.value.elts) == 0):
+                                    all_fresh_appends = False
+                                    break
+                            elif isinstance(st, ast.Call) and isinstance(st.func, ast.Attribute) and isinstance(st.func.value, ast.Name) and st.func.value.id == arg0.id:
+                                if st.func.attr != "append" or len(st.args) != 1 or not (isinstance(st.args[0], ast.BinOp) and isinstance(st.args[0].op, ast.Add)):
+                                    all_fresh_appends = False
+                                    break
+                            elif isinstance(st, ast.AugAssign) and isinstance(st.target, ast.Name) and st.target.id == arg0.id:
+                                all_fresh_appends = False
+                                break
+                            elif isinstance(st, ast.Subscript) and isinstance(st.ctx, ast.Store) and isinstance(st.value, ast.Name) and st.value.id == arg0.id:
+                                all_fresh_appends = False
+                                break
+                        if all_fresh_appends:
+                            return set()
+                    return raw_o
             return set()
         return set()
 

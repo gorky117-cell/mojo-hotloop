@@ -1557,7 +1557,7 @@ def _checked_digit_ord(c: Int) raises -> Int:
     raise Error("HOTLOOP_VALUE_ERROR: invalid literal for int() with base 10")
 
 struct _ByteBuf(Sized, Movable):
-    var _inline: StaticTuple[UInt8, 128]
+    var _inline: UnsafePointer[UInt8, MutUntrackedOrigin]
     var _buf: List[UInt8]
     var _len: Int
     var _cap: Int
@@ -1565,7 +1565,7 @@ struct _ByteBuf(Sized, Movable):
 
     @always_inline
     def __init__(out self, init_cap: Int = 64):
-        self._inline = StaticTuple[UInt8, 128](fill=0)
+        self._inline = stack_allocation[128, UInt8]().unsafe_origin_cast[MutUntrackedOrigin]()
         self._len = 0
         if init_cap <= 128:
             self._buf = List[UInt8]()
@@ -1593,8 +1593,7 @@ struct _ByteBuf(Sized, Movable):
             self._buf = List[UInt8](capacity=new_cap)
             self._buf.resize(unsafe_uninit_length=new_cap)
             if self._len > 0:
-                var src = Pointer(to=self._inline).unsafe_bitcast[UInt8]()
-                _ = external_call["memcpy", Int](self._buf.unsafe_ptr(), src, self._len)
+                _ = external_call["memcpy", Int](self._buf.unsafe_ptr(), self._inline, self._len)
             self._heap = True
             self._cap = new_cap
         else:
@@ -1608,7 +1607,7 @@ struct _ByteBuf(Sized, Movable):
         if self._heap:
             self._buf.unsafe_ptr()[unsafe_offset=self._len] = b
         else:
-            self._inline[self._len] = b
+            self._inline[unsafe_offset=self._len] = b
         self._len += 1
 
     @always_inline
@@ -1620,15 +1619,15 @@ struct _ByteBuf(Sized, Movable):
             p[unsafe_offset=self._len] = b0
             p[unsafe_offset=self._len + 1] = b1
         else:
-            self._inline[self._len] = b0
-            self._inline[self._len + 1] = b1
+            self._inline[unsafe_offset=self._len] = b0
+            self._inline[unsafe_offset=self._len + 1] = b1
         self._len += 2
 
     @always_inline
     def write_simd32_prefix(mut self, v: SIMD[DType.uint8, 32], k: Int):
         if self._len + 32 > self._cap:
             self._grow(32)
-        var base = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var base = self._buf.unsafe_ptr() if self._heap else self._inline
         base.unsafe_store[width=32](self._len, v)
         self._len += k
 
@@ -1638,7 +1637,7 @@ struct _ByteBuf(Sized, Movable):
             return
         if self._len + n > self._cap:
             self._grow(n)
-        var base = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var base = self._buf.unsafe_ptr() if self._heap else self._inline
         var dst = base.unsafe_offset(self._len)
         if n <= 8:
             for k in range(n):
@@ -1693,20 +1692,62 @@ struct _ByteBuf(Sized, Movable):
     def to_string(self) -> String:
         if self._len == 0:
             return String()
-        var src = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var src = self._buf.unsafe_ptr() if self._heap else self._inline
         var out = String(unsafe_from_utf8=Span(unsafe_ptr=src, length=self._len))
         _ = self
         return out^
 
     @always_inline
     def to_pyobject_ptr(self) raises -> PyObjectPtr:
-        var src = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var src = self._buf.unsafe_ptr() if self._heap else self._inline
         var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](src, self._len)
         _ = self
         if not el:
             external_call["PyErr_Clear", NoneType]()
             return _raise_pyobj_err("MemoryError")
         return el
+
+@always_inline
+def _str_join(sep: String, parts: List[String]) -> String:
+    var n = _len(parts)
+    if n == 0:
+        return String()
+    if n == 1:
+        return parts[0]
+    var sep_len = sep.byte_length()
+    var cap = sep_len * (n - 1)
+    for k in range(n):
+        cap += parts[k].byte_length()
+    var buf = _ByteBuf(cap)
+    var sep_ptr = sep.as_bytes().unsafe_ptr()
+    buf.write_str(parts[0])
+    for k in range(1, n):
+        if sep_len > 0:
+            buf.write_bytes(sep_ptr, sep_len)
+        buf.write_str(parts[k])
+    _ = sep
+    return buf.to_string()
+
+@always_inline
+def _str_join(sep: String, parts: List[_PyStr]) -> String:
+    var n = _len(parts)
+    if n == 0:
+        return String()
+    if n == 1:
+        return parts[0].to_string()
+    var sep_len = sep.byte_length()
+    var cap = sep_len * (n - 1)
+    for k in range(n):
+        cap += parts[k]._ext_len if parts[k]._ext_ptr else parts[k]._s.byte_length()
+    var buf = _ByteBuf(cap)
+    var sep_ptr = sep.as_bytes().unsafe_ptr()
+    buf.write_pystr(parts[0])
+    for k in range(1, n):
+        if sep_len > 0:
+            buf.write_bytes(sep_ptr, sep_len)
+        buf.write_pystr(parts[k])
+    _ = sep
+    return buf.to_string()
 
 @no_inline
 def _capi_unbox_utf8_slow(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
@@ -1844,7 +1885,7 @@ def _hotloop_capsules_v1_impl() raises -> PythonObject:
     return caps^
 
 @always_inline
-def _ptr_check_luhn(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits: Int, _np_digits: Bool) raises -> Tuple[Bool, Int, Int, Bool]:
+def _ptr_check_luhn(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits: Int, _np_digits: Bool) -> Tuple[Bool, Int, Int, Bool]:
     var _hotloop_origin_np_d: Bool = False
     var _hotloop_origin_np_i: Bool = False
     var _hotloop_origin_np_n: Bool = False
@@ -1863,14 +1904,14 @@ def _ptr_check_luhn(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits:
         var d: Int = digits[unsafe_offset=i]
         _hotloop_origin_np_d = _np_digits
         if ((i & 1) == parity):
-            d = _checked_mul(d, 2)
+            d = (d * 2)
             _hotloop_origin_np_d = _hotloop_origin_np_d
             if (d > 9):
-                d = _checked_sub(d, 9)
+                d = (d - 9)
                 _hotloop_origin_np_d = _hotloop_origin_np_d
-        total = _checked_add(total, d)
+        total += d
         _hotloop_origin_np_total = (_hotloop_origin_np_total or _hotloop_origin_np_d)
-    return ((_checked_mod(total, 10) == 0), -1, -1, _hotloop_origin_np_total)
+    return (((total % 10) == 0), -1, -1, _hotloop_origin_np_total)
 
 @always_inline
 def _native_check_luhn(digits: List[Int]) raises -> Bool:
@@ -1904,7 +1945,7 @@ def _native_return_origin_check_luhn(digits: List[Int]) raises -> Tuple[Bool, In
         total = _checked_add(total, d)
     return ((_checked_mod(total, 10) == 0), -1, -1)
 
-def _ptr_check_verhoeff(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits: Int, _np_digits: Bool) raises -> Tuple[Bool, Int, Int, Bool]:
+def _ptr_check_verhoeff(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits: Int, _np_digits: Bool) -> Tuple[Bool, Int, Int, Bool]:
     var _hotloop_origin_np_c: Bool = False
     var _hotloop_origin_np_d_table: Bool = False
     var _hotloop_origin_np_i: Bool = False
@@ -1925,9 +1966,9 @@ def _ptr_check_verhoeff(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_dig
     _hotloop_origin_np_c = False
     for i in range(n):
         _hotloop_origin_np_i = False
-        var val: Int = digits[unsafe_offset=_checked_list_index(((n - 1) - i), _len_digits)]
+        var val: Int = digits[unsafe_offset=((n - 1) - i)]
         _hotloop_origin_np_val = _np_digits
-        c = Int(_ST_U8_0[_checked_list_index(_checked_add(_checked_mul(c, 10), Int(_ST_U8_1[_checked_list_index(_checked_add(((i & 7) * 10), val), 80)])), 100)])
+        c = Int(_ST_U8_0[((c * 10) + Int(_ST_U8_1[(((i & 7) * 10) + val)]))])
         _hotloop_origin_np_c = False
     return ((c == 0), -1, -1, _hotloop_origin_np_c)
 
@@ -1960,38 +2001,38 @@ def _native_return_origin_check_verhoeff(digits: List[Int]) raises -> Tuple[Bool
     return ((c == 0), -1, -1)
 
 @always_inline
-def _ptr_check_phone(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits: Int, _np_digits: Bool) raises -> Tuple[Bool, Int, Int, Bool]:
+def _ptr_check_phone(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits: Int, _np_digits: Bool) -> Tuple[Bool, Int, Int, Bool]:
     var _hotloop_origin_np_n: Bool = False
     var n: Int = _len_digits
     _hotloop_origin_np_n = False
     if (n == 10):
-        return ((digits[unsafe_offset=_checked_pos_list_index(0, _len_digits)] >= 6), -1, -1, _np_digits)
-    elif ((n == 11) and (digits[unsafe_offset=_checked_pos_list_index(0, _len_digits)] == 0)):
-        return ((digits[unsafe_offset=_checked_pos_list_index(1, _len_digits)] >= 6), -1, -1, _np_digits)
-    elif ((n == 12) and (digits[unsafe_offset=_checked_pos_list_index(0, _len_digits)] == 9) and (digits[unsafe_offset=_checked_pos_list_index(1, _len_digits)] == 1)):
-        return ((digits[unsafe_offset=_checked_pos_list_index(2, _len_digits)] >= 6), -1, -1, _np_digits)
+        return ((digits[unsafe_offset=0] >= 6), -1, -1, _np_digits)
+    elif ((n == 11) and (digits[unsafe_offset=0] == 0)):
+        return ((digits[unsafe_offset=1] >= 6), -1, -1, _np_digits)
+    elif ((n == 12) and (digits[unsafe_offset=0] == 9) and (digits[unsafe_offset=1] == 1)):
+        return ((digits[unsafe_offset=2] >= 6), -1, -1, _np_digits)
     return (False, -2, 37, False)
 
 @always_inline
 def _native_check_phone(digits: List[Int]) raises -> Bool:
     var n: Int = _len(digits)
     if (n == 10):
-        return (digits[_checked_pos_list_index(0, len(digits))] >= 6)
-    elif ((n == 11) and (digits[_checked_pos_list_index(0, len(digits))] == 0)):
-        return (digits[_checked_pos_list_index(1, len(digits))] >= 6)
-    elif ((n == 12) and (digits[_checked_pos_list_index(0, len(digits))] == 9) and (digits[_checked_pos_list_index(1, len(digits))] == 1)):
-        return (digits[_checked_pos_list_index(2, len(digits))] >= 6)
+        return (digits[0] >= 6)
+    elif ((n == 11) and (digits[0] == 0)):
+        return (digits[1] >= 6)
+    elif ((n == 12) and (digits[0] == 9) and (digits[1] == 1)):
+        return (digits[2] >= 6)
     return False
 
 @always_inline
 def _native_return_origin_check_phone(digits: List[Int]) raises -> Tuple[Bool, Int, Int]:
     var n: Int = _len(digits)
     if (n == 10):
-        return ((digits[_checked_pos_list_index(0, len(digits))] >= 6), -1, -1)
-    elif ((n == 11) and (digits[_checked_pos_list_index(0, len(digits))] == 0)):
-        return ((digits[_checked_pos_list_index(1, len(digits))] >= 6), -1, -1)
-    elif ((n == 12) and (digits[_checked_pos_list_index(0, len(digits))] == 9) and (digits[_checked_pos_list_index(1, len(digits))] == 1)):
-        return ((digits[_checked_pos_list_index(2, len(digits))] >= 6), -1, -1)
+        return ((digits[0] >= 6), -1, -1)
+    elif ((n == 11) and (digits[0] == 0)):
+        return ((digits[1] >= 6), -1, -1)
+    elif ((n == 12) and (digits[0] == 9) and (digits[1] == 1)):
+        return ((digits[2] >= 6), -1, -1)
     return (False, -2, 37)
 
 @always_inline

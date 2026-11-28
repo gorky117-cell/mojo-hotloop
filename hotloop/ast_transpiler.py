@@ -17,6 +17,7 @@ import ast
 import copy
 import json
 import math as _py_math
+import re
 from . import _opt_analysis
 from . import _provenance
 from . import _return_origin
@@ -1660,7 +1661,7 @@ def _checked_digit_ord(c: Int) raises -> Int:
     raise Error("HOTLOOP_VALUE_ERROR: invalid literal for int() with base 10")
 
 struct _ByteBuf(Sized, Movable):
-    var _inline: StaticTuple[UInt8, 128]
+    var _inline: UnsafePointer[UInt8, MutUntrackedOrigin]
     var _buf: List[UInt8]
     var _len: Int
     var _cap: Int
@@ -1668,7 +1669,7 @@ struct _ByteBuf(Sized, Movable):
 
     @always_inline
     def __init__(out self, init_cap: Int = 64):
-        self._inline = StaticTuple[UInt8, 128](fill=0)
+        self._inline = stack_allocation[128, UInt8]().unsafe_origin_cast[MutUntrackedOrigin]()
         self._len = 0
         if init_cap <= 128:
             self._buf = List[UInt8]()
@@ -1696,8 +1697,7 @@ struct _ByteBuf(Sized, Movable):
             self._buf = List[UInt8](capacity=new_cap)
             self._buf.resize(unsafe_uninit_length=new_cap)
             if self._len > 0:
-                var src = Pointer(to=self._inline).unsafe_bitcast[UInt8]()
-                _ = external_call["memcpy", Int](self._buf.unsafe_ptr(), src, self._len)
+                _ = external_call["memcpy", Int](self._buf.unsafe_ptr(), self._inline, self._len)
             self._heap = True
             self._cap = new_cap
         else:
@@ -1711,7 +1711,7 @@ struct _ByteBuf(Sized, Movable):
         if self._heap:
             self._buf.unsafe_ptr()[unsafe_offset=self._len] = b
         else:
-            self._inline[self._len] = b
+            self._inline[unsafe_offset=self._len] = b
         self._len += 1
 
     @always_inline
@@ -1723,15 +1723,15 @@ struct _ByteBuf(Sized, Movable):
             p[unsafe_offset=self._len] = b0
             p[unsafe_offset=self._len + 1] = b1
         else:
-            self._inline[self._len] = b0
-            self._inline[self._len + 1] = b1
+            self._inline[unsafe_offset=self._len] = b0
+            self._inline[unsafe_offset=self._len + 1] = b1
         self._len += 2
 
     @always_inline
     def write_simd32_prefix(mut self, v: SIMD[DType.uint8, 32], k: Int):
         if self._len + 32 > self._cap:
             self._grow(32)
-        var base = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var base = self._buf.unsafe_ptr() if self._heap else self._inline
         base.unsafe_store[width=32](self._len, v)
         self._len += k
 
@@ -1741,7 +1741,7 @@ struct _ByteBuf(Sized, Movable):
             return
         if self._len + n > self._cap:
             self._grow(n)
-        var base = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var base = self._buf.unsafe_ptr() if self._heap else self._inline
         var dst = base.unsafe_offset(self._len)
         if n <= 8:
             for k in range(n):
@@ -1796,20 +1796,62 @@ struct _ByteBuf(Sized, Movable):
     def to_string(self) -> String:
         if self._len == 0:
             return String()
-        var src = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var src = self._buf.unsafe_ptr() if self._heap else self._inline
         var out = String(unsafe_from_utf8=Span(unsafe_ptr=src, length=self._len))
         _ = self
         return out^
 
     @always_inline
     def to_pyobject_ptr(self) raises -> PyObjectPtr:
-        var src = self._buf.unsafe_ptr() if self._heap else Pointer(to=self._inline).unsafe_bitcast[UInt8]()
+        var src = self._buf.unsafe_ptr() if self._heap else self._inline
         var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](src, self._len)
         _ = self
         if not el:
             external_call["PyErr_Clear", NoneType]()
             return _raise_pyobj_err("MemoryError")
         return el
+
+@always_inline
+def _str_join(sep: String, parts: List[String]) -> String:
+    var n = _len(parts)
+    if n == 0:
+        return String()
+    if n == 1:
+        return parts[0]
+    var sep_len = sep.byte_length()
+    var cap = sep_len * (n - 1)
+    for k in range(n):
+        cap += parts[k].byte_length()
+    var buf = _ByteBuf(cap)
+    var sep_ptr = sep.as_bytes().unsafe_ptr()
+    buf.write_str(parts[0])
+    for k in range(1, n):
+        if sep_len > 0:
+            buf.write_bytes(sep_ptr, sep_len)
+        buf.write_str(parts[k])
+    _ = sep
+    return buf.to_string()
+
+@always_inline
+def _str_join(sep: String, parts: List[_PyStr]) -> String:
+    var n = _len(parts)
+    if n == 0:
+        return String()
+    if n == 1:
+        return parts[0].to_string()
+    var sep_len = sep.byte_length()
+    var cap = sep_len * (n - 1)
+    for k in range(n):
+        cap += parts[k]._ext_len if parts[k]._ext_ptr else parts[k]._s.byte_length()
+    var buf = _ByteBuf(cap)
+    var sep_ptr = sep.as_bytes().unsafe_ptr()
+    buf.write_pystr(parts[0])
+    for k in range(1, n):
+        if sep_len > 0:
+            buf.write_bytes(sep_ptr, sep_len)
+        buf.write_pystr(parts[k])
+    _ = sep
+    return buf.to_string()
 
 @no_inline
 def _capi_unbox_utf8_slow(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
@@ -2271,6 +2313,7 @@ class MojoASTTranspiler:
         byte_stream_plans: Optional[Dict[str, Dict[str, Any]]] = None,
         func_map: Optional[Dict[str, ast.FunctionDef]] = None,
         called_funcs: Optional[Set[str]] = None,
+        helper_list_bounds: Optional[Dict[str, Dict[str, Tuple[int, int]]]] = None,
     ):
         self.mod_name = mod_name
         self.return_origins = return_origins or {}
@@ -2281,6 +2324,8 @@ class MojoASTTranspiler:
         self.byte_stream_plans: Dict[str, Dict[str, Any]] = byte_stream_plans or {}
         self.func_map: Dict[str, ast.FunctionDef] = func_map or {}
         self.called_funcs: Set[str] = called_funcs or set()
+        self.helper_list_bounds: Dict[str, Dict[str, Tuple[int, int]]] = helper_list_bounds or {}
+        self.nonraising_ptr_funcs: Set[str] = set()
         self.origin_plan = None
         self.used_native_names = {"_native_" + name for name in (known_funcs or ())}
         self.known_funcs: Set[str] = known_funcs or set()
@@ -2317,6 +2362,7 @@ class MojoASTTranspiler:
         self.ro_seqs: Set[str] = set()
         self.seq_len_vars: Dict[str, Set[str]] = {}
         self.fixed_seq_lens: Dict[str, int] = {}
+        self.seq_min_lens: Dict[str, int] = {}
         self.eq_len_groups: Dict[str, Set[str]] = {}
         self.plus_len_seqs: Dict[str, Tuple[str, int]] = {}
         self.always_nonneg: Set[str] = set()
@@ -2350,6 +2396,7 @@ class MojoASTTranspiler:
         self._proven_safe_int_depth: int = 0
         self.bounded_safe_binops: Set[Tuple[int, int]] = set()
         self.bounded_nonneg_slices: Set[Tuple[int, int]] = set()
+        self.bounded_inbounds_slices: Set[Tuple[str, int, int]] = set()
         self.pinned_unicode_kinds: Dict[str, int] = {}
         self._tmp_counter: int = 0
 
@@ -2655,17 +2702,25 @@ class MojoASTTranspiler:
         return (
             {k: list(v) for k, v in self.bound_facts.items()},
             dict(self.var_min_val),
+            dict(self.seq_min_lens),
         )
 
     def _restore_bounds(self, snap) -> None:
-        bf, mv = snap
-        self.bound_facts = bf
-        self.var_min_val = mv
+        if len(snap) == 3:
+            bf, mv, sml = snap
+            self.bound_facts = bf
+            self.var_min_val = mv
+            self.seq_min_lens = sml
+        else:
+            bf, mv = snap
+            self.bound_facts = bf
+            self.var_min_val = mv
 
     def _invalidate_bounds(self, names: Set[str]) -> None:
         for n in names:
             self.bound_facts.pop(n, None)
             self.var_min_val.pop(n, None)
+            self.seq_min_lens.pop(n, None)
 
     def _propagate_assign_bounds(self, var_name: str, val_node: Optional[ast.expr]) -> None:
         if val_node is None or var_name not in self.pure_int_vars:
@@ -2725,13 +2780,25 @@ class MojoASTTranspiler:
         cond: ast.expr,
         facts: Dict[str, List[Tuple[str, int, int]]],
         min_vals: Dict[str, int],
+        seq_mins: Optional[Dict[str, int]] = None,
     ) -> None:
+        if seq_mins is None and facts is self.bound_facts:
+            seq_mins = self.seq_min_lens
         if isinstance(cond, ast.BoolOp) and isinstance(cond.op, ast.Or):
             for v in cond.values:
-                self._add_neg_cond_bounds(v, facts, min_vals)
+                self._add_neg_cond_bounds(v, facts, min_vals, seq_mins)
             return
         if isinstance(cond, ast.Compare) and len(cond.ops) == 1 and isinstance(cond.ops[0], ast.Eq):
             lhs, rhs = cond.left, cond.comparators[0]
+            if seq_mins is not None:
+                c_rhs0 = _opt_analysis._is_exact_int_const(rhs)
+                c_lhs0 = _opt_analysis._is_exact_int_const(lhs)
+                if c_rhs0 == 0:
+                    for s in self._extract_len_targets(lhs):
+                        seq_mins[s] = max(seq_mins.get(s, 0), 1)
+                if c_lhs0 == 0:
+                    for s in self._extract_len_targets(rhs):
+                        seq_mins[s] = max(seq_mins.get(s, 0), 1)
             dec0 = _opt_analysis.decompose_affine_index(lhs)
             if dec0 is not None and dec0[0] is not None:
                 bv0, c0_off = dec0
@@ -2761,7 +2828,7 @@ class MojoASTTranspiler:
             op_cls = neg_map.get(type(cond.ops[0]))
             if op_cls is not None and self._is_nonfloat_cmp_expr(cond.left) and self._is_nonfloat_cmp_expr(cond.comparators[0]):
                 inv_cmp = ast.Compare(left=cond.left, ops=[op_cls()], comparators=[cond.comparators[0]])
-                self._add_cond_bounds(inv_cmp, facts, min_vals)
+                self._add_cond_bounds(inv_cmp, facts, min_vals, seq_mins)
 
     def _effective_int_intervals(self) -> Dict[str, Tuple[Optional[int], Optional[int]]]:
         if not self.bound_facts:
@@ -2785,12 +2852,30 @@ class MojoASTTranspiler:
                     break
         return eff if eff is not None else self.int_intervals
 
+    def _extract_len_targets(self, expr: ast.expr) -> List[str]:
+        if isinstance(expr, ast.Name) and expr.id in self.seq_len_vars:
+            return [s for s in self.seq_len_vars[expr.id] if s in self.ro_seqs]
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "len"
+            and len(expr.args) == 1
+            and isinstance(expr.args[0], ast.Name)
+            and expr.args[0].id in self.ro_seqs
+        ):
+            sid = expr.args[0].id
+            return [s for s in self.eq_len_groups.get(sid, {sid}) if s in self.ro_seqs]
+        return []
+
     def _add_cond_bounds(
         self,
         cond: ast.expr,
         facts: Dict[str, List[Tuple[str, int, int]]],
         min_vals: Dict[str, int],
+        seq_mins: Optional[Dict[str, int]] = None,
     ) -> None:
+        if seq_mins is None and facts is self.bound_facts:
+            seq_mins = self.seq_min_lens
         clauses = cond.values if (isinstance(cond, ast.BoolOp) and isinstance(cond.op, ast.And)) else [cond]
         for cl in clauses:
             if isinstance(cl, ast.Compare) and len(cl.ops) == 1:
@@ -2813,6 +2898,29 @@ class MojoASTTranspiler:
                     c0 = _opt_analysis._is_exact_int_const(lhs)
                     if c0 is not None and c0 >= 0:
                         min_vals[rhs.id] = max(min_vals.get(rhs.id, 0), c0)
+
+                if seq_mins is not None:
+                    min_len: Optional[int] = None
+                    len_seqs = self._extract_len_targets(lhs)
+                    if len_seqs:
+                        c_rhs = _opt_analysis._is_exact_int_const(rhs)
+                        if c_rhs is not None and c_rhs >= 0:
+                            if isinstance(op, (ast.Eq, ast.GtE)):
+                                min_len = c_rhs
+                            elif isinstance(op, ast.Gt):
+                                min_len = c_rhs + 1
+                    else:
+                        len_seqs = self._extract_len_targets(rhs)
+                        if len_seqs:
+                            c_lhs = _opt_analysis._is_exact_int_const(lhs)
+                            if c_lhs is not None and c_lhs >= 0:
+                                if isinstance(op, (ast.Eq, ast.LtE)):
+                                    min_len = c_lhs
+                                elif isinstance(op, ast.Lt):
+                                    min_len = c_lhs + 1
+                    if min_len is not None and min_len > 0:
+                        for s in len_seqs:
+                            seq_mins[s] = max(seq_mins.get(s, 0), min_len)
 
                 if isinstance(op, (ast.Lt, ast.LtE)):
                     dec = _opt_analysis.decompose_affine_index(lhs)
@@ -2841,9 +2949,14 @@ class MojoASTTranspiler:
     def _check_subscript_safety(self, seq_name: str, slice_node: ast.expr) -> str:
         if seq_name not in self.ro_seqs and seq_name not in self.plus_len_seqs:
             return "checked"
+        _sl_loc = (seq_name, getattr(slice_node, "lineno", -1), getattr(slice_node, "col_offset", -1))
+        if _sl_loc in self.bounded_inbounds_slices:
+            return "inbounds"
         iv = _opt_analysis.eval_int_interval(slice_node, self.int_intervals, self.pure_int_vars)
         if iv is not None and iv[0] >= 0:
             if seq_name in self.fixed_seq_lens and iv[1] < self.fixed_seq_lens[seq_name]:
+                return "inbounds"
+            if seq_name in self.seq_min_lens and iv[1] < self.seq_min_lens[seq_name]:
                 return "inbounds"
         dec = _opt_analysis.decompose_affine_index(slice_node)
         if dec is not None:
@@ -2851,6 +2964,8 @@ class MojoASTTranspiler:
             if bvar is None:
                 if delta >= 0:
                     if seq_name in self.fixed_seq_lens and delta < self.fixed_seq_lens[seq_name]:
+                        return "inbounds"
+                    if seq_name in self.seq_min_lens and delta < self.seq_min_lens[seq_name]:
                         return "inbounds"
                     if (
                         delta == 0
@@ -2960,7 +3075,8 @@ class MojoASTTranspiler:
         reassigned_vars: Set[str],
         ptr_coll_names: Optional[Dict[str, str]] = None,
         bytespan_param: Optional[str] = None,
-        bounded_guard: Optional[Tuple[str, List[str], List[str], Set[Tuple[int, int]]]] = None,
+        bounded_guard: Optional[Tuple[str, List[str], List[str], Set[Tuple[int, int]], Set[Tuple[int, int]]]] = None,
+        bounded_inbounds: Optional[Set[Tuple[str, int, int]]] = None,
     ) -> Tuple[List[str], str]:
         self.scopes = [set()]
         self.var_types.clear()
@@ -3122,6 +3238,7 @@ class MojoASTTranspiler:
             self.ro_seqs.add(_bsv)
         self.bound_facts = {}
         self.var_min_val = {}
+        self.seq_min_lens = {}
         self.cse_ord_map = {}
         self._proven_safe_int_depth = 0
         self._tmp_counter = 0
@@ -3270,14 +3387,14 @@ class MojoASTTranspiler:
             snap_vt = dict(self.var_types)
             snap_st_lens = dict(self.static_tuple_lens)
             snap_ro = set(self.ro_seqs)
-            snap_bf, snap_mv = self._snapshot_bounds()
+            snap_bounds = self._snapshot_bounds()
 
             def _emit_dp_body(stack_sz: int, use_ascii: bool) -> None:
                 self.scopes = [set(s) for s in snap_scopes]
                 self.var_types = dict(snap_vt)
                 self.static_tuple_lens = dict(snap_st_lens)
                 self.ro_seqs = set(snap_ro)
-                self._restore_bounds((snap_bf, snap_mv))
+                self._restore_bounds(snap_bounds)
                 self.dp_stack_mode = True
                 self.dp_stack_size = stack_sz
                 self.dp_ascii_ptrs = {p: f"_dp_aptr_{p}_{stack_sz}" for p in dp_ascii_params} if use_ascii else {}
@@ -3334,7 +3451,7 @@ class MojoASTTranspiler:
             self.var_types = dict(snap_vt)
             self.static_tuple_lens = dict(snap_st_lens)
             self.ro_seqs = set(snap_ro)
-            self._restore_bounds((snap_bf, snap_mv))
+            self._restore_bounds(snap_bounds)
 
             body_lines.append("    else:")
             self.indent_level += 1
@@ -3363,12 +3480,14 @@ class MojoASTTranspiler:
                     body_lines.append(f"        return {slow_callee}({', '.join(fwd_names)})")
                 self.bounded_safe_binops = b_safe_ops
                 self.bounded_nonneg_slices = b_nonneg_slices
+            self.bounded_inbounds_slices = bounded_inbounds or set()
             try:
                 for stmt in func_def.body:
                     body_lines.append(self.visit_stmt(stmt))
             finally:
                 self.bounded_safe_binops = set()
                 self.bounded_nonneg_slices = set()
+                self.bounded_inbounds_slices = set()
         if self.slice_list_ret_var is not None:
             sig_args.append("_hl_uraw: Int = 0")
             sig_args.append("_hl_mat: Int = 0")
@@ -3466,17 +3585,49 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
             use_origin_on_ptr = plan is not None and bool(plan.scalar and plan.returned)
             if use_origin_on_ptr:
                 self.origin_plan = plan
+            ptr_l_bounds = self.helper_list_bounds.get(func_def.name)
+            ptr_inbounds: Set[Tuple[str, int, int]] = set()
+            ptr_b_info = _opt_analysis.prove_bounded_int_ops(
+                func_def,
+                args,
+                fn_st_lists,
+                list_elem_bounds=ptr_l_bounds,
+                out_inbounds_slices=ptr_inbounds,
+                allow_zero_int_params=True,
+            )
+            ptr_b_guard = None
+            ptr_ib_arg: Optional[Set[Tuple[str, int, int]]] = None
+            if ptr_b_info is not None and not ptr_b_info[0] and not ptr_b_info[1]:
+                ptr_b_guard = ("", [], [], ptr_b_info[2], ptr_b_info[3])
+                ptr_ib_arg = ptr_inbounds
             try:
                 ptr_args_def, ptr_body_code = self._transpile_body(
-                    copy.deepcopy(func_def), args, subscripted_args, reassigned_vars, safe_ptr_names
+                    copy.deepcopy(func_def),
+                    args,
+                    subscripted_args,
+                    reassigned_vars,
+                    safe_ptr_names,
+                    bounded_guard=ptr_b_guard,
+                    bounded_inbounds=ptr_ib_arg,
                 )
             finally:
                 self.origin_plan = None
                 self.ptr_np_tracking = False
                 self.ptr_np_prefix = ""
                 self.ptr_np_vars = set()
+            _RAISE_MARKERS = (
+                "raise ", "_checked_", "_raise_", "_capi_", "_py_int", "_py_ord", "_py_chr",
+                "_str_", "String", "_PyStr", "_ByteBuf", ".get_cp(", ".get_ord(",
+                ".slice_step(", ".to_pyobject_ptr(", "_unqualified_math", "PythonObject", "_hl_mat",
+            )
+            _no_raise_markers = not any(m in ptr_body_code for m in _RAISE_MARKERS)
+            _called_mods = re.findall(r"\b(_(?:ptr|native)_[A-Za-z0-9_]+)\s*\(", ptr_body_code)
+            _no_raise_calls = all(cm in self.nonraising_ptr_funcs for cm in _called_mods)
+            _raises_kw = "" if (_no_raise_markers and _no_raise_calls) else " raises"
+            if _raises_kw == "":
+                self.nonraising_ptr_funcs.add(f"_ptr_{func_def.name}")
             _ptr_deco = "@always_inline\n" if is_small_helper else ""
-            ptr_native_code = f"""{_ptr_deco}def _ptr_{func_def.name}({", ".join(ptr_args_def)}) raises -> Tuple[{ret_mojo_type}, Int, Int, Bool]:
+            ptr_native_code = f"""{_ptr_deco}def _ptr_{func_def.name}({", ".join(ptr_args_def)}){_raises_kw} -> Tuple[{ret_mojo_type}, Int, Int, Bool]:
 {ptr_body_code}"""
 
         context_name = self.return_origins[func_def.name].prefix + "_context"
@@ -3943,8 +4094,14 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             # shortcut, excluding the single-digit allocating fast path.
             lines,left,lt,ls=self._origin_expr(source.left)
             lv,rv,value,tag,slot,ua,ub,da,db,ha,hb=(plan.temporary() for _ in range(11))
+            _mod_loc = (getattr(source, "lineno", -1), getattr(source, "col_offset", -1))
+            _rc_mod = _opt_analysis._is_exact_int_const(source.right)
+            if _mod_loc in self.bounded_safe_binops and _rc_mod is not None and _rc_mod > 0:
+                _mod_expr = f"({lv} & {_rc_mod - 1})" if (_rc_mod & (_rc_mod - 1)) == 0 else f"({lv} % {_rc_mod})"
+            else:
+                _mod_expr = f"_checked_mod({lv}, {rv})"
             lines += [emit(f"var {lv} = {left}"),emit(f"var {rv} = {self.visit_expr(source.right)}"),
-                emit(f"var {value} = _checked_mod({lv}, {rv})"),
+                emit(f"var {value} = {_mod_expr}"),
                 emit(f"var {ua} = UInt64({lv}) if {lv} >= 0 else UInt64(-1 - {lv}) + 1"),
                 emit(f"var {ub} = UInt64({rv}) if {rv} >= 0 else UInt64(-1 - {rv}) + 1"),
                 emit(f"var {da} = 0 if {ua} == 0 else (1 if {ua} < 1073741824 else (2 if {ua} < 1152921504606846976 else 3))"),
@@ -4018,6 +4175,25 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             callee_plan=self.return_origins[callee]
             if node.keywords or len(node.args)!=len(callee_plan.arguments) or not callee_plan.scalar or callee_plan.reason:
                 raise ASTTranspileError("Unproven helper return provenance")
+            if (
+                len(node.args) == 1
+                and isinstance(node.args[0], ast.Name)
+                and node.args[0].id in self.stack_reused_lists
+                and callee in self.ptr_single_arg_funcs
+            ):
+                _rl_a = node.args[0].id
+                _ptr_call = f"_ptr_{callee}(_rl_ptr(_rl_st_{_rl_a}.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_{_rl_a}, _rl_cnt_{_rl_a}), _rl_cnt_{_rl_a}, False)"
+                if not callee_plan.returned:
+                    value = plan.temporary()
+                    return [emit(f"var {value} = {_ptr_call}[0]")], value, "-1", "-1"
+                result, tag, slot, value = (plan.temporary() for _ in range(4))
+                lines = [
+                    emit(f"var {result} = {_ptr_call}"),
+                    emit(f"var {tag} = -1 if {result}[1] == 0 else {result}[1]"),
+                    emit(f"var {slot} = -1 if {result}[1] == 0 else {result}[2]"),
+                    emit(f"var {value} = {result}[0]"),
+                ]
+                return lines, value, tag, slot
             lines=[]
             values=[]
             owners=[]
@@ -4901,7 +5077,11 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     self._invalidate_bounds({var_name})
                     return f"{self.indent()}{var_name} = _checked_np_div({var_name}, {l_np}, {expr_code}, {r_np})"
             if isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
-                if self._proven_safe_int_depth > 0 and var_name in self.pure_int_vars and _opt_analysis.is_pure_int_expr(node.value, self.pure_int_vars):
+                _aug_loc = (getattr(node, "lineno", -1), getattr(node, "col_offset", -1))
+                if (
+                    (_aug_loc in self.bounded_safe_binops)
+                    or (self._proven_safe_int_depth > 0 and var_name in self.pure_int_vars and _opt_analysis.is_pure_int_expr(node.value, self.pure_int_vars))
+                ):
                     op_sym = self.visit_op(node.op)
                     self._invalidate_bounds({var_name})
                     return f"{self.indent()}{var_name} {op_sym}= {expr_code}"
@@ -5758,6 +5938,11 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             elif isinstance(node.op, ast.Mod):
                 _rc = _opt_analysis._is_exact_int_const(node.right)
                 if _rc is not None and _rc > 0:
+                    _bin_loc = (getattr(node, "lineno", -1), getattr(node, "col_offset", -1))
+                    if _bin_loc in self.bounded_safe_binops:
+                        if (_rc & (_rc - 1)) == 0:
+                            return f"({left} & {_rc - 1})"
+                        return f"({left} % {_rc})"
                     _eff_ivs = self._effective_int_intervals()
                     _liv = _opt_analysis._eval_int_interval_with_cond_mins(node.left, _eff_ivs, self.pure_int_vars, self.var_min_val)
                     if _liv is not None and _liv[0] >= 0:
@@ -6077,6 +6262,26 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             a_expr = f"{a_expr}.to_string()"
                         arg_strs.append(a_expr)
                     return f"{obj}.{node.func.attr}({', '.join(arg_strs)})"
+                elif node.func.attr == "join":
+                    if len(node.args) != 1 or node.keywords:
+                        raise ASTTranspileError("str.join() expects a single positional sequence argument")
+                    sep_expr = self.visit_expr(node.func.value)
+                    if isinstance(node.func.value, ast.Name) and self.var_types.get(node.func.value.id) == "_PyStr":
+                        sep_expr = f"{sep_expr}.to_string()"
+                    parts_node = node.args[0]
+                    if isinstance(parts_node, ast.List):
+                        elts = [
+                            (f"{self.visit_expr(e)}.to_string()" if (isinstance(e, ast.Name) and self.var_types.get(e.id) == "_PyStr") else self.visit_expr(e))
+                            for e in parts_node.elts
+                        ]
+                        if not elts:
+                            return 'String("")'
+                        if len(elts) == 1:
+                            return f"String({elts[0]})"
+                        parts_expr = "[" + ", ".join(f"String({el})" for el in elts) + "]"
+                    else:
+                        parts_expr = self.visit_expr(parts_node)
+                    return f"_str_join({sep_expr}, {parts_expr})"
                 elif isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
                     if not _return_origin.native_math_call(node):
                         return "_unqualified_math()"
@@ -6221,6 +6426,11 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
                 byte_stream_plans[fn.name] = bs_plan
                 bytespan_helpers_called |= bs_plan["span_helpers_called"]
 
+    helper_names_set = {fn.name for fn in helper_nodes}
+    helper_list_bounds = _opt_analysis.collect_caller_list_elem_bounds(
+        all_nodes_list, helper_names_set, parse_type_annotation, _borrowed_list_is_read_only
+    )
+
     transpiler = MojoASTTranspiler(
         mod_name,
         known_funcs=all_func_names,
@@ -6232,13 +6442,29 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         byte_stream_plans=byte_stream_plans,
         func_map=func_map,
         called_funcs={c for targets in calls.values() for c in targets},
+        helper_list_bounds=helper_list_bounds,
     )
     export_regs = []
     wrappers = []
     native_funcs = []
 
-    # First, transpile unexported helper functions as native functions
-    for node in helper_nodes:
+    # First, transpile unexported helper functions bottom-up (callees before callers)
+    ordered_helpers: List[ast.FunctionDef] = []
+    seen_helpers: Set[str] = set()
+    helper_by_name = {h.name: h for h in helper_nodes}
+    def _visit_helper_order(hname: str, stack: Set[str]) -> None:
+        if hname in seen_helpers or hname in stack or hname not in helper_by_name:
+            return
+        stack.add(hname)
+        for dep in calls.get(hname, ()):
+            _visit_helper_order(dep, stack)
+        stack.discard(hname)
+        seen_helpers.add(hname)
+        ordered_helpers.append(helper_by_name[hname])
+    for hnode in helper_nodes:
+        _visit_helper_order(hnode.name, set())
+
+    for node in ordered_helpers:
         _, _, nat = transpiler.transpile_function_components(node)
         if node.name not in restricted:
             native_funcs.append(nat)

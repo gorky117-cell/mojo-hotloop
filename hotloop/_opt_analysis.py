@@ -17,7 +17,7 @@
 constant table promotion, and zero-copy _PyStr parameter propagation."""
 
 import ast
-from typing import Dict, List, Optional, Set, Tuple, Any
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 _INT62_MAX = 1 << 62
 _INT62_MIN = -(1 << 62)
@@ -142,24 +142,38 @@ def static_tuple_int_range(lst: ast.List) -> Optional[Tuple[int, int]]:
     return (lo, hi)
 
 
-def is_pure_int_expr(node: ast.expr, pure_int_vars: Set[str]) -> bool:
+def is_pure_int_expr(
+    node: ast.expr,
+    pure_int_vars: Set[str],
+    int_static_tuples: Optional[Set[str]] = None,
+) -> bool:
     if _is_exact_int_const(node) is not None:
         return True
     if isinstance(node, ast.Name):
         return node.id in pure_int_vars
+    if (
+        int_static_tuples
+        and isinstance(node, ast.Subscript)
+        and not isinstance(node.slice, ast.Slice)
+        and isinstance(node.value, ast.Name)
+        and node.value.id in int_static_tuples
+    ):
+        return True
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
         if node.func.id == "len" and len(node.args) == 1:
             return True
         if node.func.id in ("min", "max") and len(node.args) >= 2:
-            return all(is_pure_int_expr(a, pure_int_vars) for a in node.args)
+            return all(is_pure_int_expr(a, pure_int_vars, int_static_tuples) for a in node.args)
         if node.func.id == "abs" and len(node.args) == 1:
-            return is_pure_int_expr(node.args[0], pure_int_vars)
+            return is_pure_int_expr(node.args[0], pure_int_vars, int_static_tuples)
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd, ast.Invert)):
-        return is_pure_int_expr(node.operand, pure_int_vars)
+        return is_pure_int_expr(node.operand, pure_int_vars, int_static_tuples)
     if isinstance(node, ast.BinOp) and isinstance(
         node.op, (ast.Add, ast.Sub, ast.Mult, ast.BitAnd, ast.BitOr, ast.BitXor, ast.Mod, ast.FloorDiv)
     ):
-        return is_pure_int_expr(node.left, pure_int_vars) and is_pure_int_expr(node.right, pure_int_vars)
+        return is_pure_int_expr(node.left, pure_int_vars, int_static_tuples) and is_pure_int_expr(
+            node.right, pure_int_vars, int_static_tuples
+        )
     return False
 
 
@@ -308,6 +322,12 @@ def analyze_int_intervals(
             else:
                 blocked.add(st.target.id)
 
+    int_st_names = {
+        k
+        for k, (et, _, lst) in static_tuples.items()
+        if et == "Int" and isinstance(lst, ast.List) and all(_is_exact_int_const(e) is not None for e in lst.elts)
+    } | {name for name, _, _, et in args if et == "int"}
+
     # Fixed point discovery of unannotated int assignments
     for _ in range(5):
         changed = False
@@ -316,7 +336,7 @@ def analyze_int_intervals(
                 v = st.targets[0].id
                 if v in blocked:
                     continue
-                if is_pure_int_expr(st.value, pure_int_vars):
+                if is_pure_int_expr(st.value, pure_int_vars, int_st_names):
                     if v not in pure_int_vars:
                         pure_int_vars.add(v)
                         changed = True
@@ -328,7 +348,7 @@ def analyze_int_intervals(
                 v = st.target.id
                 if v in blocked:
                     continue
-                if isinstance(st.op, ast.Div) or not is_pure_int_expr(st.value, pure_int_vars):
+                if isinstance(st.op, ast.Div) or not is_pure_int_expr(st.value, pure_int_vars, int_st_names):
                     pure_int_vars.discard(v)
                     blocked.add(v)
                     changed = True
@@ -469,18 +489,35 @@ def prove_bounded_int_ops(
     args: List[Tuple[str, str, str, Optional[str]]],
     static_tuples: Dict[str, Tuple[str, int, ast.List]],
     param_bound: int = 1 << 40,
-) -> Optional[Tuple[List[str], List[str], Set[Tuple[int, int]]]]:
+    list_elem_bounds: Optional[Dict[str, Tuple[int, int]]] = None,
+    out_inbounds_slices: Optional[Set[Tuple[str, int, int]]] = None,
+    allow_zero_int_params: bool = False,
+) -> Optional[Tuple[List[str], List[str], Set[Tuple[int, int]], Set[Tuple[int, int]]]]:
     """
     Flow-sensitive interval proof assuming non-bool scalar `int` parameters lie in
     `[-param_bound, param_bound]` and sequence lengths lie in `[0, param_bound]`.
 
-    Returns `(int_param_names, seq_param_names, safe_binop_locs)` if at least one
-    loop `BinOp(+, -, *)` not statically proven without parameter bounds becomes
+    Returns `(int_param_names, seq_param_names, safe_binop_locs, nonneg_slice_locs)` if
     proven within `[-2^58, 2^58]`; otherwise returns `None`.
     """
+    st_elem_bounds: Dict[str, Tuple[int, int]] = {}
+    for st_name, (st_t, _, st_list) in static_tuples.items():
+        if st_t == "Int" and isinstance(st_list, ast.List) and st_list.elts:
+            st_vals: List[int] = []
+            ok_st = True
+            for el in st_list.elts:
+                cv = _is_exact_int_const(el)
+                if cv is None:
+                    ok_st = False
+                    break
+                st_vals.append(cv)
+            if ok_st and st_vals:
+                st_elem_bounds[st_name] = (min(st_vals), max(st_vals))
+
     int_params = [name for name, py_t, _, elem_t in args if elem_t is None and py_t == "int"]
     seq_params = [name for name, py_t, _, elem_t in args if py_t == "str" or elem_t is not None]
-    if not (1 <= len(int_params) <= 4):
+    has_elem_knowledge = bool(list_elem_bounds or st_elem_bounds)
+    if not (1 <= len(int_params) <= 4) and not (allow_zero_int_params and len(int_params) == 0 and has_elem_knowledge):
         return None
     body_mod = ast.Module(body=func_def.body, type_ignores=[])
     if not any(isinstance(n, (ast.For, ast.While)) for n in ast.walk(body_mod)):
@@ -489,6 +526,42 @@ def prove_bounded_int_ops(
     pure_int_vars, base_ivs = analyze_int_intervals(func_def, args, static_tuples)
     if not all(p in pure_int_vars for p in int_params):
         return None
+
+    # Track un-reassigned length aliases `n = len(seq)` for read-only sequence parameters.
+    write_counts: Dict[str, int] = {}
+    mutated_seqs: Set[str] = set()
+    for n in ast.walk(body_mod):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            write_counts[n.id] = write_counts.get(n.id, 0) + 1
+            mutated_seqs.add(n.id)
+        elif isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name):
+            write_counts[n.target.id] = write_counts.get(n.target.id, 0) + 1
+            mutated_seqs.add(n.target.id)
+        elif isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store) and isinstance(n.value, ast.Name):
+            mutated_seqs.add(n.value.id)
+        elif isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name):
+            if n.func.attr in ("append", "clear", "extend", "insert", "pop", "remove", "sort", "reverse"):
+                mutated_seqs.add(n.func.value.id)
+    single_len_vars: Dict[str, List[str]] = {}
+    for st in func_def.body:
+        rhs = st.value if isinstance(st, (ast.Assign, ast.AnnAssign)) else None
+        tgt = (
+            st.target.id
+            if (isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name))
+            else (st.targets[0].id if (isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name)) else None)
+        )
+        if (
+            tgt is not None
+            and write_counts.get(tgt, 0) == 1
+            and isinstance(rhs, ast.Call)
+            and isinstance(rhs.func, ast.Name)
+            and rhs.func.id == "len"
+            and len(rhs.args) == 1
+            and isinstance(rhs.args[0], ast.Name)
+        ):
+            sname = rhs.args[0].id
+            if sname in seq_params and sname not in mutated_seqs:
+                single_len_vars.setdefault(sname, []).append(tgt)
 
     _SAFE = 1 << 58
     _TOP = (None, None)
@@ -538,9 +611,15 @@ def prove_bounded_int_ops(
             if node.id not in pure_int_vars:
                 return _TOP
             return env.get(node.id, _TOP)
+        if isinstance(node, ast.Subscript) and not isinstance(node.slice, ast.Slice) and isinstance(node.value, ast.Name):
+            sn = node.value.id
+            if sn in st_elem_bounds:
+                return st_elem_bounds[sn]
+            if list_elem_bounds and sn in list_elem_bounds:
+                return list_elem_bounds[sn]
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id == "len" and len(node.args) == 1:
-                return (0, param_bound)
+                return (0, None if (allow_zero_int_params and len(int_params) == 0) else param_bound)
             if node.func.id in ("min", "max") and len(node.args) >= 2:
                 subs = [_eval_bounded(a, env) for a in node.args]
                 los = [s[0] for s in subs]
@@ -566,6 +645,11 @@ def prove_bounded_int_ops(
                 c_r = _is_exact_int_const(node.right)
                 if c_r is not None and c_r >= 0:
                     return (0, min(c_r, _SAFE))
+            if isinstance(node.op, ast.Mod):
+                c_r = _is_exact_int_const(node.right)
+                if c_r is not None and c_r > 0 and l[0] is not None and l[0] >= 0:
+                    hi = min(l[1], c_r - 1) if l[1] is not None else (c_r - 1)
+                    return (0, min(hi, _SAFE))
             if isinstance(node.op, ast.Add):
                 lo = None if (l[0] is None or r[0] is None) else l[0] + r[0]
                 hi = None if (l[1] is None or r[1] is None) else l[1] + r[1]
@@ -652,6 +736,7 @@ def prove_bounded_int_ops(
 
     op_bounds: Dict[Tuple[int, int], bool] = {}
     slice_bounds: Dict[Tuple[int, int], bool] = {}
+    inbounds_map: Dict[Tuple[str, int, int], bool] = {}
 
     def _check_expr_ops(expr: Optional[ast.AST], env, in_loop: bool) -> None:
         if expr is None or env is None:
@@ -668,6 +753,13 @@ def prove_bounded_int_ops(
                     and w[0] is not None and w[1] is not None and -_SAFE <= w[0] and w[1] <= _SAFE
                 )
                 op_bounds[loc] = op_bounds.get(loc, True) and ok
+        elif isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mod):
+            loc = (getattr(expr, "lineno", -1), getattr(expr, "col_offset", -1))
+            c_r = _is_exact_int_const(expr.right)
+            if loc[0] >= 0 and loc[1] >= 0 and c_r is not None and c_r > 0:
+                l = _eval_bounded(expr.left, env)
+                ok = l[0] is not None and l[1] is not None and 0 <= l[0] and l[1] <= _SAFE
+                op_bounds[loc] = op_bounds.get(loc, True) and ok
         elif isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice) and expr.slice.step is None:
             loc = (getattr(expr, "lineno", -1), getattr(expr, "col_offset", -1))
             if loc[0] >= 0 and loc[1] >= 0:
@@ -675,6 +767,20 @@ def prove_bounded_int_ops(
                 hi_s = (0, 0) if expr.slice.upper is None else _eval_bounded(expr.slice.upper, env)
                 s_ok = (lo_s[0] is not None and lo_s[0] >= 0 and hi_s[0] is not None and hi_s[0] >= 0)
                 slice_bounds[loc] = slice_bounds.get(loc, True) and s_ok
+        elif isinstance(expr, ast.Subscript) and not isinstance(expr.slice, ast.Slice) and isinstance(expr.value, ast.Name):
+            sn = expr.value.id
+            sl = expr.slice
+            sloc = (sn, getattr(sl, "lineno", -1), getattr(sl, "col_offset", -1))
+            if sloc[1] >= 0 and sloc[2] >= 0:
+                siv = _eval_bounded(sl, env)
+                min_slen = static_tuples[sn][1] if sn in static_tuples else -1
+                if min_slen < 0 and sn in single_len_vars:
+                    for lv in single_len_vars[sn]:
+                        liv = env.get(lv, _TOP)
+                        if liv[0] is not None and liv[0] > min_slen:
+                            min_slen = liv[0]
+                i_ok = (siv[0] is not None and siv[1] is not None and 0 <= siv[0] and siv[1] < min_slen)
+                inbounds_map[sloc] = inbounds_map.get(sloc, True) and i_ok
         for ch in ast.iter_child_nodes(expr):
             _check_expr_ops(ch, env, in_loop)
 
@@ -734,6 +840,18 @@ def prove_bounded_int_ops(
                     _check_expr_ops(st.value, cur, in_loop)
                 if isinstance(st.target, ast.Name) and st.target.id in pure_int_vars:
                     fake = ast.BinOp(left=ast.Name(id=st.target.id, ctx=ast.Load()), op=st.op, right=st.value)
+                    if record and isinstance(st.op, (ast.Add, ast.Sub, ast.Mult)):
+                        aloc = (getattr(st, "lineno", -1), getattr(st, "col_offset", -1))
+                        if aloc[0] >= 0 and aloc[1] >= 0:
+                            l_a = _eval_bounded(fake.left, cur)
+                            r_a = _eval_bounded(fake.right, cur)
+                            w_a = _eval_bounded(fake, cur)
+                            ok_a = (
+                                l_a[0] is not None and l_a[1] is not None and -_SAFE <= l_a[0] and l_a[1] <= _SAFE
+                                and r_a[0] is not None and r_a[1] is not None and -_SAFE <= r_a[0] and r_a[1] <= _SAFE
+                                and w_a[0] is not None and w_a[1] is not None and -_SAFE <= w_a[0] and w_a[1] <= _SAFE
+                            )
+                            op_bounds[aloc] = op_bounds.get(aloc, True) and ok_a
                     cur[st.target.id] = _eval_bounded(fake, cur)
                 else:
                     for t in _target_names(st):
@@ -796,16 +914,77 @@ def prove_bounded_int_ops(
                         s_iv = _eval_bounded(rargs[0], cur)
                         e_iv = _eval_bounded(rargs[1], cur)
                         r_iv = (s_iv[0], (e_iv[1] - 1) if e_iv[1] is not None else None)
+                # Additive loop accumulators with small proven trip counts keep exact linear bounds.
+                fixed_accs: Dict[str, Tuple[int, int]] = {}
+                if r_iv[0] is not None and r_iv[1] is not None and 0 <= r_iv[0] and r_iv[1] <= 1024:
+                    trips = max(0, r_iv[1] - r_iv[0] + 1)
+                    aug_only: Dict[str, bool] = {}
+                    for body_s in st.body:
+                        for sub in ast.walk(body_s):
+                            if isinstance(sub, (ast.For, ast.While)):
+                                for ns in _target_names(sub):
+                                    aug_only[ns] = False
+                            elif isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Name) and isinstance(sub.op, (ast.Add, ast.Sub)):
+                                vn = sub.target.id
+                                if vn in pure_int_vars and vn not in aug_only:
+                                    aug_only[vn] = not any(isinstance(r, ast.Name) and r.id == vn for r in ast.walk(sub.value))
+                                elif vn in aug_only:
+                                    aug_only[vn] = False
+                            elif isinstance(sub, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                                for ns in _target_names(sub):
+                                    aug_only[ns] = False
+                    cand_accs: List[str] = []
+                    for vn, ok_aug in aug_only.items():
+                        if not ok_aug:
+                            continue
+                        a_iv = cur.get(vn, _TOP)
+                        if a_iv[0] is None or a_iv[1] is None:
+                            continue
+                        # Verify vn is not read anywhere outside its own AugAssign LHS in st.body
+                        read_elsewhere = False
+                        for body_s in st.body:
+                            for sub in ast.walk(body_s):
+                                if isinstance(sub, ast.Name) and sub.id == vn and isinstance(sub.ctx, ast.Load):
+                                    read_elsewhere = True
+                                    break
+                            if read_elsewhere:
+                                break
+                        if not read_elsewhere:
+                            cand_accs.append(vn)
+                    if cand_accs:
+                        trial_in = dict(head)
+                        if tname in pure_int_vars:
+                            trial_in[tname] = r_iv
+                        for vn in cand_accs:
+                            trial_in[vn] = (0, 0)
+                        t_ft, t_b, t_c = _run_stmts(st.body, trial_in, True, False)
+                        t_back = _join_env(_join_env(t_ft, t_c), t_b)
+                        if t_back is not None:
+                            for vn in cand_accs:
+                                a0, a1 = cur[vn]
+                                d_lo, d_hi = t_back.get(vn, _TOP)
+                                if d_lo is not None and d_hi is not None and a0 is not None and a1 is not None:
+                                    lo_b = a0 + trips * min(0, d_lo)
+                                    hi_b = a1 + trips * max(0, d_hi)
+                                    if -_SAFE <= lo_b and hi_b <= _SAFE:
+                                        fixed_accs[vn] = (lo_b, hi_b)
                 for it in range(6):
                     b_in = dict(head)
                     if tname in pure_int_vars:
                         b_in[tname] = r_iv
+                    for vn, f_iv in fixed_accs.items():
+                        b_in[vn] = f_iv
                     b_ft, b_b, b_c = _run_stmts(st.body, b_in, True, False)
                     all_brk = _join_env(all_brk, b_b)
                     back = _join_env(b_ft, b_c)
                     nxt = _join_env(cur, back)
+                    if nxt is not None:
+                        for vn, f_iv in fixed_accs.items():
+                            nxt[vn] = f_iv
                     if it >= 3 and nxt is not None:
                         for k in list(nxt.keys()):
+                            if k in fixed_accs:
+                                continue
                             olo, ohi = head.get(k, _TOP)
                             nlo, nhi = nxt[k]
                             wlo = None if (olo is None or (nlo is not None and nlo < olo)) else nlo
@@ -816,10 +995,14 @@ def prove_bounded_int_ops(
                     head = nxt
                 else:
                     head = {k: _TOP for k in pure_int_vars}
+                    for vn, f_iv in fixed_accs.items():
+                        head[vn] = f_iv
                 if record:
                     b_in = dict(head)
                     if tname in pure_int_vars:
                         b_in[tname] = r_iv
+                    for vn, f_iv in fixed_accs.items():
+                        b_in[vn] = f_iv
                     _run_stmts(st.body, b_in, True, True)
                 cur = _join_env(head, all_brk)
                 continue
@@ -834,8 +1017,15 @@ def prove_bounded_int_ops(
     newly_safe: Set[Tuple[int, int]] = set()
     for loc, is_ok in op_bounds.items():
         if is_ok:
-            # Verify it isn't already statically proven in base_ivs? If base_ivs proved it, no need to trigger guard.
             newly_safe.add(loc)
+    newly_inbounds: Set[Tuple[str, int, int]] = {sloc for sloc, is_ok in inbounds_map.items() if is_ok}
+    if out_inbounds_slices is not None:
+        out_inbounds_slices.update(newly_inbounds)
+    nonneg_slices = {loc for loc, is_ok in slice_bounds.items() if is_ok}
+    if len(int_params) == 0 and allow_zero_int_params:
+        if not newly_safe and not newly_inbounds:
+            return None
+        return ([], [], newly_safe, nonneg_slices)
     # Only enable entry guard if at least one loop op was NOT statically bounded by base_ivs
     if not newly_safe:
         return None
@@ -848,7 +1038,6 @@ def prove_bounded_int_ops(
                 break
     if not need_guard:
         return None
-    nonneg_slices = {loc for loc, is_ok in slice_bounds.items() if is_ok}
     return (int_params, seq_params, newly_safe, nonneg_slices)
 
 
@@ -2976,3 +3165,183 @@ def _is_nonneg_guard_or_assign_var(
                                 continue
         return False
     return True
+
+
+def collect_caller_list_elem_bounds(
+    all_funcs: List[ast.FunctionDef],
+    helper_names: Set[str],
+    parse_type_fn: Callable[[Optional[ast.AST]], Tuple[str, str, Optional[str]]],
+    is_ro_list_fn: Callable[[ast.FunctionDef, str], bool],
+) -> Dict[str, Dict[str, Tuple[int, int]]]:
+    """
+    Inter-procedural proof for unexported helper `list[int]` parameters:
+    returns `{helper_name: {param_name: (lo, hi)}}` when every module call site passes
+    a local `list[int]` variable whose appended elements all provably lie in `[lo, hi]`.
+    """
+    func_map = {fn.name: fn for fn in all_funcs}
+    helper_int_params: Dict[str, List[Tuple[int, str]]] = {}
+    for hname in helper_names:
+        hfn = func_map.get(hname)
+        if hfn is None:
+            continue
+        p_list: List[Tuple[int, str]] = []
+        for idx, arg in enumerate(hfn.args.args):
+            _, _, elem_t = parse_type_fn(arg.annotation)
+            if elem_t == "int" and is_ro_list_fn(hfn, arg.arg):
+                p_list.append((idx, arg.arg))
+        if p_list:
+            helper_int_params[hname] = p_list
+    if not helper_int_params:
+        return {}
+
+    # Reject helpers referenced outside direct `helper(...)` calls
+    non_direct_helpers: Set[str] = set()
+    for fn in all_funcs:
+        call_func_ids = {id(n.func) for n in ast.walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Name) and n.id in helper_int_params and id(n) not in call_func_ids:
+                non_direct_helpers.add(n.id)
+
+    # Analyze each caller function's local list[int] element intervals
+    caller_local_bounds: Dict[str, Dict[str, Tuple[int, int]]] = {}
+    for fn in all_funcs:
+        params = {a.arg for a in fn.args.args}
+        fn_st_lists = collect_static_tuple_lists(fn)
+        pure_ints, base_ivs = analyze_int_intervals(fn, [(a.arg, *parse_type_fn(a.annotation)) for a in fn.args.args], fn_st_lists)
+        init_empty: Set[str] = set()
+        bad_lists: Set[str] = set(params)
+        elem_ivs: Dict[str, List[Tuple[int, int]]] = {}
+
+        def _is_empty_list_node(e: Optional[ast.expr]) -> bool:
+            return isinstance(e, ast.List) and len(e.elts) == 0
+
+        def _append_iv(arg_e: ast.expr, ascii_digs: Set[str]) -> Optional[Tuple[int, int]]:
+            if isinstance(arg_e, ast.Call) and isinstance(arg_e.func, ast.Name):
+                if arg_e.func.id == "int" and len(arg_e.args) == 1 and isinstance(arg_e.args[0], ast.Name):
+                    if arg_e.args[0].id in ascii_digs:
+                        return (0, 9)
+            if (
+                isinstance(arg_e, ast.BinOp)
+                and isinstance(arg_e.op, ast.Sub)
+                and isinstance(arg_e.left, ast.Call)
+                and isinstance(arg_e.left.func, ast.Name)
+                and arg_e.left.func.id == "ord"
+                and len(arg_e.left.args) == 1
+                and isinstance(arg_e.left.args[0], ast.Name)
+                and arg_e.left.args[0].id in ascii_digs
+                and _is_exact_int_const(arg_e.right) == 48
+            ):
+                return (0, 9)
+            iv = eval_int_interval(arg_e, base_ivs, pure_ints)
+            if iv is not None and -1_000_000 <= iv[0] and iv[1] <= 1_000_000:
+                return iv
+            return None
+
+        # Collect ascii digit guards enclosing statements and reject unknown mutations on local lists
+        str_names: Set[str] = {a.arg for a in fn.args.args if parse_type_fn(a.annotation)[0] == "str"}
+        for n in ast.walk(fn):
+            if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name):
+                if parse_type_fn(n.annotation)[0] == "str":
+                    str_names.add(n.target.id)
+
+        append_call_ids: Set[int] = set()
+        clear_call_ids: Set[int] = set()
+
+        def _scan_stmts(stmts: List[ast.stmt], ascii_digs: Set[str]) -> None:
+            for st in stmts:
+                if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+                    vn = st.target.id
+                    _, _, et = parse_type_fn(st.annotation)
+                    if et == "int" and _is_empty_list_node(st.value) and vn not in bad_lists:
+                        init_empty.add(vn)
+                    elif vn in init_empty or et is not None:
+                        bad_lists.add(vn)
+                elif isinstance(st, ast.Assign):
+                    for t in st.targets:
+                        if isinstance(t, ast.Name):
+                            vn = t.id
+                            if len(st.targets) == 1 and _is_empty_list_node(st.value) and vn not in bad_lists:
+                                init_empty.add(vn)
+                            else:
+                                bad_lists.add(vn)
+                        else:
+                            for sn in ast.walk(t):
+                                if isinstance(sn, ast.Name):
+                                    bad_lists.add(sn.id)
+                elif isinstance(st, ast.AugAssign):
+                    for sn in ast.walk(st.target):
+                        if isinstance(sn, ast.Name):
+                            bad_lists.add(sn.id)
+                elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Call) and isinstance(st.value.func, ast.Attribute) and isinstance(st.value.func.value, ast.Name):
+                    vn = st.value.func.value.id
+                    attr = st.value.func.attr
+                    if attr == "append" and len(st.value.args) == 1 and not st.value.keywords:
+                        append_call_ids.add(id(st.value))
+                        biv = _append_iv(st.value.args[0], ascii_digs)
+                        if biv is None:
+                            bad_lists.add(vn)
+                        else:
+                            elem_ivs.setdefault(vn, []).append(biv)
+                    elif attr == "clear" and not st.value.args and not st.value.keywords:
+                        clear_call_ids.add(id(st.value))
+                    else:
+                        bad_lists.add(vn)
+                elif isinstance(st, ast.If):
+                    mut_in_body = {
+                        sn.id
+                        for sb in st.body
+                        for sn in ast.walk(sb)
+                        if isinstance(sn, ast.Name) and isinstance(sn.ctx, ast.Store)
+                    }
+                    new_digs = (ascii_digs - mut_in_body) | {
+                        sv for sv in str_names if sv not in mut_in_body and _cond_guards_ascii_digit(st.test, sv)
+                    }
+                    _scan_stmts(st.body, new_digs)
+                    _scan_stmts(st.orelse, ascii_digs)
+                elif isinstance(st, (ast.While, ast.For)):
+                    _scan_stmts(st.body, ascii_digs)
+                    _scan_stmts(st.orelse, ascii_digs)
+
+        _scan_stmts(fn.body, set())
+        # Reject any list variable accessed via nested Store or escaping via non-helper calls / unknown attributes
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and isinstance(n.func.value, ast.Name):
+                if id(n) not in append_call_ids and id(n) not in clear_call_ids:
+                    if n.func.attr in ("extend", "insert", "pop", "remove", "sort", "reverse"):
+                        bad_lists.add(n.func.value.id)
+            elif isinstance(n, ast.Call) and not (isinstance(n.func, ast.Name) and n.func.id in helper_int_params):
+                for a in n.args:
+                    if isinstance(a, ast.Name) and a.id in init_empty:
+                        bad_lists.add(a.id)
+            elif isinstance(n, ast.Subscript) and isinstance(n.ctx, ast.Store) and isinstance(n.value, ast.Name):
+                bad_lists.add(n.value.id)
+        f_bounds: Dict[str, Tuple[int, int]] = {}
+        for vn in init_empty - bad_lists:
+            ivs = elem_ivs.get(vn)
+            if ivs:
+                f_bounds[vn] = (min(lo for lo, _ in ivs), max(hi for _, hi in ivs))
+        caller_local_bounds[fn.name] = f_bounds
+
+    # Intersect across all call sites of each helper parameter
+    agg: Dict[Tuple[str, str], List[Tuple[int, int]]] = {}
+    unproven: Set[Tuple[str, str]] = set()
+    for fn in all_funcs:
+        f_bnds = caller_local_bounds.get(fn.name, {})
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in helper_int_params:
+                hname = n.func.id
+                if hname in non_direct_helpers or n.keywords:
+                    for _, pname in helper_int_params[hname]:
+                        unproven.add((hname, pname))
+                    continue
+                for idx, pname in helper_int_params[hname]:
+                    if idx < len(n.args) and isinstance(n.args[idx], ast.Name) and n.args[idx].id in f_bnds:
+                        agg.setdefault((hname, pname), []).append(f_bnds[n.args[idx].id])
+                    else:
+                        unproven.add((hname, pname))
+    out: Dict[str, Dict[str, Tuple[int, int]]] = {}
+    for (hname, pname), ivs in agg.items():
+        if (hname, pname) not in unproven and ivs:
+            out.setdefault(hname, {})[pname] = (min(lo for lo, _ in ivs), max(hi for _, hi in ivs))
+    return out
+
