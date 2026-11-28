@@ -420,6 +420,10 @@ def _py_bool(x: Bool) -> Bool:
     return x
 
 @always_inline
+def _py_bool(x: Codepoint) -> Bool:
+    return True
+
+@always_inline
 def _py_bool(x: Int) -> Bool:
     return x != 0
 
@@ -1632,6 +1636,13 @@ struct _ByteSpan(Sized, ImplicitlyCopyable, Copyable, Movable):
         return self.eq_lit(start_in, end_in, lit.as_bytes().unsafe_ptr(), lit.byte_length())
 
     @always_inline
+    def codepoints(self) -> List[Codepoint]:
+        var out = List[Codepoint](capacity=self._len)
+        for k in range(self._len):
+            out.append(Codepoint(self._ptr[unsafe_offset=self._start + k]))
+        return out^
+
+    @always_inline
     def to_string(self) -> String:
         if self._len <= 0:
             return String()
@@ -2070,16 +2081,24 @@ def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> boo
                 continue
             if isinstance(parent, (ast.If, ast.While)) and parent.test is node:
                 continue
-            if isinstance(parent, ast.For) and parent.iter is node:
+            if isinstance(parent, (ast.For, ast.comprehension)) and parent.iter is node:
                 continue
             if (
                 isinstance(parent, ast.Call)
                 and isinstance(parent.func, ast.Name)
-                and parent.func.id == "len"
-                and len(parent.args) == 1
+                and len(parent.args) >= 1
                 and parent.args[0] is node
             ):
-                continue
+                if parent.func.id == "len" and len(parent.args) == 1 and not parent.keywords:
+                    continue
+                if parent.func.id in ("any", "all") and len(parent.args) == 1 and not parent.keywords:
+                    continue
+                if parent.func.id == "sum" and len(parent.args) <= 2 and not parent.keywords:
+                    continue
+                if parent.func.id == "enumerate" and isinstance(parent_map.get(id(parent)), (ast.For, ast.comprehension)):
+                    gp = parent_map.get(id(parent))
+                    if getattr(gp, "iter", None) is parent:
+                        continue
             if (
                 isinstance(parent, ast.Subscript)
                 and parent.value is node
@@ -2399,6 +2418,10 @@ class MojoASTTranspiler:
         self.bounded_inbounds_slices: Set[Tuple[str, int, int]] = set()
         self.pinned_unicode_kinds: Dict[str, int] = {}
         self._tmp_counter: int = 0
+        self._pre_stmt_lines: List[str] = []
+        self._comp_var_map: Dict[str, str] = {}
+        self._owned_tmps: Set[str] = set()
+        self.known_func_ret_types: Dict[str, str] = {}
 
     def _slice_list_meta(self, var_name: str):
         srcs = sorted(self.unicode_ptr_vars)
@@ -2614,19 +2637,19 @@ class MojoASTTranspiler:
             return expr_code
         if isinstance(node, ast.Constant) and isinstance(node.value, bool):
             return expr_code
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "bool":
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("bool", "any", "all"):
             return expr_code
-        if isinstance(node, ast.Name) and self.var_types.get(node.id) == "Bool":
+        if isinstance(node, ast.Name) and self.var_types.get(self._resolve_var_name(node.id)) == "Bool":
             return expr_code
         return f"_py_bool({expr_code})"
 
     def _is_python_list(self, node: ast.expr) -> bool:
         # Only emitted native List types with exact-list argument guards or
         # Python list construction qualify. Never infer from an IndexError.
-        if isinstance(node, ast.List):
+        if isinstance(node, (ast.List, ast.ListComp)):
             return True
         if isinstance(node, ast.Name):
-            return self.var_types.get(node.id, "").startswith("List[")
+            return self.var_types.get(self._resolve_var_name(node.id), "").startswith("List[")
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             plan = self.return_origins.get(node.func.id)
             return bool(plan and plan.fn.returns
@@ -2976,6 +2999,7 @@ class MojoASTTranspiler:
                         return "inbounds"
                     return "nonneg"
                 return "checked"
+            bvar = self._resolve_var_name(bvar)
             bmin = self.var_min_val.get(bvar, 0 if bvar in self.always_nonneg else None)
             if bmin is not None and (bmin + delta) >= 0:
                 for f_seq, f_min, f_max in self.bound_facts.get(bvar, ()):
@@ -2994,21 +3018,188 @@ class MojoASTTranspiler:
                 self._proven_safe_int_depth -= 1
         return self.visit_expr(slice_node)
 
-    def _expr_is_float64(self, node: ast.expr) -> bool:
-        if isinstance(node, ast.Constant) and type(node.value) is float:
-            return True
+    def _resolve_var_name(self, name: str) -> str:
+        return self._comp_var_map.get(name, name)
+
+    def _capture_pre_stmt(self, fn):
+        saved = self._pre_stmt_lines
+        self._pre_stmt_lines = []
+        try:
+            res = fn()
+            captured = self._pre_stmt_lines
+        finally:
+            self._pre_stmt_lines = saved
+        return captured, res
+
+    @staticmethod
+    def _normalize_list_elem_type(mojo_t: Optional[str]) -> Optional[str]:
+        if mojo_t in ("_PyStr", "Codepoint", "_ByteSpan", "_ByteBuf"):
+            return "String"
+        if mojo_t in ("_ByteOrd", "_UnicodeOrd"):
+            return "Int"
+        return mojo_t
+
+    def _analyze_enumerate_iter(self, iter_node: ast.AST) -> Optional[Tuple[ast.expr, Optional[ast.expr]]]:
+        if not (isinstance(iter_node, ast.Call) and isinstance(iter_node.func, ast.Name) and iter_node.func.id == "enumerate"):
+            return None
+        if len(iter_node.args) < 1 or len(iter_node.args) > 2:
+            return None
+        start_node: Optional[ast.expr] = iter_node.args[1] if len(iter_node.args) == 2 else None
+        for kw in iter_node.keywords:
+            if kw.arg == "start" and start_node is None:
+                start_node = kw.value
+            else:
+                return None
+        return iter_node.args[0], start_node
+
+    def _with_comp_type_bindings(self, generators: List[ast.comprehension], fn):
+        saved_map = dict(self._comp_var_map)
+        saved_types = dict(self.var_types)
+        try:
+            for comp in generators:
+                enum_info = self._analyze_enumerate_iter(comp.iter)
+                if enum_info is not None and isinstance(comp.target, (ast.Tuple, ast.List)) and len(comp.target.elts) == 2:
+                    seq_node, _ = enum_info
+                    it_t = self._infer_expr_mojo_type(seq_node)
+                    elem_t = self._iter_elem_mojo_type(seq_node, it_t) or "Int"
+                    t0, t1 = comp.target.elts
+                    if isinstance(t0, ast.Name):
+                        tmp0 = f"__tc_{t0.id}"
+                        self._comp_var_map[t0.id] = tmp0
+                        self.var_types[tmp0] = "Int"
+                    if isinstance(t1, ast.Name):
+                        tmp1 = f"__tc_{t1.id}"
+                        self._comp_var_map[t1.id] = tmp1
+                        self.var_types[tmp1] = elem_t
+                elif isinstance(comp.target, ast.Name):
+                    it_t = self._infer_expr_mojo_type(comp.iter)
+                    elem_t = self._iter_elem_mojo_type(comp.iter, it_t) or "Int"
+                    tmp = f"__tc_{comp.target.id}"
+                    self._comp_var_map[comp.target.id] = tmp
+                    self.var_types[tmp] = elem_t
+            return fn()
+        finally:
+            self._comp_var_map = saved_map
+            self.var_types = saved_types
+
+    def _iter_elem_mojo_type(self, iter_node: ast.expr, iter_t: Optional[str]) -> Optional[str]:
+        if isinstance(iter_node, ast.Call) and isinstance(iter_node.func, ast.Name) and iter_node.func.id == "range":
+            return "Int"
+        if iter_t in ("String", "_PyStr", "_ByteSpan"):
+            return "Codepoint"
+        if iter_t and iter_t.startswith("List[") and iter_t.endswith("]"):
+            return iter_t[5:-1]
+        if iter_t and iter_t.startswith("StaticTuple[") and "," in iter_t:
+            return iter_t[12:iter_t.index(",")].strip()
+        if iter_t and iter_t.startswith("UnsafePointer["):
+            return iter_t[14:iter_t.index(",")].strip()
+        if iter_t and iter_t.startswith("Pointer["):
+            return iter_t[8:iter_t.index(",")].strip()
+        return None
+
+    def _infer_expr_mojo_type(self, node: ast.expr) -> Optional[str]:
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, bool):
+                return "Bool"
+            if isinstance(node.value, int):
+                return "Int"
+            if isinstance(node.value, float):
+                return "Float64"
+            if isinstance(node.value, str):
+                return "String"
         if isinstance(node, ast.Name):
-            return self.var_types.get(node.id) == "Float64"
+            vt = self.var_types.get(self._resolve_var_name(node.id))
+            if vt in ("_ByteOrd", "_UnicodeOrd"):
+                return "Int"
+            return vt
         if isinstance(node, ast.UnaryOp):
-            return self._expr_is_float64(node.operand)
+            return "Bool" if isinstance(node.op, ast.Not) else self._infer_expr_mojo_type(node.operand)
+        if isinstance(node, ast.Compare):
+            return "Bool"
+        if isinstance(node, ast.BoolOp):
+            ts = [self._infer_expr_mojo_type(v) for v in node.values]
+            if all(t == "Bool" for t in ts):
+                return "Bool"
+            if ts and ts[0] is not None and all(t == ts[0] for t in ts):
+                return ts[0]
+            return "Bool"
         if isinstance(node, ast.BinOp):
             if isinstance(node.op, ast.Div):
-                return True
-            return self._expr_is_float64(node.left) or self._expr_is_float64(node.right)
-        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
-            vt = self.var_types.get(node.value.id, "")
-            return vt == "List[Float64]" or "Float64" in vt
-        return False
+                return "Float64"
+            lt = self._infer_expr_mojo_type(node.left)
+            rt = self._infer_expr_mojo_type(node.right)
+            if "Float64" in (lt, rt):
+                return "Float64"
+            if isinstance(node.op, ast.Add) and any(t in ("String", "_PyStr", "Codepoint") for t in (lt, rt)):
+                return "String"
+            if lt in ("Int", "Bool", None) and rt in ("Int", "Bool", None):
+                return "Int"
+            return lt or rt
+        if isinstance(node, ast.IfExp):
+            bt = self._infer_expr_mojo_type(node.body)
+            et = self._infer_expr_mojo_type(node.orelse)
+            if bt == et:
+                return bt
+            if {bt, et} <= {"Int", "Float64"}:
+                return "Float64"
+            if {bt, et} <= {"Int", "Bool"}:
+                return "Int"
+            return self._normalize_list_elem_type(bt or et)
+        if isinstance(node, ast.Subscript):
+            vt = self._infer_expr_mojo_type(node.value)
+            if isinstance(node.slice, ast.Slice):
+                return "String" if vt in ("String", "_PyStr", "_ByteSpan") else vt
+            if vt in ("String", "_PyStr", "_ByteSpan"):
+                return "Codepoint" if isinstance(node.value, ast.Name) and node.value.id in self.codepoint_vars else "String"
+            return self._iter_elem_mojo_type(node.value, vt)
+        if isinstance(node, ast.List):
+            if not node.elts:
+                return self.ret_mojo_type if self.ret_mojo_type.startswith("List[") else None
+            elt_t = self._normalize_list_elem_type(self._infer_expr_mojo_type(node.elts[0]))
+            return f"List[{elt_t}]" if elt_t else _infer_list_mojo_type(node.elts)
+        if isinstance(node, ast.ListComp):
+            elt_t = self._with_comp_type_bindings(
+                node.generators,
+                lambda: self._normalize_list_elem_type(self._infer_expr_mojo_type(node.elt)),
+            )
+            return f"List[{elt_t}]" if elt_t else None
+        if isinstance(node, ast.GeneratorExp):
+            return self._with_comp_type_bindings(node.generators, lambda: self._infer_expr_mojo_type(node.elt))
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                fn_id = node.func.id
+                if fn_id in ("bool", "any", "all"):
+                    return "Bool"
+                if fn_id in ("int", "len", "ord"):
+                    return "Int"
+                if fn_id == "float":
+                    return "Float64"
+                if fn_id in ("str", "chr"):
+                    return "String"
+                if fn_id in ("abs", "min", "max"):
+                    arg_ts = [self._infer_expr_mojo_type(a) for a in node.args]
+                    return "Float64" if "Float64" in arg_ts else "Int"
+                if fn_id == "sum" and node.args:
+                    a0 = node.args[0]
+                    if isinstance(a0, ast.GeneratorExp):
+                        et = self._with_comp_type_bindings(a0.generators, lambda: self._infer_expr_mojo_type(a0.elt))
+                    else:
+                        et = self._iter_elem_mojo_type(a0, self._infer_expr_mojo_type(a0))
+                    st = self._infer_expr_mojo_type(node.args[1]) if len(node.args) > 1 else None
+                    return "Float64" if "Float64" in (et, st) else "Int"
+                if fn_id in self.return_origins and self.return_origins[fn_id].fn.returns is not None:
+                    return parse_type_annotation(self.return_origins[fn_id].fn.returns)[1]
+            elif isinstance(node.func, ast.Attribute):
+                if isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
+                    return "Bool" if node.func.attr in ("isnan", "isinf") else "Float64"
+                if node.func.attr in ("startswith", "endswith"):
+                    return "Bool"
+                if node.func.attr == "join":
+                    return "String"
+        return None
+
+    def _expr_is_float64(self, node: ast.expr) -> bool:
+        return self._infer_expr_mojo_type(node) == "Float64"
 
     def _collect_float_licm(self, stmts: List[ast.stmt], loop_mutated: Set[str]) -> List[Tuple[ast.BinOp, str]]:
         """Collect pure loop-invariant scalar Float64 (+, -, *) expressions safe to hoist before a loop."""
@@ -4247,13 +4438,332 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 lhs_np = f"{self.ptr_np_prefix}{tname}"
                 rhs_np = self._emit_is_np(node.value)
                 upds.append(f"{self.indent()}{lhs_np} = {self._or_np_expr(lhs_np, rhs_np)}")
-        elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
-            tname = node.target.id
-            if tname in self.ptr_np_vars:
-                upds.append(f"{self.indent()}{self.ptr_np_prefix}{tname} = False")
+        elif isinstance(node, ast.For):
+            for tname in _return_origin._extract_target_names(node.target):
+                if tname in self.ptr_np_vars:
+                    upds.append(f"{self.indent()}{self.ptr_np_prefix}{tname} = False")
         return "\n".join(upds) if upds else None
 
+    def _apply_range_bounds(self, var_name: str, rargs: List[ast.expr], unmutated: bool) -> None:
+        if not unmutated:
+            return
+        start_min = 0
+        stop_node = None
+        if len(rargs) == 1:
+            stop_node = rargs[0]
+        elif len(rargs) == 2:
+            c0 = _opt_analysis._is_exact_int_const(rargs[0])
+            if c0 is not None and c0 >= 0:
+                start_min = c0
+                stop_node = rargs[1]
+        if stop_node is not None and start_min >= 0:
+            self.var_min_val[var_name] = start_min
+            lst = self.bound_facts.setdefault(var_name, [])
+            c_stop = _opt_analysis._is_exact_int_const(stop_node)
+            if c_stop is not None and c_stop > 0:
+                for seq_n, flen in self.fixed_seq_lens.items():
+                    if flen >= c_stop:
+                        lst.append((seq_n, -start_min, flen - c_stop))
+            elif isinstance(stop_node, ast.Name) and stop_node.id in self.seq_len_vars:
+                for seq_n in self.seq_len_vars[stop_node.id]:
+                    lst.append((seq_n, -start_min, 0))
+            elif isinstance(stop_node, ast.Call) and isinstance(stop_node.func, ast.Name) and stop_node.func.id == "len" and len(stop_node.args) == 1 and isinstance(stop_node.args[0], ast.Name):
+                sn0 = stop_node.args[0].id
+                if sn0 in self.ro_seqs:
+                    for seq_n in self.eq_len_groups.get(sn0, {sn0}):
+                        lst.append((seq_n, -start_min, 0))
+            elif isinstance(stop_node, ast.BinOp) and isinstance(stop_node.op, ast.Add):
+                c_add = _opt_analysis._is_exact_int_const(stop_node.right)
+                if isinstance(stop_node.left, ast.Name) and c_add is not None and c_add >= 0:
+                    bv = stop_node.left.id
+                    if bv in self.seq_len_vars:
+                        for seq_n in self.seq_len_vars[bv]:
+                            lst.append((seq_n, -start_min, -c_add))
+                    for pl_seq, (pl_v, pl_off) in self.plus_len_seqs.items():
+                        if pl_v == bv and pl_off >= c_add:
+                            lst.append((pl_seq, -start_min, pl_off - c_add))
+
+    def _prepare_for_iter(
+        self,
+        target: ast.expr,
+        iter_node: ast.expr,
+        body_mutated: Set[str],
+        use_comp_temps: bool = False,
+    ) -> Tuple[List[str], str, List[str], List[Tuple[str, str]], Set[str], Dict[str, str]]:
+        ind = self.indent()
+        setup_lines: List[str] = []
+        body_prefix: List[str] = []
+        bound_types: List[Tuple[str, str]] = []
+        orig_names: Set[str] = set()
+        remaps: Dict[str, str] = {}
+
+        def _emit_name(py_n: str) -> str:
+            orig_names.add(py_n)
+            if use_comp_temps:
+                tmp_n = self._next_tmp(f"_lc_{py_n}")
+                remaps[py_n] = tmp_n
+                self._comp_var_map[py_n] = tmp_n
+                return tmp_n
+            return py_n
+
+        def _hold_if_needed(src_node: ast.expr, tag_pfx: str) -> Tuple[str, Optional[str]]:
+            expr_s = self.visit_expr(src_node)
+            is_plain_name = isinstance(src_node, ast.Name) and src_node.id not in self._comp_var_map
+            if not is_plain_name or expr_s in self._owned_tmps:
+                hvar = self._next_tmp(tag_pfx)
+                mv = "^" if expr_s in self._owned_tmps else ""
+                setup_lines.append(f"{ind}var {hvar} = {expr_s}{mv}")
+                return hvar, None
+            return expr_s, src_node.id  # type: ignore[union-attr]
+
+        enum_info = self._analyze_enumerate_iter(iter_node)
+        if enum_info is not None:
+            if not (isinstance(target, (ast.Tuple, ast.List)) and len(target.elts) == 2 and all(isinstance(e, ast.Name) for e in target.elts)):
+                raise ASTTranspileError("enumerate() requires a 2-variable target (i, x)")
+            idx_orig = target.elts[0].id  # type: ignore[union-attr]
+            elem_orig = target.elts[1].id  # type: ignore[union-attr]
+            seq_node, start_node = enum_info
+            if start_node is not None and self._infer_expr_mojo_type(start_node) == "Float64":
+                raise ASTTranspileError("enumerate() start argument must be an integer")
+            idx_v = _emit_name(idx_orig)
+            elem_v = idx_v if idx_orig == elem_orig else _emit_name(elem_orig)
+            bound_types.append((idx_v, "Int"))
+
+            is_range = isinstance(seq_node, ast.Call) and isinstance(seq_node.func, ast.Name) and seq_node.func.id == "range"
+            seq_t = "IntRange" if is_range else self._infer_expr_mojo_type(seq_node)
+            if is_range or seq_t in ("String", "_PyStr", "_ByteSpan"):
+                step_v = self._next_tmp("_en_st")
+                setup_lines.append(f"{ind}var {step_v}: Int = -1")
+                start_v = None
+                if start_node is not None:
+                    start_v = self._next_tmp("_en_s")
+                    setup_lines.append(f"{ind}var {start_v}: Int = {self.visit_expr(start_node)}")
+                if is_range:
+                    r_args = ", ".join(self.visit_expr(a) for a in seq_node.args)  # type: ignore[attr-defined]
+                    iter_code = f"range({r_args})"
+                    elem_t = "Int"
+                else:
+                    seq_expr, _ = _hold_if_needed(seq_node, "_en_seq")
+                    iter_code = f"{seq_expr}.codepoints()"
+                    elem_t = "Codepoint"
+                bound_types.append((elem_v, elem_t))
+                same_name = idx_orig == elem_orig
+                loop_el = self._next_tmp("_en_el") if same_name else elem_v
+                header_line = f"{ind}for {loop_el} in {iter_code}:"
+                body_prefix.append(f"{ind}    {step_v} += 1")
+                idx_rhs = step_v if start_v is None else f"_checked_add({start_v}, {step_v})"
+                body_prefix.append(f"{ind}    var {idx_v}: Int = {idx_rhs}")
+                if same_name:
+                    body_prefix.append(f"{ind}    {elem_v} = {loop_el}")
+                return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps
+
+            elem_t = self._iter_elem_mojo_type(seq_node, seq_t)
+            if elem_t is None:
+                raise ASTTranspileError("Unsupported iterable in enumerate()")
+            bound_types.append((elem_v, elem_t))
+            seq_expr, seq_name = _hold_if_needed(seq_node, "_en_seq")
+            if seq_name and seq_name in self.active_ptr_lens:
+                len_expr = self.active_ptr_lens[seq_name]
+                acc_fmt = "{seq}[unsafe_offset={k}]"
+            elif seq_name and seq_name in self.static_tuple_lens:
+                len_expr = str(self.static_tuple_lens[seq_name])
+                acc_fmt = "{seq}[unsafe_offset={k}]" if seq_name in self.dp_ptr_slots else "{seq}[{k}]"
+            elif seq_name and seq_name in self.stack_reused_lists:
+                raise ASTTranspileError("enumerate() over stack-reused list requires Python fallback")
+            else:
+                len_expr = str(self.fixed_seq_lens[seq_name]) if (seq_name and seq_name in self.fixed_seq_lens) else f"len({seq_expr})"
+                acc_fmt = "{seq}[{k}]"
+
+            if start_node is None and idx_orig not in body_mutated and idx_orig != elem_orig:
+                header_line = f"{ind}for {idx_v} in range({len_expr}):"
+                self.var_min_val[idx_v] = 0
+                if seq_name and seq_name in self.ro_seqs:
+                    lst_f = self.bound_facts.setdefault(idx_v, [])
+                    for gn in self.eq_len_groups.get(seq_name, {seq_name}):
+                        lst_f.append((gn, 0, 0))
+                k_sym = idx_v
+            else:
+                k_sym = self._next_tmp("_en_k")
+                start_v = None
+                if start_node is not None:
+                    start_v = self._next_tmp("_en_s")
+                    setup_lines.append(f"{ind}var {start_v}: Int = {self.visit_expr(start_node)}")
+                header_line = f"{ind}for {k_sym} in range({len_expr}):"
+                idx_rhs = k_sym if start_v is None else f"_checked_add({start_v}, {k_sym})"
+                body_prefix.append(f"{ind}    var {idx_v}: Int = {idx_rhs}")
+                if idx_orig == elem_orig:
+                    raise ASTTranspileError("enumerate() reusing identical variable name across index and collection element")
+            elem_acc = acc_fmt.format(seq=seq_expr, k=k_sym)
+            if elem_t == "_PyStr" and elem_orig not in body_mutated:
+                body_prefix.append(f"{ind}    ref {elem_v} = {elem_acc}")
+            elif elem_t in ("String", "_PyStr") or elem_t.startswith("List["):
+                body_prefix.append(f"{ind}    var {elem_v} = {elem_acc}.copy()")
+            else:
+                body_prefix.append(f"{ind}    var {elem_v}: {elem_t} = {elem_acc}")
+            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps
+
+        if not isinstance(target, ast.Name):
+            raise ASTTranspileError("Only simple variable or enumerate(i, x) loop targets are supported")
+        t_orig = target.id
+        t_bind = _emit_name(t_orig)
+
+        if isinstance(iter_node, ast.Call) and isinstance(iter_node.func, ast.Name) and iter_node.func.id == "range":
+            range_args = [self.visit_expr(a) for a in iter_node.args]
+            header_line = f"{ind}for {t_bind} in range({', '.join(range_args)}):"
+            bound_types.append((t_bind, "Int"))
+            self._apply_range_bounds(t_bind, iter_node.args, t_orig not in body_mutated)
+            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps
+
+        iter_t = self._infer_expr_mojo_type(iter_node)
+        seq_expr, seq_name = _hold_if_needed(iter_node, "_it_seq")
+        if iter_t in ("String", "_PyStr", "_ByteSpan"):
+            header_line = f"{ind}for {t_bind} in {seq_expr}.codepoints():"
+            bound_types.append((t_bind, "Codepoint"))
+            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps
+
+        if seq_name and seq_name in self.active_ptr_lens:
+            ptr_len = self.active_ptr_lens[seq_name]
+            k_v = self._next_tmp("_fi")
+            elem_t = self._iter_elem_mojo_type(iter_node, iter_t) or "Float64"
+            header_line = f"{ind}for {k_v} in range({ptr_len}):"
+            body_prefix.append(f"{ind}    var {t_bind}: {elem_t} = {seq_expr}[unsafe_offset={k_v}]")
+            bound_types.append((t_bind, elem_t))
+            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps
+
+        if seq_name and seq_name in self.static_tuple_lens:
+            st_len = self.static_tuple_lens[seq_name]
+            k_v = self._next_tmp("_fi")
+            elem_t = self._iter_elem_mojo_type(iter_node, iter_t) or "Int"
+            header_line = f"{ind}for {k_v} in range({st_len}):"
+            acc = f"{seq_expr}[unsafe_offset={k_v}]" if seq_name in self.dp_ptr_slots else f"{seq_expr}[{k_v}]"
+            body_prefix.append(f"{ind}    var {t_bind}: {elem_t} = {acc}")
+            bound_types.append((t_bind, elem_t))
+            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps
+
+        elem_t = self._iter_elem_mojo_type(iter_node, iter_t) or ""
+        header_line = f"{ind}for {t_bind} in {seq_expr}:"
+        if elem_t:
+            bound_types.append((t_bind, elem_t))
+        return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps
+
+    def _emit_iter_lowered(
+        self,
+        kind: str,
+        generators: List[ast.comprehension],
+        elt_node: ast.expr,
+        start_arg: Optional[ast.expr] = None,
+        acc_type: Optional[str] = None,
+    ) -> str:
+        ind = self.indent()
+        res_v = self._next_tmp(f"_{kind}_r")
+        if kind == "listcomp":
+            elt_t = acc_type or "Int"
+            self._pre_stmt_lines.append(f"{ind}var {res_v}: List[{elt_t}] = List[{elt_t}]()")
+            self._owned_tmps.add(res_v)
+            self.var_types[res_v] = f"List[{elt_t}]"
+        elif kind in ("any", "all"):
+            init_b = "False" if kind == "any" else "True"
+            self._pre_stmt_lines.append(f"{ind}var {res_v}: Bool = {init_b}")
+            self.var_types[res_v] = "Bool"
+        elif kind == "sum":
+            sum_t = acc_type or "Int"
+            if start_arg is not None:
+                s_code = self.visit_expr(start_arg)
+                s_mt = self._infer_expr_mojo_type(start_arg)
+                if sum_t == "Float64" and s_mt in ("Int", "Bool"):
+                    s_code = f"Float64({s_code})" if s_mt == "Int" else f"(1.0 if {s_code} else 0.0)"
+                elif sum_t == "Int" and s_mt == "Bool":
+                    s_code = f"(1 if {s_code} else 0)"
+            else:
+                s_code = "0.0" if sum_t == "Float64" else "0"
+            self._pre_stmt_lines.append(f"{ind}var {res_v}: {sum_t} = {s_code}")
+            self.var_types[res_v] = sum_t
+
+        def _emit_gen(gen_idx: int) -> None:
+            comp = generators[gen_idx]
+            snap = self._snapshot_bounds()
+            saved_vt = dict(self.var_types)
+            saved_cvm = dict(self._comp_var_map)
+            saved_pure = set(self.pure_int_vars)
+            setup_l, hdr_l, pfx_l, b_types, _, _ = self._prepare_for_iter(
+                comp.target, comp.iter, set(), use_comp_temps=True
+            )
+            self._pre_stmt_lines.extend(setup_l)
+            self._pre_stmt_lines.append(hdr_l)
+            self.indent_level += 1
+            for vn, vt in b_types:
+                if vt:
+                    self.var_types[vn] = vt
+                    if vt == "Int":
+                        self.pure_int_vars.add(vn)
+            self._pre_stmt_lines.extend(pfx_l)
+            if_depth = 0
+            try:
+                for cond in comp.ifs:
+                    c_pre, c_code = self._capture_pre_stmt(lambda: self._emit_cond_expr(cond))
+                    self._pre_stmt_lines.extend(c_pre)
+                    self._pre_stmt_lines.append(f"{self.indent()}if {c_code}:")
+                    self._add_cond_bounds(cond, self.bound_facts, self.var_min_val)
+                    self.indent_level += 1
+                    if_depth += 1
+                if gen_idx + 1 < len(generators):
+                    _emit_gen(gen_idx + 1)
+                    if kind in ("any", "all"):
+                        chk = res_v if kind == "any" else f"not {res_v}"
+                        self._pre_stmt_lines.append(f"{self.indent()}if {chk}:")
+                        self._pre_stmt_lines.append(f"{self.indent()}    break")
+                else:
+                    elt_pre, elt_code = self._capture_pre_stmt(lambda: self.visit_expr(elt_node))
+                    self._pre_stmt_lines.extend(elt_pre)
+                    cur_ind = self.indent()
+                    if kind == "listcomp":
+                        elt_mt = self._infer_expr_mojo_type(elt_node)
+                        if elt_code in self._owned_tmps:
+                            append_arg = f"{elt_code}^"
+                        elif elt_mt == "_PyStr":
+                            append_arg = f"{elt_code}.to_string()"
+                        elif elt_mt == "Codepoint":
+                            append_arg = f"String({elt_code})"
+                        elif isinstance(elt_node, ast.Name) and (elt_mt == "String" or (elt_mt and elt_mt.startswith("List["))):
+                            append_arg = f"{elt_code}.copy()"
+                        else:
+                            append_arg = elt_code
+                        self._pre_stmt_lines.append(f"{cur_ind}{res_v}.append({append_arg})")
+                    elif kind == "any":
+                        self._pre_stmt_lines.append(f"{cur_ind}if _py_bool({elt_code}):")
+                        self._pre_stmt_lines.append(f"{cur_ind}    {res_v} = True")
+                        self._pre_stmt_lines.append(f"{cur_ind}    break")
+                    elif kind == "all":
+                        self._pre_stmt_lines.append(f"{cur_ind}if not _py_bool({elt_code}):")
+                        self._pre_stmt_lines.append(f"{cur_ind}    {res_v} = False")
+                        self._pre_stmt_lines.append(f"{cur_ind}    break")
+                    elif kind == "sum":
+                        elt_mt = self._infer_expr_mojo_type(elt_node)
+                        sum_t = acc_type or "Int"
+                        if elt_mt == "Bool":
+                            val_add = f"(1.0 if {elt_code} else 0.0)" if sum_t == "Float64" else f"(1 if {elt_code} else 0)"
+                        elif sum_t == "Float64" and elt_mt == "Int":
+                            val_add = f"Float64({elt_code})"
+                        else:
+                            val_add = elt_code
+                        self._pre_stmt_lines.append(f"{cur_ind}{res_v} = _checked_add({res_v}, {val_add})")
+            finally:
+                self.indent_level -= if_depth + 1
+                self._comp_var_map = saved_cvm
+                self.var_types = saved_vt
+                self.pure_int_vars = saved_pure
+                self._restore_bounds(snap)
+
+        _emit_gen(0)
+        return res_v
+
     def visit_stmt(self, node: ast.stmt) -> str:
+        pre_lines, out = self._capture_pre_stmt(lambda: self._visit_stmt_with_origin(node))
+        if pre_lines:
+            return "\n".join([*pre_lines, out])
+        return out
+
+    def _visit_stmt_with_origin(self, node: ast.stmt) -> str:
         plan=self.origin_plan
         ptr_np_upd = self._emit_ptr_np_update(node)
         if plan is None:
@@ -4281,6 +4791,48 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             return res
         targets=_return_origin._targets(node)
         tracked=[name for name in targets if name in plan.tags]
+        if isinstance(node, ast.Assign) and tracked:
+            pairs = _return_origin._unpack_pairs(node)
+            if pairs is not None:
+                lines_u: List[str] = []
+                ind = self.indent()
+                staged = []
+                for idx_p, (tname, rhs_elt) in enumerate(pairs):
+                    el_lines, code_e, tag_e, slot_e = self._origin_expr(rhs_elt)
+                    lines_u.extend(el_lines)
+                    tmp_v = self._next_tmp(f"_tu_{idx_p}")
+                    tmp_t = plan.temporary()
+                    tmp_s = plan.temporary()
+                    rhs_mt = self._infer_expr_mojo_type(rhs_elt)
+                    if code_e in self._owned_tmps:
+                        rhs_bind = f"{code_e}^"
+                    elif isinstance(rhs_elt, ast.Name) and (rhs_mt in ("String", "_PyStr") or (rhs_mt is not None and rhs_mt.startswith("List["))):
+                        rhs_bind = f"{code_e}.to_string()" if rhs_mt == "_PyStr" else f"{code_e}.copy()"
+                    else:
+                        rhs_bind = code_e
+                    lines_u.append(f"{ind}var {tmp_v} = {rhs_bind}")
+                    if tname in plan.tags:
+                        lines_u.append(f"{ind}var {tmp_t}: Int = {tag_e}")
+                        lines_u.append(f"{ind}var {tmp_s}: Int = {slot_e}")
+                    staged.append((tname, tmp_v, tmp_t, tmp_s, "String" if rhs_mt == "_PyStr" else rhs_mt))
+                self._invalidate_bounds({t for t, *_ in staged})
+                for tname, tmp_v, tmp_t, tmp_s, tgt_mt in staged:
+                    is_decl = any(tname in s for s in self.scopes)
+                    move_sfx = "^" if (tgt_mt == "String" or (tgt_mt is not None and tgt_mt.startswith("List["))) else ""
+                    if is_decl:
+                        lines_u.append(f"{ind}{tname} = {tmp_v}{move_sfx}")
+                    else:
+                        self.scopes[-1].add(tname)
+                        if tgt_mt:
+                            self.var_types[tname] = tgt_mt
+                        annot = f": {tgt_mt}" if tgt_mt else ""
+                        lines_u.append(f"{ind}var {tname}{annot} = {tmp_v}{move_sfx}")
+                    if tname in plan.tags:
+                        lines_u.append(f"{ind}{plan.tags[tname]} = {tmp_t}")
+                        lines_u.append(f"{ind}{plan.slots[tname]} = {tmp_s}")
+                if ptr_np_upd is not None:
+                    lines_u.append(ptr_np_upd)
+                return "\n".join(lines_u)
         if isinstance(node,ast.AugAssign) and tracked and isinstance(node.op,ast.Mod) and self.var_types.get(targets[0])=="Int":
             expression=ast.copy_location(ast.BinOp(left=copy.deepcopy(node.target),op=ast.Mod(),right=node.value),node)
             replacement=ast.copy_location(ast.Assign(targets=[node.target],value=expression),node)
@@ -4324,6 +4876,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             value=node.value
             if value is None:
                 raise ASTTranspileError("Unproven annotation-only/empty return")
+            _pre_cnt = len(self._pre_stmt_lines)
             lines,code,tag,slot=self._origin_expr(value)
             if isinstance(node, ast.Return) and plan.static_returns is not None:
                 _rk = (getattr(node, "lineno", -1), getattr(node, "col_offset", -1))
@@ -4331,7 +4884,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     tag, slot = plan.static_returns[_rk]
             replacement=copy.deepcopy(node)
             # Simple aliases keep existing _PyStr/Codepoint-aware statement lowering.
-            if lines or code!=self.visit_expr(value):
+            if len(self._pre_stmt_lines) > _pre_cnt:
+                replacement.value = ast.Name(id=code, ctx=ast.Load())
+                _inferred_c = self._infer_expr_mojo_type(value)
+                if _inferred_c:
+                    self.var_types[code] = _inferred_c
+            elif lines or code != self._capture_pre_stmt(lambda: self.visit_expr(value))[1]:
                 tmp=plan.temporary()
                 lines.append(self.indent()+f"var {tmp} = {code}")
                 if code in self.var_types: self.var_types[tmp]=self.var_types[code]
@@ -4633,6 +5191,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     return f"{self.indent()}_ = {self.dp_ptr_pool}\n{self.indent()}return {self.ret_mojo_type}()"
                 return f"{self.indent()}return {self.ret_mojo_type}()"
             val = self.visit_expr(node.value)
+            if val in self._owned_tmps:
+                return f"{self.indent()}return {val}^"
             if self.ret_mojo_type == "String" and isinstance(node.value, ast.Name) and self.var_types.get(node.value.id) == "_ByteBuf":
                 return f"{self.indent()}return {val}.to_string()"
             if self.ret_mojo_type == "String" and isinstance(node.value, ast.Name) and self.var_types.get(node.value.id) == "_PyStr":
@@ -4813,6 +5373,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 expr_code = f"{node.value.id}.to_string()"
             else:
                 expr_code = self.visit_expr(node.value)
+                if expr_code in self._owned_tmps:
+                    expr_code = f"{expr_code}^"
 
             if is_declared:
                 self._invalidate_bounds({var_name})
@@ -4824,9 +5386,100 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 return f"{self.indent()}var {var_name}: {mojo_type} = {expr_code}"
 
         elif isinstance(node, ast.Assign):
-            if len(node.targets) != 1:
-                raise ASTTranspileError("Only single variable assignments are currently supported")
+            if len(node.targets) > 1:
+                if not all(isinstance(t, (ast.Name, ast.Subscript)) for t in node.targets):
+                    raise ASTTranspileError("Unsupported chained assignment target")
+                ind = self.indent()
+                rhs_mt = self._infer_expr_mojo_type(node.value)
+                expr_code = self.visit_expr(node.value)
+                if expr_code in self._owned_tmps:
+                    expr_code = f"{expr_code}^"
+                tmp_ch = self._next_tmp("_ch")
+                out_ch = [f"{ind}var {tmp_ch} = {expr_code}"]
+                tgt_names = {t.id for t in node.targets if isinstance(t, ast.Name)}
+                self._invalidate_bounds(tgt_names)
+                for t in node.targets:
+                    is_own = rhs_mt is not None and (rhs_mt == "String" or rhs_mt.startswith("List["))
+                    val_use = f"{tmp_ch}.to_string()" if rhs_mt == "_PyStr" else (f"{tmp_ch}.copy()" if is_own else tmp_ch)
+                    if isinstance(t, ast.Subscript):
+                        out_ch.append(f"{ind}{self.visit_expr(t)} = {val_use}")
+                    else:
+                        tname = t.id  # type: ignore[union-attr]
+                        tgt_mt = "String" if rhs_mt == "_PyStr" else rhs_mt
+                        if any(tname in s for s in self.scopes):
+                            out_ch.append(f"{ind}{tname} = {val_use}")
+                        else:
+                            self.scopes[-1].add(tname)
+                            if tgt_mt:
+                                self.var_types[tname] = tgt_mt
+                            annot = f": {tgt_mt}" if tgt_mt else ""
+                            out_ch.append(f"{ind}var {tname}{annot} = {val_use}")
+                return "\n".join(out_ch)
             target = node.targets[0]
+            if isinstance(target, (ast.Tuple, ast.List)):
+                if any(not isinstance(t, (ast.Name, ast.Subscript)) for t in target.elts):
+                    raise ASTTranspileError("Unsupported unpacked assignment target")
+                ind = self.indent()
+                if (
+                    isinstance(node.value, (ast.Tuple, ast.List))
+                    and len(node.value.elts) == len(target.elts)
+                ):
+                    staged = []
+                    lines_u: List[str] = []
+                    for idx_p, (t_elt, v_elt) in enumerate(zip(target.elts, node.value.elts)):
+                        rhs_mt = self._infer_expr_mojo_type(v_elt)
+                        rhs_code = self.visit_expr(v_elt)
+                        tmp_u = self._next_tmp(f"_tu_{idx_p}")
+                        if rhs_code in self._owned_tmps:
+                            rhs_bind = f"{rhs_code}^"
+                        elif isinstance(v_elt, ast.Name) and (rhs_mt in ("String", "_PyStr") or (rhs_mt is not None and rhs_mt.startswith("List["))):
+                            rhs_bind = f"{rhs_code}.to_string()" if rhs_mt == "_PyStr" else f"{rhs_code}.copy()"
+                        else:
+                            rhs_bind = rhs_code
+                        tgt_mt = "String" if rhs_mt == "_PyStr" else rhs_mt
+                        lines_u.append(f"{ind}var {tmp_u} = {rhs_bind}")
+                        staged.append((t_elt, tmp_u, tgt_mt))
+                    self._invalidate_bounds({t.id for t in target.elts if isinstance(t, ast.Name)})
+                    for t_elt, tmp_u, tgt_mt in staged:
+                        move_sfx = "^" if (tgt_mt == "String" or (tgt_mt is not None and tgt_mt.startswith("List["))) else ""
+                        if isinstance(t_elt, ast.Subscript):
+                            t_sub_code = self.visit_expr(t_elt)
+                            lines_u.append(f"{ind}{t_sub_code} = {tmp_u}{move_sfx}")
+                        else:
+                            tname = t_elt.id  # type: ignore[union-attr]
+                            if any(tname in s for s in self.scopes):
+                                lines_u.append(f"{ind}{tname} = {tmp_u}{move_sfx}")
+                            else:
+                                self.scopes[-1].add(tname)
+                                if tgt_mt:
+                                    self.var_types[tname] = tgt_mt
+                                annot = f": {tgt_mt}" if tgt_mt else ""
+                                lines_u.append(f"{ind}var {tname}{annot} = {tmp_u}{move_sfx}")
+                    return "\n".join(lines_u)
+                rhs_mt = self._infer_expr_mojo_type(node.value)
+                if rhs_mt and rhs_mt.startswith("Tuple[") and rhs_mt.endswith("]"):
+                    inner_ts = [s.strip() for s in rhs_mt[6:-1].split(",")]
+                    if len(inner_ts) == len(target.elts):
+                        tmp_tp = self._next_tmp("_tp")
+                        rhs_code = self.visit_expr(node.value)
+                        lines_u = [f"{ind}var {tmp_tp} = {rhs_code}"]
+                        self._invalidate_bounds({t.id for t in target.elts if isinstance(t, ast.Name)})
+                        for idx_p, (t_elt, elt_mt) in enumerate(zip(target.elts, inner_ts)):
+                            elem_expr = f"{tmp_tp}[{idx_p}]"
+                            if elt_mt == "String" or elt_mt.startswith("List["):
+                                elem_expr = f"{elem_expr}.copy()"
+                            if isinstance(t_elt, ast.Subscript):
+                                lines_u.append(f"{ind}{self.visit_expr(t_elt)} = {elem_expr}")
+                            else:
+                                tname = t_elt.id  # type: ignore[union-attr]
+                                if any(tname in s for s in self.scopes):
+                                    lines_u.append(f"{ind}{tname} = {elem_expr}")
+                                else:
+                                    self.scopes[-1].add(tname)
+                                    self.var_types[tname] = elt_mt
+                                    lines_u.append(f"{ind}var {tname}: {elt_mt} = {elem_expr}")
+                        return "\n".join(lines_u)
+                raise ASTTranspileError("Unsupported tuple unpacking expression")
             if isinstance(target, ast.Subscript):
                 target_code = self.visit_expr(target)
                 expr_code = self.visit_expr(node.value)
@@ -4959,14 +5612,15 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     self.var_types.setdefault(var_name, "String")
                     expr_code = f"{node.value.id}.to_string()"
                 else:
-                    if isinstance(node.value, ast.Constant):
-                        if isinstance(node.value.value, bool):
-                            self.var_types.setdefault(var_name, "Bool")
-                        elif isinstance(node.value.value, int):
-                            self.var_types.setdefault(var_name, "Int")
-                        elif isinstance(node.value.value, float):
-                            self.var_types.setdefault(var_name, "Float64")
+                    inferred_mt = self._infer_expr_mojo_type(node.value)
+                    if not is_declared and inferred_mt:
+                        norm_mt = "String" if inferred_mt == "_PyStr" else inferred_mt
+                        if var_name not in self.var_types:
+                            self.var_types[var_name] = norm_mt
+                            inferred_annot = f": {norm_mt}"
                     expr_code = self.visit_expr(node.value)
+                    if expr_code in self._owned_tmps:
+                        expr_code = f"{expr_code}^"
 
                 if not is_declared:
                     self.scopes[-1].add(var_name)
@@ -5172,10 +5826,19 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 | _opt_analysis.collect_assigned_names(node.test)
             )
             curr_orelse = node.orelse
+            extra_ind = 0
             while curr_orelse:
                 if len(curr_orelse) == 1 and isinstance(curr_orelse[0], ast.If):
                     elif_stmt = curr_orelse[0]
-                    lines.append(f"{self.indent()}elif {self._emit_cond_expr(elif_stmt.test)}:")
+                    el_pre, el_test = self._capture_pre_stmt(lambda: self._emit_cond_expr(elif_stmt.test))
+                    if el_pre:
+                        lines.append(f"{self.indent()}else:")
+                        self.indent_level += 1
+                        extra_ind += 1
+                        lines.extend(f"    {pl}" for pl in el_pre)
+                        lines.append(f"{self.indent()}if {el_test}:")
+                    else:
+                        lines.append(f"{self.indent()}elif {el_test}:")
                     snap_el = self._snapshot_bounds()
                     self.indent_level += 1
                     self.scopes.append(set())
@@ -5200,6 +5863,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     self.scopes.pop()
                     self.indent_level -= 1
                     break
+            self.indent_level -= extra_ind
             self._invalidate_bounds(mutated_on_fall)
             if not node.orelse and self._stmts_always_exit(node.body) and not _opt_analysis.collect_assigned_names(node.test):
                 self._add_neg_cond_bounds(node.test, self.bound_facts, self.var_min_val)
@@ -5241,8 +5905,6 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             return "\n".join(lines)
 
         elif isinstance(node, ast.For):
-            if not isinstance(node.target, ast.Name):
-                raise ASTTranspileError("Only simple variable loop targets are supported")
             if id(node) in self.dp_swap_loops:
                 dst_v, src_v = self.dp_swap_loops[id(node)]
                 if self.dp_ptr_base is not None and dst_v in self.dp_ptr_slots and src_v in self.dp_ptr_slots:
@@ -5270,7 +5932,6 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     ])
                 else:
                     hoist_decls.append(f"{self.indent()}var {_rv}: {_rt} = {_rt}(capacity=24)")
-            var_name = node.target.id
             body_mutated = set()
             for b in node.body:
                 body_mutated |= _opt_analysis.collect_assigned_names(b)
@@ -5278,67 +5939,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             self._invalidate_bounds(body_mutated)
             snap = self._snapshot_bounds()
 
-            if isinstance(node.iter, ast.Call) and isinstance(node.iter.func, ast.Name) and node.iter.func.id == "range":
-                range_args = [self.visit_expr(a) for a in node.iter.args]
-                iter_code = f"range({', '.join(range_args)})"
-                loop_var_type = "Int"
-
-                if var_name not in body_mutated:
-                    rargs = node.iter.args
-                    start_min = 0
-                    stop_node = None
-                    if len(rargs) == 1:
-                        stop_node = rargs[0]
-                    elif len(rargs) == 2:
-                        c0 = _opt_analysis._is_exact_int_const(rargs[0])
-                        if c0 is not None and c0 >= 0:
-                            start_min = c0
-                            stop_node = rargs[1]
-                    if stop_node is not None and start_min >= 0:
-                        self.var_min_val[var_name] = start_min
-                        lst = self.bound_facts.setdefault(var_name, [])
-                        c_stop = _opt_analysis._is_exact_int_const(stop_node)
-                        if c_stop is not None and c_stop > 0:
-                            for seq_n, flen in self.fixed_seq_lens.items():
-                                if flen >= c_stop:
-                                    lst.append((seq_n, -start_min, flen - c_stop))
-                        elif isinstance(stop_node, ast.Name) and stop_node.id in self.seq_len_vars:
-                            for seq_n in self.seq_len_vars[stop_node.id]:
-                                lst.append((seq_n, -start_min, 0))
-                        elif isinstance(stop_node, ast.Call) and isinstance(stop_node.func, ast.Name) and stop_node.func.id == "len" and len(stop_node.args) == 1 and isinstance(stop_node.args[0], ast.Name):
-                            sn0 = stop_node.args[0].id
-                            if sn0 in self.ro_seqs:
-                                for seq_n in self.eq_len_groups.get(sn0, {sn0}):
-                                    lst.append((seq_n, -start_min, 0))
-                        elif isinstance(stop_node, ast.BinOp) and isinstance(stop_node.op, ast.Add):
-                            c_add = _opt_analysis._is_exact_int_const(stop_node.right)
-                            if isinstance(stop_node.left, ast.Name) and c_add is not None and c_add >= 0:
-                                bv = stop_node.left.id
-                                if bv in self.seq_len_vars:
-                                    for seq_n in self.seq_len_vars[bv]:
-                                        lst.append((seq_n, -start_min, -c_add))
-                                for pl_seq, (pl_v, pl_off) in self.plus_len_seqs.items():
-                                    if pl_v == bv and pl_off >= c_add:
-                                        lst.append((pl_seq, -start_min, pl_off - c_add))
-            else:
-                iter_expr = self.visit_expr(node.iter)
-                iter_t = self.var_types.get(iter_expr)
-                if iter_t in ("String", "_PyStr"):
-                    iter_code = f"{iter_expr}.codepoints()"
-                    loop_var_type = "Codepoint"
-                else:
-                    iter_code = iter_expr
-                    elem_t_map = {
-                        "List[Int]": "Int",
-                        "List[Float64]": "Float64",
-                        "List[Bool]": "Bool",
-                        "List[String]": "String",
-                        "List[_PyStr]": "_PyStr",
-                    }
-                    loop_var_type = elem_t_map.get(iter_t or "", "")
-
-            licm_cands = self._collect_float_licm(node.body, body_mutated | {var_name})
-            lines = []
+            setup_l, hdr_l, pfx_l, b_types, orig_names, _ = self._prepare_for_iter(
+                node.target, node.iter, body_mutated, use_comp_temps=False
+            )
+            var_name = next(iter(orig_names)) if len(orig_names) == 1 else ""
+            licm_cands = self._collect_float_licm(node.body, body_mutated | orig_names)
+            lines = [*hoist_decls, *setup_l]
             prev_licm = dict(self.licm_expr_map)
             for l_node, l_dk in licm_cands:
                 l_val = self.visit_expr(l_node)
@@ -5347,15 +5953,18 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 self.var_types[l_tmp] = "Float64"
                 self.licm_expr_map[l_dk] = l_tmp
 
-            lines.append(f"{self.indent()}for {var_name} in {iter_code}:")
+            lines.append(hdr_l)
             self.indent_level += 1
-            self.scopes.append({var_name})
-            prev_t = self.var_types.get(var_name)
-            if loop_var_type:
-                self.var_types[var_name] = loop_var_type
+            self.scopes.append(set(orig_names) | {vn for vn, _ in b_types})
+            prev_types = {vn: self.var_types.get(vn) for vn, _ in b_types}
+            for vn, vt in b_types:
+                if vt:
+                    self.var_types[vn] = vt
+            lines.extend(pfx_l)
             _prev_dp_iv = getattr(self, "_dp_init_ivar", None)
             if (
                 self.dp_stack_mode
+                and var_name
                 and len(node.body) > 0
                 and all(
                     isinstance(b, ast.Expr) and isinstance(b.value, ast.Call)
@@ -5368,17 +5977,16 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             for s in node.body:
                 lines.append(self.visit_stmt(s))
             self._dp_init_ivar = _prev_dp_iv
-            if prev_t is not None:
-                self.var_types[var_name] = prev_t
-            else:
-                self.var_types.pop(var_name, None)
+            for vn, pt in prev_types.items():
+                if pt is not None:
+                    self.var_types[vn] = pt
+                else:
+                    self.var_types.pop(vn, None)
             self.scopes.pop()
             self.indent_level -= 1
             self.licm_expr_map = prev_licm
             self._restore_bounds(snap)
-            self._invalidate_bounds(body_mutated | {var_name})
-            if hoist_decls:
-                return "\n".join([*hoist_decls, *lines])
+            self._invalidate_bounds(body_mutated | orig_names)
             return "\n".join(lines)
 
         elif isinstance(node, ast.While):
@@ -5482,7 +6090,23 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     return "\n".join(lines)
 
             lines = [*hoist_w_decls, *pre_licm_lines]
-            test_code = self._emit_cond_expr(node.test)
+            w_test_pre, test_code = self._capture_pre_stmt(lambda: self._emit_cond_expr(node.test))
+            if w_test_pre:
+                lines.append(f"{self.indent()}while True:")
+                self.indent_level += 1
+                self.scopes.append(set())
+                lines.extend(f"    {pl}" for pl in w_test_pre)
+                lines.append(f"{self.indent()}if not ({test_code}):")
+                lines.append(f"{self.indent()}    break")
+                self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
+                for s in node.body:
+                    lines.append(self.visit_stmt(s))
+                self.scopes.pop()
+                self.indent_level -= 1
+                self.licm_expr_map = prev_licm
+                self._restore_bounds(snap)
+                self._invalidate_bounds(body_mutated)
+                return "\n".join(lines)
             bs_simd = (
                 self.byte_stream_plan.get("simd_loops", {}).get(id(node))
                 if (self.byte_stream_plan is not None and isinstance(self.byte_stream_plan.get("simd_loops"), dict))
@@ -5777,7 +6401,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 raise ASTTranspileError(f"Unsupported constant type: {type(node.value).__name__}")
 
         elif isinstance(node, ast.Name):
-            return node.id
+            return self._resolve_var_name(node.id)
 
         elif isinstance(node, ast.Subscript):
             if isinstance(node.value, ast.Name) and node.value.id in self.active_ptr_lens:
@@ -6095,33 +6719,79 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             return f"({' '.join(parts)})"
 
         elif isinstance(node, ast.BoolOp):
-            if isinstance(node.op, ast.And):
-                snap = self._snapshot_bounds()
-                values = []
-                try:
-                    for v in node.values:
-                        values.append(self._emit_cond_expr(v))
-                        self._add_cond_bounds(v, self.bound_facts, self.var_min_val)
-                finally:
-                    self._restore_bounds(snap)
-                return f"({' and '.join(values)})"
+            is_and = isinstance(node.op, ast.And)
             snap = self._snapshot_bounds()
             values = []
+            pre_chunks: List[List[str]] = []
             try:
-                for v in node.values:
-                    values.append(self._emit_cond_expr(v))
-                    self._add_neg_cond_bounds(v, self.bound_facts, self.var_min_val)
+                for idx_v, v in enumerate(node.values):
+                    if idx_v == 0:
+                        values.append(self._emit_cond_expr(v))
+                        pre_chunks.append([])
+                    else:
+                        p_k, c_k = self._capture_pre_stmt(lambda v=v: self._emit_cond_expr(v))
+                        values.append(c_k)
+                        pre_chunks.append(p_k)
+                    if is_and:
+                        self._add_cond_bounds(v, self.bound_facts, self.var_min_val)
+                    else:
+                        self._add_neg_cond_bounds(v, self.bound_facts, self.var_min_val)
             finally:
                 self._restore_bounds(snap)
-            return f"({' or '.join(values)})"
+            if not any(pre_chunks):
+                op_kw = " and " if is_and else " or "
+                return f"({op_kw.join(values)})"
+            all_bool = all(self._infer_expr_mojo_type(v) == "Bool" for v in node.values)
+            bo_v = self._next_tmp("_bo")
+            ind = self.indent()
+            if all_bool:
+                self._pre_stmt_lines.append(f"{ind}var {bo_v}: Bool = {values[0]}")
+            else:
+                self._pre_stmt_lines.append(f"{ind}var {bo_v} = {values[0]}")
+            for p_k, c_k in zip(pre_chunks[1:], values[1:]):
+                cond_test = bo_v if all_bool else f"_py_bool({bo_v})"
+                branch = cond_test if is_and else f"not {cond_test}"
+                self._pre_stmt_lines.append(f"{ind}if {branch}:")
+                for pl in p_k:
+                    self._pre_stmt_lines.append(f"    {pl}")
+                self._pre_stmt_lines.append(f"{ind}    {bo_v} = {c_k}")
+            self.var_types[bo_v] = "Bool" if all_bool else (self._infer_expr_mojo_type(node.values[0]) or "Bool")
+            return bo_v
+
+        elif isinstance(node, ast.ListComp):
+            lc_mt = self._infer_expr_mojo_type(node)
+            if not (lc_mt and lc_mt.startswith("List[") and lc_mt.endswith("]")):
+                raise ASTTranspileError("Unable to infer typed element representation for list comprehension")
+            elt_t = lc_mt[5:-1]
+            return self._emit_iter_lowered("listcomp", node.generators, node.elt, acc_type=elt_t)
 
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 fn_name = node.func.id
+                if fn_name in ("any", "all"):
+                    if node.keywords or len(node.args) != 1:
+                        raise ASTTranspileError(f"{fn_name}() expects a single positional iterable argument")
+                    arg0 = node.args[0]
+                    if isinstance(arg0, ast.GeneratorExp):
+                        return self._emit_iter_lowered(fn_name, arg0.generators, arg0.elt)
+                    v_el = self._next_tmp("_it_el")
+                    comp = ast.comprehension(target=ast.Name(id=v_el, ctx=ast.Store()), iter=arg0, ifs=[], is_async=0)
+                    return self._emit_iter_lowered(fn_name, [comp], ast.Name(id=v_el, ctx=ast.Load()))
+                if fn_name == "sum":
+                    if node.keywords or not (1 <= len(node.args) <= 2):
+                        raise ASTTranspileError("sum() expects 1 or 2 positional arguments")
+                    arg0 = node.args[0]
+                    start_arg = node.args[1] if len(node.args) == 2 else None
+                    sum_t = self._infer_expr_mojo_type(node) or "Int"
+                    if isinstance(arg0, ast.GeneratorExp):
+                        return self._emit_iter_lowered("sum", arg0.generators, arg0.elt, start_arg=start_arg, acc_type=sum_t)
+                    v_el = self._next_tmp("_sum_el")
+                    comp = ast.comprehension(target=ast.Name(id=v_el, ctx=ast.Store()), iter=arg0, ifs=[], is_async=0)
+                    return self._emit_iter_lowered("sum", [comp], ast.Name(id=v_el, ctx=ast.Load()), start_arg=start_arg, acc_type=sum_t)
                 args = [self.visit_expr(a) for a in node.args]
                 if fn_name == "len":
                     if len(node.args) == 1 and isinstance(node.args[0], ast.Name):
-                        aname = node.args[0].id
+                        aname = self._resolve_var_name(node.args[0].id)
                         if aname in self.unicode_ptr_vars:
                             return f"_py_len_{aname}"
                         if aname in self.byte_stream_vars or self.var_types.get(aname) == "_ByteSpan":

@@ -17,11 +17,35 @@ def native_math_call(node):
             and not node.keywords)
 
 
+def _extract_target_names(target):
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        out = []
+        for elt in target.elts:
+            out.extend(_extract_target_names(elt))
+        return out
+    return []
+
+
+def _unpack_pairs(node):
+    if (
+        isinstance(node, ast.Assign)
+        and len(node.targets) == 1
+        and isinstance(node.targets[0], (ast.Tuple, ast.List))
+        and isinstance(node.value, (ast.Tuple, ast.List))
+        and len(node.targets[0].elts) == len(node.value.elts)
+        and all(isinstance(t, ast.Name) for t in node.targets[0].elts)
+    ):
+        return [(t.id, v) for t, v in zip(node.targets[0].elts, node.value.elts)]
+    return None
+
+
 def _targets(node):
     if isinstance(node, ast.Assign):
-        return [t.id for t in node.targets if isinstance(t, ast.Name)]
-    if isinstance(node, (ast.AnnAssign, ast.AugAssign)) and isinstance(node.target, ast.Name):
-        return [node.target.id]
+        return [name for t in node.targets for name in _extract_target_names(t)]
+    if isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+        return _extract_target_names(node.target)
     return []
 
 
@@ -163,6 +187,16 @@ class ReturnOrigin:
         while changed:
             previous = {name: set(items) for name, items in self.sources.items()}
             for node in self.assignments:
+                pairs = _unpack_pairs(node)
+                if pairs is not None:
+                    for name, rhs_elt in pairs:
+                        self.sources.setdefault(name, set()).update(self.origins(rhs_elt))
+                        inferred = self.expression_type(rhs_elt)
+                        if inferred and name not in self.types:
+                            self.types[name] = inferred
+                        if isinstance(rhs_elt, ast.Name) and name not in self.types and rhs_elt.id in self.types:
+                            self.types[name] = self.types[rhs_elt.id]
+                    continue
                 for name in _targets(node):
                     if not isinstance(node,ast.AugAssign) or self.types.get(name)=="str":
                         self.sources.setdefault(name, set()).update(self.origins(node.value))
@@ -180,8 +214,8 @@ class ReturnOrigin:
                 if (isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name)
                         and self.types.get(node.target.id) == "str"):
                     self.sources.setdefault(node.target.id, set()).update(self.origins(node.value))
-                if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
-                    self.sources.setdefault(node.target.id, set()).update(self.origins(node.iter))
+                if isinstance(node, ast.For):
+                    self._update_for_target_sources_and_types(node.target, node.iter)
             changed = self.sources != previous
         self.returns = [n.value for n in ast.walk(fn) if isinstance(n, ast.Return) and n.value is not None]
         self.returned = set().union(*(self.origins(n) for n in self.returns))
@@ -190,7 +224,12 @@ class ReturnOrigin:
         while changed:
             previous = set(self.needed)
             for node in self.assignments:
-                if set(_targets(node)) & self.needed:
+                pairs = _unpack_pairs(node)
+                if pairs is not None:
+                    for name, rhs_elt in pairs:
+                        if name in self.needed:
+                            self.needed.update(n.id for n in self._alias_names(rhs_elt))
+                elif set(_targets(node)) & self.needed:
                     self.needed.update(n.id for n in self._alias_names(node.value))
             changed = previous != self.needed
         self.needed = {name for name in self.needed if self.sources.get(name)}
@@ -362,6 +401,21 @@ class ReturnOrigin:
                     cur = set()
                     continue
                 if isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                    pairs = _unpack_pairs(stmt)
+                    if pairs is not None:
+                        nxt = set()
+                        for b_t, o_t in cur:
+                            bl = list(b_t)
+                            ol = list(o_t)
+                            rhs_origs = [eval_expr_origin(rhs_e, o_t) for _, rhs_e in pairs]
+                            for (tname, rhs_e), rhs_orig in zip(pairs, rhs_origs):
+                                if isinstance(rhs_e, ast.Constant) and type(rhs_e.value) is bool and tname in bool_idx:
+                                    bl[bool_idx[tname]] = rhs_e.value
+                                if tname in tr_idx:
+                                    ol[tr_idx[tname]] = rhs_orig if rhs_orig is not None else _DYN
+                            nxt.add((tuple(bl), tuple(ol)))
+                        cur = nxt
+                        continue
                     if isinstance(stmt, ast.AnnAssign):
                         if stmt.value is None or not isinstance(stmt.target, ast.Name):
                             cur = kill_names(cur, _targets(stmt))
@@ -467,6 +521,66 @@ class ReturnOrigin:
             result[rid] = pair
         return result
 
+    def _bind_iter_target(self, target, iter_node, update_fn):
+        if isinstance(iter_node, ast.Call) and isinstance(iter_node.func, ast.Name) and iter_node.func.id == "enumerate" and iter_node.args:
+            seq_node = iter_node.args[0]
+            start_node = iter_node.args[1] if len(iter_node.args) > 1 else None
+            seq_t = self.expression_type(seq_node)
+            elem_t = "str" if seq_t == "str" else (seq_t[5:-1] if seq_t and seq_t.startswith("list[") else "int")
+            if isinstance(target, (ast.Tuple, ast.List)) and len(target.elts) == 2:
+                idx_t, val_t = target.elts
+                if isinstance(idx_t, ast.Name):
+                    idx_srcs = self.origins(start_node) if (start_node is not None and not isinstance(start_node, ast.Constant)) else set()
+                    update_fn(idx_t.id, idx_srcs, "int")
+                if isinstance(val_t, ast.Name):
+                    update_fn(val_t.id, self.origins(seq_node), elem_t)
+                return
+        if isinstance(target, ast.Name):
+            it_t = self.expression_type(iter_node)
+            if isinstance(iter_node, ast.Call) and isinstance(iter_node.func, ast.Name) and iter_node.func.id == "range":
+                elem_t = "int"
+            elif it_t == "str":
+                elem_t = "str"
+            elif it_t and it_t.startswith("list["):
+                elem_t = it_t[5:-1]
+            else:
+                elem_t = None
+            update_fn(target.id, self.origins(iter_node), elem_t)
+
+    def _update_for_target_sources_and_types(self, target, iter_node):
+        def _upd(name, srcs, typ):
+            self.sources.setdefault(name, set()).update(srcs)
+            if typ and name not in self.types:
+                self.types[name] = typ
+        self._bind_iter_target(target, iter_node, _upd)
+
+    def _with_comp_generators(self, generators, fn):
+        saved_sources = {}
+        saved_types = {}
+        def _upd(name, srcs, typ):
+            if name not in saved_sources:
+                saved_sources[name] = self.sources.get(name)
+            if name not in saved_types:
+                saved_types[name] = self.types.get(name)
+            self.sources[name] = set(srcs)
+            if typ:
+                self.types[name] = typ
+        for comp in generators:
+            self._bind_iter_target(comp.target, comp.iter, _upd)
+        try:
+            return fn()
+        finally:
+            for k, old in saved_sources.items():
+                if old is None:
+                    self.sources.pop(k, None)
+                else:
+                    self.sources[k] = old
+            for k, old in saved_types.items():
+                if old is None:
+                    self.types.pop(k, None)
+                else:
+                    self.types[k] = old
+
     def expression_type(self,node):
         if isinstance(node,ast.Name):
             return self.types.get(node.id)
@@ -483,9 +597,37 @@ class ReturnOrigin:
             value=self.expression_type(node.value)
             if value=="str": return "str"
             if value and value.startswith("list["): return value[5:-1]
+        if isinstance(node,ast.IfExp):
+            bt = self.expression_type(node.body)
+            et = self.expression_type(node.orelse)
+            if bt == et:
+                return bt
+            if {bt, et} <= {"int", "float"}:
+                return "float"
+            return bt or et
+        if isinstance(node,(ast.ListComp, ast.GeneratorExp)):
+            elt_t = self._with_comp_generators(node.generators, lambda: self.expression_type(node.elt))
+            if elt_t:
+                return f"list[{elt_t}]" if isinstance(node, ast.ListComp) else elt_t
+        if isinstance(node,ast.List) and node.elts:
+            et = self.expression_type(node.elts[0])
+            if et:
+                return f"list[{et}]"
         if isinstance(node,ast.Call) and isinstance(node.func,ast.Name):
             if node.func.id in ("str","int","float","bool"): return node.func.id
             if node.func.id in ("len","ord"): return "int"
+            if node.func.id in ("any","all"): return "bool"
+            if node.func.id=="sum" and node.args:
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.GeneratorExp):
+                    et = self._with_comp_generators(arg0.generators, lambda: self.expression_type(arg0.elt))
+                else:
+                    at = self.expression_type(arg0)
+                    et = at[5:-1] if (at and at.startswith("list[")) else "int"
+                st = self.expression_type(node.args[1]) if len(node.args) > 1 else None
+                if "float" in (et, st):
+                    return "float"
+                return "int"
             if node.func.id=="chr": return "str"
             fn=self.layout.function_nodes.get(node.func.id)
             if fn and fn.returns: return ast.unparse(fn.returns)
@@ -494,6 +636,8 @@ class ReturnOrigin:
     def origins(self, node):
         if node is None:
             return set()
+        if isinstance(node, (ast.ListComp, ast.GeneratorExp)):
+            return self._with_comp_generators(node.generators, lambda: self.origins(node.elt))
         constant=self.layout.constant(self.fn.name,node)
         if constant is not None:
             return {-(constant+2)}
@@ -530,8 +674,15 @@ class ReturnOrigin:
                 name = node.func.id
                 if name=="str" and len(node.args)==1 and self.expression_type(node.args[0])!="str":
                     return {UNKNOWN}
-                if name in {"len", "range", "ord", "chr", "bool"}:
+                if name in {"len", "range", "ord", "chr", "bool", "any", "all"}:
                     return set()
+                if name == "sum":
+                    if len(node.args) <= 1:
+                        return set()
+                    start_arg = node.args[1]
+                    if isinstance(start_arg, ast.Constant) and type(start_arg.value) in (int, float):
+                        return set()
+                    return self.origins(start_arg) | {UNKNOWN}
                 if name in self.summaries:
                     values=self.summaries[name]
                     constants={x for x in values if x<0}
@@ -757,7 +908,15 @@ class ReturnOrigin:
         if any(self.descriptor(node)[0] == "unknown" for node in self.returns):
             return "return expression has unproven object provenance"
         for node in self.assignments:
-            if set(_targets(node)) & self.needed:
+            pairs = _unpack_pairs(node)
+            if pairs is not None:
+                for tname, rhs_elt in pairs:
+                    if tname in self.needed:
+                        if self.descriptor(rhs_elt)[0] == "unknown":
+                            return "local alias has unproven object provenance"
+                        if isinstance(rhs_elt, ast.Name) and self.types.get(tname) and self.types.get(rhs_elt.id) and self.types[tname] != self.types[rhs_elt.id]:
+                            return "alias annotation changes the native representation"
+            elif set(_targets(node)) & self.needed:
                 if isinstance(node, ast.AnnAssign) and node.value is None:
                     return "annotation-only alias binding is unproven"
                 if (not isinstance(node,ast.AugAssign) or self.types.get(_targets(node)[0])=="str") and self.descriptor(node.value)[0] == "unknown":
@@ -768,8 +927,10 @@ class ReturnOrigin:
                             and self.types[target] != self.types[node.value.id]):
                         return "alias annotation changes the native representation"
         for node in ast.walk(self.fn):
-            if isinstance(node, ast.For) and isinstance(node.target, ast.Name) and node.target.id in self.needed:
-                return "loop target return provenance is unproven"
+            if isinstance(node, ast.For):
+                for tname in _extract_target_names(node.target):
+                    if tname in self.needed:
+                        return "loop target return provenance is unproven"
         return None
 
     def temporary(self):

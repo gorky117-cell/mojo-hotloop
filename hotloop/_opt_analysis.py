@@ -315,12 +315,17 @@ def analyze_int_intervals(
                     pure_int_vars.add(st.target.id)
             else:
                 blocked.add(st.target.id)
-        elif isinstance(st, ast.For) and isinstance(st.target, ast.Name):
-            if isinstance(st.iter, ast.Call) and isinstance(st.iter.func, ast.Name) and st.iter.func.id == "range":
-                if st.target.id not in blocked:
-                    pure_int_vars.add(st.target.id)
+        elif isinstance(st, ast.For):
+            if isinstance(st.target, ast.Name):
+                if isinstance(st.iter, ast.Call) and isinstance(st.iter.func, ast.Name) and st.iter.func.id == "range":
+                    if st.target.id not in blocked:
+                        pure_int_vars.add(st.target.id)
+                else:
+                    blocked.add(st.target.id)
             else:
-                blocked.add(st.target.id)
+                for sub in ast.walk(st.target):
+                    if isinstance(sub, ast.Name):
+                        blocked.add(sub.id)
 
     int_st_names = {
         k
@@ -332,18 +337,26 @@ def analyze_int_intervals(
     for _ in range(5):
         changed = False
         for st in ast.walk(body_mod):
-            if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
-                v = st.targets[0].id
-                if v in blocked:
-                    continue
-                if is_pure_int_expr(st.value, pure_int_vars, int_st_names):
-                    if v not in pure_int_vars:
-                        pure_int_vars.add(v)
+            if isinstance(st, ast.Assign):
+                if len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                    v = st.targets[0].id
+                    if v in blocked:
+                        continue
+                    if is_pure_int_expr(st.value, pure_int_vars, int_st_names):
+                        if v not in pure_int_vars:
+                            pure_int_vars.add(v)
+                            changed = True
+                    else:
+                        pure_int_vars.discard(v)
+                        blocked.add(v)
                         changed = True
                 else:
-                    pure_int_vars.discard(v)
-                    blocked.add(v)
-                    changed = True
+                    for t in st.targets:
+                        for sub in ast.walk(t):
+                            if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store) and sub.id not in blocked:
+                                pure_int_vars.discard(sub.id)
+                                blocked.add(sub.id)
+                                changed = True
             elif isinstance(st, ast.AugAssign) and isinstance(st.target, ast.Name):
                 v = st.target.id
                 if v in blocked:
@@ -421,8 +434,12 @@ def analyze_int_intervals(
                 if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
                     if st.value is not None:
                         _record(st.target.id, _eval_int_interval_raw(st.value, cur_ivs, pure_int_vars))
-                elif isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
-                    _record(st.targets[0].id, _eval_int_interval_raw(st.value, cur_ivs, pure_int_vars))
+                elif isinstance(st, ast.Assign):
+                    if len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                        _record(st.targets[0].id, _eval_int_interval_raw(st.value, cur_ivs, pure_int_vars))
+                    else:
+                        for vn in collect_assigned_names(st):
+                            _record(vn, (None, None))
                 elif isinstance(st, ast.AugAssign) and isinstance(st.target, ast.Name):
                     v = st.target.id
                     if v in pure_int_vars:
@@ -434,22 +451,29 @@ def analyze_int_intervals(
                     then_ivs = _clamp_with_cond(cur_ivs, st.test)
                     _walk_stmts(st.body, then_ivs)
                     _walk_stmts(st.orelse, cur_ivs)
-                elif isinstance(st, ast.For) and isinstance(st.target, ast.Name):
-                    if isinstance(st.iter, ast.Call) and isinstance(st.iter.func, ast.Name) and st.iter.func.id == "range":
-                        rargs = st.iter.args
-                        if len(rargs) == 1:
-                            lo_r = 0
-                            stop_iv = _eval_int_interval_raw(rargs[0], cur_ivs, pure_int_vars)
-                            hi_r = (stop_iv[1] - 1) if (stop_iv is not None and stop_iv is not _UNINIT and stop_iv[1] is not None) else None
-                            _record(st.target.id, (lo_r, hi_r))
-                        elif len(rargs) == 2:
-                            s_iv = _eval_int_interval_raw(rargs[0], cur_ivs, pure_int_vars)
-                            e_iv = _eval_int_interval_raw(rargs[1], cur_ivs, pure_int_vars)
-                            lo_r = s_iv[0] if (s_iv is not None and s_iv is not _UNINIT) else None
-                            hi_r = (e_iv[1] - 1) if (e_iv is not None and e_iv is not _UNINIT and e_iv[1] is not None) else None
-                            _record(st.target.id, (lo_r, hi_r))
+                elif isinstance(st, ast.For):
+                    if isinstance(st.target, ast.Name):
+                        if isinstance(st.iter, ast.Call) and isinstance(st.iter.func, ast.Name) and st.iter.func.id == "range":
+                            rargs = st.iter.args
+                            if len(rargs) == 1:
+                                lo_r = 0
+                                stop_iv = _eval_int_interval_raw(rargs[0], cur_ivs, pure_int_vars)
+                                hi_r = (stop_iv[1] - 1) if (stop_iv is not None and stop_iv is not _UNINIT and stop_iv[1] is not None) else None
+                                _record(st.target.id, (lo_r, hi_r))
+                            elif len(rargs) == 2:
+                                s_iv = _eval_int_interval_raw(rargs[0], cur_ivs, pure_int_vars)
+                                e_iv = _eval_int_interval_raw(rargs[1], cur_ivs, pure_int_vars)
+                                lo_r = s_iv[0] if (s_iv is not None and s_iv is not _UNINIT) else None
+                                hi_r = (e_iv[1] - 1) if (e_iv is not None and e_iv is not _UNINIT and e_iv[1] is not None) else None
+                                _record(st.target.id, (lo_r, hi_r))
+                            else:
+                                _record(st.target.id, (None, None))
                         else:
                             _record(st.target.id, (None, None))
+                    else:
+                        for sub in ast.walk(st.target):
+                            if isinstance(sub, ast.Name):
+                                _record(sub.id, (None, None))
                     _walk_stmts(st.body, cur_ivs)
                     _walk_stmts(st.orelse, cur_ivs)
                 elif isinstance(st, ast.While):
@@ -898,14 +922,15 @@ def prove_bounded_int_ops(
                     _run_stmts(st.body, b_in, True, True)
                 cur = _join_env(_narrow(head, st.test, False), all_brk)
                 continue
-            if isinstance(st, ast.For) and isinstance(st.target, ast.Name):
+            if isinstance(st, ast.For):
                 if st.orelse:
                     return None, None, None
-                tname = st.target.id
+                tname = st.target.id if isinstance(st.target, ast.Name) else None
+                t_all = [s.id for s in ast.walk(st.target) if isinstance(s, ast.Name)]
                 head = dict(cur)
                 all_brk = None
                 r_iv = _TOP
-                if isinstance(st.iter, ast.Call) and isinstance(st.iter.func, ast.Name) and st.iter.func.id == "range":
+                if tname is not None and isinstance(st.iter, ast.Call) and isinstance(st.iter.func, ast.Name) and st.iter.func.id == "range":
                     rargs = st.iter.args
                     if len(rargs) == 1:
                         s_iv = _eval_bounded(rargs[0], cur)
@@ -970,8 +995,9 @@ def prove_bounded_int_ops(
                                         fixed_accs[vn] = (lo_b, hi_b)
                 for it in range(6):
                     b_in = dict(head)
-                    if tname in pure_int_vars:
-                        b_in[tname] = r_iv
+                    for vn_t in t_all:
+                        if vn_t in pure_int_vars:
+                            b_in[vn_t] = r_iv if vn_t == tname else _TOP
                     for vn, f_iv in fixed_accs.items():
                         b_in[vn] = f_iv
                     b_ft, b_b, b_c = _run_stmts(st.body, b_in, True, False)
@@ -999,8 +1025,9 @@ def prove_bounded_int_ops(
                         head[vn] = f_iv
                 if record:
                     b_in = dict(head)
-                    if tname in pure_int_vars:
-                        b_in[tname] = r_iv
+                    for vn_t in t_all:
+                        if vn_t in pure_int_vars:
+                            b_in[vn_t] = r_iv if vn_t == tname else _TOP
                     for vn, f_iv in fixed_accs.items():
                         b_in[vn] = f_iv
                     _run_stmts(st.body, b_in, True, True)

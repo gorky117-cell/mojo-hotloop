@@ -592,7 +592,7 @@ class TestUnfamiliarFunctions(unittest.TestCase):
 
     def test_05_genuine_unsupported_syntax_rejected_cleanly(self):
         unsupported_cases = [
-            ("list_comp", "from hotloop import hotloop\n@hotloop\ndef f(n: int) -> list[int]:\n    return [i*i for i in range(n)]\n"),
+            ("dict_comp", "from hotloop import hotloop\n@hotloop\ndef f(n: int) -> int:\n    d = {i: i*i for i in range(n)}\n    return 0\n"),
             ("dict_type", "from hotloop import hotloop\n@hotloop\ndef f(d: dict[str, int]) -> int:\n    return 0\n"),
             ("try_except", "from hotloop import hotloop\n@hotloop\ndef f(x: int) -> int:\n    try:\n        return 10 // x\n    except ZeroDivisionError:\n        return 0\n"),
             ("yield_gen", "from hotloop import hotloop\n@hotloop\ndef f(n: int) -> int:\n    yield n\n"),
