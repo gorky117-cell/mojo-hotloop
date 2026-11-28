@@ -316,6 +316,10 @@ def _py_bool(x: Bool) -> Bool:
     return x
 
 @always_inline
+def _py_bool(x: Codepoint) -> Bool:
+    return True
+
+@always_inline
 def _py_bool(x: Int) -> Bool:
     return x != 0
 
@@ -1526,6 +1530,13 @@ struct _ByteSpan(Sized, ImplicitlyCopyable, Copyable, Movable):
     @always_inline
     def eq_slice(self, start_in: Int, end_in: Int, lit: String) -> Bool:
         return self.eq_lit(start_in, end_in, lit.as_bytes().unsafe_ptr(), lit.byte_length())
+
+    @always_inline
+    def codepoints(self) -> List[Codepoint]:
+        var out = List[Codepoint](capacity=self._len)
+        for k in range(self._len):
+            out.append(Codepoint(self._ptr[unsafe_offset=self._start + k]))
+        return out^
 
     @always_inline
     def to_string(self) -> String:
