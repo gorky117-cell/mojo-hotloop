@@ -1,268 +1,105 @@
-> This guide describes AST lowering, not unconditional native qualification. The unreleased corrective candidate additionally enforces exact interpreter/platform, object provenance and input restrictions described in [README](../README.md). Unsupported calls may fall back even if syntax lowers.
+> This guide describes AST lowering, not unconditional native qualification. `v0.3.0-alpha.4` enforces exact interpreter/platform, return-object provenance, buffer lease, and input restrictions described in [README](../README.md). Unsupported calls fall back safely to Python even when syntax lowers (or raise `HotloopNativeExecutionError` under `strict=True`).
 
 # Supported Python Syntax — mojo-hotloop AST Transpiler
 
-> **Version**: mojo-hotloop v0.2.1, Mojo 1.2.0 target
-> **Transpiler**: `hotloop/ast_transpiler.py`, offline AST engine (`0.2.1-ast`)
+> **Version**: mojo-hotloop `v0.3.0-alpha.4` (Experimental Developer Preview), Mojo 1.2.0 (`2016d0cd`) target  
+> **Transpiler**: `hotloop/ast_transpiler.py`, offline AST engine (`0.3.0-ast`)
 
-This document describes exactly which Python constructs the AST transpiler
-supports, and what must be rewritten for a function to be transpilable.
-
----
-
-## Overview
-
-The AST transpiler performs **ahead-of-time** (AOT) transpilation of annotated
-Python functions into Mojo 1.2.0 source code. It supports a **strict subset**
-of Python — not all Python programs can be transpiled.
-
-If a function uses unsupported syntax, the transpiler raises `ASTTranspileError`
-and the `@hotloop` decorator safely falls back to the original Python
-implementation.
+This document describes which Python constructs the AST transpiler lowers natively, what runtime admission rules apply, and what triggers automatic Python fallback.
 
 ---
 
-## Type Annotations (Required)
+## Qualified Native Platform & ABI
 
-All function parameters and return types **must** be annotated.
+- **OS / Architecture**: 64-bit little-endian Linux `x86_64` (Ubuntu 24.04 LTS / WSL2 verified)
+- **Python**: GIL-enabled CPython `3.12.16` with 30-bit `PyLong` digits
+- **Mojo SDK**: External Mojo `1.2.0` (`2016d0cd`) CLI
 
-| Python annotation | Mojo type |
-|-------------------|-----------|
-| `int`             | `Int`     |
-| `float`           | `Float64` |
-| `bool`            | `Bool`    |
-| `str`             | `String`  |
-| `list[int]`       | `List[Int]` |
-| `list[float]`     | `List[Float64]` |
-| `list[bool]`      | `List[Bool]` |
-| `list[str]`       | `List[String]` |
-
-**Not directly annotated yet**: `dict`, `set`, `tuple`, `Optional`, `Union`,
-`Any`, generic type parameters.
-
-**Collection boundary.** v0.2.1 copies qualified exact lists of builtin elements into native storage. Functions that can mutate, retain, alias or return a borrowed list use Python. NumPy values, memoryviews and other buffer exporters use Python in ordinary and forced modes. Strict mode rejects these calls. No native kernel borrows a buffer address. The preserved [NumPy example](../examples/numpy_vector/README.md) describes the old route; its native expectation is not valid for v0.2.1.
-
-**Corrective native restrictions.** Prefix/suffix methods with start/end bounds or keywords use Python because bounded Unicode parity is unproven. Unbounded methods retain native qualification. Variadic signatures use semantic fallback even with keyword calls; strict mode rejects them before application effects.
-
-**Keyword & default arguments**: Functions compiled by `@hotloop` support default
-parameter values and keyword call-site arguments (bound via `inspect.signature`
-when needed).
-
-### Example — Correctly Annotated
-
-```python
-@hotloop
-def dot_product(xs: list[float], ys: list[float]) -> float:
-    total: float = 0.0
-    for i in range(len(xs)):
-        total += xs[i] * ys[i]
-    return total
-```
+Other Python versions, architectures, free-threaded builds, and native Windows/macOS safely fall back to Python (`HotloopFallbackWarning`) or fail under `strict=True`.
 
 ---
 
-## Local Variable Declarations
+## Type Annotations & Container Qualification
 
-Local variables **must** be declared with an explicit type annotation on first assignment:
+All function parameters and return types **must** be annotated:
 
-```python
-total: float = 0.0   # ✅ correct
-total = 0.0          # ❌ rejected — missing type annotation
-```
+| Python annotation | Native representation & notes |
+|-------------------|-------------------------------|
+| `int` | `Int` (64-bit checked arithmetic; overflow falls back cleanly to Python) |
+| `float` | `Float64` (IEEE 754; `--fp-mode contract=off`) |
+| `bool` | `Bool` |
+| `str` | `_ByteSpan` (ASCII byte-stream fast path) or `_PyStr` (UTF-8 / codepoints) |
+| `list[int]`, `list[float]`, `list[bool]`, `list[str]` | Read-only qualified exact builtin `list` (private copy/validated buffer) |
+| `numpy.ndarray`, `array.array`, `memoryview` | Qualified 1D C-contiguous PEP-3118 `float64` / `int64` buffer pinned via live buffer lease |
+| Slice-list `list[str]` return (`out.append(s[a:b])`) | Two-pass slice-pair stack/heap buffer materialized via C-API (`chunks[0] is text` preserved) |
+
+**Admission & Identity Rules:**
+- Calls returning unproven mutable/aliased objects or `list[str]` elements without slice/provenance proof fall back safely to preserve CPython `is` object identity.
+- Collection arguments/returns trigger performance qualification unless `@hotloop(force_native=True)` or `HOTLOOP_FORCE_NATIVE=1` is set (configurable sequence floor via `HOTLOOP_MIN_SEQ_LEN`).
+- Pre-import rebinding/shadowing of qualified stdlib `math` bindings or intrinsics is caught by CPython 3.12 function/dict guards and safely routes to Python.
 
 ---
 
-## Control Flow
+## Local Variable Declarations & Tuple Unpacking
+
+- Explicit type annotations are supported and checked on first assignment (`total: float = 0.0`).
+- Simultaneous tuple unpacking and swaps are lowered with safe RHS temporaries and move semantics:
+  ```python
+  a, b = 0, 1
+  a, b = b, a + b
+  x, (y, z) = 1, (2, 3)
+  ```
+- Constant-folded tuple loads (`LOAD_CONST` / `RETURN_CONST`) preserve CPython `co_consts` identity provenance when leaf elements are proven canonical or owned constants; unproven tuple provenance falls back cleanly.
+
+---
+
+## Control Flow & Iteration
 
 | Construct | Supported | Notes |
 |-----------|-----------|-------|
-| `for i in range(n)` | ✅ | Single-argument range |
-| `for i in range(start, stop)` | ✅ | Two-argument range |
-| `for i in range(start, stop, step)` | ✅ | Three-argument range |
-| `while <condition>:` | ✅ | |
-| `if / elif / else` | ✅ | Arbitrarily nested |
-| `return` (anywhere) | ✅ | Early return inside loops works |
-| `break` | ❌ | Not supported — use `return` instead |
-| `continue` | ❌ | Not supported |
-| `for x in collection:` | ❌ | Only `range()` iteration supported |
+| `for i in range(...)` | Yes | 1-, 2-, and 3-argument `range(start, stop, step)` (`step == 0` raises `ValueError`) |
+| `for x in xs` | Yes | Supported for read-only `list[*]` and `str` (codepoint iteration) |
+| `for i, x in enumerate(it, [start])` | Yes | Arbitrary `start`, nested unpacking (`enumerate(zip(...))`), `continue`-safe stepping |
+| `for a, b in zip(..., strict=...)` | Yes | Multiple iterators (`list`, `str`, `range`), nested unpacking, shortest-iterator semantics, and `strict=True` mismatch `ValueError` (skipping exhaustion raise on early `break`) |
+| `while <condition>:` | Yes | Supports reduction pre-statements (e.g., `any(...)`) in test condition |
+| `if / elif / else` | Yes | Arbitrarily nested lexical scopes |
+| `break`, `continue`, `return` | Yes | Including nested inner/outer `break` tracking |
 
 ---
 
-## Expressions
+## Comprehensions & Built-in Reductions
 
-### Arithmetic Operators
-
-| Operator | Python | Supported |
-|----------|--------|-----------|
-| Add      | `a + b` | ✅ |
-| Subtract | `a - b` | ✅ |
-| Multiply | `a * b` | ✅ |
-| Divide   | `a / b` | ✅ (raises `ZeroDivisionError` on zero divisor) |
-| Floor div | `a // b` | ✅ |
-| Modulo   | `a % b`  | ✅ |
-| Power    | `a ** b` | ✅ |
-| Bitwise AND | `a & b` | ✅ |
-| Bitwise OR  | `a \| b` | ✅ |
-| Bitwise XOR | `a ^ b` | ✅ |
-| Left shift  | `a << b` | ✅ |
-| Right shift | `a >> b` | ✅ |
-| Unary negate | `-x` | ✅ |
-| Unary not   | `not x` | ✅ |
-
-### Comparison Operators
-
-| Operator | Supported |
-|----------|-----------|
-| `==`, `!=`, `<`, `<=`, `>`, `>=` | ✅ |
-| Chained comparisons (`a < b < c`) | ✅ Supported (`0 <= ord(ch) <= 127`, numeric chains, etc.; slice targets excluded) |
-
-### Boolean Operators
-
-| Operator | Supported |
-|----------|-----------|
-| `and`, `or` | ✅ |
-| `not` | ✅ |
-
-### Augmented Assignment
-
-```python
-x += 1    # ✅
-x -= 1    # ✅
-x *= 2    # ✅
-x /= 2    # ✅
-x //= 2   # ✅
-x %= 2    # ✅
-x **= 2   # ✅
-```
+| Feature | Supported | Notes |
+|---------|-----------|-------|
+| List comprehensions (`[...]`) | Yes | Typed scalar/`str` element expressions, multiple `for` clauses, `if` filters, lexical isolation (`dict`/`set` comprehensions and unproven element-identity comprehensions fall back cleanly) |
+| Generator expressions inside reductions | Yes | Fused inside `sum()`, `any()`, `all()`, `min()`, `max()` |
+| `sum(it, [start])` | Yes | Overflow-checked `Int` accumulation and `Float64` accumulation |
+| `any(it)`, `all(it)` | Yes | Short-circuiting evaluation with Python truthiness (`Int`, `Float64`, `Bool`, `Codepoint`, `String`) |
+| `min(...)`, `max(...)` | Yes | 1-iterable (lists, generators, comprehensions, strings) and N-arg scalar forms; `default=` and `key=` (builtin `abs`/`len`, local `lambda`, or user helper); empty iterable raises `ValueError`; IEEE `-0.0`/`NaN` first-wins parity; unsupported multi-arg `default=` raises `ASTTranspileError` -> `TypeError` fallback |
 
 ---
 
-## Built-in Functions
+## Expressions, Operators & Built-ins
 
-| Function | Supported | Notes |
-|----------|-----------|-------|
-| `len(xs)` | ✅ | Works on `list[*]` and `str` |
-| `range(n)` | ✅ | |
-| `range(start, stop)` | ✅ | |
-| `range(start, stop, step)` | ✅ | |
-| `ord(c)` | ✅ | Returns Unicode codepoint of single-char string |
-| `chr(code)` | ✅ | Returns single-character string (`ValueError` if outside `0..0x10FFFF`) |
-| `abs(x)` | ✅ | Scalar only (checks `INT64_MIN` overflow) |
-| `int(x)`, `float(x)`, `str(x)` | ✅ | Type conversion |
-| `bool(x)` | ✅ | |
-| `min(a, b)`, `max(a, b)` | ✅ | Two scalars only; list form not supported |
-| `print(...)` | ❌ | Not supported inside transpiled functions |
-| `enumerate()`, `zip()` | ❌ | Not supported |
+- **Arithmetic & Bitwise**: `+`, `-`, `*`, `/`, `//`, `%`, `**`, `&`, `|`, `^`, `<<`, `>>`, unary `-`/`not`, augmented assignments (`+=`, `-=`, etc.) with Python overflow & `ZeroDivisionError` parity.
+- **Comparisons**: `==`, `!=`, `<`, `<=`, `>`, `>=` and chained comparisons (`lo <= x <= hi`, `0 <= ord(c) <= 127`).
+- **Built-ins**: `len()`, `range()`, `enumerate()`, `zip()`, `ord()`, `chr()`, `abs()` (with `INT64_MIN` guard), `int()`, `float()`, `str()`, `bool()`, `sum()`, `any()`, `all()`, `min()`, `max()`.
+- **Strings**: ASCII byte-stream lowering (`_ByteSpan`) + Unicode `UCS1`/`UCS2`/`UCS4` indexing/slicing (`s[i]`, `s[a:b]`, `s[a:b:step]`), `+=`, `str.join()`, unbounded `startswith`/`endswith` (single or tuple literal prefixes/suffixes; bounded/keyword forms fall back safely to Python for exact Unicode semantics).
+- **Standard Library (`import math`)**: Unary `math.sin`, `math.cos`, `math.sqrt`, `math.log`, `math.exp`, binary `math.atan2`, predicates `math.isnan`/`math.isinf` (numeric `int`/`float`/`bool` operands only), `math.pi`, `math.e`. (`math.floor`/`math.ceil`, non-numeric operands, complex numbers, and aliased bindings fall back cleanly.)
 
 ---
 
-## Standard Library (`math` module)
+## Compilation Modes
 
-Import with `import math`, then use `math.<function>`:
-
-In `v0.2.1`, unary `sin`/`cos`/`sqrt`/`log`/`exp`, binary `atan2`, and predicates `isnan`/`isinf` qualify **exact numeric operands only** (`int`, `float`, `bool`) via overloaded `_math_operand` helpers preserving CPython `ValueError`/`OverflowError` domain/range semantics. Strings, complex numbers, custom `__float__`/`__index__` objects, NumPy scalars, other `math.*` signatures (`math.pow`, two-argument `log`), and aliased imports fall back to Python (or raise `HotloopNativeExecutionError` in `strict=True`).
-
-| Function | Supported |
-|----------|-----------|
-| `math.sin(x)` | ✅ |
-| `math.cos(x)` | ✅ |
-| `math.sqrt(x)` | ✅ |
-| `math.atan2(y, x)` | ✅ |
-| `math.log(x)` | ✅ |
-| `math.exp(x)` | ✅ |
-| `math.floor(x)` | Python fallback; native integer/type contract unqualified |
-| `math.ceil(x)` | Python fallback; native integer/type contract unqualified |
-| `math.pi` | ✅ |
-| `math.e` | ✅ |
-| `math.inf` | ❌ |
-| `math.nan` | ❌ |
-| `math.isnan(x)` | ✅ (`int` / `float` / `bool` numeric operands only) |
-| `math.isinf(x)` | ✅ (`int` / `float` / `bool` numeric operands only) |
+- `hotloop build file.py --engine=ast`: Offline tree-shaken standalone `.mojo` generation and `mojo build -O3 --fp-mode contract=off --emit shared-lib` compilation cached in `__mojocache__/` with SHA-256 verification.
+- `HOTLOOP_PRECOMPILE=1`: Optional verified `hotloop_rt.mojoc` precompiled preamble cache (`HOTLOOP_RUNTIME_CACHE_DIR` or `~/.cache/mojo-hotloop/rt_mojoc`), with `flock` locking, permission/SHA-256 checks, and automatic standalone fallback.
 
 ---
 
-## List Operations
+## Unsupported / Python Fallback Constructs
 
-```python
-result: list[float] = []        # ✅ Empty list initialization
-result.append(value)            # ✅ Append element
-result[i]                       # ✅ Positive & negative index read (IndexError on OOB)
-result[-1]                      # ✅ Negative index read
-result[i] = value               # ✅ Index write (including negative indices & AugAssign)
-result.clear()                  # ✅ Clear list
-len(result)                     # ✅ Length
-```
-
----
-
-## String Operations
-
-```python
-s: str = ""                     # ✅ Empty string (also supports unannotated s = "")
-s += "text"                     # ✅ String concatenation
-s += s[i]                       # ✅ Direct single-character write without temp allocation
-len(s)                          # ✅ Length in Unicode codepoints
-ord(s[i])                       # ✅ Character access + codepoint
-s[i]                            # ✅ Positive & negative indexing (IndexError on OOB)
-s[start:stop]                   # ✅ String slicing
-s[start:stop:step]              # ✅ Stepped slicing (ValueError if step == 0)
-s.startswith(prefix)            # ✅ Unbounded prefix check (str, literal, or tuple of prefixes)
-s.endswith(suffix)              # ✅ Unbounded suffix check (str, literal, or tuple of suffixes)
-s.startswith(prefix, start, stop) # Python fallback (bounded Unicode/keyword parity excluded from native)
-s.endswith(suffix, start, stop)   # Python fallback (bounded Unicode/keyword parity excluded from native)
-```
-
----
-
-## Numeric Semantics
-
-- **Integer arithmetic**: 64-bit checked arithmetic. Overflow raises `HotloopFallbackWarning`
-  and falls back to arbitrary-precision Python (unless `strict=True`).
-- **Float arithmetic**: IEEE 754 double precision. NaN comparisons (`x != x`) work correctly.
-- **Division by zero**: Exact Python `ZeroDivisionError` semantics preserved across FFI boundary.
-
----
-
-## Not Supported (Will Raise ASTTranspileError)
-
-- `lambda` expressions
-- List comprehensions (`[x*x for x in xs]`)
-- Generator expressions
-- `*args`, `**kwargs`
-- `yield` / generators
-- `class` definitions
-- `import` statements inside function body
-- `try` / `except` / `finally`
-- `with` / context managers
-- `global` / `nonlocal`
-- `del`
-- Walrus operator (`:=`)
-- f-strings
-- List slice notation (`xs[1:3]`) — note: string slices `s[1:3]` *are* supported
-- `dict`, `set`, `tuple`, `frozenset`
-- Mojo hard keywords (`fn`, `var`, `struct`, `ref`, `trait`, `comptime`, `Self`) used as variable/parameter names, or argument-convention keywords (`out`, `mut`, `owned`, `borrowed`, `inout`, `read`) used as parameter names (rejected with `ASTTranspileError`)
-
----
-
-## Full Working Example
-
-```python
-import math
-from hotloop import hotloop
-
-@hotloop
-def haversine_km(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    R: float = 6371.0
-    dlat: float = (lat2 - lat1) * math.pi / 180.0
-    dlon: float = (lon2 - lon1) * math.pi / 180.0
-    a: float = math.sin(dlat / 2.0) * math.sin(dlat / 2.0) + \
-               math.cos(lat1 * math.pi / 180.0) * math.cos(lat2 * math.pi / 180.0) * \
-               math.sin(dlon / 2.0) * math.sin(dlon / 2.0)
-    c: float = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
-    return R * c
-```
-
-Build with:
-```bash
-hotloop build myfile.py --engine=ast
-```
+Functions using any of the following safely fall back to pure Python (or raise `HotloopNativeExecutionError` under `@hotloop(strict=True)`):
+- `dict`, `set`, `frozenset`, custom user `class` definitions, `yield` generators, `*args` / `**kwargs` variadic signatures
+- `try` / `except` / `finally`, `with` context managers, `global` / `nonlocal`, `del`, walrus `:=`, f-strings, dict/set comprehensions, conditional `IfExp` (`a if c else b`) where unlowered
+- Bounded `s.startswith(p, start, end)` / `s.endswith(p, start, end)`, unaligned/strided/multi-dimensional NumPy buffers, arbitrary list slicing (`xs[1:3]`) except proven `str` slices
+- Mojo reserved/convention keywords (`fn`, `var`, `struct`, `ref`, `trait`, `comptime`, `Self`, `out`, `mut`, `owned`, `borrowed`, `inout`, `read`) as identifiers

@@ -7,19 +7,31 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
-## 0.3.0 — Performance & native dispatch release candidate (local)
+## [0.3.0-alpha.4] — 2026-11-29 — Experimental Developer Preview (Pre-Release)
 
-- Add CPython 3.12 C `vectorcall` dispatcher (`hotloop/_fast_dispatch.c`) with `tp_weaklistoffset`, GC traverse/clear, descriptor method binding, and a 6-argument `PyCapsule` native ABI.
-- Replace private `os.environ._data` access with safe CPython `os.environ` dict lookup so runtime `HOTLOOP_STRICT`, `HOTLOOP_FORCE_NATIVE`, and `HOTLOOP_STRICT_PERF` changes take effect immediately without stale caching.
-- Enable safe PEP-3118 1D contiguous native buffer qualification (`numpy.ndarray`, `array.array`, `memoryview` for aligned native 8-byte float/int buffers) with live lease/pinning, inequality/stride checks, and SIMD/AVX2 reductions.
-- Add UTF-8 byte-stream lowering (`_ByteSpan`, 256-bit AVX2 trigger skip, 128-byte stack `_ByteBuf` with lazy heap growth, `.rodata` `StaticTuple[UInt8]` lookup tables), bounds-proof propagation across negated exiting guards, and ASAP lifetime fixes.
-- Add safe preallocated two-pass `list[str]` slice-list return lowering (`stack_allocation` `(start, end)` pairs + single `PyList_New(cnt)` / `PyUnicode_Substring` / `PyList_SetItem` with `MemoryError` cleanup) preserving exact `chunks[0] is text` identity and surrogate safety.
-- Replace `StaticTuple` >64-element DP storage (which triggered a Mojo 1.2 silent write-drop bug for `>= 128` elements) with pointer-swapped `stack_allocation` DP row pools.
-- Preserve frozen `reference/m0-v1` as the `v0.2.1` historical corpus and introduce `reference/m0-v2` (25-function `v0.3.0` corpus promoting `M0-13`..`M0-15` buffer workloads to `forced`/`strict` native).
+> Local immutable checkpoint `checkpoint/v0.3.0-alpha.4` (`b0bd0c8`); release documentation staged on `v0.3.0/alpha.4-release-candidate` pending valid maintainer DCO attestation and final release authorization. Not production-certified.
+
+### Added across `v0.3.0-alpha.1` → `v0.3.0-alpha.4`
+- **CPython Vectorcall & Watchers (`hotloop/_fast_dispatch.c`)**: CPython 3.12 C `vectorcall` dispatcher (`tp_weaklistoffset`, GC traverse/clear, descriptor method binding, 6-arg `PyCapsule` native ABI), safe `os.environ` dict lookup, CPython 3.12 function/dict watchers (`_guard_bdicts`), and guardless fast path when no helper/global guards exist.
+- **PEP-3118 Buffers & Bounds Prover (`hotloop/_buffer.py`, `hotloop/_opt_analysis.py`)**: Safe 1D contiguous `numpy.ndarray`, `array.array`, and `memoryview` qualification (aligned 8-byte `float64`/`int64` elements) with live lease pinning and AVX2/SIMD reductions; bounded-int interval prover eliminating provably safe arithmetic/index checks on fast paths.
+- **Strings, Slice-Lists & Byte-Stream Lowering**: UTF-8 byte-stream lowering (`_ByteSpan`, 256-bit AVX2 trigger skip, 256-byte inline stack `_ByteBuf` with lazy heap growth, `.rodata` `StaticTuple[UInt8]` lookup tables), UCS1/UCS2/UCS4 codepoint reads, two-pass slice-list `list[str]` C-API materialization (`chunks[0] is text`), `str.join()`, `stack_allocation` DP pools replacing `StaticTuple` >64-element write-drop cases, and `HOTLOOP_MIN_SEQ_LEN` qualification.
+- **Control Flow, Intrinsics & Provenance (`hotloop/_provenance.py`, `hotloop/_return_origin.py`, `hotloop/ast_transpiler.py`)**:
+  - Simultaneous tuple unpacking (`a, b = b, a + b`) with constant-folded tuple `LOAD_CONST`/`RETURN_CONST` `co_consts` provenance preservation.
+  - `for` iteration over lists, strings, `enumerate()`, `zip()` (shortest-iterator & `zip(..., strict=True)` exhaustion checks with `break`-safe tracking), `continue`, and nested `break`.
+  - `sum()`, `any()`, `all()`, and `min()`/`max()` (1-iterable & N-arg, `default=`, `key=` with builtin/`lambda`/user helper, empty `ValueError`, IEEE `-0.0`/`NaN` parity).
+  - Typed list comprehensions (`for`/`if` clauses, multi-generator, lexical scope isolation).
+- **Compilation Efficiency & Caching (`hotloop/ast_transpiler.py`, `hotloop/backends/mojo.py`)**:
+  - Always-on `tree_shake_preamble` pruning unused helpers and `std.*` imports (`-29%` to `-40%` cold compile speedup on tested examples; `-9,081` generated lines removed across the 8 canonical examples).
+  - Optional verified `hotloop_rt.mojoc` precompile cache (`HOTLOOP_PRECOMPILE=1`) keyed on compiler, ABI, toolchain, flags, and preamble SHA-256 with `verify_cache_directory`, `verify_cache_file`, `fcntl.flock`, corruption rebuilds, and automatic standalone fallback.
+- **Corpus & Verification (`reference/m0-v2`, `tests/test_alpha4_unseen.py`)**: Preserve `reference/m0-v1` and introduce 25-function `reference/m0-v2` corpus (`M0-13`..`M0-15` promoted to `forced`/`strict` native); 416 passing pytest tests, 7,220 canonical app checks, 15/15 math parity, offline wheel/sdist & blocked-extension fallback, `PYTHONMALLOC=debug` teardown, and 8-thread RSS stress (`+0.38 MB`).
+
+### Known Limitations
+- Quant backtest (`~0.96–0.98x` vs Numba) retains checked `ZeroDivisionError` and `--fp-mode contract=off` IEEE parity; `pii_scrubber/empty` & `short` (`0.73–0.77x` vs C++ `-O3`) and `rag_chunker/small` (`~0.91–0.93x` vs C `-O3`) incur CPython vectorcall/guard/unboxing dispatch overhead.
+- Unproven mutable containers, unsupported builtins/comprehensions, `dict`/`set`/arbitrary classes, and non-x86_64/non-3.12.16/Windows/macOS hosts fall back cleanly to Python (`HotloopFallbackWarning`).
 
 ---
 
-## 0.2.1 — Corrective release candidate (unpublished)
+## [0.2.1] — 2026-11-23 — Published Corrective Release (`tags/v0.2.1`, `db2afe1`)
 
 - Reject pre-import replacement of referenced math functions/constants and Python intrinsics before entering native user code; keep correct Python fallback and strict refusal.
 - Repair scalar, constant, argument and list-element return ownership through verified CPython code/default/helper context; reject unproven object sharing and decorated-helper policies.

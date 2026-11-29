@@ -1,18 +1,18 @@
 # mojo-hotloop
 
-> **v0.3.0 release candidate — local branch (`v0.3.0/performance-engineering`); awaiting owner review, DCO attestation, and release authorization.** Extends the corrective v0.2.1 foundation with a CPython 3.12 C `vectorcall` dispatcher (`hotloop._fast_dispatch`), 6-argument `PyCapsule` ABI, safe PEP-3118 1D buffer pinning (`ndarray`, `array.array`, `memoryview`) with AVX2/SIMD reductions, UTF-8 byte-stream lowering + 128B stack `_ByteBuf`, preallocated two-pass `list[str]` slice-list return provenance, and `stack_allocation` DP pools — while preserving v0.2.1 math domain/overflow, bounds, refcount, and cache security checks. No public tag, PyPI release, or hosted promotion is implied.
+> **v0.3.0-alpha.4 — Experimental Developer Preview (`v0.3.0/alpha.4-release-candidate`; awaiting valid maintainer DCO attestation, hosted CI run, and final release approval).** Extends the published [`v0.2.1` corrective release](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.1) with a CPython 3.12 C `vectorcall` dispatcher (`hotloop._fast_dispatch`), 6-argument `PyCapsule` ABI, CPython 3.12 function/dict watchers, safe PEP-3118 1D buffer pinning (`ndarray`, `array.array`, `memoryview`) with AVX2/SIMD reductions, UTF-8 byte-stream lowering + 256B stack `_ByteBuf`, preallocated two-pass `list[str]` slice-list return provenance, tuple unpacking + constant-tuple return provenance, `enumerate()`, `zip()` (including `strict=True`), `sum()` / `any()` / `all()` / `min()` / `max()` reductions, typed list comprehensions, and tree-shaken Mojo preambles (`-29%` to `-40%` cold compile time on tested modules) with optional verified `.mojoc` runtime caching (`HOTLOOP_PRECOMPILE=1`) — while preserving strict math domain/overflow, bounds, refcount, and cache security checks. Experimental prerelease only; not a production-certified release.
 
-An offline deterministic Python-to-Mojo transpiler for a documented typed Python subset, with observable native execution and Python fallback.
+An offline, deterministic Python-to-Mojo transpiler for a documented typed Python subset via `@hotloop`, with observable native execution and automatic safe Python fallback.
 
-The published releases are `v0.1.0` and [v0.2.0 Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.0) on GitHub. Both the reviewed `v0.2.1` corrective baseline (`reference/m0-v1`) and the current `v0.3.0` candidate (`reference/m0-v2`) are local and unreleased, awaiting owner approval.
+The published releases on GitHub are `v0.1.0`, [v0.2.0 Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.0), and [v0.2.1 Corrective Release](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.1) (`reference/m0-v1`). The `v0.3.0-alpha.4` candidate (`checkpoint/v0.3.0-alpha.4` at `b0bd0c8`, release-prep docs on `v0.3.0/alpha.4-release-candidate`) expands native coverage (`reference/m0-v2`) and runtime performance ahead of maintainer sign-off.
 
 ## Supported environment and semantics
 
-The `v0.3.0` candidate qualifies native execution on **Linux x86-64, little endian, 64-bit GIL-enabled CPython 3.12.16 with 30-bit PyLong digits and Mojo 1.2.0 (`2016d0cd`)**. WSL2 on Ubuntu 24.04 is the verified local environment. Other CPython patch versions, architectures, free-threaded builds, and native Windows/macOS are not qualified for native execution and fall back to Python safely (or raise `HotloopNativeExecutionError` under `strict=True`).
+`v0.3.0-alpha.4` qualifies native execution on **Linux x86-64, little-endian, 64-bit GIL-enabled CPython 3.12.16 with 30-bit `PyLong` digits and Mojo 1.2.0 (`2016d0cd`)**. Ubuntu 24.04 LTS (including WSL2) is the verified local environment. Other CPython patch versions, architectures, free-threaded builds, and native Windows/macOS are unqualified for native execution and fall back to Python safely (or raise `HotloopNativeExecutionError` under `strict=True`).
 
-Supported native inputs are exact built-in Python scalars (`int`, `float`, `bool`, `str`), append-only slice-list `list[str]` returns, qualified contiguous 1D PEP-3118 numeric buffers (`numpy.ndarray`, `array.array`, `memoryview` with 8-byte native float/int elements), and validated private copies of qualified `list[int|float|bool|str]` inputs on read-only/proven kernels. Bounded/keyword `startswith`/`endswith` calls, variadic signatures, replaced stdlib bindings, unproven mutable/aliased containers, `math.floor`/`math.ceil`, and unsupported syntax fall back safely to Python (or raise `HotloopNativeExecutionError` in `strict=True`).
+Supported native inputs and constructs include exact built-in Python scalars (`int`, `float`, `bool`, `str`), append-only slice-list `list[str]` returns, qualified contiguous 1D PEP-3118 numeric buffers (`numpy.ndarray`, `array.array`, `memoryview` with 8-byte native `float64`/`int64` elements), validated private copies of qualified `list[int|float|bool|str]` inputs, tuple unpacking with constant-tuple provenance, `break`/`continue`, `enumerate()`, `zip(..., strict=...)`, `sum`/`any`/`all`/`min`/`max`, and typed list comprehensions. Bounded/keyword `startswith`/`endswith` calls, variadic signatures, replaced stdlib bindings, unproven mutable/aliased containers, `math.floor`/`math.ceil`, and unsupported syntax fall back safely to Python (or raise `HotloopNativeExecutionError` in `strict=True`).
 
-See [syntax and qualification](docs/SUPPORTED_SYNTAX.md). Language lowering support does not guarantee native admission for every value or a speedup.
+See [syntax and qualification](docs/SUPPORTED_SYNTAX.md), [Alpha.4 consolidated engineering report](docs/V0_3_0_ALPHA_4_RELEASE_REPORT.md), and [Alpha.4 release notes](RELEASE_NOTES_v0.3.0-alpha.4.md). Language lowering support does not guarantee native admission for every value or a speedup.
 
 ## Install a reviewed candidate
 
@@ -53,9 +53,19 @@ Inspect the actual backend. Missing/stale/unqualified artifacts or unsupported c
 
 Use @hotloop(strict=True) to reject unsupported native execution. force_native=True bypasses performance qualification only; it does not bypass ownership, representation, range, cache or platform checks. Strict mode is not a performance guarantee.
 
-## Current candidate benchmark observations
+## Alpha.4 benchmark & validation summary (`b0bd0c8`)
 
-These are matched-input public-call measurements on one recorded workstation, not hosted-runner guarantees or universal acceleration. Native and fallback are distinct; strict compatibility is scoped to the listed fixtures.
+Across the 20-case interleaved competitive suite (19 canonical cases + `pii_scrubber/empty`, matching input contracts and valid output parity on Ubuntu 24.04 WSL2, CPython 3.12.16, Mojo 1.2.0):
+
+- **14 competitive wins:** `ar_spatial` (`1.749x / 3.013x / 3.451x` vs Numba 0.68.1), `geo_distance` (`1.279x / 1.292x / 1.329x` vs Numba), `pdf_cleaner` (`1.537x / 1.478x / 1.481x` vs `g++ -O3 -march=native`), `pii_scrubber/medium` & `large` (`1.323x`–`1.432x` / `1.869x` vs `g++ -O3`), and `ocr_matcher` (`3.273x / 2.830x / 5.845x` vs RapidFuzz 3.14.6).
+- **2 statistical near ties:** `rag_chunker/medium` (`0.995x`, 31-round forced `1.000x` vs compiled C `METH_FASTCALL`) and `rag_chunker/large` (`0.995x` default / `1.007x` forced).
+- **4 remaining gaps:** `quant_backtest/ticks_100k` (`0.964x`–`0.979x` vs Numba), `pii_scrubber/empty` (`0.730x`), `pii_scrubber/short` (`0.769x` vs `g++ -O3`), and `rag_chunker/small` (`0.910x` / 31-round `0.934x` vs C ext).
+
+Python-callable Mojo Hotloop end-to-end timings (which include CPython vectorcall, guard checks, and boxing) are kept strictly distinct from Ordinary Python, Numba JIT, NumPy, RapidFuzz, hand-written C/C++ extensions, and historical Codon JIT / Standalone Codon Native baselines. See [`docs/V0_3_0_ALPHA_4_RELEASE_REPORT.md`](docs/V0_3_0_ALPHA_4_RELEASE_REPORT.md) for full `p50`/`p95`/`p99`, cold/warm compile times, memory RSS, and methodology.
+
+## Preserved `v0.2.1` reference benchmark snapshot (`568faf2`)
+
+These preserved `v0.2.1` measurements (`benchmarks/current_public_v0_2_1_20261122.json`) remain version-checked on one recorded workstation; they predate `v0.3.0` vectorcall, PEP-3118 buffers, and UTF-8 byte-stream lowering.
 
 <!-- CURRENT_BENCHMARKS_START -->
 | Application / case | Backend | CPython p50 us | Public p50 / p95 us | Fastest measured strict competitor p50 us |
@@ -69,22 +79,21 @@ These are matched-input public-call measurements on one recorded workstation, no
 | ar_spatial / 10000 | python_fallback_slower | 2799.550 | 2992.150 / 4100.700 | manual_cpp: 208.916 |
 <!-- CURRENT_BENCHMARKS_END -->
 
-[Complete current tables and protocol](docs/CURRENT_BENCHMARKS.md) include small/medium/large cases, forced routes, p95, cold costs, variance, memory limitations and losing competitors. The versioned data file and its exact measured runtime revision (`568faf2`) are linked there. **Known performance regressions:** subsequent `v0.2.1` exception-parity verification ([exception-parity report](docs/V0_2_1_EXCEPTION_PARITY_RELEASE_GATE.md)) reproduced a slowdown on 10,000-waypoint `geo_distance` boxed-list native paths (`+12.9%` to `+33.5%` forced and `+19.2%` to `+24.0%` strict across 5-process paired trials vs pre-repair baseline), alongside tiny-call FFI validation/conversion overhead on small inputs (`quant_backtest / 0`: `12.488 us` native vs `0.076 us` CPython) and default fallback on boxed-list/string workloads (`rag_chunker`, `ocr_matcher`, `geo_distance`, `ar_spatial`). Private entry timing includes validation/conversion and is never substituted for public latency.
-
-The [v0.1.0 historical dataset](benchmarks/canonical_benchmarks_v0.1.0.json) and [historical report](BENCHMARK_REPORT.md) remain unchanged. Their 69.34x backtest, 4.96x PII and ndarray figures are historical measurements under different contracts. They are not current corrective-release claims. Conflicting figures from other runs are indexed in [claim reconciliation](docs/PRE_M0_CREDIBILITY_REVIEW.md).
+[Complete v0.2.1 reference tables and protocol](docs/CURRENT_BENCHMARKS.md) are retained alongside [`benchmarks/current_public_v0_2_1_20261122.json`](benchmarks/current_public_v0_2_1_20261122.json). The [v0.1.0 historical dataset](benchmarks/canonical_benchmarks_v0.1.0.json) and [historical report](BENCHMARK_REPORT.md) remain unchanged archived provenance (their 69.34x backtest and earlier Codon figures are not current claims). Conflicting historical runs are indexed in [claim reconciliation](docs/PRE_M0_CREDIBILITY_REVIEW.md).
 
 ## CI, offline compilation, and verification
 
 All transpilation, `mojo build` native compilation, SHA-256 manifest/cache verification, and runtime execution run **100% offline** with zero AI/cloud APIs or Rust dependencies (network access is only needed if installing packages via `pip`).
 
-Existing hosted CI on public main predates this candidate. Its [recorded run](https://github.com/gorky117-cell/mojo-hotloop/actions/runs/44120208039) includes a successful native smoke step. The updated `v0.2.1` CI workflow and 25-function frozen corpus are prepared locally in `.github/workflows/ci.yml` and [M0 CI specification](docs/M0_NATIVE_CI_AND_REFERENCE.md); no new green hosted badge is installed before an authorized hosted pass.
+Existing hosted CI on public `main` predates the `v0.3.0` branch. Its [recorded run](https://github.com/gorky117-cell/mojo-hotloop/actions/runs/44120208039) includes a successful native smoke step. The updated CI workflow and 25-function `M0-v2` corpus are defined in `.github/workflows/ci.yml` and [M0 CI specification](docs/M0_NATIVE_CI_AND_REFERENCE.md); no new hosted badge is claimed without an authorized hosted run.
 
 ~~~bash
-python tests/test_compiler_adversarial.py
+pytest -q
+python tools/check_math_semantics.py --output /tmp/math-parity
 python benchmarks/generate_benchmark_reports.py --check
 ~~~
 
-The full native/security release gate runs from a clean wheel installation with `380` collected pytest cases (including `129` frozen security checks, math parity gates, list exception-parity checks, and all `7,220` original application scenarios). The unmodified frozen `v0.2.0` compatibility suite retains **75 passed / 11 separately documented failures** (`9` intentional semantic-safety withdrawals vs obsolete mandatory-native assertions, `1` obsolete `2 ** -1` `ValueError` assertion, and `1` obsolete `>5x` speed assertion); the preserved `v0.2.0` NumPy example carries an explicit historical notice. Local passes do not substitute for a GitHub-hosted CI run.
+On `checkpoint/v0.3.0-alpha.4` (`b0bd0c8`), local validation passed **416 pytest tests** (including cache invalidation, CPython ownership/teardown, and `.mojoc` security/corruption checks), **7,220/7,220** canonical application checks across the 7 example `verify.py` suites, **15/15** math/exception parity checks, **M0-v2** positive (`24/25` built, `14` default native, `19` forced native, `0` failures) and `--no-build` negative controls, generalization/holdout suites (`12` pytest cases), offline wheel/sdist installation, `PYTHONMALLOC=debug -X dev` teardown, and 8-thread `78,400`-call RSS stability (`+0.38 MB`). Local passes do not substitute for a GitHub-hosted CI run.
 
 ## Contributing and reporting
 
