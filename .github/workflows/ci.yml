@@ -123,10 +123,16 @@ jobs:
             exit 1
           fi
           python -c 'import json,os; from pathlib import Path; d=json.loads((Path(os.environ["RUNNER_TEMP"])/"m0-no-native/observations.json").read_text()); assert len(d["rows"])==25 and d["failures"] and d["default_native"]==0'
-      - name: Current regression and security suite
+      - name: Build seven canonical applications
         run: |
           mkdir -p "$RUNNER_TEMP/installed-suite/benchmarks"
           cp -R tests audit examples "$RUNNER_TEMP/installed-suite/"
+          cd "$RUNNER_TEMP/installed-suite"
+          for app in pii_scrubber pdf_cleaner quant_backtest rag_chunker ocr_matcher geo_distance ar_spatial; do
+            python -m hotloop.cli build "examples/$app/original.py" --no-verify
+          done
+      - name: Current regression and security suite
+        run: |
           cd "$RUNNER_TEMP/installed-suite"
           PYTHONPATH="$PWD:$PWD/audit" python -m pytest -q tests
       - name: Cache corruption and invalidation
@@ -137,7 +143,6 @@ jobs:
         run: |
           cd "$RUNNER_TEMP/installed-suite"
           for app in pii_scrubber pdf_cleaner quant_backtest rag_chunker ocr_matcher geo_distance ar_spatial; do
-            python -m hotloop.cli build "examples/$app/original.py" --no-verify
             python "examples/$app/verify.py"
           done
       - name: Blocking Python math exception parity gate
