@@ -7,11 +7,12 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [0.3.0-alpha.4] — 2026-11-29 — Experimental Developer Preview (Pre-Release)
+## [0.3.0-alpha.4] (`0.3.0a4` PyPI/wheel) — 2026-11-29 — Experimental Developer Preview (Pre-Release)
 
-> Local immutable checkpoint `checkpoint/v0.3.0-alpha.4` (`b0bd0c8`); release documentation staged on `v0.3.0/alpha.4-release-candidate` pending valid maintainer DCO attestation and final release authorization. Not production-certified.
+> Pre-release tag target `v0.3.0-alpha.4` (Python distribution `mojo-hotloop==0.3.0a4`), prepared on `v0.3.0/alpha.4-release-candidate` from immutable code checkpoint `checkpoint/v0.3.0-alpha.4` (`b0bd0c8`). Experimental developer preview; not production-certified.
 
 ### Added across `v0.3.0-alpha.1` → `v0.3.0-alpha.4`
+- **Packaging (`pyproject.toml`, `hotloop/__init__.py`):** Set Python PEP 440 prerelease version to `0.3.0a4` matching GitHub prerelease `v0.3.0-alpha.4`.
 - **CPython Vectorcall & Watchers (`hotloop/_fast_dispatch.c`)**: CPython 3.12 C `vectorcall` dispatcher (`tp_weaklistoffset`, GC traverse/clear, descriptor method binding, 6-arg `PyCapsule` native ABI), safe `os.environ` dict lookup, CPython 3.12 function/dict watchers (`_guard_bdicts`), and guardless fast path when no helper/global guards exist.
 - **PEP-3118 Buffers & Bounds Prover (`hotloop/_buffer.py`, `hotloop/_opt_analysis.py`)**: Safe 1D contiguous `numpy.ndarray`, `array.array`, and `memoryview` qualification (aligned 8-byte `float64`/`int64` elements) with live lease pinning and AVX2/SIMD reductions; bounded-int interval prover eliminating provably safe arithmetic/index checks on fast paths.
 - **Strings, Slice-Lists & Byte-Stream Lowering**: UTF-8 byte-stream lowering (`_ByteSpan`, 256-bit AVX2 trigger skip, 256-byte inline stack `_ByteBuf` with lazy heap growth, `.rodata` `StaticTuple[UInt8]` lookup tables), UCS1/UCS2/UCS4 codepoint reads, two-pass slice-list `list[str]` C-API materialization (`chunks[0] is text`), `str.join()`, `stack_allocation` DP pools replacing `StaticTuple` >64-element write-drop cases, and `HOTLOOP_MIN_SEQ_LEN` qualification.
@@ -27,6 +28,7 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ### Known Limitations
 - Quant backtest (`~0.96–0.98x` vs Numba) retains checked `ZeroDivisionError` and `--fp-mode contract=off` IEEE parity; `pii_scrubber/empty` & `short` (`0.73–0.77x` vs C++ `-O3`) and `rag_chunker/small` (`~0.91–0.93x` vs C `-O3`) incur CPython vectorcall/guard/unboxing dispatch overhead.
+- The legacy `examples/numpy_vector/verify.py` script (`exponential_decay_filter`) retains `30/34` forced-native fallback mismatches (`python_fallback_slower` on small contiguous `ndarray` inputs `< 64` without `force_native=True`, and `python_fallback_semantics` where contiguous `ndarray` returns `numpy.float64` scalar semantics rather than boxed Python `float`); it is disclosed separately rather than counted in the `7,220/7,220` canonical application suite.
 - Unproven mutable containers, unsupported builtins/comprehensions, `dict`/`set`/arbitrary classes, and non-x86_64/non-3.12.16/Windows/macOS hosts fall back cleanly to Python (`HotloopFallbackWarning`).
 
 ---

@@ -1,6 +1,6 @@
 # Mojo Hotloop v0.3.0-alpha.4 — Experimental Developer Preview
 
-> **Pre-Release Notice (`PRERELEASE`):** This is an **experimental developer preview**, not a stable or production-certified release. Public `v0.2.1` remains the latest corrective baseline on `main`.
+> **Pre-Release Notice (`PRERELEASE`):** This is an **experimental developer preview** (GitHub release tag `v0.3.0-alpha.4`, Python distribution `mojo-hotloop==0.3.0a4`), **not** a stable or production-certified release. Public `v0.2.1` remains the latest corrective baseline on `main`.
 
 ## Highlights (`v0.2.1` → `v0.3.0-alpha.4`)
 
@@ -20,7 +20,7 @@ python3.12 -m venv .venv
 . .venv/bin/activate
 python -m pip install mojo==1.2.0
 mojo --version  # Mojo 1.2.0 (2016d0cd)
-python -m pip install --no-index --no-deps mojo_hotloop-0.3.0-cp312-cp312-linux_x86_64.whl
+python -m pip install --no-index --no-deps mojo_hotloop-0.3.0a4-cp312-cp312-linux_x86_64.whl
 ```
 
 After verifying the release candidate assets' `SHA256SUMS.txt`:
@@ -35,9 +35,10 @@ After verifying the release candidate assets' `SHA256SUMS.txt`:
 
 ## Validation & Security
 
-Verified locally at `checkpoint/v0.3.0-alpha.4` (`b0bd0c8`): **416/416** pytest tests, **7,220/7,220** canonical app checks, **15/15** math/exception parity checks, **M0-v2** positive (`25` cases, `0` failures) and `--no-build` negative controls, offline sdist/wheel install & blocked-extension fallback, `PYTHONMALLOC=debug -X dev` teardown, 8-thread RSS stress (`+0.38 MB`), and detached worktree recovery.
+Verified locally on the `v0.3.0/alpha.4-release-candidate` release tree (matching validated code checkpoint `checkpoint/v0.3.0-alpha.4` `b0bd0c8`, with Python prerelease version `0.3.0a4`): **416/416** pytest tests, **7,220/7,220** canonical app checks across the 7 canonical applications, **15/15** math/exception parity checks, **M0-v2** positive (`25` cases, `0` failures) and `--no-build` negative controls, offline sdist/wheel (`0.3.0a4`) install & blocked-extension fallback, `PYTHONMALLOC=debug -X dev` teardown, 8-thread RSS stress (`+0.38 MB`), and detached worktree recovery.
 
 ## Known Limitations & Release Provenance Notice
 
-- This wheel/sdist contains **zero** Modular SDK binaries; Modular SDK licensing remains separate (`LICENSE`, `NOTICE`, `docs/THIRD_PARTY_NOTICES.md`), and locally built `.so` artifacts must not be redistributed as Apache-2.0 files.
-- **Maintainer Sign-Off / Tag Provenance Note:** Consolidated documentation and release notes reside on `v0.3.0/alpha.4-release-candidate` separate from the immutable code checkpoint `checkpoint/v0.3.0-alpha.4` (`b0bd0c8`). Commits on `v0.2.1..v0.3.0-alpha.4` currently carry local workstation identity `gaurav <gaurav@workstation-10.localdomain>`; authorized maintainer DCO sign-off (`Gaurav Kumar Singh <gorky117@gmail.com>`) is required before publishing to GitHub Releases.
+- **Separate `examples/numpy_vector` Limitation:** The legacy `examples/numpy_vector/verify.py` script retains `30/34` forced-native fallback mismatches (`python_fallback_slower` on small `< 64` `ndarray` sizes without `force_native=True` and `python_fallback_semantics` preserving `numpy.float64` return semantics rather than coercing to Python `float`) and is explicitly excluded from the `7,220`-check canonical pass count.
+- **Modular SDK Boundary:** This `0.3.0a4` wheel/sdist contains **zero** Modular SDK binaries; Modular SDK licensing remains separate (`LICENSE`, `NOTICE`, `docs/THIRD_PARTY_NOTICES.md`), and locally built `.so` artifacts must not be redistributed as Apache-2.0 files.
+- **Tag & DCO Provenance Note:** Release tag `v0.3.0-alpha.4` targets the reviewed `v0.3.0/alpha.4-release-candidate` tree (distinct from the frozen historical `checkpoint/v0.3.0-alpha.4` commit `b0bd0c8` so documentation, `0.3.0a4` metadata, and manifests correspond to the exact release commit), pending authorized maintainer DCO sign-off (`Gaurav Kumar Singh <gorky117@gmail.com>`) and hosted CI verification prior to GitHub release publication.

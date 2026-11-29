@@ -1,10 +1,10 @@
 # mojo-hotloop
 
-> **v0.3.0-alpha.4 — Experimental Developer Preview (`v0.3.0/alpha.4-release-candidate`; awaiting valid maintainer DCO attestation, hosted CI run, and final release approval).** Extends the published [`v0.2.1` corrective release](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.1) with a CPython 3.12 C `vectorcall` dispatcher (`hotloop._fast_dispatch`), 6-argument `PyCapsule` ABI, CPython 3.12 function/dict watchers, safe PEP-3118 1D buffer pinning (`ndarray`, `array.array`, `memoryview`) with AVX2/SIMD reductions, UTF-8 byte-stream lowering + 256B stack `_ByteBuf`, preallocated two-pass `list[str]` slice-list return provenance, tuple unpacking + constant-tuple return provenance, `enumerate()`, `zip()` (including `strict=True`), `sum()` / `any()` / `all()` / `min()` / `max()` reductions, typed list comprehensions, and tree-shaken Mojo preambles (`-29%` to `-40%` cold compile time on tested modules) with optional verified `.mojoc` runtime caching (`HOTLOOP_PRECOMPILE=1`) — while preserving strict math domain/overflow, bounds, refcount, and cache security checks. Experimental prerelease only; not a production-certified release.
+> **v0.3.0-alpha.4 — Experimental Developer Preview (`PRERELEASE`; Python distribution `mojo-hotloop==0.3.0a4`, branch `v0.3.0/alpha.4-release-candidate`).** Extends the published [`v0.2.1` corrective release](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.1) with a CPython 3.12 C `vectorcall` dispatcher (`hotloop._fast_dispatch`), 6-argument `PyCapsule` ABI, CPython 3.12 function/dict watchers, safe PEP-3118 1D buffer pinning (`ndarray`, `array.array`, `memoryview`) with AVX2/SIMD reductions, UTF-8 byte-stream lowering + 256B stack `_ByteBuf`, preallocated two-pass `list[str]` slice-list return provenance, tuple unpacking + constant-tuple return provenance, `enumerate()`, `zip()` (including `strict=True`), `sum()` / `any()` / `all()` / `min()` / `max()` reductions, typed list comprehensions, and tree-shaken Mojo preambles (`-29%` to `-40%` cold compile time on tested modules) with optional verified `.mojoc` runtime caching (`HOTLOOP_PRECOMPILE=1`) — while preserving strict math domain/overflow, bounds, refcount, and cache security checks. Experimental prerelease only; not a production-certified release.
 
 An offline, deterministic Python-to-Mojo transpiler for a documented typed Python subset via `@hotloop`, with observable native execution and automatic safe Python fallback.
 
-The published releases on GitHub are `v0.1.0`, [v0.2.0 Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.0), and [v0.2.1 Corrective Release](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.1) (`reference/m0-v1`). The `v0.3.0-alpha.4` candidate (`checkpoint/v0.3.0-alpha.4` at `b0bd0c8`, release-prep docs on `v0.3.0/alpha.4-release-candidate`) expands native coverage (`reference/m0-v2`) and runtime performance ahead of maintainer sign-off.
+The published releases on GitHub are `v0.1.0`, [v0.2.0 Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.0), and [v0.2.1 Corrective Release](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.1) (`reference/m0-v1`). This `v0.3.0-alpha.4` prerelease candidate (`v0.3.0/alpha.4-release-candidate`, built on validated code checkpoint `checkpoint/v0.3.0-alpha.4` `b0bd0c8`) expands native coverage (`reference/m0-v2`) and runtime performance as an experimental developer preview.
 
 ## Supported environment and semantics
 
@@ -24,7 +24,7 @@ python3.12 -m venv .venv
 . .venv/bin/activate
 python -m pip install mojo==1.2.0
 mojo --version       # Mojo 1.2.0 (2016d0cd)
-python -m pip install --no-index --no-deps /path/to/approved/mojo_hotloop-0.3.0-cp312-cp312-linux_x86_64.whl
+python -m pip install --no-index --no-deps /path/to/approved/mojo_hotloop-0.3.0a4-cp312-cp312-linux_x86_64.whl
 ~~~
 
 The SDK is an external prerequisite, not part of the Hotloop wheel. Review its own applicable terms; the project's Apache-2.0 license does not relicense external SDK components.
@@ -53,7 +53,7 @@ Inspect the actual backend. Missing/stale/unqualified artifacts or unsupported c
 
 Use @hotloop(strict=True) to reject unsupported native execution. force_native=True bypasses performance qualification only; it does not bypass ownership, representation, range, cache or platform checks. Strict mode is not a performance guarantee.
 
-## Alpha.4 benchmark & validation summary (`b0bd0c8`)
+## Alpha.4 benchmark & validation summary (`v0.3.0/alpha.4-release-candidate`, code checkpoint `b0bd0c8`)
 
 Across the 20-case interleaved competitive suite (19 canonical cases + `pii_scrubber/empty`, matching input contracts and valid output parity on Ubuntu 24.04 WSL2, CPython 3.12.16, Mojo 1.2.0):
 
@@ -93,7 +93,7 @@ python tools/check_math_semantics.py --output /tmp/math-parity
 python benchmarks/generate_benchmark_reports.py --check
 ~~~
 
-On `checkpoint/v0.3.0-alpha.4` (`b0bd0c8`), local validation passed **416 pytest tests** (including cache invalidation, CPython ownership/teardown, and `.mojoc` security/corruption checks), **7,220/7,220** canonical application checks across the 7 example `verify.py` suites, **15/15** math/exception parity checks, **M0-v2** positive (`24/25` built, `14` default native, `19` forced native, `0` failures) and `--no-build` negative controls, generalization/holdout suites (`12` pytest cases), offline wheel/sdist installation, `PYTHONMALLOC=debug -X dev` teardown, and 8-thread `78,400`-call RSS stability (`+0.38 MB`). Local passes do not substitute for a GitHub-hosted CI run.
+On this `v0.3.0-alpha.4` release candidate (matching validated `checkpoint/v0.3.0-alpha.4` `b0bd0c8`), local validation passed **416 pytest tests** (including cache invalidation, CPython ownership/teardown, and `.mojoc` security/corruption checks), **7,220/7,220** canonical application checks across the 7 canonical example `verify.py` suites, **15/15** math/exception parity checks, **M0-v2** positive (`24/25` built, `14` default native, `19` forced native, `0` failures) and `--no-build` negative controls, generalization/holdout suites (`12` pytest cases), offline wheel (`0.3.0a4`)/sdist installation, `PYTHONMALLOC=debug -X dev` teardown, and 8-thread `78,400`-call RSS stability (`+0.38 MB`). The separate legacy `examples/numpy_vector/verify.py` suite retains `30/34` forced-native fallback mismatches and is disclosed separately rather than counted as native support. Local passes do not substitute for a GitHub-hosted CI run.
 
 ## Contributing and reporting
 

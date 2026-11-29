@@ -1,8 +1,8 @@
 # Mojo Hotloop — Consolidated Engineering Report (`v0.2.1` → `v0.3.0-alpha.4`)
 
-> **Status:** Experimental Developer Preview (`PRERELEASE` candidate — **not** a production-certified release)  
-> **Code Checkpoint:** `checkpoint/v0.3.0-alpha.4` (`b0bd0c8a8a5dc44fe73855f2eb4e58b169000659`)  
-> **Release-Prep Docs Candidate Branch:** `v0.3.0/alpha.4-release-candidate`  
+> **Status:** Experimental Developer Preview (`PRERELEASE` candidate — Python distribution `0.3.0a4` — **not** a production-certified release)  
+> **Release Candidate Branch:** `v0.3.0/alpha.4-release-candidate` (contains consolidated release documentation, `0.3.0a4` metadata, and rebuilt manifests corresponding to the exact release commit)  
+> **Validated Code Checkpoint:** `checkpoint/v0.3.0-alpha.4` (`b0bd0c8a8a5dc44fe73855f2eb4e58b169000659`)  
 > **Prior Published Baseline:** `v0.2.1` (`db2afe1d0bd0da56f5bc9e324cd128f0624571d3`, `tags/v0.2.1`)  
 > **Historical Alpha Checkpoints Preserved Unchanged:** `alpha.1` (`e1c2423`), `alpha.2` (`eeb54cb`), `alpha.3` (`c68dde7`), `alpha.4` (`b0bd0c8`)
 
@@ -112,17 +112,18 @@ Process peak RSS during `bench_alpha4_full.py` = `180,612 KB`:
 
 ## E. Quality Gates, Security & Honest Limitations
 
-- **Test & Verification Summary (Verified on `b0bd0c8`):**
+- **Test & Verification Summary (Verified on `checkpoint/v0.3.0-alpha.4` `b0bd0c8` and Revalidated on `v0.3.0/alpha.4-release-candidate` with `0.3.0a4`):**
   - `pytest -q`: **416 passed, 0 failed, 0 skipped** (`79` expected fallback warnings).
   - Canonical `examples/*/verify.py`: **7,220 / 7,220 passed**, `0` mismatches.
+  - Legacy `examples/numpy_vector/verify.py` (disclosed separately, excluded from the `7,220` canonical count): **`30/34` forced-native fallback mismatches** (`python_fallback_slower` on small contiguous `ndarray` sizes `< 64` without `force_native=True`, and `python_fallback_semantics` preserving NumPy `numpy.float64` scalar return semantics on `n == 1` rather than coercing to boxed Python `float`).
   - `tools/check_math_semantics.py`: **15/15** cases, `0` mismatches (`release_blocked=false`).
   - `tools/run_m0_reference.py` (`reference/m0-v2`): **25/25** positive (`24` built, `14` default native, `19` forced native, `0` failures); `--no-build` negative control exited non-zero as expected.
   - `audit/test_cache_invalidation.py`: `6 passed`; `tests/test_generalization_e6.py` + `tests/test_generalization_holdout_e8.py`: `12 passed`.
-  - Offline sdist (`60` files, zero `.so`/`.mojoc`/`audit/` leakage) + wheel (`mojo_hotloop-0.3.0-cp312-cp312-linux_x86_64.whl`, zero bundled Modular SDK binaries) installed with `pip install --no-deps --no-index`, executed natively, and cleanly fell back to Python when `hotloop._fast_dispatch` was blocked.
+  - Offline sdist (`mojo_hotloop-0.3.0a4.tar.gz`, zero `.so`/`.mojoc`/`audit/` leakage) + wheel (`mojo_hotloop-0.3.0a4-cp312-cp312-linux_x86_64.whl`, zero bundled Modular SDK binaries) installed with `pip install --no-deps --no-index`, executed natively, and cleanly fell back to Python when `hotloop._fast_dispatch` was blocked.
   - `PYTHONMALLOC=debug python3 -X dev`: clean teardown across all 7 applications; 8-thread `78,400`-call concurrency stress (`+0.38 MB` RSS delta).
-  - Detached worktree recovery verified cleanly from `checkpoint/v0.3.0-alpha.4` (`hotloop build` + `quant_backtest/verify.py` `1,117/1,117`).
+  - Detached worktree recovery verified cleanly (`hotloop build` + `quant_backtest/verify.py` `1,117/1,117`).
 - **Known Limitations & Release Blockers Identified in Audit:**
-  - **DCO / Committer Identity Publication Blocker:** Commits on `v0.2.1..v0.3.0-alpha.4` carry local workstation git identity `gaurav <gaurav@workstation-10.localdomain>` rather than the maintainer's GitHub-linked identity (`Gaurav Kumar Singh <gorky117@gmail.com>`). Upstream PRs/releases must resolve DCO sign-off using the genuine maintainer-approved identity without fabricating signatures or mutating preserved checkpoints (`alpha.1`–`alpha.4`).
+  - **DCO / Committer Identity Publication Blocker:** Ancestor commits on `v0.2.1..v0.3.0/alpha.4-release-candidate` carry local workstation git identity `gaurav <gaurav@workstation-10.localdomain>` without `Signed-off-by:` trailers rather than the maintainer's GitHub-linked identity (`Gaurav Kumar Singh <gorky117@gmail.com>`). Resolving DCO across the release candidate history requires maintainer authorization before rewriting the release-candidate commit history (while keeping `checkpoint/v0.3.0-alpha.1`–`alpha.5` untouched) and before triggering hosted CI / publishing on GitHub Releases.
   - **Remaining Performance Gaps:** Fixed vectorcall/guard/unboxing dispatch (`~30–95 ns`) on `pii_scrubber/empty`, `pii_scrubber/short`, and `rag_chunker/small`, plus `ZeroDivisionError` & `--fp-mode contract=off` inside `quant_backtest/ticks_100k` (`~2–3.6%` behind Numba).
   - **Scope Limits:** Qualified strictly for Linux `x86_64` GIL CPython `3.12.16` + Mojo `1.2.0`; general Python objects (`dict`, `set`, arbitrary classes, `yield`, `try`/`except`, `*args`/`**kwargs`) fall back cleanly to Python.
 
