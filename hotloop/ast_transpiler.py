@@ -233,6 +233,18 @@ def _checked_neg(a: Float64) -> Float64:
     return -a
 
 @always_inline
+def _py_range_len(start: Int, stop: Int, step: Int) raises -> Int:
+    if step == 0:
+        raise Error("HOTLOOP_VALUE_ERROR: range() arg 3 must not be zero")
+    if step > 0:
+        if stop <= start:
+            return 0
+        return Int((Int128(stop) - Int128(start) - Int128(1)) // Int128(step) + Int128(1))
+    if stop >= start:
+        return 0
+    return Int((Int128(start) - Int128(stop) - Int128(1)) // Int128(-step) + Int128(1))
+
+@always_inline
 def _checked_div(a: Float64, b: Float64) raises -> Float64:
     if b == 0.0:
         return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
@@ -2087,18 +2099,54 @@ def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> boo
                 isinstance(parent, ast.Call)
                 and isinstance(parent.func, ast.Name)
                 and len(parent.args) >= 1
-                and parent.args[0] is node
             ):
-                if parent.func.id == "len" and len(parent.args) == 1 and not parent.keywords:
-                    continue
-                if parent.func.id in ("any", "all") and len(parent.args) == 1 and not parent.keywords:
-                    continue
-                if parent.func.id == "sum" and len(parent.args) <= 2 and not parent.keywords:
-                    continue
-                if parent.func.id == "enumerate" and isinstance(parent_map.get(id(parent)), (ast.For, ast.comprehension)):
-                    gp = parent_map.get(id(parent))
-                    if getattr(gp, "iter", None) is parent:
+                if parent.args[0] is node:
+                    if parent.func.id == "len" and len(parent.args) == 1 and not parent.keywords:
                         continue
+                    if parent.func.id in ("any", "all") and len(parent.args) == 1 and not parent.keywords:
+                        continue
+                    if parent.func.id == "sum" and len(parent.args) <= 2 and not parent.keywords:
+                        continue
+                    if (
+                        parent.func.id in ("min", "max")
+                        and len(parent.args) == 1
+                        and (
+                            not parent.keywords
+                            or all(
+                                kw.arg == "default"
+                                or (
+                                    kw.arg == "key"
+                                    and (
+                                        isinstance(kw.value, ast.Name)
+                                        or (
+                                            isinstance(kw.value, ast.Lambda)
+                                            and not any(isinstance(sub, ast.Name) and sub.id == arg_name for sub in ast.walk(kw.value.body))
+                                        )
+                                    )
+                                )
+                                for kw in parent.keywords
+                            )
+                        )
+                    ):
+                        continue
+                    if parent.func.id == "enumerate" and isinstance(parent_map.get(id(parent)), (ast.For, ast.comprehension)):
+                        gp = parent_map.get(id(parent))
+                        if getattr(gp, "iter", None) is parent:
+                            continue
+                if parent.func.id == "zip" and any(a is node for a in parent.args):
+                    gp = parent_map.get(id(parent))
+                    if isinstance(gp, (ast.For, ast.comprehension)) and getattr(gp, "iter", None) is parent:
+                        continue
+                    if (
+                        isinstance(gp, ast.Call)
+                        and isinstance(gp.func, ast.Name)
+                        and gp.func.id == "enumerate"
+                        and gp.args
+                        and gp.args[0] is parent
+                    ):
+                        ggp = parent_map.get(id(gp))
+                        if isinstance(ggp, (ast.For, ast.comprehension)) and getattr(ggp, "iter", None) is gp:
+                            continue
             if (
                 isinstance(parent, ast.Subscript)
                 and parent.value is node
@@ -2421,6 +2469,7 @@ class MojoASTTranspiler:
         self._pre_stmt_lines: List[str] = []
         self._comp_var_map: Dict[str, str] = {}
         self._owned_tmps: Set[str] = set()
+        self._loop_broke_vars: List[Optional[str]] = []
         self.known_func_ret_types: Dict[str, str] = {}
 
     def _slice_list_meta(self, var_name: str):
@@ -3052,31 +3101,51 @@ class MojoASTTranspiler:
                 return None
         return iter_node.args[0], start_node
 
+    def _analyze_zip_iter(self, iter_node: ast.AST) -> Optional[Tuple[List[ast.expr], bool]]:
+        if not (isinstance(iter_node, ast.Call) and isinstance(iter_node.func, ast.Name) and iter_node.func.id == "zip"):
+            return None
+        if len(iter_node.args) < 1:
+            raise ASTTranspileError("zip() requires at least 1 iterable")
+        strict_flag = False
+        seen_strict = False
+        for kw in iter_node.keywords:
+            if kw.arg == "strict" and not seen_strict and isinstance(kw.value, ast.Constant) and type(kw.value.value) is bool:
+                strict_flag = bool(kw.value.value)
+                seen_strict = True
+            else:
+                raise ASTTranspileError("Unsupported keyword argument in zip()")
+        return list(iter_node.args), strict_flag
+
     def _with_comp_type_bindings(self, generators: List[ast.comprehension], fn):
         saved_map = dict(self._comp_var_map)
         saved_types = dict(self.var_types)
+
+        def _bind_comp_target(tgt: ast.expr, it_node: ast.expr) -> None:
+            enum_info = self._analyze_enumerate_iter(it_node)
+            if enum_info is not None and isinstance(tgt, (ast.Tuple, ast.List)) and len(tgt.elts) == 2:
+                seq_node, _ = enum_info
+                t0, t1 = tgt.elts
+                if isinstance(t0, ast.Name):
+                    tmp0 = f"__tc_{t0.id}"
+                    self._comp_var_map[t0.id] = tmp0
+                    self.var_types[tmp0] = "Int"
+                _bind_comp_target(t1, seq_node)
+                return
+            zip_info = self._analyze_zip_iter(it_node)
+            if zip_info is not None and isinstance(tgt, (ast.Tuple, ast.List)) and len(tgt.elts) == len(zip_info[0]):
+                for sub_t, sub_seq in zip(tgt.elts, zip_info[0]):
+                    _bind_comp_target(sub_t, sub_seq)
+                return
+            if isinstance(tgt, ast.Name):
+                it_t = self._infer_expr_mojo_type(it_node)
+                elem_t = self._iter_elem_mojo_type(it_node, it_t) or "Int"
+                tmp = f"__tc_{tgt.id}"
+                self._comp_var_map[tgt.id] = tmp
+                self.var_types[tmp] = elem_t
+
         try:
             for comp in generators:
-                enum_info = self._analyze_enumerate_iter(comp.iter)
-                if enum_info is not None and isinstance(comp.target, (ast.Tuple, ast.List)) and len(comp.target.elts) == 2:
-                    seq_node, _ = enum_info
-                    it_t = self._infer_expr_mojo_type(seq_node)
-                    elem_t = self._iter_elem_mojo_type(seq_node, it_t) or "Int"
-                    t0, t1 = comp.target.elts
-                    if isinstance(t0, ast.Name):
-                        tmp0 = f"__tc_{t0.id}"
-                        self._comp_var_map[t0.id] = tmp0
-                        self.var_types[tmp0] = "Int"
-                    if isinstance(t1, ast.Name):
-                        tmp1 = f"__tc_{t1.id}"
-                        self._comp_var_map[t1.id] = tmp1
-                        self.var_types[tmp1] = elem_t
-                elif isinstance(comp.target, ast.Name):
-                    it_t = self._infer_expr_mojo_type(comp.iter)
-                    elem_t = self._iter_elem_mojo_type(comp.iter, it_t) or "Int"
-                    tmp = f"__tc_{comp.target.id}"
-                    self._comp_var_map[comp.target.id] = tmp
-                    self.var_types[tmp] = elem_t
+                _bind_comp_target(comp.target, comp.iter)
             return fn()
         finally:
             self._comp_var_map = saved_map
@@ -3176,9 +3245,35 @@ class MojoASTTranspiler:
                     return "Float64"
                 if fn_id in ("str", "chr"):
                     return "String"
-                if fn_id in ("abs", "min", "max"):
+                if fn_id == "abs" and node.args:
                     arg_ts = [self._infer_expr_mojo_type(a) for a in node.args]
                     return "Float64" if "Float64" in arg_ts else "Int"
+                if fn_id in ("min", "max") and node.args:
+                    if len(node.args) >= 2:
+                        ts = [self._infer_expr_mojo_type(a) for a in node.args]
+                    else:
+                        a0 = node.args[0]
+                        if isinstance(a0, ast.GeneratorExp):
+                            et = self._with_comp_type_bindings(a0.generators, lambda: self._infer_expr_mojo_type(a0.elt))
+                        else:
+                            et = self._iter_elem_mojo_type(a0, self._infer_expr_mojo_type(a0))
+                        if et == "Codepoint":
+                            et = "String"
+                        ts = [et]
+                        for kw in node.keywords:
+                            if kw.arg == "default":
+                                dt = self._infer_expr_mojo_type(kw.value)
+                                ts.append("String" if dt in ("_PyStr", "_ByteSpan", "Codepoint") else dt)
+                    ts = [("String" if t in ("_PyStr", "_ByteSpan") else t) for t in ts if t is not None]
+                    if not ts:
+                        return "Int"
+                    if "Float64" in ts:
+                        return "Float64"
+                    if all(t == ts[0] for t in ts):
+                        return ts[0]
+                    if set(ts) <= {"Int", "Bool"}:
+                        return "Int"
+                    return ts[0]
                 if fn_id == "sum" and node.args:
                     a0 = node.args[0]
                     if isinstance(a0, ast.GeneratorExp):
@@ -4489,7 +4584,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
         iter_node: ast.expr,
         body_mutated: Set[str],
         use_comp_temps: bool = False,
-    ) -> Tuple[List[str], str, List[str], List[Tuple[str, str]], Set[str], Dict[str, str]]:
+    ) -> Tuple[List[str], str, List[str], List[Tuple[str, str]], Set[str], Dict[str, str], Optional[Tuple[str, List[str]]]]:
         ind = self.indent()
         setup_lines: List[str] = []
         body_prefix: List[str] = []
@@ -4516,15 +4611,144 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 return hvar, None
             return expr_s, src_node.id  # type: ignore[union-attr]
 
+        def _bind_seq_var(tgt_orig: str, acc_expr: str, elem_t: str, seq_name: Optional[str]) -> None:
+            tgt_v = _emit_name(tgt_orig)
+            bound_types.append((tgt_v, elem_t))
+            if elem_t == "_PyStr" and tgt_orig not in body_mutated:
+                body_prefix.append(f"{ind}    ref {tgt_v} = {acc_expr}")
+            elif elem_t in ("String", "_PyStr") or elem_t.startswith("List["):
+                body_prefix.append(f"{ind}    var {tgt_v} = {acc_expr}.copy()")
+            else:
+                body_prefix.append(f"{ind}    var {tgt_v}: {elem_t} = {acc_expr}")
+
+        def _prepare_seq_reader(seq_node: ast.expr, ctx_label: str) -> Tuple[str, str, Any, Optional[str]]:
+            if isinstance(seq_node, ast.Call) and isinstance(seq_node.func, ast.Name) and seq_node.func.id == "range":
+                if seq_node.keywords or not (1 <= len(seq_node.args) <= 3):
+                    raise ASTTranspileError(f"Unsupported range() call in {ctx_label}")
+                for ra in seq_node.args:
+                    if self._infer_expr_mojo_type(ra) == "Float64":
+                        raise ASTTranspileError("range() integer step/bounds cannot be float")
+                if len(seq_node.args) == 1:
+                    stop_v = self._next_tmp("_zr_e")
+                    setup_lines.append(f"{ind}var {stop_v}: Int = {self.visit_expr(seq_node.args[0])}")
+                    len_v = f"({stop_v} if {stop_v} > 0 else 0)"
+                    return len_v, "Int", (lambda k: k), None
+                start_v = self._next_tmp("_zr_s")
+                stop_v = self._next_tmp("_zr_e")
+                setup_lines.append(f"{ind}var {start_v}: Int = {self.visit_expr(seq_node.args[0])}")
+                setup_lines.append(f"{ind}var {stop_v}: Int = {self.visit_expr(seq_node.args[1])}")
+                if len(seq_node.args) == 2:
+                    len_expr = f"_py_range_len({start_v}, {stop_v}, 1)"
+                    len_v = self._next_tmp("_zr_l")
+                    setup_lines.append(f"{ind}var {len_v}: Int = {len_expr}")
+                    return len_v, "Int", (lambda k, sv=start_v: f"({sv} + {k})"), None
+                step_v = self._next_tmp("_zr_st")
+                setup_lines.append(f"{ind}var {step_v}: Int = {self.visit_expr(seq_node.args[2])}")
+                len_v = self._next_tmp("_zr_l")
+                setup_lines.append(f"{ind}var {len_v}: Int = _py_range_len({start_v}, {stop_v}, {step_v})")
+                return len_v, "Int", (lambda k, sv=start_v, stv=step_v: f"_checked_add({sv}, _checked_mul({k}, {stv}))"), None
+
+            seq_t = self._infer_expr_mojo_type(seq_node)
+            if seq_t in ("String", "_PyStr", "_ByteSpan"):
+                seq_expr, _ = _hold_if_needed(seq_node, "_it_s")
+                cp_v = self._next_tmp("_zcp")
+                if seq_t == "String":
+                    setup_lines.append(f"{ind}var {cp_v} = List[Codepoint](capacity={seq_expr}.byte_length())")
+                    setup_lines.append(f"{ind}for _cp_it in {seq_expr}.codepoints():")
+                    setup_lines.append(f"{ind}    {cp_v}.append(_cp_it)")
+                else:
+                    setup_lines.append(f"{ind}var {cp_v} = {seq_expr}.codepoints()")
+                return f"len({cp_v})", "Codepoint", (lambda k, cv=cp_v: f"{cv}[{k}]"), None
+
+            elem_t = self._iter_elem_mojo_type(seq_node, seq_t)
+            if elem_t is None:
+                raise ASTTranspileError(f"Unsupported iterable in {ctx_label}")
+            seq_expr, seq_name = _hold_if_needed(seq_node, "_it_seq")
+            if seq_name and seq_name in self.active_ptr_lens:
+                len_expr = self.active_ptr_lens[seq_name]
+                acc_fmt = "{seq}[unsafe_offset={k}]"
+            elif seq_name and seq_name in self.static_tuple_lens:
+                len_expr = str(self.static_tuple_lens[seq_name])
+                acc_fmt = "{seq}[unsafe_offset={k}]" if seq_name in self.dp_ptr_slots else "{seq}[{k}]"
+            elif seq_name and seq_name in self.stack_reused_lists:
+                raise ASTTranspileError(f"{ctx_label} over stack-reused list requires Python fallback")
+            else:
+                len_expr = str(self.fixed_seq_lens[seq_name]) if (seq_name and seq_name in self.fixed_seq_lens) else f"len({seq_expr})"
+                acc_fmt = "{seq}[{k}]"
+            return len_expr, elem_t, (lambda k, se=seq_expr, af=acc_fmt: af.format(seq=se, k=k)), seq_name
+
+        def _prepare_zip_block(z_seqs: List[ast.expr], z_strict: bool, k_v: str, z_target: ast.expr) -> Tuple[str, Optional[Tuple[str, List[str]]]]:
+            if not (isinstance(z_target, (ast.Tuple, ast.List)) and len(z_target.elts) == len(z_seqs) and all(isinstance(e, ast.Name) for e in z_target.elts)):
+                raise ASTTranspileError("zip() requires a matching tuple of variable targets")
+            seen_t = set()
+            for te in z_target.elts:
+                tn = te.id  # type: ignore[union-attr]
+                if tn in seen_t:
+                    raise ASTTranspileError("zip() duplicate target variable requires Python")
+                seen_t.add(tn)
+            readers = [_prepare_seq_reader(sn, "zip()") for sn in z_seqs]
+            len_vars: List[str] = []
+            for idx_z, (len_expr, _, _, _) in enumerate(readers):
+                lv = self._next_tmp(f"_zl_{idx_z}")
+                setup_lines.append(f"{ind}var {lv}: Int = {len_expr}")
+                len_vars.append(lv)
+            min_v = self._next_tmp("_zmin")
+            setup_lines.append(f"{ind}var {min_v}: Int = {len_vars[0]}")
+            for lv in len_vars[1:]:
+                setup_lines.append(f"{ind}if {lv} < {min_v}:")
+                setup_lines.append(f"{ind}    {min_v} = {lv}")
+            strict_ret: Optional[Tuple[str, List[str]]] = None
+            if z_strict and len(len_vars) >= 2:
+                broke_v = self._next_tmp("_zb")
+                setup_lines.append(f"{ind}var {broke_v}: Bool = False")
+                chk = " or ".join(f"{lv} != {len_vars[0]}" for lv in len_vars[1:])
+                post_l = [
+                    f"{ind}if not {broke_v}:",
+                    f"{ind}    if {chk}:",
+                    f'{ind}        raise Error("HOTLOOP_VALUE_ERROR: zip() argument has mismatched length")',
+                ]
+                strict_ret = (broke_v, post_l)
+            for t_elt, (_, elem_t, acc_fn, sname) in zip(z_target.elts, readers):
+                _bind_seq_var(t_elt.id, acc_fn(k_v), elem_t, sname)  # type: ignore[union-attr]
+            return min_v, strict_ret
+
+        zip_info = self._analyze_zip_iter(iter_node)
+        if zip_info is not None:
+            z_seqs, z_strict = zip_info
+            k_v = self._next_tmp("_zk")
+            min_v, strict_ret = _prepare_zip_block(z_seqs, z_strict, k_v, target)
+            header_line = f"{ind}for {k_v} in range({min_v}):"
+            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, strict_ret
+
         enum_info = self._analyze_enumerate_iter(iter_node)
         if enum_info is not None:
-            if not (isinstance(target, (ast.Tuple, ast.List)) and len(target.elts) == 2 and all(isinstance(e, ast.Name) for e in target.elts)):
+            if not (isinstance(target, (ast.Tuple, ast.List)) and len(target.elts) == 2 and isinstance(target.elts[0], ast.Name)):
                 raise ASTTranspileError("enumerate() requires a 2-variable target (i, x)")
-            idx_orig = target.elts[0].id  # type: ignore[union-attr]
-            elem_orig = target.elts[1].id  # type: ignore[union-attr]
+            idx_orig = target.elts[0].id
             seq_node, start_node = enum_info
             if start_node is not None and self._infer_expr_mojo_type(start_node) == "Float64":
                 raise ASTTranspileError("enumerate() start argument must be an integer")
+            sub_zip = self._analyze_zip_iter(seq_node)
+            if sub_zip is not None:
+                z_seqs, z_strict = sub_zip
+                if idx_orig in _return_origin._extract_target_names(target.elts[1]):
+                    raise ASTTranspileError("enumerate(zip()) reusing variable name across index and element")
+                idx_v = _emit_name(idx_orig)
+                bound_types.append((idx_v, "Int"))
+                k_sym = self._next_tmp("_enk")
+                start_v = None
+                if start_node is not None:
+                    start_v = self._next_tmp("_ens")
+                    setup_lines.append(f"{ind}var {start_v}: Int = {self.visit_expr(start_node)}")
+                min_v, strict_ret = _prepare_zip_block(z_seqs, z_strict, k_sym, target.elts[1])
+                header_line = f"{ind}for {k_sym} in range({min_v}):"
+                idx_rhs = k_sym if start_v is None else f"_checked_add({start_v}, {k_sym})"
+                body_prefix.insert(0, f"{ind}    var {idx_v}: Int = {idx_rhs}")
+                return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, strict_ret
+
+            if not isinstance(target.elts[1], ast.Name):
+                raise ASTTranspileError("enumerate() requires a 2-variable target (i, x)")
+            elem_orig = target.elts[1].id
             idx_v = _emit_name(idx_orig)
             elem_v = idx_v if idx_orig == elem_orig else _emit_name(elem_orig)
             bound_types.append((idx_v, "Int"))
@@ -4555,7 +4779,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 body_prefix.append(f"{ind}    var {idx_v}: Int = {idx_rhs}")
                 if same_name:
                     body_prefix.append(f"{ind}    {elem_v} = {loop_el}")
-                return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps
+                return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
 
             elem_t = self._iter_elem_mojo_type(seq_node, seq_t)
             if elem_t is None:
@@ -4600,10 +4824,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 body_prefix.append(f"{ind}    var {elem_v} = {elem_acc}.copy()")
             else:
                 body_prefix.append(f"{ind}    var {elem_v}: {elem_t} = {elem_acc}")
-            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps
+            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
 
         if not isinstance(target, ast.Name):
-            raise ASTTranspileError("Only simple variable or enumerate(i, x) loop targets are supported")
+            raise ASTTranspileError("Only simple, enumerate(), or zip() loop targets are supported")
         t_orig = target.id
         t_bind = _emit_name(t_orig)
 
@@ -4612,14 +4836,14 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             header_line = f"{ind}for {t_bind} in range({', '.join(range_args)}):"
             bound_types.append((t_bind, "Int"))
             self._apply_range_bounds(t_bind, iter_node.args, t_orig not in body_mutated)
-            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps
+            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
 
         iter_t = self._infer_expr_mojo_type(iter_node)
         seq_expr, seq_name = _hold_if_needed(iter_node, "_it_seq")
         if iter_t in ("String", "_PyStr", "_ByteSpan"):
             header_line = f"{ind}for {t_bind} in {seq_expr}.codepoints():"
             bound_types.append((t_bind, "Codepoint"))
-            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps
+            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
 
         if seq_name and seq_name in self.active_ptr_lens:
             ptr_len = self.active_ptr_lens[seq_name]
@@ -4628,7 +4852,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             header_line = f"{ind}for {k_v} in range({ptr_len}):"
             body_prefix.append(f"{ind}    var {t_bind}: {elem_t} = {seq_expr}[unsafe_offset={k_v}]")
             bound_types.append((t_bind, elem_t))
-            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps
+            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
 
         if seq_name and seq_name in self.static_tuple_lens:
             st_len = self.static_tuple_lens[seq_name]
@@ -4638,13 +4862,92 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             acc = f"{seq_expr}[unsafe_offset={k_v}]" if seq_name in self.dp_ptr_slots else f"{seq_expr}[{k_v}]"
             body_prefix.append(f"{ind}    var {t_bind}: {elem_t} = {acc}")
             bound_types.append((t_bind, elem_t))
-            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps
+            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
 
         elem_t = self._iter_elem_mojo_type(iter_node, iter_t) or ""
         header_line = f"{ind}for {t_bind} in {seq_expr}:"
         if elem_t:
             bound_types.append((t_bind, elem_t))
-        return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps
+        return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
+
+    def _eval_minmax_key(
+        self, key_node: ast.expr, cand_var: str, cand_t: str
+    ) -> Tuple[List[str], str, str]:
+        if isinstance(key_node, ast.Name):
+            kname = key_node.id
+            if kname == "abs":
+                return [], f"_checked_abs({cand_var})", ("Float64" if cand_t == "Float64" else "Int")
+            if kname == "len":
+                return [], f"_len({cand_var})", "Int"
+            if kname in self.known_funcs:
+                ro_k = self.return_origins.get(kname)
+                fn_ret = parse_type_annotation(ro_k.fn.returns)[1] if (ro_k is not None and ro_k.fn.returns is not None) else "Int"
+                fn_ps = self.func_pystr_params.get(kname, set())
+                arg_s = f"_PyStr({cand_var})" if (0 in fn_ps and cand_t == "String") else cand_var
+                return [], f"_native_{kname}({arg_s})", fn_ret
+            raise ASTTranspileError(f"Unsupported key callable '{kname}' in min()/max()")
+        if isinstance(key_node, ast.Lambda):
+            largs = key_node.args
+            if (
+                largs.posonlyargs
+                or largs.kwonlyargs
+                or largs.vararg is not None
+                or largs.kwarg is not None
+                or largs.defaults
+                or len(largs.args) != 1
+            ):
+                raise ASTTranspileError("Unsupported lambda signature in min()/max() key")
+            p_name = largs.args[0].arg
+            saved_map = dict(self._comp_var_map)
+            saved_vt = dict(self.var_types)
+            saved_pure = set(self.pure_int_vars)
+            try:
+                self._comp_var_map[p_name] = cand_var
+                self.var_types[cand_var] = cand_t
+                if cand_t == "Int":
+                    self.pure_int_vars.add(cand_var)
+                else:
+                    self.pure_int_vars.discard(cand_var)
+                kt = self._infer_expr_mojo_type(key_node.body) or "Int"
+                k_pre, k_expr = self._capture_pre_stmt(lambda: self.visit_expr(key_node.body))
+                return k_pre, k_expr, kt
+            finally:
+                self._comp_var_map = saved_map
+                self.var_types = saved_vt
+                self.pure_int_vars = saved_pure
+        raise ASTTranspileError("Unsupported key expression in min()/max()")
+
+    @staticmethod
+    def _cmp_lt_gt(lhs: str, rhs: str, op_sym: str, cmp_t: str) -> str:
+        if cmp_t == "Bool":
+            return f"(1 if {lhs} else 0) {op_sym} (1 if {rhs} else 0)"
+        return f"{lhs} {op_sym} {rhs}"
+
+    @staticmethod
+    def _default_zero_for_type(mt: str) -> str:
+        if mt == "Float64":
+            return "0.0"
+        if mt == "Bool":
+            return "False"
+        if mt == "String":
+            return "String()"
+        return "0"
+
+    def _coerce_typed_val(self, expr_code: str, src_mt: Optional[str], dst_t: str) -> str:
+        if src_mt == "_PyStr":
+            base = f"{expr_code}.to_string()" if dst_t == "String" else expr_code
+        elif src_mt == "Codepoint" and dst_t == "String":
+            base = f"String({expr_code})"
+        else:
+            base = expr_code
+        if dst_t == "Float64":
+            if src_mt == "Int":
+                return f"Float64({base})"
+            if src_mt == "Bool":
+                return f"(1.0 if {base} else 0.0)"
+        elif dst_t == "Int" and src_mt == "Bool":
+            return f"(1 if {base} else 0)"
+        return base
 
     def _emit_iter_lowered(
         self,
@@ -4653,9 +4956,16 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
         elt_node: ast.expr,
         start_arg: Optional[ast.expr] = None,
         acc_type: Optional[str] = None,
+        default_arg: Optional[ast.expr] = None,
+        key_arg: Optional[ast.expr] = None,
     ) -> str:
         ind = self.indent()
         res_v = self._next_tmp(f"_{kind}_r")
+        has_v = ""
+        best_k_v = ""
+        key_t = ""
+        def_v = ""
+        is_mm = kind in ("min", "max")
         if kind == "listcomp":
             elt_t = acc_type or "Int"
             self._pre_stmt_lines.append(f"{ind}var {res_v}: List[{elt_t}] = List[{elt_t}]()")
@@ -4670,14 +4980,39 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             if start_arg is not None:
                 s_code = self.visit_expr(start_arg)
                 s_mt = self._infer_expr_mojo_type(start_arg)
-                if sum_t == "Float64" and s_mt in ("Int", "Bool"):
-                    s_code = f"Float64({s_code})" if s_mt == "Int" else f"(1.0 if {s_code} else 0.0)"
-                elif sum_t == "Int" and s_mt == "Bool":
-                    s_code = f"(1 if {s_code} else 0)"
+                s_code = self._coerce_typed_val(s_code, s_mt, sum_t)
             else:
                 s_code = "0.0" if sum_t == "Float64" else "0"
             self._pre_stmt_lines.append(f"{ind}var {res_v}: {sum_t} = {s_code}")
             self.var_types[res_v] = sum_t
+        elif is_mm:
+            best_t = acc_type or "Int"
+            if best_t not in ("Int", "Float64", "Bool", "String"):
+                raise ASTTranspileError(f"Unsupported {kind}() element type '{best_t}'")
+            has_v = self._next_tmp(f"_{kind}_has")
+            if default_arg is not None:
+                def_mt = self._infer_expr_mojo_type(default_arg)
+                def_raw = self.visit_expr(default_arg)
+                def_coerced = self._coerce_typed_val(def_raw, def_mt, best_t)
+                def_v = self._next_tmp(f"_{kind}_def")
+                if def_raw in self._owned_tmps and def_coerced == def_raw:
+                    def_bind = f"{def_coerced}^"
+                elif best_t == "String" and isinstance(default_arg, ast.Name) and def_mt == "String":
+                    def_bind = f"{def_coerced}.copy()"
+                else:
+                    def_bind = def_coerced
+                self._pre_stmt_lines.append(f"{ind}var {def_v}: {best_t} = {def_bind}")
+            self._pre_stmt_lines.append(f"{ind}var {has_v}: Bool = False")
+            self._pre_stmt_lines.append(f"{ind}var {res_v}: {best_t} = {self._default_zero_for_type(best_t)}")
+            if best_t == "String":
+                self._owned_tmps.add(res_v)
+            self.var_types[res_v] = best_t
+            if key_arg is not None:
+                best_k_v = self._next_tmp(f"_{kind}_bk")
+                probe_k_tmp = self._next_tmp(f"_{kind}_kp")
+                k_pre_probe, _, kt_inf = self._eval_minmax_key(key_arg, probe_k_tmp, best_t)
+                key_t = kt_inf if kt_inf in ("Int", "Float64", "Bool", "String") else "Int"
+                self._pre_stmt_lines.append(f"{ind}var {best_k_v}: {key_t} = {self._default_zero_for_type(key_t)}")
 
         def _emit_gen(gen_idx: int) -> None:
             comp = generators[gen_idx]
@@ -4685,7 +5020,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             saved_vt = dict(self.var_types)
             saved_cvm = dict(self._comp_var_map)
             saved_pure = set(self.pure_int_vars)
-            setup_l, hdr_l, pfx_l, b_types, _, _ = self._prepare_for_iter(
+            setup_l, hdr_l, pfx_l, b_types, _, _, strict_info = self._prepare_for_iter(
                 comp.target, comp.iter, set(), use_comp_temps=True
             )
             self._pre_stmt_lines.extend(setup_l)
@@ -4697,6 +5032,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     if vt == "Int":
                         self.pure_int_vars.add(vn)
             self._pre_stmt_lines.extend(pfx_l)
+            broke_v = strict_info[0] if strict_info is not None else None
+            self._loop_broke_vars.append(broke_v)
             if_depth = 0
             try:
                 for cond in comp.ifs:
@@ -4710,8 +5047,11 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     _emit_gen(gen_idx + 1)
                     if kind in ("any", "all"):
                         chk = res_v if kind == "any" else f"not {res_v}"
-                        self._pre_stmt_lines.append(f"{self.indent()}if {chk}:")
-                        self._pre_stmt_lines.append(f"{self.indent()}    break")
+                        cur_i = self.indent()
+                        self._pre_stmt_lines.append(f"{cur_i}if {chk}:")
+                        if broke_v is not None:
+                            self._pre_stmt_lines.append(f"{cur_i}    {broke_v} = True")
+                        self._pre_stmt_lines.append(f"{cur_i}    break")
                 else:
                     elt_pre, elt_code = self._capture_pre_stmt(lambda: self.visit_expr(elt_node))
                     self._pre_stmt_lines.extend(elt_pre)
@@ -4732,29 +5072,81 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     elif kind == "any":
                         self._pre_stmt_lines.append(f"{cur_ind}if _py_bool({elt_code}):")
                         self._pre_stmt_lines.append(f"{cur_ind}    {res_v} = True")
+                        if broke_v is not None:
+                            self._pre_stmt_lines.append(f"{cur_ind}    {broke_v} = True")
                         self._pre_stmt_lines.append(f"{cur_ind}    break")
                     elif kind == "all":
                         self._pre_stmt_lines.append(f"{cur_ind}if not _py_bool({elt_code}):")
                         self._pre_stmt_lines.append(f"{cur_ind}    {res_v} = False")
+                        if broke_v is not None:
+                            self._pre_stmt_lines.append(f"{cur_ind}    {broke_v} = True")
                         self._pre_stmt_lines.append(f"{cur_ind}    break")
                     elif kind == "sum":
                         elt_mt = self._infer_expr_mojo_type(elt_node)
                         sum_t = acc_type or "Int"
-                        if elt_mt == "Bool":
-                            val_add = f"(1.0 if {elt_code} else 0.0)" if sum_t == "Float64" else f"(1 if {elt_code} else 0)"
-                        elif sum_t == "Float64" and elt_mt == "Int":
-                            val_add = f"Float64({elt_code})"
-                        else:
-                            val_add = elt_code
+                        val_add = self._coerce_typed_val(elt_code, elt_mt, sum_t)
                         self._pre_stmt_lines.append(f"{cur_ind}{res_v} = _checked_add({res_v}, {val_add})")
+                    elif is_mm:
+                        best_t = acc_type or "Int"
+                        elt_mt = self._infer_expr_mojo_type(elt_node)
+                        val_c = self._coerce_typed_val(elt_code, elt_mt, best_t)
+                        cand_v = self._next_tmp(f"_{kind}_c")
+                        if elt_code in self._owned_tmps and val_c == elt_code:
+                            cand_bind = f"{val_c}^"
+                        elif best_t == "String" and isinstance(elt_node, ast.Name) and elt_mt == "String":
+                            cand_bind = f"{val_c}.copy()"
+                        else:
+                            cand_bind = val_c
+                        self._pre_stmt_lines.append(f"{cur_ind}var {cand_v}: {best_t} = {cand_bind}")
+                        mv_c = "^" if best_t == "String" else ""
+                        op_sym = "<" if kind == "min" else ">"
+                        if key_arg is not None:
+                            k_pre, k_expr, k_inf = self._eval_minmax_key(key_arg, cand_v, best_t)
+                            self._pre_stmt_lines.extend(k_pre)
+                            ck_v = self._next_tmp(f"_{kind}_ck")
+                            if k_expr in self._owned_tmps:
+                                ck_bind = f"{k_expr}^"
+                            elif key_t == "String" and k_inf == "String":
+                                ck_bind = f"{k_expr}.copy()" if not k_expr.startswith("String(") else k_expr
+                            else:
+                                ck_bind = k_expr
+                            self._pre_stmt_lines.append(f"{cur_ind}var {ck_v}: {key_t} = {ck_bind}")
+                            mv_k = "^" if key_t == "String" else ""
+                            cmp_s = self._cmp_lt_gt(ck_v, best_k_v, op_sym, key_t)
+                            self._pre_stmt_lines.append(f"{cur_ind}if not {has_v}:")
+                            self._pre_stmt_lines.append(f"{cur_ind}    {res_v} = {cand_v}{mv_c}")
+                            self._pre_stmt_lines.append(f"{cur_ind}    {best_k_v} = {ck_v}{mv_k}")
+                            self._pre_stmt_lines.append(f"{cur_ind}    {has_v} = True")
+                            self._pre_stmt_lines.append(f"{cur_ind}elif {cmp_s}:")
+                            self._pre_stmt_lines.append(f"{cur_ind}    {res_v} = {cand_v}{mv_c}")
+                            self._pre_stmt_lines.append(f"{cur_ind}    {best_k_v} = {ck_v}{mv_k}")
+                        else:
+                            cmp_s = self._cmp_lt_gt(cand_v, res_v, op_sym, best_t)
+                            self._pre_stmt_lines.append(f"{cur_ind}if not {has_v}:")
+                            self._pre_stmt_lines.append(f"{cur_ind}    {res_v} = {cand_v}{mv_c}")
+                            self._pre_stmt_lines.append(f"{cur_ind}    {has_v} = True")
+                            self._pre_stmt_lines.append(f"{cur_ind}elif {cmp_s}:")
+                            self._pre_stmt_lines.append(f"{cur_ind}    {res_v} = {cand_v}{mv_c}")
             finally:
+                self._loop_broke_vars.pop()
                 self.indent_level -= if_depth + 1
                 self._comp_var_map = saved_cvm
                 self.var_types = saved_vt
                 self.pure_int_vars = saved_pure
                 self._restore_bounds(snap)
+            if strict_info is not None:
+                self._pre_stmt_lines.extend(strict_info[1])
 
         _emit_gen(0)
+        if is_mm:
+            best_t = acc_type or "Int"
+            mv_d = "^" if best_t == "String" else ""
+            if default_arg is not None:
+                self._pre_stmt_lines.append(f"{ind}if not {has_v}:")
+                self._pre_stmt_lines.append(f"{ind}    {res_v} = {def_v}{mv_d}")
+            else:
+                self._pre_stmt_lines.append(f"{ind}if not {has_v}:")
+                self._pre_stmt_lines.append(f'{ind}    raise Error("HOTLOOP_VALUE_ERROR: {kind}() iterable argument is empty")')
         return res_v
 
     def visit_stmt(self, node: ast.stmt) -> str:
@@ -4811,6 +5203,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     else:
                         rhs_bind = code_e
                     lines_u.append(f"{ind}var {tmp_v} = {rhs_bind}")
+                    tmp_t = plan.temporary()
+                    tmp_s = plan.temporary()
                     if tname in plan.tags:
                         lines_u.append(f"{ind}var {tmp_t}: Int = {tag_e}")
                         lines_u.append(f"{ind}var {tmp_s}: Int = {slot_e}")
@@ -5417,16 +5811,24 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 return "\n".join(out_ch)
             target = node.targets[0]
             if isinstance(target, (ast.Tuple, ast.List)):
-                if any(not isinstance(t, (ast.Name, ast.Subscript)) for t in target.elts):
-                    raise ASTTranspileError("Unsupported unpacked assignment target")
+                def _collect_nested_pairs(lhs_n: ast.expr, rhs_n: ast.expr) -> Optional[List[Tuple[ast.expr, ast.expr]]]:
+                    if isinstance(lhs_n, (ast.Name, ast.Subscript)):
+                        return [(lhs_n, rhs_n)]
+                    if isinstance(lhs_n, (ast.Tuple, ast.List)) and isinstance(rhs_n, (ast.Tuple, ast.List)) and len(lhs_n.elts) == len(rhs_n.elts):
+                        out_p: List[Tuple[ast.expr, ast.expr]] = []
+                        for le, re_ in zip(lhs_n.elts, rhs_n.elts):
+                            sub_p = _collect_nested_pairs(le, re_)
+                            if sub_p is None:
+                                return None
+                            out_p.extend(sub_p)
+                        return out_p
+                    return None
                 ind = self.indent()
-                if (
-                    isinstance(node.value, (ast.Tuple, ast.List))
-                    and len(node.value.elts) == len(target.elts)
-                ):
+                flat_pairs = _collect_nested_pairs(target, node.value) if isinstance(node.value, (ast.Tuple, ast.List)) else None
+                if flat_pairs is not None:
                     staged = []
                     lines_u: List[str] = []
-                    for idx_p, (t_elt, v_elt) in enumerate(zip(target.elts, node.value.elts)):
+                    for idx_p, (t_elt, v_elt) in enumerate(flat_pairs):
                         rhs_mt = self._infer_expr_mojo_type(v_elt)
                         rhs_code = self.visit_expr(v_elt)
                         tmp_u = self._next_tmp(f"_tu_{idx_p}")
@@ -5439,7 +5841,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         tgt_mt = "String" if rhs_mt == "_PyStr" else rhs_mt
                         lines_u.append(f"{ind}var {tmp_u} = {rhs_bind}")
                         staged.append((t_elt, tmp_u, tgt_mt))
-                    self._invalidate_bounds({t.id for t in target.elts if isinstance(t, ast.Name)})
+                    self._invalidate_bounds({t.id for t, _, _ in staged if isinstance(t, ast.Name)})
                     for t_elt, tmp_u, tgt_mt in staged:
                         move_sfx = "^" if (tgt_mt == "String" or (tgt_mt is not None and tgt_mt.startswith("List["))) else ""
                         if isinstance(t_elt, ast.Subscript):
@@ -5456,6 +5858,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                                 annot = f": {tgt_mt}" if tgt_mt else ""
                                 lines_u.append(f"{ind}var {tname}{annot} = {tmp_u}{move_sfx}")
                     return "\n".join(lines_u)
+                if any(not isinstance(t, (ast.Name, ast.Subscript)) for t in target.elts):
+                    raise ASTTranspileError("Unsupported unpacked assignment target")
                 rhs_mt = self._infer_expr_mojo_type(node.value)
                 if rhs_mt and rhs_mt.startswith("Tuple[") and rhs_mt.endswith("]"):
                     inner_ts = [s.strip() for s in rhs_mt[6:-1].split(",")]
@@ -5939,7 +6343,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             self._invalidate_bounds(body_mutated)
             snap = self._snapshot_bounds()
 
-            setup_l, hdr_l, pfx_l, b_types, orig_names, _ = self._prepare_for_iter(
+            setup_l, hdr_l, pfx_l, b_types, orig_names, _, strict_info = self._prepare_for_iter(
                 node.target, node.iter, body_mutated, use_comp_temps=False
             )
             var_name = next(iter(orig_names)) if len(orig_names) == 1 else ""
@@ -5974,8 +6378,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 )
             ):
                 self._dp_init_ivar = var_name
-            for s in node.body:
-                lines.append(self.visit_stmt(s))
+            self._loop_broke_vars.append(strict_info[0] if strict_info is not None else None)
+            try:
+                for s in node.body:
+                    lines.append(self.visit_stmt(s))
+            finally:
+                self._loop_broke_vars.pop()
             self._dp_init_ivar = _prev_dp_iv
             for vn, pt in prev_types.items():
                 if pt is not None:
@@ -5987,6 +6395,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             self.licm_expr_map = prev_licm
             self._restore_bounds(snap)
             self._invalidate_bounds(body_mutated | orig_names)
+            if strict_info is not None:
+                lines.extend(strict_info[1])
             return "\n".join(lines)
 
         elif isinstance(node, ast.While):
@@ -6080,8 +6490,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     lines.append(f"{self.indent()}if not ({last_code}):")
                     lines.append(f"{self.indent()}    break")
                     self._add_cond_bounds(last_conj, self.bound_facts, self.var_min_val)
-                    for s in node.body:
-                        lines.append(self.visit_stmt(s))
+                    self._loop_broke_vars.append(None)
+                    try:
+                        for s in node.body:
+                            lines.append(self.visit_stmt(s))
+                    finally:
+                        self._loop_broke_vars.pop()
                     self.scopes.pop()
                     self.indent_level -= 1
                     self.licm_expr_map = prev_licm
@@ -6099,8 +6513,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 lines.append(f"{self.indent()}if not ({test_code}):")
                 lines.append(f"{self.indent()}    break")
                 self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
-                for s in node.body:
-                    lines.append(self.visit_stmt(s))
+                self._loop_broke_vars.append(None)
+                try:
+                    for s in node.body:
+                        lines.append(self.visit_stmt(s))
+                finally:
+                    self._loop_broke_vars.pop()
                 self.scopes.pop()
                 self.indent_level -= 1
                 self.licm_expr_map = prev_licm
@@ -6171,10 +6589,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
                     if k_val is not None:
                         self.pinned_unicode_kinds[unswitch_uvar] = k_val
+                    self._loop_broke_vars.append(None)
                     try:
                         for s in node.body:
                             lines.append(self.visit_stmt(s))
                     finally:
+                        self._loop_broke_vars.pop()
                         self.pinned_unicode_kinds.pop(unswitch_uvar, None)
                     self.scopes.pop()
                     self.indent_level -= 2
@@ -6229,10 +6649,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 ])
             w_digs = {v for v in (self.byte_ord_vars | self.unicode_ord_vars) if v not in self.guarded_ascii_digits and _opt_analysis._cond_guards_ascii_digit(node.test, v)}
             self.guarded_ascii_digits |= w_digs
+            self._loop_broke_vars.append(None)
             try:
                 for s in node.body:
                     lines.append(self.visit_stmt(s))
             finally:
+                self._loop_broke_vars.pop()
                 self.guarded_ascii_digits -= w_digs
             self.scopes.pop()
             self.indent_level -= 1
@@ -6245,6 +6667,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             return f"{self.indent()}pass"
 
         elif isinstance(node, ast.Break):
+            if self._loop_broke_vars and self._loop_broke_vars[-1] is not None:
+                return f"{self.indent()}{self._loop_broke_vars[-1]} = True\n{self.indent()}break"
             return f"{self.indent()}break"
 
         elif isinstance(node, ast.Continue):
@@ -6788,6 +7212,73 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     v_el = self._next_tmp("_sum_el")
                     comp = ast.comprehension(target=ast.Name(id=v_el, ctx=ast.Store()), iter=arg0, ifs=[], is_async=0)
                     return self._emit_iter_lowered("sum", [comp], ast.Name(id=v_el, ctx=ast.Load()), start_arg=start_arg, acc_type=sum_t)
+                if fn_name in ("min", "max"):
+                    if len(node.args) == 0:
+                        raise ASTTranspileError(f"{fn_name}() expected at least 1 argument")
+                    def_arg: Optional[ast.expr] = None
+                    key_arg: Optional[ast.expr] = None
+                    for kw in node.keywords:
+                        if kw.arg == "default" and def_arg is None:
+                            def_arg = kw.value
+                        elif kw.arg == "key" and key_arg is None:
+                            key_arg = kw.value
+                        else:
+                            raise ASTTranspileError(f"Unsupported keyword argument in {fn_name}()")
+                    if len(node.args) >= 2:
+                        if def_arg is not None:
+                            raise ASTTranspileError(f"Cannot specify a default for {fn_name}() with multiple positional arguments")
+                        mm_t = self._infer_expr_mojo_type(node) or "Int"
+                        if mm_t not in ("Int", "Float64", "Bool", "String"):
+                            raise ASTTranspileError(f"Unsupported {fn_name}() operand type '{mm_t}'")
+                        ind_m = self.indent()
+                        raw_vals = [self.visit_expr(a) for a in node.args]
+                        raw_ts = [self._infer_expr_mojo_type(a) for a in node.args]
+                        best_v = self._next_tmp(f"_{fn_name}_r")
+                        op_sym = "<" if fn_name == "min" else ">"
+                        val0 = self._coerce_typed_val(raw_vals[0], raw_ts[0], mm_t)
+                        b0 = f"{val0}^" if (raw_vals[0] in self._owned_tmps and val0 == raw_vals[0]) else (f"{val0}.copy()" if (mm_t == "String" and isinstance(node.args[0], ast.Name) and raw_ts[0] == "String") else val0)
+                        self._pre_stmt_lines.append(f"{ind_m}var {best_v}: {mm_t} = {b0}")
+                        if mm_t == "String":
+                            self._owned_tmps.add(best_v)
+                        self.var_types[best_v] = mm_t
+                        best_kv = ""
+                        key_t = ""
+                        if key_arg is not None:
+                            best_kv = self._next_tmp(f"_{fn_name}_bk")
+                            kp, k0, kt_inf = self._eval_minmax_key(key_arg, best_v, mm_t)
+                            self._pre_stmt_lines.extend(kp)
+                            key_t = kt_inf if kt_inf in ("Int", "Float64", "Bool", "String") else "Int"
+                            k0b = f"{k0}^" if k0 in self._owned_tmps else k0
+                            self._pre_stmt_lines.append(f"{ind_m}var {best_kv}: {key_t} = {k0b}")
+                        for a_n, a_raw, a_rt in zip(node.args[1:], raw_vals[1:], raw_ts[1:]):
+                            cand_v = self._next_tmp(f"_{fn_name}_c")
+                            vc = self._coerce_typed_val(a_raw, a_rt, mm_t)
+                            cb = f"{vc}^" if (a_raw in self._owned_tmps and vc == a_raw) else (f"{vc}.copy()" if (mm_t == "String" and isinstance(a_n, ast.Name) and a_rt == "String") else vc)
+                            self._pre_stmt_lines.append(f"{ind_m}var {cand_v}: {mm_t} = {cb}")
+                            mv_m = "^" if mm_t == "String" else ""
+                            if key_arg is not None:
+                                kp, kc, _ = self._eval_minmax_key(key_arg, cand_v, mm_t)
+                                self._pre_stmt_lines.extend(kp)
+                                ck_v = self._next_tmp(f"_{fn_name}_ck")
+                                kcb = f"{kc}^" if kc in self._owned_tmps else kc
+                                self._pre_stmt_lines.append(f"{ind_m}var {ck_v}: {key_t} = {kcb}")
+                                mv_km = "^" if key_t == "String" else ""
+                                cmp_s = self._cmp_lt_gt(ck_v, best_kv, op_sym, key_t)
+                                self._pre_stmt_lines.append(f"{ind_m}if {cmp_s}:")
+                                self._pre_stmt_lines.append(f"{ind_m}    {best_v} = {cand_v}{mv_m}")
+                                self._pre_stmt_lines.append(f"{ind_m}    {best_kv} = {ck_v}{mv_km}")
+                            else:
+                                cmp_s = self._cmp_lt_gt(cand_v, best_v, op_sym, mm_t)
+                                self._pre_stmt_lines.append(f"{ind_m}if {cmp_s}:")
+                                self._pre_stmt_lines.append(f"{ind_m}    {best_v} = {cand_v}{mv_m}")
+                        return best_v
+                    arg0 = node.args[0]
+                    mm_t = self._infer_expr_mojo_type(node) or "Int"
+                    if isinstance(arg0, ast.GeneratorExp):
+                        return self._emit_iter_lowered(fn_name, arg0.generators, arg0.elt, acc_type=mm_t, default_arg=def_arg, key_arg=key_arg)
+                    v_el = self._next_tmp(f"_{fn_name}_el")
+                    comp = ast.comprehension(target=ast.Name(id=v_el, ctx=ast.Store()), iter=arg0, ifs=[], is_async=0)
+                    return self._emit_iter_lowered(fn_name, [comp], ast.Name(id=v_el, ctx=ast.Load()), acc_type=mm_t, default_arg=def_arg, key_arg=key_arg)
                 args = [self.visit_expr(a) for a in node.args]
                 if fn_name == "len":
                     if len(node.args) == 1 and isinstance(node.args[0], ast.Name):
@@ -6849,7 +7340,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     if len(node.args) == 1 and isinstance(node.args[0], ast.Name) and self.var_types.get(node.args[0].id) == "_PyStr":
                         return f"{args[0]}.to_string()"
                     return f"String({', '.join(args)})"
-                elif fn_name in ("min", "max", "int", "float"):
+                elif fn_name in ("int", "float"):
                     if fn_name == "int":
                         if len(node.args) == 1 and isinstance(node.args[0], ast.Name):
                             a0t = self.var_types.get(node.args[0].id)
@@ -6862,7 +7353,6 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         return f"Int({', '.join(args)})"
                     if fn_name == "float":
                         return f"Float64({', '.join(args)})"
-                    return f"{fn_name}({', '.join(args)})"
                 elif fn_name == "range":
                     return f"range({', '.join(args)})"
                 elif fn_name in self.known_funcs:

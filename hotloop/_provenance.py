@@ -14,7 +14,7 @@ import sysconfig
 PROFILE = "cpython-3.12.16-pylong30-linux-x86_64-gil"
 
 ERROR = "HOTLOOP_PYTHON_SEMANTICS: return owner cannot be proven"
-INTRINSICS={name:getattr(builtins,name) for name in ("len","range","enumerate","ord","chr","abs","min","max","sum","any","all","int","float","str","bool")}
+INTRINSICS={name:getattr(builtins,name) for name in ("len","range","enumerate","zip","ord","chr","abs","min","max","sum","any","all","int","float","str","bool")}
 MATH={name:value for name,value in vars(math).items() if not name.startswith("_")}
 
 # A snapshot taken after application monkeypatching is not proof of a stdlib
@@ -30,7 +30,7 @@ _MATH_CONSTANT_BITS = {
 def _canonical_intrinsic(name, value):
     if name in _LITERAL_TYPES:
         return value is _LITERAL_TYPES[name]
-    if name in ("range", "enumerate"):
+    if name in ("range", "enumerate", "zip"):
         # Exact CPython profile: heap-type flag is Py_TPFLAGS_HEAPTYPE (1 << 9).
         # Python classes can spoof module/name; static builtin types cannot.
         return (type(value) is type and value.__module__ == "builtins"
@@ -98,11 +98,21 @@ class Layout:
             code = found[0]
             self.codes[fn.name] = fingerprint(code)
             mapping = {}
+            tuple_spans = {}
             for ins in dis.get_instructions(code):
-                if ins.opname not in {"LOAD_CONST","RETURN_CONST"} or type(ins.argval) not in (float,int,str,bool):
+                if ins.opname not in {"LOAD_CONST","RETURN_CONST"}:
                     continue
                 p = ins.positions
                 key = (p.lineno,p.end_lineno,p.col_offset,p.end_col_offset)
+                if type(ins.argval) is tuple:
+                    prev_t = tuple_spans.get(key)
+                    if prev_t is not None and (prev_t == -1 or prev_t[0] != ins.arg):
+                        tuple_spans[key] = -1
+                    elif prev_t is None:
+                        tuple_spans[key] = (ins.arg, ins.argval)
+                    continue
+                if type(ins.argval) not in (float,int,str,bool):
+                    continue
                 # Multiple instructions at one source span must agree on slot.
                 previous = mapping.get(key)
                 if previous is not None and self.constants[previous][1]!=ins.arg:
@@ -114,6 +124,31 @@ class Layout:
                     if type(ins.argval) is bool or (type(ins.argval) is int and -5<=ins.argval<=256):
                         self.canonical_tokens.add(-(mapping[key]+2))
                         self.canonical.append(mapping[key])
+            # Also map scalar elements of CPython constant-folded tuple literals/subtrees
+            if tuple_spans:
+                def _map_tuple_elems(ast_node, runtime_val, root_idx, path):
+                    if isinstance(ast_node, ast.Tuple) and type(runtime_val) is tuple and len(ast_node.elts) == len(runtime_val):
+                        for elt_i, (sub_ast, sub_val) in enumerate(zip(ast_node.elts, runtime_val)):
+                            _map_tuple_elems(sub_ast, sub_val, root_idx, (*path, elt_i))
+                    elif path and isinstance(ast_node, ast.expr) and type(runtime_val) in (float, int, str, bool):
+                        ek = span(ast_node)
+                        prev = mapping.get(ek)
+                        path_spec = [root_idx, *path]
+                        if prev is not None:
+                            if prev >= 0 and self.constants[prev][1] != path_spec:
+                                mapping[ek] = -1
+                            return
+                        slot = len(self.constants)
+                        mapping[ek] = slot
+                        self.constants.append([fn.name, path_spec])
+                        if type(runtime_val) is bool or (type(runtime_val) is int and -5 <= runtime_val <= 256):
+                            self.canonical_tokens.add(-(slot + 2))
+                            self.canonical.append(slot)
+                for node in ast.walk(fn):
+                    if isinstance(node, ast.Tuple):
+                        ts = tuple_spans.get(span(node))
+                        if ts and ts != -1:
+                            _map_tuple_elems(node, ts[1], ts[0], ())
             self.maps[fn.name] = mapping
             self.builtins[fn.name]=sorted({n.func.id for n in ast.walk(fn) if isinstance(n,ast.Call)
                 and isinstance(n.func,ast.Name) and n.func.id in INTRINSICS})
@@ -215,7 +250,15 @@ class Entry:
         pool=[]
         for name,index in spec["constants"]:
             owner=owners.get(name)
-            pool.append(owner.__code__.co_consts[index] if owner is not None else None)
+            if owner is None:
+                pool.append(None)
+            elif isinstance(index, list):
+                cval = owner.__code__.co_consts[index[0]]
+                for sub_i in index[1:]:
+                    cval = cval[sub_i]
+                pool.append(cval)
+            else:
+                pool.append(owner.__code__.co_consts[index])
         # Concrete CPython/SDK ABI qualification, not an interning assumption.
         for index in spec.get("canonical",()):
             owner=spec["constants"][index][0]

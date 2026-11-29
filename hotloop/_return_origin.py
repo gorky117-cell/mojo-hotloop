@@ -28,16 +28,32 @@ def _extract_target_names(target):
     return []
 
 
+def _match_unpack_pairs(lhs, rhs):
+    if isinstance(lhs, ast.Name):
+        return [(lhs.id, rhs)]
+    if (
+        isinstance(lhs, (ast.Tuple, ast.List))
+        and isinstance(rhs, (ast.Tuple, ast.List))
+        and len(lhs.elts) == len(rhs.elts)
+    ):
+        pairs = []
+        for l_elt, r_elt in zip(lhs.elts, rhs.elts):
+            sub = _match_unpack_pairs(l_elt, r_elt)
+            if sub is None:
+                return None
+            pairs.extend(sub)
+        return pairs
+    return None
+
+
 def _unpack_pairs(node):
     if (
         isinstance(node, ast.Assign)
         and len(node.targets) == 1
         and isinstance(node.targets[0], (ast.Tuple, ast.List))
         and isinstance(node.value, (ast.Tuple, ast.List))
-        and len(node.targets[0].elts) == len(node.value.elts)
-        and all(isinstance(t, ast.Name) for t in node.targets[0].elts)
     ):
-        return [(t.id, v) for t, v in zip(node.targets[0].elts, node.value.elts)]
+        return _match_unpack_pairs(node.targets[0], node.value)
     return None
 
 
@@ -522,30 +538,46 @@ class ReturnOrigin:
         return result
 
     def _bind_iter_target(self, target, iter_node, update_fn):
-        if isinstance(iter_node, ast.Call) and isinstance(iter_node.func, ast.Name) and iter_node.func.id == "enumerate" and iter_node.args:
-            seq_node = iter_node.args[0]
-            start_node = iter_node.args[1] if len(iter_node.args) > 1 else None
-            seq_t = self.expression_type(seq_node)
-            elem_t = "str" if seq_t == "str" else (seq_t[5:-1] if seq_t and seq_t.startswith("list[") else "int")
-            if isinstance(target, (ast.Tuple, ast.List)) and len(target.elts) == 2:
-                idx_t, val_t = target.elts
-                if isinstance(idx_t, ast.Name):
+        def _bind_spec(tgt, spec):
+            kind = spec[0]
+            if kind == "scalar":
+                _, srcs, typ = spec
+                if isinstance(tgt, ast.Name):
+                    update_fn(tgt.id, srcs, typ)
+            elif kind == "tuple":
+                _, elt_specs = spec
+                if isinstance(tgt, (ast.Tuple, ast.List)) and len(tgt.elts) == len(elt_specs):
+                    for sub_t, sub_spec in zip(tgt.elts, elt_specs):
+                        _bind_spec(sub_t, sub_spec)
+                    return
+                for tname in _extract_target_names(tgt):
+                    update_fn(tname, {UNKNOWN}, None)
+
+        def _iter_spec(it):
+            if isinstance(it, ast.Call) and isinstance(it.func, ast.Name):
+                fid = it.func.id
+                if fid == "enumerate" and it.args:
+                    seq_node = it.args[0]
+                    start_node = it.args[1] if len(it.args) > 1 else None
+                    for kw in it.keywords:
+                        if kw.arg == "start" and start_node is None:
+                            start_node = kw.value
                     idx_srcs = self.origins(start_node) if (start_node is not None and not isinstance(start_node, ast.Constant)) else set()
-                    update_fn(idx_t.id, idx_srcs, "int")
-                if isinstance(val_t, ast.Name):
-                    update_fn(val_t.id, self.origins(seq_node), elem_t)
-                return
-        if isinstance(target, ast.Name):
-            it_t = self.expression_type(iter_node)
-            if isinstance(iter_node, ast.Call) and isinstance(iter_node.func, ast.Name) and iter_node.func.id == "range":
-                elem_t = "int"
-            elif it_t == "str":
+                    return ("tuple", [("scalar", idx_srcs, "int"), _iter_spec(seq_node)])
+                if fid == "zip" and it.args:
+                    return ("tuple", [_iter_spec(a) for a in it.args])
+                if fid == "range":
+                    return ("scalar", set(), "int")
+            it_t = self.expression_type(it)
+            if it_t == "str":
                 elem_t = "str"
             elif it_t and it_t.startswith("list["):
                 elem_t = it_t[5:-1]
             else:
                 elem_t = None
-            update_fn(target.id, self.origins(iter_node), elem_t)
+            return ("scalar", self.origins(it), elem_t)
+
+        _bind_spec(target, _iter_spec(iter_node))
 
     def _update_for_target_sources_and_types(self, target, iter_node):
         def _upd(name, srcs, typ):
@@ -628,6 +660,30 @@ class ReturnOrigin:
                 if "float" in (et, st):
                     return "float"
                 return "int"
+            if node.func.id in ("min", "max") and node.args:
+                if len(node.args) >= 2:
+                    ts = [self.expression_type(a) for a in node.args]
+                else:
+                    arg0 = node.args[0]
+                    if isinstance(arg0, ast.GeneratorExp):
+                        et = self._with_comp_generators(arg0.generators, lambda: self.expression_type(arg0.elt))
+                    elif isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Name) and arg0.func.id == "range":
+                        et = "int"
+                    else:
+                        at = self.expression_type(arg0)
+                        et = "str" if at == "str" else (at[5:-1] if (at and at.startswith("list[")) else None)
+                    ts = [et]
+                    for kw in node.keywords:
+                        if kw.arg == "default":
+                            ts.append(self.expression_type(kw.value))
+                ts = [t for t in ts if t is not None]
+                if ts:
+                    if "float" in ts:
+                        return "float"
+                    if all(t == ts[0] for t in ts):
+                        return ts[0]
+                    if set(ts) <= {"int", "bool"}:
+                        return "int"
             if node.func.id=="chr": return "str"
             fn=self.layout.function_nodes.get(node.func.id)
             if fn and fn.returns: return ast.unparse(fn.returns)
