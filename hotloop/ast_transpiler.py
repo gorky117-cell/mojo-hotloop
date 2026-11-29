@@ -839,6 +839,10 @@ def _py_ord(s: String) raises -> Int:
         return Int(cp)
     raise Error("HOTLOOP_VALUE_ERROR: ord() expected a character")
 
+@always_inline
+def _py_ord(cp: Codepoint) -> Int:
+    return Int(cp)
+
 # Fixed C signatures: double op(double), double atan2(double, double).
 # No borrowed storage, Python callback or GIL release crosses these calls.
 from std.ffi import external_call, c_double
@@ -1876,6 +1880,220 @@ def _str_join(sep: String, parts: List[_PyStr]) -> String:
     _ = sep
     return buf.to_string()
 
+@always_inline
+def _py_exact_int_to_float(v: Int) raises -> Float64:
+    if v > 9007199254740992 or v < -9007199254740992:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: int float exact comparison requires Python")
+    return Float64(v)
+
+@always_inline
+def _py_adj_bounds(has_start: Bool, start_in: Int, has_end: Bool, end_in: Int, n: Int) -> Tuple[Int, Int]:
+    var s = start_in if has_start else 0
+    var e = end_in if has_end else n
+    if e > n:
+        e = n
+    elif e < 0:
+        e += n
+        if e < 0:
+            e = 0
+    if s < 0:
+        s += n
+        if s < 0:
+            s = 0
+    return (s, e)
+
+@always_inline
+def _py_cp_list_str(s: String) -> List[Codepoint]:
+    var out = List[Codepoint](capacity=s.byte_length())
+    for cp in s.codepoints():
+        out.append(cp)
+    return out^
+
+@always_inline
+def _py_pystr_eq(a: _PyStr, b: String) -> Bool:
+    if a._ext_ptr:
+        var blen = b.byte_length()
+        if a._ext_len != blen:
+            return False
+        var ap = a._ext_ptr.unsafe_value()
+        var bp = b.as_bytes().unsafe_ptr()
+        for k in range(blen):
+            if ap[unsafe_offset=k] != bp[unsafe_offset=k]:
+                return False
+        return True
+    return a._s == b
+
+@always_inline
+def _py_cps_count(s_cps: List[Codepoint], sub_cps: List[Codepoint], has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) -> Int:
+    var n = len(s_cps)
+    var m = len(sub_cps)
+    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, n)
+    var s_c = b[0]
+    var e_c = b[1]
+    if s_c > e_c:
+        return 0
+    if m == 0:
+        return (e_c - s_c) + 1
+    var limit = e_c - m
+    var cnt: Int = 0
+    var i = s_c
+    while i <= limit:
+        var ok = True
+        for k in range(m):
+            if s_cps[i + k] != sub_cps[k]:
+                ok = False
+                break
+        if ok:
+            cnt += 1
+            i += m
+        else:
+            i += 1
+    return cnt
+
+@always_inline
+def _py_cps_index(s_cps: List[Codepoint], sub_cps: List[Codepoint], has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) raises -> Int:
+    var n = len(s_cps)
+    var m = len(sub_cps)
+    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, n)
+    var s_c = b[0]
+    var e_c = b[1]
+    if s_c > e_c:
+        raise Error("HOTLOOP_VALUE_ERROR: substring not found")
+    if m == 0:
+        return s_c
+    var limit = e_c - m
+    var i = s_c
+    while i <= limit:
+        var ok = True
+        for k in range(m):
+            if s_cps[i + k] != sub_cps[k]:
+                ok = False
+                break
+        if ok:
+            return i
+        i += 1
+    raise Error("HOTLOOP_VALUE_ERROR: substring not found")
+
+@always_inline
+def _py_list_count_int(xs: List[Int], v: Int) -> Int:
+    var cnt: Int = 0
+    for k in range(len(xs)):
+        if xs[k] == v:
+            cnt += 1
+    return cnt
+
+@always_inline
+def _py_ptr_count_int(xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, v: Int) -> Int:
+    var cnt: Int = 0
+    for k in range(n):
+        if xs[unsafe_offset=k] == v:
+            cnt += 1
+    return cnt
+
+@always_inline
+def _py_list_count_float(xs: List[Float64], v: Float64) raises -> Int:
+    if v != v:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: NaN identity check requires Python")
+    var cnt: Int = 0
+    for k in range(len(xs)):
+        if xs[k] == v:
+            cnt += 1
+    return cnt
+
+@always_inline
+def _py_ptr_count_float(xs: UnsafePointer[Float64, ImmUntrackedOrigin], n: Int, v: Float64) raises -> Int:
+    if v != v:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: NaN identity check requires Python")
+    var cnt: Int = 0
+    for k in range(n):
+        if xs[unsafe_offset=k] == v:
+            cnt += 1
+    return cnt
+
+@always_inline
+def _py_list_count_bool(xs: List[Bool], v: Int) -> Int:
+    var cnt: Int = 0
+    for k in range(len(xs)):
+        if (1 if xs[k] else 0) == v:
+            cnt += 1
+    return cnt
+
+@always_inline
+def _py_list_count_str(xs: List[String], v: String) -> Int:
+    var cnt: Int = 0
+    for k in range(len(xs)):
+        if xs[k] == v:
+            cnt += 1
+    return cnt
+
+@always_inline
+def _py_list_count_pystr(xs: List[_PyStr], v: String) -> Int:
+    var cnt: Int = 0
+    for k in range(len(xs)):
+        if _py_pystr_eq(xs[k], v):
+            cnt += 1
+    return cnt
+
+@always_inline
+def _py_list_index_int(xs: List[Int], v: Int, has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) raises -> Int:
+    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, len(xs))
+    for k in range(b[0], b[1]):
+        if xs[k] == v:
+            return k
+    raise Error("HOTLOOP_VALUE_ERROR: value is not in list")
+
+@always_inline
+def _py_ptr_index_int(xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, v: Int, has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) raises -> Int:
+    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, n)
+    for k in range(b[0], b[1]):
+        if xs[unsafe_offset=k] == v:
+            return k
+    raise Error("HOTLOOP_VALUE_ERROR: value is not in list")
+
+@always_inline
+def _py_list_index_float(xs: List[Float64], v: Float64, has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) raises -> Int:
+    if v != v:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: NaN identity check requires Python")
+    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, len(xs))
+    for k in range(b[0], b[1]):
+        if xs[k] == v:
+            return k
+    raise Error("HOTLOOP_VALUE_ERROR: value is not in list")
+
+@always_inline
+def _py_ptr_index_float(xs: UnsafePointer[Float64, ImmUntrackedOrigin], n: Int, v: Float64, has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) raises -> Int:
+    if v != v:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: NaN identity check requires Python")
+    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, n)
+    for k in range(b[0], b[1]):
+        if xs[unsafe_offset=k] == v:
+            return k
+    raise Error("HOTLOOP_VALUE_ERROR: value is not in list")
+
+@always_inline
+def _py_list_index_bool(xs: List[Bool], v: Int, has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) raises -> Int:
+    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, len(xs))
+    for k in range(b[0], b[1]):
+        if (1 if xs[k] else 0) == v:
+            return k
+    raise Error("HOTLOOP_VALUE_ERROR: value is not in list")
+
+@always_inline
+def _py_list_index_str(xs: List[String], v: String, has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) raises -> Int:
+    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, len(xs))
+    for k in range(b[0], b[1]):
+        if xs[k] == v:
+            return k
+    raise Error("HOTLOOP_VALUE_ERROR: value is not in list")
+
+@always_inline
+def _py_list_index_pystr(xs: List[_PyStr], v: String, has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) raises -> Int:
+    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, len(xs))
+    for k in range(b[0], b[1]):
+        if _py_pystr_eq(xs[k], v):
+            return k
+    raise Error("HOTLOOP_VALUE_ERROR: value is not in list")
+
 @no_inline
 def _capi_unbox_utf8_slow(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
     if _raw_ob_type_addr(p) != str_tp:
@@ -2085,6 +2303,49 @@ def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> boo
         for child in ast.iter_child_nodes(parent):
             parent_map[id(child)] = parent
 
+    def _is_ro_iter_consumer(iter_expr: ast.AST) -> bool:
+        consumer = parent_map.get(id(iter_expr))
+        if isinstance(consumer, (ast.For, ast.comprehension)) and consumer.iter is iter_expr:
+            return True
+        if isinstance(consumer, ast.Call) and isinstance(consumer.func, ast.Name):
+            cid = consumer.func.id
+            if cid in ("any", "all") and len(consumer.args) == 1 and consumer.args[0] is iter_expr and not consumer.keywords:
+                return True
+            if cid == "sum" and 1 <= len(consumer.args) <= 2 and consumer.args[0] is iter_expr and not consumer.keywords:
+                return True
+            if (
+                cid in ("min", "max")
+                and len(consumer.args) == 1
+                and consumer.args[0] is iter_expr
+                and all(
+                    kw.arg == "default"
+                    or (
+                        kw.arg == "key"
+                        and (
+                            isinstance(kw.value, ast.Name)
+                            or (
+                                isinstance(kw.value, ast.Lambda)
+                                and not any(isinstance(sub, ast.Name) and sub.id == arg_name for sub in ast.walk(kw.value.body))
+                            )
+                        )
+                    )
+                    for kw in consumer.keywords
+                )
+            ):
+                return True
+            if cid == "reversed" and len(consumer.args) == 1 and consumer.args[0] is iter_expr and not consumer.keywords:
+                return _is_ro_iter_consumer(consumer)
+            if (
+                cid == "enumerate"
+                and consumer.args
+                and consumer.args[0] is iter_expr
+                and all(kw.arg == "start" for kw in consumer.keywords)
+            ):
+                return _is_ro_iter_consumer(consumer)
+            if cid == "zip" and any(a is iter_expr for a in consumer.args):
+                return _is_ro_iter_consumer(consumer)
+        return False
+
     body_nodes = ast.Module(body=func_def.body, type_ignores=[])
     for node in ast.walk(body_nodes):
         if isinstance(node, ast.Name) and node.id == arg_name:
@@ -2129,24 +2390,19 @@ def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> boo
                         )
                     ):
                         continue
-                    if parent.func.id == "enumerate" and isinstance(parent_map.get(id(parent)), (ast.For, ast.comprehension)):
-                        gp = parent_map.get(id(parent))
-                        if getattr(gp, "iter", None) is parent:
-                            continue
-                if parent.func.id == "zip" and any(a is node for a in parent.args):
-                    gp = parent_map.get(id(parent))
-                    if isinstance(gp, (ast.For, ast.comprehension)) and getattr(gp, "iter", None) is parent:
+                    if parent.func.id in ("enumerate", "reversed") and _is_ro_iter_consumer(parent):
                         continue
-                    if (
-                        isinstance(gp, ast.Call)
-                        and isinstance(gp.func, ast.Name)
-                        and gp.func.id == "enumerate"
-                        and gp.args
-                        and gp.args[0] is parent
-                    ):
-                        ggp = parent_map.get(id(gp))
-                        if isinstance(ggp, (ast.For, ast.comprehension)) and getattr(ggp, "iter", None) is gp:
-                            continue
+                if parent.func.id == "zip" and any(a is node for a in parent.args) and _is_ro_iter_consumer(parent):
+                    continue
+            if (
+                isinstance(parent, ast.Attribute)
+                and parent.value is node
+                and parent.attr in ("count", "index")
+                and isinstance(parent_map.get(id(parent)), ast.Call)
+                and parent_map[id(parent)].func is parent  # type: ignore[union-attr]
+                and not parent_map[id(parent)].keywords  # type: ignore[union-attr]
+            ):
+                continue
             if (
                 isinstance(parent, ast.Subscript)
                 and parent.value is node
@@ -2463,6 +2719,7 @@ class MojoASTTranspiler:
         self._proven_safe_int_depth: int = 0
         self.bounded_safe_binops: Set[Tuple[int, int]] = set()
         self.bounded_nonneg_slices: Set[Tuple[int, int]] = set()
+        self.bounded_exact_slices: Set[Tuple[int, int]] = set()
         self.bounded_inbounds_slices: Set[Tuple[str, int, int]] = set()
         self.pinned_unicode_kinds: Dict[str, int] = {}
         self._tmp_counter: int = 0
@@ -3116,11 +3373,26 @@ class MojoASTTranspiler:
                 raise ASTTranspileError("Unsupported keyword argument in zip()")
         return list(iter_node.args), strict_flag
 
+    def _analyze_reversed_iter(self, iter_node: ast.AST) -> Optional[ast.expr]:
+        if not (isinstance(iter_node, ast.Call) and isinstance(iter_node.func, ast.Name) and iter_node.func.id == "reversed"):
+            return None
+        if iter_node.keywords or len(iter_node.args) != 1:
+            raise ASTTranspileError("reversed() expects a single positional sequence argument")
+        inner = iter_node.args[0]
+        if isinstance(inner, ast.GeneratorExp):
+            raise ASTTranspileError("reversed() requires a reversible sequence, not a generator")
+        if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name) and inner.func.id in ("enumerate", "zip", "reversed"):
+            raise ASTTranspileError(f"reversed() does not support {inner.func.id}()")
+        return inner
+
     def _with_comp_type_bindings(self, generators: List[ast.comprehension], fn):
         saved_map = dict(self._comp_var_map)
         saved_types = dict(self.var_types)
 
         def _bind_comp_target(tgt: ast.expr, it_node: ast.expr) -> None:
+            if isinstance(it_node, ast.Call) and isinstance(it_node.func, ast.Name) and it_node.func.id == "reversed" and len(it_node.args) == 1 and not it_node.keywords:
+                _bind_comp_target(tgt, it_node.args[0])
+                return
             enum_info = self._analyze_enumerate_iter(it_node)
             if enum_info is not None and isinstance(tgt, (ast.Tuple, ast.List)) and len(tgt.elts) == 2:
                 seq_node, _ = enum_info
@@ -3152,8 +3424,12 @@ class MojoASTTranspiler:
             self.var_types = saved_types
 
     def _iter_elem_mojo_type(self, iter_node: ast.expr, iter_t: Optional[str]) -> Optional[str]:
-        if isinstance(iter_node, ast.Call) and isinstance(iter_node.func, ast.Name) and iter_node.func.id == "range":
-            return "Int"
+        if isinstance(iter_node, ast.Call) and isinstance(iter_node.func, ast.Name):
+            if iter_node.func.id == "range":
+                return "Int"
+            if iter_node.func.id == "reversed" and len(iter_node.args) == 1 and not iter_node.keywords:
+                inner = iter_node.args[0]
+                return self._iter_elem_mojo_type(inner, self._infer_expr_mojo_type(inner))
         if iter_t in ("String", "_PyStr", "_ByteSpan"):
             return "Codepoint"
         if iter_t and iter_t.startswith("List[") and iter_t.endswith("]"):
@@ -3289,6 +3565,8 @@ class MojoASTTranspiler:
                     return "Bool" if node.func.attr in ("isnan", "isinf") else "Float64"
                 if node.func.attr in ("startswith", "endswith"):
                     return "Bool"
+                if node.func.attr in ("count", "index"):
+                    return "Int"
                 if node.func.attr == "join":
                     return "String"
         return None
@@ -3363,6 +3641,7 @@ class MojoASTTranspiler:
         bytespan_param: Optional[str] = None,
         bounded_guard: Optional[Tuple[str, List[str], List[str], Set[Tuple[int, int]], Set[Tuple[int, int]]]] = None,
         bounded_inbounds: Optional[Set[Tuple[str, int, int]]] = None,
+        bounded_exact_slices: Optional[Set[Tuple[int, int]]] = None,
     ) -> Tuple[List[str], str]:
         self.scopes = [set()]
         self.var_types.clear()
@@ -3767,12 +4046,14 @@ class MojoASTTranspiler:
                 self.bounded_safe_binops = b_safe_ops
                 self.bounded_nonneg_slices = b_nonneg_slices
             self.bounded_inbounds_slices = bounded_inbounds or set()
+            self.bounded_exact_slices = bounded_exact_slices or set()
             try:
                 for stmt in func_def.body:
                     body_lines.append(self.visit_stmt(stmt))
             finally:
                 self.bounded_safe_binops = set()
                 self.bounded_nonneg_slices = set()
+                self.bounded_exact_slices = set()
                 self.bounded_inbounds_slices = set()
         if self.slice_list_ret_var is not None:
             sig_args.append("_hl_uraw: Int = 0")
@@ -3818,7 +4099,8 @@ class MojoASTTranspiler:
 
         # 3. Transpile standard native implementation (with bounded-int fast path if proven)
         fn_st_lists = _opt_analysis.collect_static_tuple_lists(func_def)
-        bounded_info = _opt_analysis.prove_bounded_int_ops(func_def, args, fn_st_lists)
+        fn_exact_slices: Set[Tuple[int, int]] = set()
+        bounded_info = _opt_analysis.prove_bounded_int_ops(func_def, args, fn_st_lists, out_exact_slices=fn_exact_slices)
         plan_pre = self.return_origins.get(func_def.name)
         is_str_kernel = bool(self.byte_stream_plans.get(func_def.name) is not None)
         is_small_helper = (
@@ -3837,6 +4119,7 @@ class MojoASTTranspiler:
                 subscripted_args,
                 reassigned_vars,
                 bounded_guard=(slow_fn_name, b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices),
+                bounded_exact_slices=fn_exact_slices,
             )
             _slow_ret_t = "PyObjectPtr" if (plan_pre is not None and plan_pre.slice_list_str is not None) else ret_mojo_type
             slow_native_code = f"""@no_inline
@@ -4049,6 +4332,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                         subscripted_args,
                         reassigned_vars,
                         bounded_guard=(tagged_slow_name, b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices),
+                        bounded_exact_slices=fn_exact_slices,
                     )
                     _ts_ret_t = "PyObjectPtr" if use_direct_pyobj else ret_mojo_type
                     tagged_slow_code = f"""
@@ -4622,6 +4906,13 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 body_prefix.append(f"{ind}    var {tgt_v}: {elem_t} = {acc_expr}")
 
         def _prepare_seq_reader(seq_node: ast.expr, ctx_label: str) -> Tuple[str, str, Any, Optional[str]]:
+            rev_inner = self._analyze_reversed_iter(seq_node)
+            if rev_inner is not None:
+                r_len_expr, elem_t, r_acc_fn, sname = _prepare_seq_reader(rev_inner, "reversed()")
+                rv_l = self._next_tmp("_rvl")
+                setup_lines.append(f"{ind}var {rv_l}: Int = {r_len_expr}")
+                return rv_l, elem_t, (lambda k, lv=rv_l, af=r_acc_fn: af(f"({lv} - 1 - {k})")), sname
+
             if isinstance(seq_node, ast.Call) and isinstance(seq_node.func, ast.Name) and seq_node.func.id == "range":
                 if seq_node.keywords or not (1 <= len(seq_node.args) <= 3):
                     raise ASTTranspileError(f"Unsupported range() call in {ctx_label}")
@@ -4749,6 +5040,22 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             if not isinstance(target.elts[1], ast.Name):
                 raise ASTTranspileError("enumerate() requires a 2-variable target (i, x)")
             elem_orig = target.elts[1].id
+            if self._analyze_reversed_iter(seq_node) is not None:
+                if idx_orig == elem_orig:
+                    raise ASTTranspileError("enumerate() reusing identical variable name across index and collection element")
+                len_expr, elem_t, acc_fn, sname = _prepare_seq_reader(seq_node, "enumerate()")
+                idx_v = _emit_name(idx_orig)
+                bound_types.append((idx_v, "Int"))
+                k_sym = self._next_tmp("_enk")
+                start_v = None
+                if start_node is not None:
+                    start_v = self._next_tmp("_ens")
+                    setup_lines.append(f"{ind}var {start_v}: Int = {self.visit_expr(start_node)}")
+                header_line = f"{ind}for {k_sym} in range({len_expr}):"
+                idx_rhs = k_sym if start_v is None else f"_checked_add({start_v}, {k_sym})"
+                body_prefix.append(f"{ind}    var {idx_v}: Int = {idx_rhs}")
+                _bind_seq_var(elem_orig, acc_fn(k_sym), elem_t, sname)
+                return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
             idx_v = _emit_name(idx_orig)
             elem_v = idx_v if idx_orig == elem_orig else _emit_name(elem_orig)
             bound_types.append((idx_v, "Int"))
@@ -4829,6 +5136,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
         if not isinstance(target, ast.Name):
             raise ASTTranspileError("Only simple, enumerate(), or zip() loop targets are supported")
         t_orig = target.id
+        if self._analyze_reversed_iter(iter_node) is not None:
+            len_expr, elem_t, acc_fn, sname = _prepare_seq_reader(iter_node, "reversed()")
+            k_v = self._next_tmp("_rvk")
+            header_line = f"{ind}for {k_v} in range({len_expr}):"
+            _bind_seq_var(t_orig, acc_fn(k_v), elem_t, sname)
+            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
         t_bind = _emit_name(t_orig)
 
         if isinstance(iter_node, ast.Call) and isinstance(iter_node.func, ast.Name) and iter_node.func.id == "range":
@@ -6707,8 +7020,13 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     iv = _opt_analysis._eval_int_interval_with_cond_mins(ex, _eff_ivs, self.pure_int_vars, self.var_min_val)
                     return iv is not None and iv[0] is not None and iv[0] >= 0
                 _sl_loc = (getattr(sub_node, "lineno", -1), getattr(sub_node, "col_offset", -1))
-                nonneg_bounds = (_sl_loc in self.bounded_nonneg_slices) or (_expr_is_nonneg(sl.lower) and _expr_is_nonneg(sl.upper))
-                if nonneg_bounds:
+                exact_bounds = _sl_loc in self.bounded_exact_slices
+                nonneg_bounds = exact_bounds or (_sl_loc in self.bounded_nonneg_slices) or (_expr_is_nonneg(sl.lower) and _expr_is_nonneg(sl.upper))
+                if exact_bounds:
+                    s_bound = s_code
+                    e_bound = e_code
+                    clamp_lines = ""
+                elif nonneg_bounds:
                     tbs = self._next_tmp("_sls")
                     tbe = self._next_tmp("_sle")
                     clamp_lines = (
@@ -7442,6 +7760,84 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     else:
                         parts_expr = self.visit_expr(parts_node)
                     return f"_str_join({sep_expr}, {parts_expr})"
+                elif node.func.attr in ("count", "index"):
+                    attr = node.func.attr
+                    if node.keywords:
+                        raise ASTTranspileError(f"{attr}() takes no keyword arguments")
+                    recv_node = node.func.value
+                    recv_name = self._resolve_var_name(recv_node.id) if isinstance(recv_node, ast.Name) else None
+                    if recv_name and (recv_name in self.stack_reused_lists or recv_name in self.unicode_ptr_vars):
+                        raise ASTTranspileError(f"{attr}() not supported on special internal buffer '{recv_name}'")
+                    recv_t = self._infer_expr_mojo_type(recv_node)
+
+                    def _opt_slice_bound(arg_n: ast.expr) -> Tuple[str, str]:
+                        if isinstance(arg_n, ast.Constant) and arg_n.value is None:
+                            return "False", "0"
+                        at = self._infer_expr_mojo_type(arg_n)
+                        if at not in ("Int", "Bool"):
+                            raise ASTTranspileError(f"{attr}() slice indices must be integer or None")
+                        ac = self.visit_expr(arg_n)
+                        return "True", (f"(1 if {ac} else 0)" if at == "Bool" else ac)
+
+                    hs, sv = _opt_slice_bound(node.args[1]) if len(node.args) >= 2 else ("False", "0")
+                    he, ev = _opt_slice_bound(node.args[2]) if len(node.args) >= 3 else ("False", "0")
+
+                    if recv_t in ("String", "_PyStr", "_ByteSpan"):
+                        if not (1 <= len(node.args) <= 3):
+                            raise ASTTranspileError(f"str.{attr}() expects 1 to 3 positional arguments")
+                        sub_node = node.args[0]
+                        sub_t = self._infer_expr_mojo_type(sub_node)
+                        if sub_t not in ("String", "_PyStr", "_ByteSpan"):
+                            raise ASTTranspileError(f"str.{attr}() substring argument must be str")
+                        recv_code = self.visit_expr(recv_node)
+                        sub_code = self.visit_expr(sub_node)
+                        s_arg = f"_py_cp_list_str({recv_code})" if recv_t == "String" else f"{recv_code}.codepoints()"
+                        sub_arg = f"_py_cp_list_str({sub_code})" if sub_t == "String" else f"{sub_code}.codepoints()"
+                        helper_nm = "_py_cps_count" if attr == "count" else "_py_cps_index"
+                        return f"{helper_nm}({s_arg}, {sub_arg}, {hs}, {sv}, {he}, {ev})"
+
+                    is_ptr = bool(recv_name and recv_name in self.active_ptr_lens)
+                    if is_ptr or (recv_t and recv_t.startswith("List[") and recv_t.endswith("]")):
+                        max_args = 1 if attr == "count" else 3
+                        if not (1 <= len(node.args) <= max_args):
+                            raise ASTTranspileError(f"list.{attr}() invalid positional argument count")
+                        elem_t = self._iter_elem_mojo_type(recv_node, recv_t)
+                        if elem_t not in ("Int", "Float64", "Bool", "String", "_PyStr"):
+                            raise ASTTranspileError(f"list.{attr}() unsupported element type '{elem_t}'")
+                        val_node = node.args[0]
+                        val_t = self._infer_expr_mojo_type(val_node)
+                        raw_v = self.visit_expr(val_node)
+                        if elem_t in ("Int", "Bool"):
+                            if val_t not in ("Int", "Bool"):
+                                raise ASTTranspileError(f"list.{attr}() requires compatible int/bool target")
+                            v_code = f"(1 if {raw_v} else 0)" if val_t == "Bool" else raw_v
+                            tag = "int" if elem_t == "Int" else "bool"
+                        elif elem_t == "Float64":
+                            if val_t == "Float64":
+                                v_code = raw_v
+                            elif val_t == "Bool":
+                                v_code = f"(1.0 if {raw_v} else 0.0)"
+                            elif val_t == "Int":
+                                v_code = f"_py_exact_int_to_float({raw_v})"
+                            else:
+                                raise ASTTranspileError(f"list.{attr}() requires numeric target for list[float]")
+                            tag = "float"
+                        else:
+                            if val_t not in ("String", "_PyStr", "_ByteSpan"):
+                                raise ASTTranspileError(f"list.{attr}() requires str target for list[str]")
+                            v_code = f"{raw_v}.to_string()" if val_t in ("_PyStr", "_ByteSpan") else raw_v
+                            tag = "pystr" if elem_t == "_PyStr" else "str"
+                        recv_code = self.visit_expr(recv_node)
+                        if is_ptr:
+                            ptr_len = self.active_ptr_lens[recv_name]  # type: ignore[index]
+                            if attr == "count":
+                                return f"_py_ptr_count_{tag}({recv_code}, {ptr_len}, {v_code})"
+                            return f"_py_ptr_index_{tag}({recv_code}, {ptr_len}, {v_code}, {hs}, {sv}, {he}, {ev})"
+                        if attr == "count":
+                            return f"_py_list_count_{tag}({recv_code}, {v_code})"
+                        return f"_py_list_index_{tag}({recv_code}, {v_code}, {hs}, {sv}, {he}, {ev})"
+
+                    raise ASTTranspileError(f"Unsupported receiver type for .{attr}(): {recv_t}")
                 elif isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
                     if not _return_origin.native_math_call(node):
                         return "_unqualified_math()"

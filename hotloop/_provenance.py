@@ -14,7 +14,7 @@ import sysconfig
 PROFILE = "cpython-3.12.16-pylong30-linux-x86_64-gil"
 
 ERROR = "HOTLOOP_PYTHON_SEMANTICS: return owner cannot be proven"
-INTRINSICS={name:getattr(builtins,name) for name in ("len","range","enumerate","zip","ord","chr","abs","min","max","sum","any","all","int","float","str","bool")}
+INTRINSICS={name:getattr(builtins,name) for name in ("len","range","enumerate","zip","reversed","ord","chr","abs","min","max","sum","any","all","int","float","str","bool")}
 MATH={name:value for name,value in vars(math).items() if not name.startswith("_")}
 
 # A snapshot taken after application monkeypatching is not proof of a stdlib
@@ -30,7 +30,7 @@ _MATH_CONSTANT_BITS = {
 def _canonical_intrinsic(name, value):
     if name in _LITERAL_TYPES:
         return value is _LITERAL_TYPES[name]
-    if name in ("range", "enumerate", "zip"):
+    if name in ("range", "enumerate", "zip", "reversed"):
         # Exact CPython profile: heap-type flag is Py_TPFLAGS_HEAPTYPE (1 << 9).
         # Python classes can spoof module/name; static builtin types cannot.
         return (type(value) is type and value.__module__ == "builtins"

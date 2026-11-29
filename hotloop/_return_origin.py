@@ -566,6 +566,8 @@ class ReturnOrigin:
                     return ("tuple", [("scalar", idx_srcs, "int"), _iter_spec(seq_node)])
                 if fid == "zip" and it.args:
                     return ("tuple", [_iter_spec(a) for a in it.args])
+                if fid == "reversed" and len(it.args) == 1 and not it.keywords:
+                    return _iter_spec(it.args[0])
                 if fid == "range":
                     return ("scalar", set(), "int")
             it_t = self.expression_type(it)
@@ -651,8 +653,12 @@ class ReturnOrigin:
             if node.func.id in ("any","all"): return "bool"
             if node.func.id=="sum" and node.args:
                 arg0 = node.args[0]
+                if isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Name) and arg0.func.id == "reversed" and len(arg0.args) == 1 and not arg0.keywords:
+                    arg0 = arg0.args[0]
                 if isinstance(arg0, ast.GeneratorExp):
                     et = self._with_comp_generators(arg0.generators, lambda: self.expression_type(arg0.elt))
+                elif isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Name) and arg0.func.id == "range":
+                    et = "int"
                 else:
                     at = self.expression_type(arg0)
                     et = at[5:-1] if (at and at.startswith("list[")) else "int"
@@ -665,6 +671,8 @@ class ReturnOrigin:
                     ts = [self.expression_type(a) for a in node.args]
                 else:
                     arg0 = node.args[0]
+                    if isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Name) and arg0.func.id == "reversed" and len(arg0.args) == 1 and not arg0.keywords:
+                        arg0 = arg0.args[0]
                     if isinstance(arg0, ast.GeneratorExp):
                         et = self._with_comp_generators(arg0.generators, lambda: self.expression_type(arg0.elt))
                     elif isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Name) and arg0.func.id == "range":
@@ -687,6 +695,13 @@ class ReturnOrigin:
             if node.func.id=="chr": return "str"
             fn=self.layout.function_nodes.get(node.func.id)
             if fn and fn.returns: return ast.unparse(fn.returns)
+        if isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute):
+            if node.func.attr in ("count", "index"):
+                return "int"
+            if node.func.attr in ("startswith", "endswith"):
+                return "bool"
+            if node.func.attr == "join":
+                return "str"
         return None
 
     def origins(self, node):

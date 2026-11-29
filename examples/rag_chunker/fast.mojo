@@ -1018,23 +1018,17 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
     while (start < n):
         var ideal_end: Int = (start + chunk_size)
         if (ideal_end >= n):
-            var _sls_4 = start
-            var _sle_5 = n
-            if _sle_5 > _py_len_text:
-                _sle_5 = _py_len_text
-            if _sls_4 > _sle_5:
-                _sls_4 = _sle_5
             if _sl_cnt_chunks < 128:
-                var _slpos_6 = _sl_cnt_chunks * 2
-                _sl_st_chunks[unsafe_offset=_slpos_6] = _sls_4
-                _sl_st_chunks[unsafe_offset=_slpos_6 + 1] = _sle_5
+                var _slpos_4 = _sl_cnt_chunks * 2
+                _sl_st_chunks[unsafe_offset=_slpos_4] = start
+                _sl_st_chunks[unsafe_offset=_slpos_4 + 1] = n
             else:
                 if _sl_cnt_chunks == 128:
                     _sl_hp_chunks.reserve(320)
-                    for _slsp_7 in range(256):
-                        _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_7])
-                _sl_hp_chunks.append(_sls_4)
-                _sl_hp_chunks.append(_sle_5)
+                    for _slsp_5 in range(256):
+                        _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_5])
+                _sl_hp_chunks.append(start)
+                _sl_hp_chunks.append(n)
             _sl_cnt_chunks += 1
             break
         var lookback_limit: Int = (ideal_end - chunk_overlap)
@@ -1073,23 +1067,17 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
         var end: Int = ideal_end
         if (boundary > start):
             end = boundary
-        var _sls_9 = start
-        var _sle_10 = end
-        if _sle_10 > _py_len_text:
-            _sle_10 = _py_len_text
-        if _sls_9 > _sle_10:
-            _sls_9 = _sle_10
         if _sl_cnt_chunks < 128:
-            var _slpos_11 = _sl_cnt_chunks * 2
-            _sl_st_chunks[unsafe_offset=_slpos_11] = _sls_9
-            _sl_st_chunks[unsafe_offset=_slpos_11 + 1] = _sle_10
+            var _slpos_7 = _sl_cnt_chunks * 2
+            _sl_st_chunks[unsafe_offset=_slpos_7] = start
+            _sl_st_chunks[unsafe_offset=_slpos_7 + 1] = end
         else:
             if _sl_cnt_chunks == 128:
                 _sl_hp_chunks.reserve(320)
-                for _slsp_12 in range(256):
-                    _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_12])
-            _sl_hp_chunks.append(_sls_9)
-            _sl_hp_chunks.append(_sle_10)
+                for _slsp_8 in range(256):
+                    _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_8])
+            _sl_hp_chunks.append(start)
+            _sl_hp_chunks.append(end)
         _sl_cnt_chunks += 1
         var next_start: Int = (end - chunk_overlap)
         if (next_start <= start):
@@ -1097,15 +1085,15 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
             if (next_start <= start):
                 next_start = (start + 1)
         start = next_start
-    var _slout_13: PyObjectPtr
+    var _slout_9: PyObjectPtr
     if _sl_cnt_chunks == 0:
-        _slout_13 = _capi_empty_list_ptr()
+        _slout_9 = _capi_empty_list_ptr()
     elif _sl_cnt_chunks <= 128:
-        _slout_13 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks, _hl_mat)
+        _slout_9 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks, _hl_mat)
     else:
-        _slout_13 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr(), _hl_mat)
+        _slout_9 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr(), _hl_mat)
         _ = _sl_hp_chunks
-    return _slout_13
+    return _slout_9
 
 @no_inline
 def _native_chunk_document_offsets_slow(text: _PyStr, chunk_size: Int, chunk_overlap: Int) raises -> List[Int]:

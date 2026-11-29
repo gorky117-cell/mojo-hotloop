@@ -17,7 +17,7 @@
 constant table promotion, and zero-copy _PyStr parameter propagation."""
 
 import ast
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
 _INT62_MAX = 1 << 62
 _INT62_MIN = -(1 << 62)
@@ -516,6 +516,7 @@ def prove_bounded_int_ops(
     list_elem_bounds: Optional[Dict[str, Tuple[int, int]]] = None,
     out_inbounds_slices: Optional[Set[Tuple[str, int, int]]] = None,
     allow_zero_int_params: bool = False,
+    out_exact_slices: Optional[Set[Tuple[int, int]]] = None,
 ) -> Optional[Tuple[List[str], List[str], Set[Tuple[int, int]], Set[Tuple[int, int]]]]:
     """
     Flow-sensitive interval proof assuming non-bool scalar `int` parameters lie in
@@ -1065,6 +1066,394 @@ def prove_bounded_int_ops(
                 break
     if not need_guard:
         return None
+    if out_exact_slices is not None and nonneg_slices:
+        len_aliases: Dict[str, str] = {
+            lv: f"@len:{sn}" for sn, lvs in single_len_vars.items() for lv in lvs
+        }
+
+        def _rel_tok(e: Optional[ast.AST]) -> Optional[str]:
+            if e is None:
+                return None
+            c = _is_exact_int_const(e)
+            if c == 0:
+                return "@0"
+            if isinstance(e, ast.Name) and e.id in pure_int_vars:
+                return e.id
+            if (
+                isinstance(e, ast.Call)
+                and isinstance(e.func, ast.Name)
+                and e.func.id == "len"
+                and len(e.args) == 1
+                and isinstance(e.args[0], ast.Name)
+                and e.args[0].id in single_len_vars
+            ):
+                return f"@len:{e.args[0].id}"
+            return None
+
+        def _close_rels(edges: Set[Tuple[str, str]], e_map: Dict[str, Tuple[Optional[int], Optional[int]]]) -> FrozenSet[Tuple[str, str]]:
+            cl: Set[Tuple[str, str]] = set(edges)
+            for vn, (vlo, vhi) in e_map.items():
+                if vlo is not None and vlo >= 0:
+                    cl.add(("@0", vn))
+                if vhi is not None and vhi <= 0:
+                    cl.add((vn, "@0"))
+            for sn in single_len_vars:
+                lsym = f"@len:{sn}"
+                cl.add(("@0", lsym))
+            adj: Dict[str, Set[str]] = {}
+            nodes: Set[str] = set()
+            for u, v in cl:
+                adj.setdefault(u, set()).add(v)
+                nodes.add(u)
+                nodes.add(v)
+            for k in nodes:
+                k_out = adj.get(k)
+                if not k_out:
+                    continue
+                for u in nodes:
+                    u_out = adj.get(u)
+                    if u_out and k in u_out:
+                        u_out.update(k_out)
+            return frozenset((u, v) for u, vs in adj.items() for v in vs if u != v)
+
+        def _join_rel_state(s1, s2):
+            if s1 is None:
+                return s2
+            if s2 is None:
+                return s1
+            e1, r1 = s1
+            e2, r2 = s2
+            je = _join_env(e1, e2)
+            assert je is not None
+            return (je, _close_rels(set(r1 & r2), je))
+
+        def _add_cond_edges(edges: Set[Tuple[str, str]], cond: ast.expr, w_true: bool) -> None:
+            if isinstance(cond, ast.UnaryOp) and isinstance(cond.op, ast.Not):
+                _add_cond_edges(edges, cond.operand, not w_true)
+                return
+            if isinstance(cond, ast.BoolOp):
+                if (isinstance(cond.op, ast.And) and w_true) or (isinstance(cond.op, ast.Or) and not w_true):
+                    for v in cond.values:
+                        _add_cond_edges(edges, v, w_true)
+                return
+            if isinstance(cond, ast.Compare) and len(cond.ops) == 1:
+                op = cond.ops[0]
+                if not w_true:
+                    flip = {
+                        ast.Lt: ast.GtE, ast.LtE: ast.Gt,
+                        ast.Gt: ast.LtE, ast.GtE: ast.Lt,
+                        ast.Eq: ast.NotEq, ast.NotEq: ast.Eq,
+                    }.get(type(op))
+                    if flip is None:
+                        return
+                    op = flip()
+                lt = _rel_tok(cond.left)
+                rt = _rel_tok(cond.comparators[0])
+                if lt and rt:
+                    if isinstance(op, (ast.Lt, ast.LtE)):
+                        edges.add((lt, rt))
+                    elif isinstance(op, (ast.Gt, ast.GtE)):
+                        edges.add((rt, lt))
+                    elif isinstance(op, ast.Eq):
+                        edges.add((lt, rt))
+                        edges.add((rt, lt))
+
+        def _narrow_rs(st, cond: ast.expr, w_true: bool):
+            if st is None:
+                return None
+            ev, rels = st
+            nev = _narrow(ev, cond, w_true)
+            if nev is None:
+                return None
+            edges = set(rels)
+            _add_cond_edges(edges, cond, w_true)
+            return (nev, _close_rels(edges, nev))
+
+        exact_map: Dict[Tuple[int, int], bool] = {}
+
+        def _record_slices(expr: Optional[ast.AST], st) -> None:
+            if expr is None or st is None:
+                return
+            ev, rels = st
+            if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice) and expr.slice.step is None:
+                loc = (getattr(expr, "lineno", -1), getattr(expr, "col_offset", -1))
+                if loc in nonneg_slices and isinstance(expr.value, ast.Name) and expr.value.id in single_len_vars:
+                    lsym = f"@len:{expr.value.id}"
+                    lo_n, hi_n = expr.slice.lower, expr.slice.upper
+                    utok = lsym if hi_n is None else _rel_tok(hi_n)
+                    hi_ok = utok is not None and (utok == lsym or (utok, lsym) in rels)
+                    lo_ok = False
+                    if hi_ok and utok is not None:
+                        if lo_n is None or _is_exact_int_const(lo_n) == 0:
+                            lo_ok = True
+                        else:
+                            lc = _is_exact_int_const(lo_n)
+                            if lc is not None and lc > 0:
+                                u_iv = _eval_bounded(hi_n, ev) if hi_n is not None else (0, None)
+                                lo_ok = utok != lsym and u_iv[0] is not None and u_iv[0] >= lc
+                            else:
+                                ltok = _rel_tok(lo_n)
+                                if ltok is not None:
+                                    l_iv = ev.get(ltok, _TOP)
+                                    nonneg_ok = ("@0", ltok) in rels or (l_iv[0] is not None and l_iv[0] >= 0)
+                                    le_hi_ok = (ltok == utok) or ((ltok, utok) in rels)
+                                    lo_ok = nonneg_ok and le_hi_ok
+                    exact_map[loc] = exact_map.get(loc, True) and lo_ok
+            for ch in ast.iter_child_nodes(expr):
+                _record_slices(ch, st)
+
+        def _assign_rs(old_ev, new_ev, rels, tgt: str, rhs: Optional[ast.expr]):
+            edges = {(u, v) for (u, v) in rels if u != tgt and v != tgt}
+            if tgt in len_aliases:
+                ls = len_aliases[tgt]
+                edges.add((tgt, ls))
+                edges.add((ls, tgt))
+            elif rhs is not None and tgt in pure_int_vars:
+                if isinstance(rhs, ast.Name) and rhs.id in pure_int_vars:
+                    edges.add((rhs.id, tgt))
+                    edges.add((tgt, rhs.id))
+                elif isinstance(rhs, ast.BinOp) and isinstance(rhs.left, ast.Name) and rhs.left.id in pure_int_vars:
+                    w_iv = _eval_bounded(rhs, old_ev)
+                    src_n = rhs.left.id
+                    if w_iv[0] is not None and w_iv[1] is not None and -_SAFE <= w_iv[0] and w_iv[1] <= _SAFE:
+                        r_iv = _eval_bounded(rhs.right, old_ev)
+                        is_le_old = (
+                            (isinstance(rhs.op, ast.Sub) and r_iv[0] is not None and r_iv[0] >= 0)
+                            or (isinstance(rhs.op, ast.Add) and r_iv[1] is not None and r_iv[1] <= 0)
+                        )
+                        is_ge_old = (
+                            (isinstance(rhs.op, ast.Add) and r_iv[0] is not None and r_iv[0] >= 0)
+                            or (isinstance(rhs.op, ast.Sub) and r_iv[1] is not None and r_iv[1] <= 0)
+                        )
+                        if src_n == tgt:
+                            if is_ge_old:
+                                edges.update((u, tgt) for (u, v) in rels if v == tgt and u != tgt)
+                            if is_le_old:
+                                edges.update((tgt, w) for (u, w) in rels if u == tgt and w != tgt)
+                        else:
+                            if is_ge_old:
+                                edges.add((src_n, tgt))
+                            if is_le_old:
+                                edges.add((tgt, src_n))
+                elif isinstance(rhs, ast.Call) and isinstance(rhs.func, ast.Name) and rhs.func.id in ("min", "max") and len(rhs.args) == 2:
+                    t0, t1 = _rel_tok(rhs.args[0]), _rel_tok(rhs.args[1])
+                    if t0 and t1:
+                        if rhs.func.id == "min":
+                            edges.add((tgt, t0))
+                            edges.add((tgt, t1))
+                        else:
+                            edges.add((t0, tgt))
+                            edges.add((t1, tgt))
+            return _close_rels(edges, new_ev)
+
+        def _run_rs(stmts: List[ast.stmt], state, record: bool):
+            cur = state
+            brk = None
+            cont = None
+            for st in stmts:
+                if cur is None:
+                    break
+                ev, rels = cur
+                if isinstance(st, ast.Pass):
+                    continue
+                if isinstance(st, ast.Break):
+                    brk = _join_rel_state(brk, cur)
+                    cur = None
+                    continue
+                if isinstance(st, ast.Continue):
+                    cont = _join_rel_state(cont, cur)
+                    cur = None
+                    continue
+                if isinstance(st, (ast.Return, ast.Raise)):
+                    if record and isinstance(st, ast.Return):
+                        _record_slices(st.value, cur)
+                    cur = None
+                    continue
+                if isinstance(st, ast.Expr):
+                    if record:
+                        _record_slices(st.value, cur)
+                    continue
+                if isinstance(st, ast.Assert):
+                    if record:
+                        _record_slices(st.test, cur)
+                    cur = _narrow_rs(cur, st.test, True)
+                    continue
+                if isinstance(st, (ast.Assign, ast.AnnAssign)):
+                    rhs = st.value
+                    if isinstance(st, ast.AnnAssign) and rhs is None:
+                        continue
+                    ts = (
+                        [st.target] if (isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name))
+                        else ([t for t in st.targets if isinstance(t, ast.Name)] if isinstance(st, ast.Assign) and all(isinstance(t, ast.Name) for t in st.targets) else [])
+                    )
+                    if record:
+                        _record_slices(rhs, cur)
+                    nev = dict(ev)
+                    val_iv = _eval_bounded(rhs, ev) if rhs is not None else _TOP
+                    if not ts:
+                        new_r = rels
+                        for t in _target_names(st):
+                            if t in pure_int_vars:
+                                nev[t] = _TOP
+                            new_r = {(u, v) for (u, v) in new_r if u != t and v != t}
+                        cur = (nev, _close_rels(set(new_r), nev))
+                    else:
+                        new_r = rels
+                        for t in ts:
+                            if t.id in pure_int_vars:
+                                nev[t.id] = val_iv
+                                new_r = _assign_rs(ev, nev, new_r, t.id, rhs)
+                        cur = (nev, _close_rels(set(new_r), nev))
+                    continue
+                if isinstance(st, ast.AugAssign):
+                    if record:
+                        _record_slices(st.value, cur)
+                    nev = dict(ev)
+                    if isinstance(st.target, ast.Name) and st.target.id in pure_int_vars:
+                        fake = ast.BinOp(left=ast.Name(id=st.target.id, ctx=ast.Load()), op=st.op, right=st.value)
+                        nev[st.target.id] = _eval_bounded(fake, ev)
+                        new_r = _assign_rs(ev, nev, rels, st.target.id, fake)
+                        cur = (nev, new_r)
+                    else:
+                        new_r = rels
+                        for t in _target_names(st):
+                            if t in pure_int_vars:
+                                nev[t] = _TOP
+                            new_r = {(u, v) for (u, v) in new_r if u != t and v != t}
+                        cur = (nev, _close_rels(set(new_r), nev))
+                    continue
+                if isinstance(st, ast.If):
+                    if record:
+                        _record_slices(st.test, cur)
+                    t_ft, t_b, t_c = _run_rs(st.body, _narrow_rs(cur, st.test, True), record)
+                    f_ft, f_b, f_c = _run_rs(st.orelse, _narrow_rs(cur, st.test, False), record)
+                    cur = _join_rel_state(t_ft, f_ft)
+                    brk = _join_rel_state(brk, _join_rel_state(t_b, f_b))
+                    cont = _join_rel_state(cont, _join_rel_state(t_c, f_c))
+                    continue
+                if isinstance(st, ast.While):
+                    if st.orelse:
+                        return None, None, None
+                    head = cur
+                    all_brk = None
+                    for it in range(8):
+                        b_ft, b_b, b_c = _run_rs(st.body, _narrow_rs(head, st.test, True), False)
+                        all_brk = _join_rel_state(all_brk, b_b)
+                        nxt = _join_rel_state(cur, _join_rel_state(b_ft, b_c))
+                        if it >= 3 and nxt is not None and head is not None:
+                            nev_w = dict(nxt[0])
+                            for k in list(nev_w.keys()):
+                                olo, ohi = head[0].get(k, _TOP)
+                                nlo, nhi = nev_w[k]
+                                wlo = None if (olo is None or (nlo is not None and nlo < olo)) else nlo
+                                whi = None if (ohi is None or (nhi is not None and nhi > ohi)) else nhi
+                                nev_w[k] = (wlo, whi)
+                            nxt = (nev_w, _close_rels(set(nxt[1]), nev_w))
+                        if nxt == head:
+                            break
+                        head = nxt
+                    else:
+                        top_e = {k: _TOP for k in pure_int_vars}
+                        head = (top_e, _close_rels(set(), top_e))
+                    if record:
+                        _record_slices(st.test, head)
+                        _run_rs(st.body, _narrow_rs(head, st.test, True), True)
+                    cur = _join_rel_state(_narrow_rs(head, st.test, False), all_brk)
+                    continue
+                if isinstance(st, ast.For):
+                    if st.orelse:
+                        return None, None, None
+                    t_all = [s.id for s in ast.walk(st.target) if isinstance(s, ast.Name)]
+                    tname = st.target.id if isinstance(st.target, ast.Name) else None
+                    head = cur
+                    all_brk = None
+                    for it in range(6):
+                        h_ev, h_r = head
+                        b_ev = dict(h_ev)
+                        b_r = set(h_r)
+                        r_iv = _TOP
+                        for vn_t in t_all:
+                            if vn_t in pure_int_vars:
+                                b_ev[vn_t] = r_iv if vn_t == tname else _TOP
+                                b_r = {(u, v) for (u, v) in b_r if u != vn_t and v != vn_t}
+                        if tname is not None and isinstance(st.iter, ast.Call) and isinstance(st.iter.func, ast.Name) and st.iter.func.id == "range":
+                            rargs = st.iter.args
+                            if len(rargs) == 1:
+                                s_iv = _eval_bounded(rargs[0], h_ev)
+                                r_iv = (0, (s_iv[1] - 1) if s_iv[1] is not None else None)
+                                ut = _rel_tok(rargs[0])
+                                if tname in pure_int_vars:
+                                    b_ev[tname] = r_iv
+                                    if ut:
+                                        b_r.add((tname, ut))
+                            elif len(rargs) == 2:
+                                s_iv = _eval_bounded(rargs[0], h_ev)
+                                e_iv = _eval_bounded(rargs[1], h_ev)
+                                r_iv = (s_iv[0], (e_iv[1] - 1) if e_iv[1] is not None else None)
+                                lt, ut = _rel_tok(rargs[0]), _rel_tok(rargs[1])
+                                if tname in pure_int_vars:
+                                    b_ev[tname] = r_iv
+                                    if lt:
+                                        b_r.add((lt, tname))
+                                    if ut:
+                                        b_r.add((tname, ut))
+                        b_ft, b_b, b_c = _run_rs(st.body, (b_ev, _close_rels(b_r, b_ev)), False)
+                        all_brk = _join_rel_state(all_brk, b_b)
+                        nxt = _join_rel_state(cur, _join_rel_state(b_ft, b_c))
+                        if it >= 3 and nxt is not None and head is not None:
+                            nev_w = dict(nxt[0])
+                            for k in list(nev_w.keys()):
+                                olo, ohi = head[0].get(k, _TOP)
+                                nlo, nhi = nev_w[k]
+                                wlo = None if (olo is None or (nlo is not None and nlo < olo)) else nlo
+                                whi = None if (ohi is None or (nhi is not None and nhi > ohi)) else nhi
+                                nev_w[k] = (wlo, whi)
+                            nxt = (nev_w, _close_rels(set(nxt[1]), nev_w))
+                        if nxt == head:
+                            break
+                        head = nxt
+                    else:
+                        top_e = {k: _TOP for k in pure_int_vars}
+                        head = (top_e, _close_rels(set(), top_e))
+                    if record:
+                        h_ev, h_r = head
+                        b_ev = dict(h_ev)
+                        b_r = set(h_r)
+                        r_iv = _TOP
+                        for vn_t in t_all:
+                            if vn_t in pure_int_vars:
+                                b_ev[vn_t] = _TOP
+                                b_r = {(u, v) for (u, v) in b_r if u != vn_t and v != vn_t}
+                        if tname is not None and isinstance(st.iter, ast.Call) and isinstance(st.iter.func, ast.Name) and st.iter.func.id == "range":
+                            rargs = st.iter.args
+                            if len(rargs) == 1:
+                                s_iv = _eval_bounded(rargs[0], h_ev)
+                                r_iv = (0, (s_iv[1] - 1) if s_iv[1] is not None else None)
+                                ut = _rel_tok(rargs[0])
+                                if tname in pure_int_vars:
+                                    b_ev[tname] = r_iv
+                                    if ut:
+                                        b_r.add((tname, ut))
+                            elif len(rargs) == 2:
+                                s_iv = _eval_bounded(rargs[0], h_ev)
+                                e_iv = _eval_bounded(rargs[1], h_ev)
+                                r_iv = (s_iv[0], (e_iv[1] - 1) if e_iv[1] is not None else None)
+                                lt, ut = _rel_tok(rargs[0]), _rel_tok(rargs[1])
+                                if tname in pure_int_vars:
+                                    b_ev[tname] = r_iv
+                                    if lt:
+                                        b_r.add((lt, tname))
+                                    if ut:
+                                        b_r.add((tname, ut))
+                        _run_rs(st.body, (b_ev, _close_rels(b_r, b_ev)), True)
+                    cur = _join_rel_state(head, all_brk)
+                    continue
+                return None, None, None
+            return cur, brk, cont
+
+        init_rs = (init_env, _close_rels(set(), init_env))
+        _run_rs(func_def.body, init_rs, True)
+        out_exact_slices.update(loc for loc, ok in exact_map.items() if ok)
     return (int_params, seq_params, newly_safe, nonneg_slices)
 
 

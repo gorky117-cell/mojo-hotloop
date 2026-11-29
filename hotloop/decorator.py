@@ -216,7 +216,7 @@ _BASE_BUF_TYPES = (array.array, memoryview)
 _CACHED_ND_CLS = None
 _CACHED_ALLOWED_TUPLE = _BASE_ALLOWED_TUPLE
 _CACHED_BUF_TYPES = _BASE_BUF_TYPES
-_BUILTIN_INTRINSICS = frozenset({"len", "range", "enumerate", "zip", "ord", "chr", "abs", "min", "max", "sum", "any", "all", "int", "float", "str", "bool"})
+_BUILTIN_INTRINSICS = frozenset({"len", "range", "enumerate", "zip", "reversed", "ord", "chr", "abs", "min", "max", "sum", "any", "all", "int", "float", "str", "bool"})
 
 def _get_allowed_types():
     global _CACHED_ND_CLS, _CACHED_ALLOWED_TUPLE, _CACHED_BUF_TYPES

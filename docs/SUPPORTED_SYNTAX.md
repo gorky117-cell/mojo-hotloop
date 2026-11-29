@@ -1,8 +1,8 @@
-> This guide describes AST lowering, not unconditional native qualification. `v0.3.0-alpha.4` enforces exact interpreter/platform, return-object provenance, buffer lease, and input restrictions described in [README](../README.md). Unsupported calls fall back safely to Python even when syntax lowers (or raise `HotloopNativeExecutionError` under `strict=True`).
+> This guide describes AST lowering, not unconditional native qualification. `v0.3.0-alpha.5` enforces exact interpreter/platform, return-object provenance, buffer lease, and input restrictions described in [README](../README.md). Unsupported calls fall back safely to Python even when syntax lowers (or raise `HotloopNativeExecutionError` under `strict=True`).
 
 # Supported Python Syntax — mojo-hotloop AST Transpiler
 
-> **Version**: mojo-hotloop `v0.3.0-alpha.4` (`0.3.0a4` distribution, Experimental Developer Preview), Mojo 1.2.0 (`2016d0cd`) target  
+> **Version**: mojo-hotloop `v0.3.0-alpha.5` (Experimental Developer Preview), Mojo 1.2.0 (`2016d0cd`) target  
 > **Transpiler**: `hotloop/ast_transpiler.py`, offline AST engine (`0.3.0-ast`)
 
 This document describes which Python constructs the AST transpiler lowers natively, what runtime admission rules apply, and what triggers automatic Python fallback.
@@ -61,6 +61,7 @@ All function parameters and return types **must** be annotated:
 | `for x in xs` | Yes | Supported for read-only `list[*]` and `str` (codepoint iteration) |
 | `for i, x in enumerate(it, [start])` | Yes | Arbitrary `start`, nested unpacking (`enumerate(zip(...))`), `continue`-safe stepping |
 | `for a, b in zip(..., strict=...)` | Yes | Multiple iterators (`list`, `str`, `range`), nested unpacking, shortest-iterator semantics, and `strict=True` mismatch `ValueError` (skipping exhaustion raise on early `break`) |
+| `for x in reversed(seq)` | Yes | Supported for `list[*]`, `str` (reverse codepoints), and `range(...)` (including nested composition inside `enumerate`, `zip`, `sum`, `any`, `all`, `min`, `max`, and comprehensions); `reversed(enumerate/zip/reversed/genexp)` falls back safely to Python (`TypeError`) |
 | `while <condition>:` | Yes | Supports reduction pre-statements (e.g., `any(...)`) in test condition |
 | `if / elif / else` | Yes | Arbitrarily nested lexical scopes |
 | `break`, `continue`, `return` | Yes | Including nested inner/outer `break` tracking |
@@ -83,8 +84,9 @@ All function parameters and return types **must** be annotated:
 
 - **Arithmetic & Bitwise**: `+`, `-`, `*`, `/`, `//`, `%`, `**`, `&`, `|`, `^`, `<<`, `>>`, unary `-`/`not`, augmented assignments (`+=`, `-=`, etc.) with Python overflow & `ZeroDivisionError` parity.
 - **Comparisons**: `==`, `!=`, `<`, `<=`, `>`, `>=` and chained comparisons (`lo <= x <= hi`, `0 <= ord(c) <= 127`).
-- **Built-ins**: `len()`, `range()`, `enumerate()`, `zip()`, `ord()`, `chr()`, `abs()` (with `INT64_MIN` guard), `int()`, `float()`, `str()`, `bool()`, `sum()`, `any()`, `all()`, `min()`, `max()`.
-- **Strings**: ASCII byte-stream lowering (`_ByteSpan`) + Unicode `UCS1`/`UCS2`/`UCS4` indexing/slicing (`s[i]`, `s[a:b]`, `s[a:b:step]`), `+=`, `str.join()`, unbounded `startswith`/`endswith` (single or tuple literal prefixes/suffixes; bounded/keyword forms fall back safely to Python for exact Unicode semantics).
+- **Built-ins**: `len()`, `range()`, `enumerate()`, `zip()`, `reversed()`, `ord()`, `chr()`, `abs()` (with `INT64_MIN` guard), `int()`, `float()`, `str()`, `bool()`, `sum()`, `any()`, `all()`, `min()`, `max()`.
+- **Sequence & String Methods**: Read-only `list[*].count(v)`, `list[*].index(v, [start, [end]])` (with `ValueError` on missing value and safe fallback for NaN identity / large mixed ints); Unicode `str.count(sub, [start, [end]])` and `str.index(sub, [start, [end]])` using CPython index-adjustment semantics; `str.join()`, unbounded `startswith`/`endswith` (single or tuple literal prefixes/suffixes; bounded/keyword forms fall back safely to Python for exact Unicode semantics).
+- **Strings**: ASCII byte-stream lowering (`_ByteSpan`) + Unicode `UCS1`/`UCS2`/`UCS4` indexing/slicing (`s[i]`, `s[a:b]`, `s[a:b:step]`, with relational in-bounds clamp elision under guarded integer proofs), `+=`.
 - **Standard Library (`import math`)**: Unary `math.sin`, `math.cos`, `math.sqrt`, `math.log`, `math.exp`, binary `math.atan2`, predicates `math.isnan`/`math.isinf` (numeric `int`/`float`/`bool` operands only), `math.pi`, `math.e`. (`math.floor`/`math.ceil`, non-numeric operands, complex numbers, and aliased bindings fall back cleanly.)
 
 ---
