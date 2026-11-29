@@ -1,8 +1,8 @@
 # Mojo Hotloop — Consolidated Engineering Report (`v0.2.1` → `v0.3.0-alpha.4`)
 
-> **Status:** Experimental Developer Preview (`PRERELEASE` candidate — Python distribution `0.3.0a4` — **not** a production-certified release)  
-> **Release Candidate Branch:** `v0.3.0/alpha.4-release-candidate` (contains consolidated release documentation, `0.3.0a4` metadata, and rebuilt manifests corresponding to the exact release commit)  
-> **Validated Code Checkpoint:** `checkpoint/v0.3.0-alpha.4` (`b0bd0c8a8a5dc44fe73855f2eb4e58b169000659`)  
+> **Status:** Experimental Developer Preview (`PRERELEASE` — public tag **`v0.3.0a4`**, GitHub release **`Mojo Hotloop v0.3.0-alpha.4`**, Python distribution **`0.3.0a4`** — **not** a production-certified release)  
+> **Release Branch (DCO-Signed):** `v0.3.0/alpha.4-public-rc` (contains consolidated release documentation, `0.3.0a4` metadata, and rebuilt manifests corresponding to the exact release commit)  
+> **Validated Code Checkpoint:** `checkpoint/v0.3.0-alpha.4` (`b0bd0c8a8a5dc44fe73855f2eb4e58b169000659`, preserved unchanged)  
 > **Prior Published Baseline:** `v0.2.1` (`db2afe1d0bd0da56f5bc9e324cd128f0624571d3`, `tags/v0.2.1`)  
 > **Historical Alpha Checkpoints Preserved Unchanged:** `alpha.1` (`e1c2423`), `alpha.2` (`eeb54cb`), `alpha.3` (`c68dde7`), `alpha.4` (`b0bd0c8`)
 
@@ -112,7 +112,7 @@ Process peak RSS during `bench_alpha4_full.py` = `180,612 KB`:
 
 ## E. Quality Gates, Security & Honest Limitations
 
-- **Test & Verification Summary (Verified on `checkpoint/v0.3.0-alpha.4` `b0bd0c8` and Revalidated on `v0.3.0/alpha.4-release-candidate` with `0.3.0a4`):**
+- **Test & Verification Summary (Verified on `checkpoint/v0.3.0-alpha.4` `b0bd0c8` and Revalidated on `v0.3.0/alpha.4-public-rc` with `0.3.0a4`):**
   - `pytest -q`: **416 passed, 0 failed, 0 skipped** (`79` expected fallback warnings).
   - Canonical `examples/*/verify.py`: **7,220 / 7,220 passed**, `0` mismatches.
   - Legacy `examples/numpy_vector/verify.py` (disclosed separately, excluded from the `7,220` canonical count): **`30/34` forced-native fallback mismatches** (`python_fallback_slower` on small contiguous `ndarray` sizes `< 64` without `force_native=True`, and `python_fallback_semantics` preserving NumPy `numpy.float64` scalar return semantics on `n == 1` rather than coercing to boxed Python `float`).
@@ -122,8 +122,9 @@ Process peak RSS during `bench_alpha4_full.py` = `180,612 KB`:
   - Offline sdist (`mojo_hotloop-0.3.0a4.tar.gz`, zero `.so`/`.mojoc`/`audit/` leakage) + wheel (`mojo_hotloop-0.3.0a4-cp312-cp312-linux_x86_64.whl`, zero bundled Modular SDK binaries) installed with `pip install --no-deps --no-index`, executed natively, and cleanly fell back to Python when `hotloop._fast_dispatch` was blocked.
   - `PYTHONMALLOC=debug python3 -X dev`: clean teardown across all 7 applications; 8-thread `78,400`-call concurrency stress (`+0.38 MB` RSS delta).
   - Detached worktree recovery verified cleanly (`hotloop build` + `quant_backtest/verify.py` `1,117/1,117`).
-- **Known Limitations & Release Blockers Identified in Audit:**
-  - **DCO / Committer Identity Publication Blocker:** Ancestor commits on `v0.2.1..v0.3.0/alpha.4-release-candidate` carry local workstation git identity `gaurav <gaurav@workstation-10.localdomain>` without `Signed-off-by:` trailers rather than the maintainer's GitHub-linked identity (`Gaurav Kumar Singh <gorky117@gmail.com>`). Resolving DCO across the release candidate history requires maintainer authorization before rewriting the release-candidate commit history (while keeping `checkpoint/v0.3.0-alpha.1`–`alpha.5` untouched) and before triggering hosted CI / publishing on GitHub Releases.
+- **Known Limitations & Release Provenance:**
+  - **DCO & Branch Provenance:** All 23 commits on `v0.3.0/alpha.4-public-rc` (`v0.2.1..HEAD`) carry maintainer author/committer identity and `Signed-off-by: Gaurav Kumar Singh <gorky117@gmail.com>`. Preserved immutable local checkpoints `checkpoint/v0.3.0-alpha.1`–`alpha.4` (`e1c2423`..`b0bd0c8`) and backup branch `backup/v0.3.0-alpha.4-rc-pre-dco` (`2015e18b`) remain untouched; public release tag `v0.3.0a4` is distinct from local engineering tag `v0.3.0-alpha.4`.
+  - **Alpha.5/Alpha.6 Carry-Forward:** `checkpoint/v0.3.0-alpha.5` (`214033de`) and `v0.3.0/alpha.6-engineering` (`ab9e85de`) remain preserved locally; after `v0.3.0a4` release completion, Alpha.5/Alpha.6 commits will be cleanly replayed onto the DCO-signed `v0.3.0/alpha.4-public-rc` history without losing or duplicating work.
   - **Remaining Performance Gaps:** Fixed vectorcall/guard/unboxing dispatch (`~30–95 ns`) on `pii_scrubber/empty`, `pii_scrubber/short`, and `rag_chunker/small`, plus `ZeroDivisionError` & `--fp-mode contract=off` inside `quant_backtest/ticks_100k` (`~2–3.6%` behind Numba).
   - **Scope Limits:** Qualified strictly for Linux `x86_64` GIL CPython `3.12.16` + Mojo `1.2.0`; general Python objects (`dict`, `set`, arbitrary classes, `yield`, `try`/`except`, `*args`/`**kwargs`) fall back cleanly to Python.
 
@@ -131,7 +132,7 @@ Process peak RSS during `bench_alpha4_full.py` = `180,612 KB`:
 
 ## F. Roadmap Toward Alpha.5 and Maturity
 
-Development continues cumulatively on **`v0.3.0/alpha.5-engineering`**, preserving `checkpoint/v0.3.0-alpha.4` intact:
+Development continues cumulatively on `v0.3.0/alpha.5-engineering` / `v0.3.0/alpha.6-engineering`, preserving `checkpoint/v0.3.0-alpha.4` intact:
 1. Reduce fixed CPython vectorcall / `PyLong` small-int unboxing / indirect `_hl_uraw` & `_hl_mat` overhead on `rag_small`, `pii_empty`, `pii_short`, and close `quant_backtest` vs Numba while preserving exact Python exceptions/semantics.
-2. Expand unseen-function native support (e.g., `sorted()`/`reversed()`, safe `dict`/`set` read-only idioms, additional comprehensions/iterators, exception-sensitive patterns).
-3. Harden cache/CI reproducibility and resolve authorized DCO release signing prior to public prerelease publication.
+2. Expand unseen-function native support (e.g., `sorted()`/`reversed()`, `.count()`/`.index()`, relational slice bounds, additional comprehensions/iterators).
+3. Complete hosted CI verification on `v0.3.0/alpha.4-public-rc`, publish `v0.3.0a4`, and carry forward DCO-signed Alpha.5/Alpha.6 engineering onto the published `v0.3.0a4` base.
