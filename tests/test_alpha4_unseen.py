@@ -268,3 +268,96 @@ def bad_min_default_multi(a: int, b: int) -> int:
                 mod_bad.bad_min_default_multi(1, 2)
     finally:
         sys.modules.pop("a4_minmax_bad", None)
+
+
+def test_alpha4_step3_tree_shaking_and_mojoc_cache(tmp_path: Path, monkeypatch):
+    import concurrent.futures
+    import hashlib
+    import json
+    import subprocess
+    from hotloop.ast_transpiler import CHECKED_HELPERS_MOJO, prepare_mojoc_module, transpile_python_to_mojo
+
+    simple_src = """from hotloop import hotloop
+
+@hotloop
+def add1(x: int) -> int:
+    return x + 1
+"""
+    shaken = transpile_python_to_mojo(simple_src, "a4_tree_mod")
+    assert len(shaken.splitlines()) < 350
+    assert len(CHECKED_HELPERS_MOJO.splitlines()) > 1500
+    assert "import std.math as math" not in shaken
+    assert prepare_mojoc_module(shaken) is not None
+
+    rt_cache = tmp_path / "rt_cache"
+    monkeypatch.setenv("HOTLOOP_RUNTIME_CACHE_DIR", str(rt_cache))
+    monkeypatch.setenv("HOTLOOP_PRECOMPILE", "1")
+    monkeypatch.delenv("HOTLOOP_NO_PRECOMPILE", raising=False)
+
+    backend = MojoBackend()
+    pkg_dir_1 = backend.ensure_runtime_mojoc()
+    manifest_1 = pkg_dir_1 / "manifest.json"
+    mojoc_1 = pkg_dir_1 / "hotloop_rt.mojoc"
+    assert (pkg_dir_1.stat().st_mode & 0o777) == 0o700
+    mdata_1 = json.loads(manifest_1.read_text(encoding="utf-8"))
+    sha_1 = mdata_1["mojoc_sha256"]
+    assert hashlib.sha256(mojoc_1.read_bytes()).hexdigest() == sha_1
+
+    # Cache hit skips mojo precompile subprocess
+    orig_run = subprocess.run
+    precompile_calls = []
+
+    def tracking_run(cmd, *args, **kwargs):
+        if len(cmd) >= 2 and cmd[1] == "precompile":
+            precompile_calls.append(cmd)
+        return orig_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", tracking_run)
+    pkg_dir_hit = backend.ensure_runtime_mojoc()
+    assert pkg_dir_hit == pkg_dir_1
+    assert precompile_calls == []
+
+    # Corrupted .mojoc triggers automatic rebuild and passes sha256 verification
+    mojoc_1.write_bytes(b"corrupted-mojoc-payload")
+    pkg_dir_rebuilt = backend.ensure_runtime_mojoc()
+    assert pkg_dir_rebuilt == pkg_dir_1
+    assert len(precompile_calls) == 1
+    mdata_rebuilt = json.loads(manifest_1.read_text(encoding="utf-8"))
+    assert mojoc_1.read_bytes() != b"corrupted-mojoc-payload"
+    assert hashlib.sha256(mojoc_1.read_bytes()).hexdigest() == mdata_rebuilt["mojoc_sha256"]
+    assert transpile_python_to_mojo(simple_src, "a4_tree_mod") == shaken
+
+    # Manifest tampering also triggers clean rebuild
+    manifest_1.write_text('{"cache_key": "tampered"}', encoding="utf-8")
+    backend.ensure_runtime_mojoc()
+    assert len(precompile_calls) == 2
+    mdata_rebuilt2 = json.loads(manifest_1.read_text(encoding="utf-8"))
+    assert hashlib.sha256(mojoc_1.read_bytes()).hexdigest() == mdata_rebuilt2["mojoc_sha256"]
+
+    # Build end-to-end with HOTLOOP_PRECOMPILE=1 and concurrent precompile access
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+        futs = [pool.submit(backend.ensure_runtime_mojoc) for _ in range(3)]
+        for f in futs:
+            assert f.result() == pkg_dir_1
+
+    mod = _compile_and_load(tmp_path, "a4_precomp_mod", simple_src)
+    try:
+        assert mod.add1(41) == 42
+        assert mod.add1._last_backend == "native"
+    finally:
+        sys.modules.pop("a4_precomp_mod", None)
+
+    # Unsafe permissions on runtime cache dir cleanly fall back to standalone compile_mojo
+    rt_cache_bad = tmp_path / "rt_bad"
+    rt_cache_bad.mkdir(mode=0o777)
+    rt_cache_bad.chmod(0o777)
+    monkeypatch.setenv("HOTLOOP_RUNTIME_CACHE_DIR", str(rt_cache_bad))
+    fallback_dir = tmp_path / "fallback_case"
+    fallback_dir.mkdir()
+    mod_fb = _compile_and_load(fallback_dir, "a4_fallback_mod", simple_src)
+    try:
+        assert mod_fb.add1(99) == 100
+        assert mod_fb.add1._last_backend == "native"
+    finally:
+        sys.modules.pop("a4_fallback_mod", None)
+

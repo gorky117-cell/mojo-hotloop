@@ -7495,6 +7495,134 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 return sym
         raise ASTTranspileError(f"Unsupported comparison operator: {type(op).__name__}")
 
+
+_MOJO_BODY_MARKER = "# --- hotloop module body ---\n"
+_MOJO_STD_IMPORTS: Tuple[Tuple[str, Tuple[str, ...], bool], ...] = (
+    ("from std.python", ("Python", "PythonObject"), True),
+    ("from std.python._cpython", ("PyObjectPtr",), True),
+    ("from std.python.bindings", ("PythonModuleBuilder",), True),
+    ("from std.bit", ("count_trailing_zeros",), False),
+    ("from std.collections", ("List",), False),
+    ("from std.utils", ("StaticTuple",), False),
+    ("from std.ffi", ("c_int", "c_double", "external_call"), False),
+    ("from std.memory", ("Pointer", "UnsafePointer", "bitcast", "stack_allocation"), False),
+    ("from std.os", ("abort",), True),
+    ("from std.sys", ("llvm_intrinsic",), False),
+    ("from std.sys.info", ("CompilationTarget",), False),
+)
+_MOJO_IDENT_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\b")
+_MOJO_MATH_RE = re.compile(r"\bmath\.")
+
+
+def _init_preamble_index() -> Tuple[str, List[Tuple[str, str, Set[str]]], Optional[re.Pattern], Set[str]]:
+    """Pre-index CHECKED_HELPERS_MOJO for tree-shaking and hotloop_rt precompilation."""
+    raw_lines = [
+        line for line in CHECKED_HELPERS_MOJO.splitlines()
+        if not re.match(r"^(?:from|import)\s+std\.", line)
+    ]
+    starts = [
+        idx for idx, line in enumerate(raw_lines)
+        if re.match(r"^(?:def|struct|comptime)\s+[A-Za-z0-9_]+", line)
+    ]
+    ranges: List[Tuple[int, int]] = []
+    for pos, st in enumerate(starts):
+        b_start = st
+        while b_start > 0 and (raw_lines[b_start - 1].startswith("@") or raw_lines[b_start - 1].startswith("#")):
+            b_start -= 1
+        if ranges and b_start < ranges[-1][1]:
+            b_start = ranges[-1][1]
+        if pos + 1 < len(starts):
+            b_end = starts[pos + 1]
+            while b_end > st + 1 and (raw_lines[b_end - 1].startswith("@") or raw_lines[b_end - 1].startswith("#")):
+                b_end -= 1
+        else:
+            b_end = len(raw_lines)
+        ranges.append((b_start, b_end))
+    blocks: List[Tuple[str, str, Set[str]]] = []
+    for a, b in ranges:
+        blk = "\n".join(raw_lines[a:b]).strip()
+        m = re.search(r"^(?:def|struct|comptime)\s+([A-Za-z0-9_]+)", blk, re.M)
+        if m is None:
+            continue
+        nm = m.group(1)
+        blocks.append((nm, blk, set(_MOJO_IDENT_RE.findall(blk))))
+    no_imports = "\n".join(raw_lines).strip()
+    priv_decls = sorted(
+        {m.group(1) for m in re.finditer(r"^(?:def|struct|comptime)\s+(_[A-Za-z0-9_]+)\b", no_imports, re.M)},
+        key=len,
+        reverse=True,
+    )
+    decl_re = (
+        re.compile(r"(?<![.\"\'])(?<!var )\b(" + "|".join(re.escape(d) for d in priv_decls) + r")\b(?![\"\'])")
+        if priv_decls else None
+    )
+    hlrt_exports = {f"hlrt{d}" for d in priv_decls}
+    return no_imports, blocks, decl_re, hlrt_exports
+
+
+_HELPERS_NO_IMPORTS, _HELPER_BLOCKS, _HELPER_DECL_RE, _HLRT_EXPORTS = _init_preamble_index()
+
+
+def _format_std_imports(code_text: str, *, include_all: bool = False) -> str:
+    tokens = set(_MOJO_IDENT_RE.findall(code_text))
+    imps: List[str] = []
+    for mod, items, req in _MOJO_STD_IMPORTS:
+        used = [it for it in items if include_all or req or it in tokens]
+        if used:
+            imps.append(f"{mod} import {', '.join(used)}")
+    if include_all or _MOJO_MATH_RE.search(code_text):
+        imps.append("import std.math as math")
+    return "\n".join(imps)
+
+
+def tree_shake_preamble(body_text: str) -> str:
+    """Emit a minimal standalone Mojo module retaining only referenced runtime helpers and imports."""
+    needed = set(_MOJO_IDENT_RE.findall(body_text))
+    kept: Set[int] = set()
+    changed = True
+    while changed:
+        changed = False
+        for idx, (nm, _blk, idents) in enumerate(_HELPER_BLOCKS):
+            if idx not in kept and nm in needed:
+                kept.add(idx)
+                needed |= idents
+                changed = True
+    helpers_text = "\n\n".join(_HELPER_BLOCKS[i][1] for i in range(len(_HELPER_BLOCKS)) if i in kept)
+    combined = f"{helpers_text}\n\n{body_text}" if helpers_text else body_text
+    imports_text = _format_std_imports(combined)
+    if helpers_text:
+        return f"{imports_text}\n\n{helpers_text}\n\n{_MOJO_BODY_MARKER}{body_text}"
+    return f"{imports_text}\n\n{_MOJO_BODY_MARKER}{body_text}"
+
+
+def build_hotloop_rt_source() -> str:
+    """Return canonical Mojo package source for precompiled hotloop_rt.mojoc."""
+    rt_body = (
+        _HELPER_DECL_RE.sub(lambda m: "hlrt" + m.group(1), _HELPERS_NO_IMPORTS)
+        if _HELPER_DECL_RE is not None else _HELPERS_NO_IMPORTS
+    )
+    return f"{_format_std_imports(_HELPERS_NO_IMPORTS, include_all=True)}\n\n{rt_body}\n"
+
+
+def prepare_mojoc_module(mojo_source: str) -> Optional[Tuple[str, List[str]]]:
+    """Rewrite a generated Mojo module into a thin module importing precompiled hotloop_rt."""
+    idx = mojo_source.find(_MOJO_BODY_MARKER)
+    if idx < 0:
+        return None
+    body_text = mojo_source[idx + len(_MOJO_BODY_MARKER):]
+    rewritten_body = (
+        _HELPER_DECL_RE.sub(lambda m: "hlrt" + m.group(1), body_text)
+        if _HELPER_DECL_RE is not None else body_text
+    )
+    used_rt = sorted(set(_MOJO_IDENT_RE.findall(rewritten_body)) & _HLRT_EXPORTS)
+    imports_text = _format_std_imports(rewritten_body)
+    if used_rt:
+        rt_imp = f"\nfrom hotloop_rt import {', '.join(used_rt)}"
+    else:
+        rt_imp = ""
+    return f"{imports_text}{rt_imp}\n\n{_MOJO_BODY_MARKER}{rewritten_body}", used_rt
+
+
 def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
     """Parses Python source, finds ALL @hotloop functions and helpers, and transpiles them into a unified Mojo module."""
     tree = ast.parse(source_code)
@@ -7674,22 +7802,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
     ]
     ro_u8_block = ("\n".join(ro_u8_lines) + "\n\n") if ro_u8_lines else ""
 
-    mojo_source = f"""from std.python import Python, PythonObject
-from std.python._cpython import PyObjectPtr
-from std.python.bindings import PythonModuleBuilder
-from std.bit import count_trailing_zeros
-from std.collections import List
-from std.utils import StaticTuple
-from std.ffi import c_int
-from std.memory import Pointer, UnsafePointer, stack_allocation
-from std.os import abort
-from std.sys import llvm_intrinsic
-from std.sys.info import CompilationTarget
-import std.math as math
-
-{CHECKED_HELPERS_MOJO}
-
-{ro_u8_block}# Python-only entries: {", ".join(sorted(restricted))}
+    body_text = f"""{ro_u8_block}# Python-only entries: {", ".join(sorted(restricted))}
 @export
 def PyInit_{mod_name}() abi("C") -> PythonObject:
     try:
@@ -7703,4 +7816,4 @@ def PyInit_{mod_name}() abi("C") -> PythonObject:
 
 {native_block}
 """
-    return mojo_source
+    return tree_shake_preamble(body_text)

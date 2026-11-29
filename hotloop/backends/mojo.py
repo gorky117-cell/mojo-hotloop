@@ -1,6 +1,7 @@
 # Copyright 2026 Gaurav Kumar Singh
 # SPDX-License-Identifier: Apache-2.0
 
+import fcntl
 import hashlib
 import json
 import os
@@ -11,10 +12,15 @@ import tempfile
 from typing import Optional, Tuple
 
 from .base import BaseBackend
-from ..ast_transpiler import transpile_python_to_mojo, ASTTranspileError
+from ..ast_transpiler import (
+    ASTTranspileError,
+    build_hotloop_rt_source,
+    prepare_mojoc_module,
+    transpile_python_to_mojo,
+)
 from .._native_cache import (
-    BUILD_FLAGS, binary_path, build_context, build_environment, build_identity,
-    checked_binary, verify_cache_directory, file_hash, find_mojo, manifest_path, read_manifest,
+    BUILD_FLAGS, _json_hash, binary_path, build_context, build_environment, build_identity,
+    checked_binary, verify_cache_directory, verify_cache_file, file_hash, find_mojo, manifest_path, read_manifest,
 )
 
 TRANSPILER_VERSION = "0.3.0-ast"
@@ -55,6 +61,145 @@ class MojoBackend(BaseBackend):
         except OSError as exc:
             return False, f"Failed to execute '{self.mojo_bin}': {exc}"
         return proc.returncode == 0, proc.stdout if proc.returncode == 0 else proc.stderr
+
+    def _runtime_cache_root(self) -> Path:
+        override = os.environ.get("HOTLOOP_RUNTIME_CACHE_DIR", "").strip()
+        if override:
+            return Path(override).expanduser().absolute()
+        return Path.home() / ".cache" / "mojo-hotloop" / "rt_mojoc"
+
+    def _runtime_cache_context(self, env: dict, context: dict, rt_source_sha256: str) -> dict:
+        return {
+            **context,
+            "schema": 1,
+            "rt_source_sha256": rt_source_sha256,
+            "build_flags": list(BUILD_FLAGS),
+        }
+
+    def ensure_runtime_mojoc(
+        self,
+        env: Optional[dict] = None,
+        context: Optional[dict] = None,
+    ) -> Path:
+        if not self.mojo_bin:
+            raise ValueError("Mojo compiler not found")
+        use_env = env if env is not None else self._get_subprocess_env()
+        use_ctx = context if context is not None else build_context(self.mojo_bin, use_env)
+        rt_source = build_hotloop_rt_source().encode("utf-8")
+        rt_sha = hashlib.sha256(rt_source).hexdigest()
+        rt_ctx = self._runtime_cache_context(use_env, use_ctx, rt_sha)
+        cache_key = _json_hash(rt_ctx)
+
+        rt_root = self._runtime_cache_root()
+        rt_root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        verify_cache_directory(rt_root)
+        lock_path = rt_root / f".{cache_key}.lock"
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | nofollow, 0o600)
+        try:
+            os.chmod(lock_path, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+            pkg_root = rt_root / cache_key
+            manifest_file = pkg_root / "manifest.json"
+            mojoc_file = pkg_root / "hotloop_rt.mojoc"
+            if pkg_root.exists():
+                try:
+                    verify_cache_directory(pkg_root)
+                    verify_cache_file(manifest_file)
+                    verify_cache_file(mojoc_file)
+                    mdata = json.loads(manifest_file.read_text(encoding="utf-8"))
+                    expected_sha = mdata.get("mojoc_sha256") if isinstance(mdata, dict) else None
+                    valid_hex = (
+                        isinstance(expected_sha, str)
+                        and len(expected_sha) == 64
+                        and all(ch in "0123456789abcdef" for ch in expected_sha)
+                    )
+                    if (
+                        isinstance(mdata, dict)
+                        and mdata.get("cache_key") == cache_key
+                        and mdata.get("context") == rt_ctx
+                        and valid_hex
+                        and mojoc_file.stat().st_size > 0
+                        and file_hash(mojoc_file) == expected_sha
+                    ):
+                        return pkg_root
+                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                    pass
+
+            pkg_root.mkdir(mode=0o700, exist_ok=True)
+            verify_cache_directory(pkg_root)
+            with tempfile.TemporaryDirectory(dir=rt_root, prefix=f".{cache_key}-") as stage:
+                stage_path = Path(stage)
+                pkg_dir = stage_path / "hotloop_rt"
+                pkg_dir.mkdir(mode=0o700)
+                (pkg_dir / "__init__.mojo").write_bytes(rt_source)
+                tmp_mojoc = stage_path / "hotloop_rt.mojoc"
+                proc = subprocess.run(
+                    [self.mojo_bin, "precompile", str(pkg_dir), "-o", str(tmp_mojoc)],
+                    capture_output=True,
+                    text=True,
+                    env=use_env,
+                )
+                if proc.returncode != 0 or not tmp_mojoc.is_file():
+                    raise ValueError(f"Mojo precompile failed: {proc.stderr.strip()}")
+                mojoc_bytes = tmp_mojoc.read_bytes()
+                if not mojoc_bytes:
+                    raise ValueError("Mojo precompile produced an empty package")
+                mojoc_sha = hashlib.sha256(mojoc_bytes).hexdigest()
+                m_bytes = (
+                    json.dumps(
+                        {"cache_key": cache_key, "context": rt_ctx, "mojoc_sha256": mojoc_sha},
+                        indent=2,
+                        sort_keys=True,
+                    ).encode("utf-8")
+                    + b"\n"
+                )
+                _atomic_publish(mojoc_file, mojoc_bytes)
+                _atomic_publish(manifest_file, m_bytes)
+                verify_cache_file(mojoc_file)
+                verify_cache_file(manifest_file)
+                return pkg_root
+        finally:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(lock_fd)
+
+    def _try_compile_with_mojoc(
+        self,
+        work_dir: Path,
+        mod_name: str,
+        mojo_code: bytes,
+        built: Path,
+        env: dict,
+        context: dict,
+    ) -> bool:
+        if os.environ.get("HOTLOOP_NO_PRECOMPILE", "").strip().lower() in ("1", "true", "yes"):
+            return False
+        if os.environ.get("HOTLOOP_PRECOMPILE", "").strip().lower() not in ("1", "true", "yes"):
+            return False
+        if getattr(self.compile_mojo, "__func__", None) is not MojoBackend.compile_mojo:
+            return False
+        prepared = prepare_mojoc_module(mojo_code.decode("utf-8"))
+        if prepared is None:
+            return False
+        thin_src, _ = prepared
+        try:
+            rt_dir = self.ensure_runtime_mojoc(env=env, context=context)
+            thin_path = work_dir / f"{mod_name}_rt.mojo"
+            thin_path.write_bytes(thin_src.encode("utf-8"))
+            cmd = [self.mojo_bin, "build", "-I", str(rt_dir), *BUILD_FLAGS[1:], str(thin_path), "-o", str(built)]
+            proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+            if proc.returncode == 0 and built.is_file() and built.read_bytes().startswith(b"\x7fELF"):
+                return True
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        if built.exists():
+            try:
+                built.unlink()
+            except OSError:
+                pass
+        return False
 
     def build_ast(self, file_path: str, mod_name: str = "fast") -> Tuple[bool, str, Optional[str]]:
         source_path = Path(file_path).absolute()
@@ -98,13 +243,16 @@ class MojoBackend(BaseBackend):
         cache_hit = cached is not None
         if not cache_hit:
             with tempfile.TemporaryDirectory(dir=source_path.parent, prefix=".hotloop-build-") as work:
-                generated = Path(work) / f"{mod_name}.mojo"
+                work_dir = Path(work)
+                generated = work_dir / f"{mod_name}.mojo"
                 generated.write_bytes(mojo_code)
-                built = Path(work) / f"{mod_name}.so"
-                ok, diagnostic = self.compile_mojo(str(generated), str(built), env=env)
-                if not ok:
-                    # Expose the stable generated filename in compiler diagnostics.
-                    return False, f"Mojo compilation failed:\n{diagnostic.replace(str(generated), str(source_path.with_name(generated.name)))}", None
+                built = work_dir / f"{mod_name}.so"
+                used_mojoc = self._try_compile_with_mojoc(work_dir, mod_name, mojo_code, built, env, context)
+                if not used_mojoc:
+                    ok, diagnostic = self.compile_mojo(str(generated), str(built), env=env)
+                    if not ok:
+                        # Expose the stable generated filename in compiler diagnostics.
+                        return False, f"Mojo compilation failed:\n{diagnostic.replace(str(generated), str(source_path.with_name(generated.name)))}", None
                 if build_context(self.mojo_bin, self._get_subprocess_env()) != context:
                     return False, "Mojo toolchain or build settings changed during compilation", None
                 binary = built.read_bytes()
