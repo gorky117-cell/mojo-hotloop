@@ -246,28 +246,28 @@ def _py_range_len(start: Int, stop: Int, step: Int) raises -> Int:
 
 @always_inline
 def _checked_div(a: Float64, b: Float64) raises -> Float64:
-    if b == 0.0:
-        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+    if llvm_intrinsic["llvm.expect.i1", Bool](b == 0.0, False):
+        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return a / b
 
 @always_inline
 def _checked_div(a: Int, b: Int) raises -> Float64:
-    if b == 0:
-        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: division by zero")
-    if a > 9007199254740992 or a < -9007199254740992 or b > 9007199254740992 or b < -9007199254740992:
-        return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: integer true division requires exact rounding")
+    if llvm_intrinsic["llvm.expect.i1", Bool](b == 0, False):
+        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: division by zero")
+    if llvm_intrinsic["llvm.expect.i1", Bool](a > 9007199254740992 or a < -9007199254740992 or b > 9007199254740992 or b < -9007199254740992, False):
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: integer true division requires exact rounding")
     return Float64(a) / Float64(b)
 
 @always_inline
 def _checked_div(a: Float64, b: Int) raises -> Float64:
-    if b == 0:
-        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+    if llvm_intrinsic["llvm.expect.i1", Bool](b == 0, False):
+        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return a / Float64(b)
 
 @always_inline
 def _checked_div(a: Int, b: Float64) raises -> Float64:
-    if b == 0.0:
-        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+    if llvm_intrinsic["llvm.expect.i1", Bool](b == 0.0, False):
+        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return Float64(a) / b
 
 @always_inline
@@ -1692,11 +1692,11 @@ struct _ByteBuf(Sized, Movable):
 
     @always_inline
     def __init__(out self, init_cap: Int = 64):
-        self._inline = stack_allocation[128, UInt8]().unsafe_origin_cast[MutUntrackedOrigin]()
+        self._inline = stack_allocation[256, UInt8]().unsafe_origin_cast[MutUntrackedOrigin]()
         self._len = 0
-        if init_cap <= 128:
+        if init_cap <= 256:
             self._buf = List[UInt8]()
-            self._cap = 128
+            self._cap = 256
             self._heap = False
         else:
             self._buf = List[UInt8](capacity=init_cap)
@@ -4006,7 +4006,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
             call_args.append(name)
 
         native_ret_type = "PyObjectPtr" if fn_slice_list_str is not None else ret_mojo_type
-        _nat_deco = "@always_inline\n" if (is_str_kernel or is_small_helper) else ""
+        _nat_deco = "@always_inline\n" if (is_str_kernel or is_small_helper or fn_slice_list_str is not None) else ""
         native_code = f"""{slow_native_code}{_nat_deco}def _native_{func_def.name}({", ".join(native_args)}) raises -> {native_ret_type}:
 {body_code}"""
 
@@ -4063,7 +4063,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 self.direct_pyobj_builder = False
                 self.origin_plan = None
             tagged_ret_t = "PyObjectPtr" if use_direct_pyobj else ret_mojo_type
-            _tag_deco = "@always_inline\n" if (is_str_kernel or is_small_helper) else ""
+            _tag_deco = "@always_inline\n" if (is_str_kernel or is_small_helper or (func_def.name not in self.called_funcs and bounded_info is None)) else ""
             native_code += f"""{tagged_slow_code}
 
 {_tag_deco}def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int, Int]:

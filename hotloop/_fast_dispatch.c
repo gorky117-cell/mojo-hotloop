@@ -687,37 +687,39 @@ HotloopDispatcher_vectorcall(
         return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SEMANTICS, g_str_reason_ownership);
     }
 
-    int watchers_ok = d->watchers_armed && (g_watcher_interp == PyInterpreterState_Get());
-    int need_full_guards = !watchers_ok || (d->validated_epoch != g_guard_epoch);
-    if (!need_full_guards && d->guards_tuple) {
+    if (d->guards_tuple || d->bg_tuple || d->mg_tuple) {
+        int watchers_ok = d->watchers_armed && (g_watcher_interp == PyInterpreterState_Get());
+        int need_full_guards = !watchers_ok || (d->validated_epoch != g_guard_epoch);
+        if (!need_full_guards && d->guards_tuple) {
 #if PY_VERSION_HEX >= 0x030c0000 && PY_VERSION_HEX < 0x030d0000
-        Py_ssize_t ng = PyTuple_GET_SIZE(d->guards_tuple);
-        if (ng != d->n_guard_bdicts) {
-            need_full_guards = 1;
-        } else {
-            for (Py_ssize_t i = 0; i < ng; i++) {
-                PyObject *item = PyTuple_GET_ITEM(d->guards_tuple, i);
-                PyObject *bound = PyTuple_GET_ITEM(item, 2);
-                if (!PyFunction_Check(bound) || ((PyFunctionObject *)bound)->func_dict != d->guard_bdicts[i]) {
-                    need_full_guards = 1;
-                    break;
+            Py_ssize_t ng = PyTuple_GET_SIZE(d->guards_tuple);
+            if (ng != d->n_guard_bdicts) {
+                need_full_guards = 1;
+            } else {
+                for (Py_ssize_t i = 0; i < ng; i++) {
+                    PyObject *item = PyTuple_GET_ITEM(d->guards_tuple, i);
+                    PyObject *bound = PyTuple_GET_ITEM(item, 2);
+                    if (!PyFunction_Check(bound) || ((PyFunctionObject *)bound)->func_dict != d->guard_bdicts[i]) {
+                        need_full_guards = 1;
+                        break;
+                    }
                 }
             }
-        }
 #else
-        need_full_guards = 1;
+            need_full_guards = 1;
 #endif
-    }
-    if (need_full_guards) {
-        uint64_t snap_epoch = g_guard_epoch;
-        if (!hl_check_guards(d)) {
-            d->validated_epoch = 0;
-            return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SEMANTICS, g_str_reason_provenance);
         }
-        if (watchers_ok && hl_sync_guard_bdicts(d) && snap_epoch == g_guard_epoch) {
-            d->validated_epoch = snap_epoch;
-        } else {
-            d->validated_epoch = 0;
+        if (need_full_guards) {
+            uint64_t snap_epoch = g_guard_epoch;
+            if (!hl_check_guards(d)) {
+                d->validated_epoch = 0;
+                return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SEMANTICS, g_str_reason_provenance);
+            }
+            if (watchers_ok && hl_sync_guard_bdicts(d) && snap_epoch == g_guard_epoch) {
+                d->validated_epoch = snap_epoch;
+            } else {
+                d->validated_epoch = 0;
+            }
         }
     }
 
