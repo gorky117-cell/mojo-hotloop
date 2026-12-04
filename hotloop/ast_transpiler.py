@@ -2795,6 +2795,20 @@ def _utf8_split_vec(
     while cur <= s_blen - sep_blen:
         if rem == 0:
             break
+        if sep_blen == 1:
+            var sb = sep_ptr[unsafe_offset=0]
+            var hit = -1
+            for k in range(cur, s_blen):
+                if s_ptr[unsafe_offset=k] == sb:
+                    hit = k
+                    break
+            if hit < 0:
+                break
+            out.append(String() if hit == cur else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr.unsafe_offset(cur), length=hit - cur)))
+            cur = hit + 1
+            if rem > 0:
+                rem -= 1
+            continue
         var hit = _utf8_find_bytes(s_ptr, cur, s_blen, sep_ptr, sep_blen)
         if hit < 0:
             break
@@ -2808,42 +2822,203 @@ def _utf8_split_vec(
     return out^
 
 @always_inline
-def _utf8_ascii_case(s: StringSlice, to_upper: Bool) raises -> String:
-    var s_ptr = s.unsafe_ptr()
-    var s_blen = s.byte_length()
-    for k in range(s_blen):
-        if Int(s_ptr[unsafe_offset=k]) >= 128:
-            raise Error("HOTLOOP_PYTHON_SEMANTICS: non-ASCII case mapping requires Python")
-    if s_blen == 0:
+def _utf8_ascii_case_span(s_ptr: UnsafePointer[UInt8, _], lo: Int, hi: Int, to_upper: Bool) raises -> String:
+    var olen = hi - lo
+    if olen <= 0:
         return String()
-    if s_blen <= 256:
+    if olen <= 256:
         var st_buf = stack_allocation[256, UInt8]()
         if to_upper:
-            for k in range(s_blen):
-                var b = s_ptr[unsafe_offset=k]
+            for k in range(olen):
+                var b = s_ptr[unsafe_offset=lo + k]
+                if b >= 128:
+                    raise Error("HOTLOOP_PYTHON_SEMANTICS: non-ASCII case mapping requires Python")
                 st_buf[unsafe_offset=k] = (b - 32) if (b >= 97 and b <= 122) else b
         else:
-            for k in range(s_blen):
-                var b = s_ptr[unsafe_offset=k]
+            for k in range(olen):
+                var b = s_ptr[unsafe_offset=lo + k]
+                if b >= 128:
+                    raise Error("HOTLOOP_PYTHON_SEMANTICS: non-ASCII case mapping requires Python")
                 st_buf[unsafe_offset=k] = (b + 32) if (b >= 65 and b <= 90) else b
-        var res = String(unsafe_from_utf8=Span(unsafe_ptr=st_buf, length=s_blen))
-        _ = s
-        return res^
-    var out_b = List[UInt8](capacity=s_blen)
-    out_b.resize(unsafe_uninit_length=s_blen)
+        return String(unsafe_from_utf8=Span(unsafe_ptr=st_buf, length=olen))
+    var out_b = List[UInt8](capacity=olen)
+    out_b.resize(unsafe_uninit_length=olen)
     var dst = out_b.unsafe_ptr()
     if to_upper:
-        for k in range(s_blen):
-            var b = s_ptr[unsafe_offset=k]
+        for k in range(olen):
+            var b = s_ptr[unsafe_offset=lo + k]
+            if b >= 128:
+                raise Error("HOTLOOP_PYTHON_SEMANTICS: non-ASCII case mapping requires Python")
             dst[unsafe_offset=k] = (b - 32) if (b >= 97 and b <= 122) else b
     else:
-        for k in range(s_blen):
-            var b = s_ptr[unsafe_offset=k]
+        for k in range(olen):
+            var b = s_ptr[unsafe_offset=lo + k]
+            if b >= 128:
+                raise Error("HOTLOOP_PYTHON_SEMANTICS: non-ASCII case mapping requires Python")
             dst[unsafe_offset=k] = (b + 32) if (b >= 65 and b <= 90) else b
-    var res_hp = String(unsafe_from_utf8=Span(unsafe_ptr=dst, length=s_blen))
+    var res_hp = String(unsafe_from_utf8=Span(unsafe_ptr=dst, length=olen))
     _ = out_b
-    _ = s
     return res_hp^
+
+@always_inline
+def _utf8_ascii_case(s: StringSlice, to_upper: Bool) raises -> String:
+    var res = _utf8_ascii_case_span(s.unsafe_ptr(), 0, s.byte_length(), to_upper)
+    _ = s
+    return res^
+
+@always_inline
+def _utf8_strip_ascii_case(
+    s: StringSlice,
+    do_left: Bool,
+    do_right: Bool,
+    has_chars: Bool,
+    chars: StringSlice,
+    to_upper: Bool,
+) raises -> String:
+    var s_ptr = s.unsafe_ptr()
+    var s_blen = s.byte_length()
+    var c_ptr = chars.unsafe_ptr()
+    var c_blen = chars.byte_length()
+    var lo = 0
+    var hi = s_blen
+    if not has_chars:
+        if do_left:
+            while lo < hi:
+                var b = Int(s_ptr[unsafe_offset=lo])
+                if b < 128:
+                    if b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31):
+                        lo += 1
+                        continue
+                    break
+                var step = _utf8_py_ws_bytes(s_ptr, lo, hi)
+                if step == 0:
+                    break
+                lo += step
+        if do_right:
+            while hi > lo:
+                var b = Int(s_ptr[unsafe_offset=hi - 1])
+                if b < 128:
+                    if b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31):
+                        hi -= 1
+                        continue
+                    break
+                var step = _utf8_py_ws_prev_bytes(s_ptr, hi)
+                if step == 0:
+                    break
+                hi -= step
+    else:
+        if do_left:
+            while lo < hi:
+                var cw = _utf8_cp_len_at(s_ptr, lo, hi)
+                if not _utf8_bytes_in_chars(s_ptr.unsafe_offset(lo), cw, c_ptr, c_blen):
+                    break
+                lo += cw
+        if do_right:
+            while hi > lo:
+                var cw = _utf8_cp_prev_len(s_ptr, hi)
+                if not _utf8_bytes_in_chars(s_ptr.unsafe_offset(hi - cw), cw, c_ptr, c_blen):
+                    break
+                hi -= cw
+    var res = _utf8_ascii_case_span(s_ptr, lo, hi, to_upper)
+    _ = s
+    _ = chars
+    return res^
+
+@always_inline
+def _utf8_split_2bytes_vec(
+    s: StringSlice,
+    b1: UInt8,
+    b2: UInt8,
+    maxsplit_in: Int,
+) -> List[String]:
+    var s_ptr = s.unsafe_ptr()
+    var s_blen = s.byte_length()
+    var rem = maxsplit_in if maxsplit_in >= 0 else -1
+    var init_cap = (rem + 1) if (rem >= 0 and rem < 4) else 4
+    var out = List[String](capacity=init_cap)
+    var cur = 0
+    if rem < 0:
+        for k in range(s_blen):
+            var ch = s_ptr[unsafe_offset=k]
+            if ch == b1 or ch == b2:
+                out.append(String() if k == cur else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr.unsafe_offset(cur), length=k - cur)))
+                cur = k + 1
+    else:
+        for k in range(s_blen):
+            if rem == 0:
+                break
+            var ch = s_ptr[unsafe_offset=k]
+            if ch == b1 or ch == b2:
+                out.append(String() if k == cur else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr.unsafe_offset(cur), length=k - cur)))
+                cur = k + 1
+                rem -= 1
+    out.append(String() if cur >= s_blen else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr.unsafe_offset(cur), length=s_blen - cur)))
+    _ = s
+    return out^
+
+@always_inline
+def _utf8_next_splitlines_str(s: StringSlice, keepends: Bool, mut pos: Int) -> String:
+    var s_ptr = s.unsafe_ptr()
+    var s_blen = s.byte_length()
+    var start = pos
+    var i = start
+    while i < s_blen:
+        var b = Int(s_ptr[unsafe_offset=i])
+        if (b >= 32 and b < 128) or b == 9:
+            i += 1
+            continue
+        var brk = 0
+        if b == 13:
+            brk = 2 if (i + 1 < s_blen and Int(s_ptr[unsafe_offset=i + 1]) == 10) else 1
+        elif b == 10 or b == 11 or b == 12 or b == 28 or b == 29 or b == 30:
+            brk = 1
+        elif b == 0xC2 and i + 1 < s_blen and Int(s_ptr[unsafe_offset=i + 1]) == 0x85:
+            brk = 2
+        elif b == 0xE2 and i + 2 < s_blen and Int(s_ptr[unsafe_offset=i + 1]) == 0x80:
+            var b2 = Int(s_ptr[unsafe_offset=i + 2])
+            if b2 == 0xA8 or b2 == 0xA9:
+                brk = 3
+        if brk == 0:
+            i += 1
+            continue
+        var end_idx = (i + brk) if keepends else i
+        pos = i + brk
+        var res = String() if end_idx == start else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr.unsafe_offset(start), length=end_idx - start))
+        _ = s
+        return res^
+    pos = s_blen
+    var res_tail = String() if start >= s_blen else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr.unsafe_offset(start), length=s_blen - start))
+    _ = s
+    return res_tail^
+
+@always_inline
+def _utf8_next_split_str(s: StringSlice, sep: StringSlice, mut pos: Int, mut more: Bool) -> String:
+    var s_ptr = s.unsafe_ptr()
+    var s_blen = s.byte_length()
+    var sep_ptr = sep.unsafe_ptr()
+    var sep_blen = sep.byte_length()
+    var hit = -1
+    if sep_blen == 1:
+        var sb = sep_ptr[unsafe_offset=0]
+        for k in range(pos, s_blen):
+            if s_ptr[unsafe_offset=k] == sb:
+                hit = k
+                break
+    else:
+        hit = _utf8_find_bytes(s_ptr, pos, s_blen, sep_ptr, sep_blen)
+    if hit < 0:
+        var tail = String() if pos >= s_blen else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr.unsafe_offset(pos), length=s_blen - pos))
+        pos = s_blen
+        more = False
+        _ = s
+        _ = sep
+        return tail^
+    var piece = String() if hit == pos else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr.unsafe_offset(pos), length=hit - pos))
+    pos = hit + sep_blen
+    more = True
+    _ = s
+    _ = sep
+    return piece^
 
 @always_inline
 def _utf8_ascii_pred(s: StringSlice, kind: Int) raises -> Bool:
@@ -2953,6 +3128,18 @@ def _py_str_to_int(s: StringSlice) raises -> Int:
         return _raise_int_err("HOTLOOP_VALUE_ERROR: invalid literal for int() with base 10")
     if Int(ptr[unsafe_offset=lo]) == 95 or Int(ptr[unsafe_offset=hi - 1]) == 95:
         return _raise_int_err("HOTLOOP_VALUE_ERROR: invalid literal for int() with base 10")
+    if hi - lo <= 18:
+        var acc64: Int = 0
+        var ok64 = True
+        for k in range(lo, hi):
+            var d = Int(ptr[unsafe_offset=k]) - 48
+            if d < 0 or d > 9:
+                ok64 = False
+                break
+            acc64 = acc64 * 10 + d
+        if ok64:
+            _ = s
+            return -acc64 if neg else acc64
     var acc: Int128 = 0
     var prev_us = False
     var saw_digit = False
@@ -3142,6 +3329,41 @@ def _py_dict_pop_def[K: KeyElement & Deinitable, V: Copyable](mut d: Dict[K, V],
         except:
             pass
     return default_v.copy()
+
+@always_inline
+def _py_dict_add_default_int[K: KeyElement & Copyable & Deinitable](mut d: Dict[K, Int], k: K, init_v: Int, delta: Int) raises:
+    var miss = False
+    var ovf = False
+    try:
+        ref v = d[k]
+        if (delta > 0 and v > Int.MAX - delta) or (delta < 0 and v < Int.MIN - delta):
+            ovf = True
+        else:
+            v += delta
+    except:
+        miss = True
+    if ovf:
+        _ = _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")
+    if miss:
+        var kc = k.copy()
+        d[kc^] = _checked_add(init_v, delta)
+
+@always_inline
+def _py_dict_add_req_int[K: KeyElement & Copyable & Deinitable](mut d: Dict[K, Int], k: K, delta: Int) raises:
+    var miss = False
+    var ovf = False
+    try:
+        ref v = d[k]
+        if (delta > 0 and v > Int.MAX - delta) or (delta < 0 and v < Int.MIN - delta):
+            ovf = True
+        else:
+            v += delta
+    except:
+        miss = True
+    if ovf:
+        _ = _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")
+    if miss:
+        _raise_key_err("HOTLOOP_KEY_ERROR: key not found")
 
 @always_inline
 def _py_dict_setdefault[K: KeyElement & Copyable & Deinitable, V: Copyable & Deinitable](mut d: Dict[K, V], k: K, default_v: V) -> V:
@@ -4762,7 +4984,7 @@ class MojoASTTranspiler:
             return k_t, v_t
         return None
 
-    def _coerce_dict_key(self, key_node: ast.expr, k_mj: str) -> str:
+    def _coerce_dict_key(self, key_node: ast.expr, k_mj: str, own: bool = True) -> str:
         kt = self._infer_expr_mojo_type(key_node)
         kc = self.visit_expr(key_node)
         if k_mj == "Int":
@@ -4773,7 +4995,7 @@ class MojoASTTranspiler:
             raise ASTTranspileError(f"Incompatible dict key type '{kt}' for int key")
         if k_mj == "String":
             if kt == "String":
-                return f"{kc}.copy()" if isinstance(key_node, ast.Name) else kc
+                return (f"{kc}.copy()" if (own and isinstance(key_node, ast.Name)) else kc)
             if kt in ("_PyStr", "_ByteSpan", "_StrView"):
                 return f"{kc}.to_string()"
             if kt == "Codepoint":
@@ -5579,8 +5801,7 @@ class MojoASTTranspiler:
             self.bounded_inbounds_slices = bounded_inbounds or set()
             self.bounded_exact_slices = bounded_exact_slices or set()
             try:
-                for stmt in func_def.body:
-                    body_lines.append(self.visit_stmt(stmt))
+                body_lines.extend(self._emit_stmt_block(func_def.body))
             finally:
                 self.bounded_safe_binops = set()
                 self.bounded_nonneg_slices = set()
@@ -6469,8 +6690,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             if not isinstance(src_node, ast.Name) or expr_s in self._owned_tmps:
                 hvar = self._next_tmp(tag_pfx)
                 src_t = self._infer_expr_mojo_type(src_node)
+                is_rvalue = isinstance(
+                    src_node,
+                    (ast.Call, ast.List, ast.ListComp, ast.Dict, ast.DictComp, ast.BinOp, ast.JoinedStr),
+                ) or (isinstance(src_node, ast.Subscript) and isinstance(src_node.slice, ast.Slice))
                 is_non_ic = src_t in ("String", "_PyStr") or (src_t is not None and src_t.startswith(("List[", "Dict[")))
-                mv = "^" if expr_s in self._owned_tmps else (".copy()" if is_non_ic else "")
+                mv = "^" if expr_s in self._owned_tmps else ("" if is_rvalue else (".copy()" if is_non_ic else ""))
                 setup_lines.append(f"{ind}var {hvar} = {expr_s}{mv}")
                 return hvar, None
             return expr_s, (None if is_comp_alias else src_node.id)  # type: ignore[union-attr]
@@ -6814,6 +7039,86 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             header_line = f"{ind}for {k_v} in range({len_expr}):"
             _bind_seq_var(t_orig, acc_fn(k_v), elem_t, sname)
             return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
+
+        # Lazy zero-List iteration for s.splitlines([keepends]) and s.split(sep)
+        if isinstance(iter_node, ast.Call) and isinstance(iter_node.func, ast.Attribute):
+            _attr = iter_node.func.attr
+            _src_n = iter_node.func.value
+            _src_t = self._infer_expr_mojo_type(_src_n)
+            if _src_t in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint") and _attr in ("splitlines", "split"):
+                def _emit_lazy_src_slice() -> str:
+                    _sl_v = self._next_tmp("_sl_s")
+                    _safe_name = (
+                        isinstance(_src_n, ast.Name)
+                        and _src_n.id not in body_mutated
+                        and _src_n.id not in self._comp_var_map
+                        and _src_t in ("_StrView", "_ByteSpan", "String")
+                    )
+                    if _safe_name:
+                        _rn = self._resolve_var_name(_src_n.id)  # type: ignore[union-attr]
+                        if _src_t == "_StrView":
+                            setup_lines.append(f"{ind}var {_sl_v} = {_rn}.as_slice()")
+                        elif _src_t == "_ByteSpan":
+                            setup_lines.append(f"{ind}var {_sl_v} = StringSlice(unsafe_from_utf8=Span(unsafe_ptr={_rn}._ptr.unsafe_offset({_rn}._start), length={_rn}._len))")
+                        else:
+                            setup_lines.append(f"{ind}var {_sl_v} = StringSlice(unsafe_from_utf8=Span(unsafe_ptr={_rn}.as_bytes().unsafe_ptr(), length={_rn}.byte_length()))")
+                    else:
+                        _hold_v = self._next_tmp("_sl_h")
+                        _sp, _se = self._capture_pre_stmt(lambda: self._emit_utf8_slice_expr(_src_n))
+                        setup_lines.extend(_sp)
+                        setup_lines.append(f"{ind}var {_hold_v}: String = String({_se})")
+                        setup_lines.append(f"{ind}var {_sl_v} = StringSlice(unsafe_from_utf8=Span(unsafe_ptr={_hold_v}.as_bytes().unsafe_ptr(), length={_hold_v}.byte_length()))")
+                    return _sl_v
+
+                if _attr == "splitlines" and len(iter_node.args) <= 1:
+                    _ke_n: Optional[ast.expr] = iter_node.args[0] if len(iter_node.args) == 1 else None
+                    _ke_ok = True
+                    for kw in iter_node.keywords:
+                        if kw.arg == "keepends" and _ke_n is None:
+                            _ke_n = kw.value
+                        else:
+                            _ke_ok = False
+                    if _ke_ok:
+                        if _ke_n is None:
+                            _ke_c = "False"
+                        else:
+                            _kp, _kc = self._capture_pre_stmt(lambda: self.visit_expr(_ke_n))
+                            setup_lines.extend(_kp)
+                            _kt = self._infer_expr_mojo_type(_ke_n)
+                            _ke_c = _kc if _kt == "Bool" else f"_py_bool({_kc})"
+                        _sl_v = _emit_lazy_src_slice()
+                        _pos_v = self._next_tmp("_sl_pos")
+                        _len_v = self._next_tmp("_sl_len")
+                        _ke_v = self._next_tmp("_sl_ke")
+                        setup_lines.append(f"{ind}var {_len_v}: Int = {_sl_v}.byte_length()")
+                        setup_lines.append(f"{ind}var {_pos_v}: Int = 0")
+                        setup_lines.append(f"{ind}var {_ke_v}: Bool = {_ke_c}")
+                        header_line = f"{ind}while {_pos_v} < {_len_v}:"
+                        body_prefix.append(f"{ind}    var {t_bind}: String = _utf8_next_splitlines_str({_sl_v}, {_ke_v}, {_pos_v})")
+                        bound_types.append((t_bind, "String"))
+                        return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
+
+                if _attr == "split" and len(iter_node.args) == 1 and not iter_node.keywords:
+                    _sep_n = iter_node.args[0]
+                    _sep_t = self._infer_expr_mojo_type(_sep_n)
+                    if _sep_t in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint") and not (isinstance(_sep_n, ast.Constant) and _sep_n.value is None):
+                        _sl_v = _emit_lazy_src_slice()
+                        _sep_hold = self._next_tmp("_sp_seph")
+                        _sep_sl = self._next_tmp("_sp_sep")
+                        _sep_p, _sep_e = self._capture_pre_stmt(lambda: self._emit_utf8_slice_expr(_sep_n))
+                        setup_lines.extend(_sep_p)
+                        setup_lines.append(f"{ind}var {_sep_hold}: String = String({_sep_e})")
+                        setup_lines.append(f"{ind}if {_sep_hold}.byte_length() == 0:")
+                        setup_lines.append(f'{ind}    raise Error("HOTLOOP_VALUE_ERROR: empty separator")')
+                        setup_lines.append(f"{ind}var {_sep_sl} = StringSlice(unsafe_from_utf8=Span(unsafe_ptr={_sep_hold}.as_bytes().unsafe_ptr(), length={_sep_hold}.byte_length()))")
+                        _pos_v = self._next_tmp("_sp_pos")
+                        _more_v = self._next_tmp("_sp_more")
+                        setup_lines.append(f"{ind}var {_pos_v}: Int = 0")
+                        setup_lines.append(f"{ind}var {_more_v}: Bool = True")
+                        header_line = f"{ind}while {_more_v}:"
+                        body_prefix.append(f"{ind}    var {t_bind}: String = _utf8_next_split_str({_sl_v}, {_sep_sl}, {_pos_v}, {_more_v})")
+                        bound_types.append((t_bind, "String"))
+                        return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
 
         iter_t = self._infer_expr_mojo_type(iter_node)
         seq_expr, seq_name = _hold_if_needed(iter_node, "_it_seq")
@@ -7216,6 +7521,94 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 self._pre_stmt_lines.append(f"{ind}if not {has_v}:")
                 self._pre_stmt_lines.append(f'{ind}    raise Error("HOTLOOP_VALUE_ERROR: {kind}() iterable argument is empty")')
         return res_v
+
+    def _emit_stmt_block(self, stmts: List[ast.stmt]) -> List[str]:
+        out: List[str] = []
+        i = 0
+        n = len(stmts)
+        while i < n:
+            fused = self._try_fuse_dict_setdefault_pair(stmts[i], stmts[i + 1]) if i + 1 < n else None
+            if fused is not None:
+                out.append(fused)
+                i += 2
+                continue
+            out.append(self.visit_stmt(stmts[i]))
+            i += 1
+        return out
+
+    def _try_fuse_dict_setdefault_pair(self, s1: ast.stmt, s2: ast.stmt) -> Optional[str]:
+        call_node: Optional[ast.Call] = None
+        if isinstance(s1, ast.Expr) and isinstance(s1.value, ast.Call):
+            call_node = s1.value
+        elif (
+            isinstance(s1, ast.Assign)
+            and len(s1.targets) == 1
+            and isinstance(s1.targets[0], ast.Name)
+            and s1.targets[0].id == "_"
+            and isinstance(s1.value, ast.Call)
+        ):
+            call_node = s1.value
+        if call_node is None or not isinstance(call_node.func, ast.Attribute):
+            return None
+        if call_node.func.attr != "setdefault" or call_node.keywords or len(call_node.args) != 2:
+            return None
+        if not isinstance(call_node.func.value, ast.Name):
+            return None
+        d_name = call_node.func.value.id
+        kv = self._parse_dict_mojo_kv(self._infer_expr_mojo_type(call_node.func.value))
+        if kv is None or kv[1] != "Int":
+            return None
+        k_node = call_node.args[0]
+        if not isinstance(k_node, (ast.Name, ast.Constant)):
+            return None
+        init_node = call_node.args[1]
+        if self._infer_expr_mojo_type(init_node) not in ("Int", "Bool"):
+            return None
+        delta_expr: Optional[ast.expr] = None
+        delta_neg = False
+        if (
+            isinstance(s2, ast.AugAssign)
+            and isinstance(s2.target, ast.Subscript)
+            and isinstance(s2.target.value, ast.Name)
+            and s2.target.value.id == d_name
+            and isinstance(s2.op, (ast.Add, ast.Sub))
+            and ast.dump(s2.target.slice) == ast.dump(k_node)
+        ):
+            delta_expr = s2.value
+            delta_neg = isinstance(s2.op, ast.Sub)
+        elif (
+            isinstance(s2, ast.Assign)
+            and len(s2.targets) == 1
+            and isinstance(s2.targets[0], ast.Subscript)
+            and isinstance(s2.targets[0].value, ast.Name)
+            and s2.targets[0].value.id == d_name
+            and ast.dump(s2.targets[0].slice) == ast.dump(k_node)
+            and isinstance(s2.value, ast.BinOp)
+            and isinstance(s2.value.op, (ast.Add, ast.Sub))
+            and isinstance(s2.value.left, ast.Subscript)
+            and isinstance(s2.value.left.value, ast.Name)
+            and s2.value.left.value.id == d_name
+            and ast.dump(s2.value.left.slice) == ast.dump(k_node)
+        ):
+            delta_expr = s2.value.right
+            delta_neg = isinstance(s2.value.op, ast.Sub)
+        if delta_expr is None or self._infer_expr_mojo_type(delta_expr) not in ("Int", "Bool"):
+            return None
+        pre_lines, emitted = self._capture_pre_stmt(lambda: (
+            self.visit_expr(call_node.func.value),
+            self._coerce_dict_key(k_node, kv[0], own=False),
+            self._infer_expr_mojo_type(init_node),
+            self.visit_expr(init_node),
+            self._infer_expr_mojo_type(delta_expr),
+            self.visit_expr(delta_expr),
+        ))
+        arr_expr, kc, it_t, it_c, rt_t, rt_c = emitted
+        init_i = f"(1 if {it_c} else 0)" if it_t == "Bool" else it_c
+        rhs_i = f"(1 if {rt_c} else 0)" if rt_t == "Bool" else rt_c
+        delta_c = f"(-({rhs_i}))" if delta_neg else rhs_i
+        self._invalidate_bounds(set())
+        ind = self.indent()
+        return "\n".join([*pre_lines, f"{ind}_py_dict_add_default_int({arr_expr}, {kc}, {init_i}, {delta_c})"])
 
     def visit_stmt(self, node: ast.stmt) -> str:
         pre_lines, out = self._capture_pre_stmt(lambda: self._visit_stmt_with_origin(node))
@@ -7992,6 +8385,50 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     if isinstance(target.slice, ast.Slice):
                         raise ASTTranspileError("Slice assignment is not supported on dict")
                     d_km, d_vm = kv
+                    if (
+                        d_vm == "Int"
+                        and isinstance(target.value, ast.Name)
+                        and isinstance(node.value, ast.BinOp)
+                        and isinstance(node.value.op, (ast.Add, ast.Sub))
+                        and self._infer_expr_mojo_type(node.value.right) in ("Int", "Bool")
+                    ):
+                        lhs_v = node.value.left
+                        rhs_t = self._infer_expr_mojo_type(node.value.right)
+                        rhs_c = self.visit_expr(node.value.right)
+                        rhs_i = f"(1 if {rhs_c} else 0)" if rhs_t == "Bool" else rhs_c
+                        delta_c = rhs_i if isinstance(node.value.op, ast.Add) else f"(-({rhs_i}))"
+                        # d[k] = d[k] +/- delta (only when key expr is side-effect-free Name/Constant)
+                        if (
+                            isinstance(target.slice, (ast.Name, ast.Constant))
+                            and isinstance(lhs_v, ast.Subscript)
+                            and isinstance(lhs_v.value, ast.Name)
+                            and lhs_v.value.id == target.value.id
+                            and ast.dump(lhs_v.slice) == ast.dump(target.slice)
+                        ):
+                            arr_expr = self.visit_expr(target.value)
+                            kc = self._coerce_dict_key(target.slice, d_km, own=False)
+                            self._invalidate_bounds(set())
+                            return f"{self.indent()}_py_dict_add_req_int({arr_expr}, {kc}, {delta_c})"
+                        # d[k] = d.get(k, init_v) +/- delta
+                        if (
+                            isinstance(target.slice, (ast.Name, ast.Constant))
+                            and isinstance(lhs_v, ast.Call)
+                            and isinstance(lhs_v.func, ast.Attribute)
+                            and lhs_v.func.attr == "get"
+                            and isinstance(lhs_v.func.value, ast.Name)
+                            and lhs_v.func.value.id == target.value.id
+                            and not lhs_v.keywords
+                            and len(lhs_v.args) == 2
+                            and ast.dump(lhs_v.args[0]) == ast.dump(target.slice)
+                            and self._infer_expr_mojo_type(lhs_v.args[1]) in ("Int", "Bool")
+                        ):
+                            arr_expr = self.visit_expr(target.value)
+                            kc = self._coerce_dict_key(target.slice, d_km, own=False)
+                            it_t = self._infer_expr_mojo_type(lhs_v.args[1])
+                            it_c = self.visit_expr(lhs_v.args[1])
+                            init_i = f"(1 if {it_c} else 0)" if it_t == "Bool" else it_c
+                            self._invalidate_bounds(set())
+                            return f"{self.indent()}_py_dict_add_default_int({arr_expr}, {kc}, {init_i}, {delta_c})"
                     arr_expr = self.visit_expr(target.value)
                     kc = self._coerce_dict_key(target.slice, d_km)
                     vt = self._infer_expr_mojo_type(node.value)
@@ -8189,6 +8626,13 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 if kv is not None:
                     d_km, d_vm = kv
                     arr_expr = self.visit_expr(node.target.value)
+                    if d_vm == "Int" and isinstance(node.op, (ast.Add, ast.Sub)) and self._infer_expr_mojo_type(node.value) in ("Int", "Bool"):
+                        kc_r = self._coerce_dict_key(node.target.slice, d_km, own=False)
+                        vt_r = self._infer_expr_mojo_type(node.value)
+                        vc_r = self.visit_expr(node.value)
+                        vi_r = f"(1 if {vc_r} else 0)" if vt_r == "Bool" else vc_r
+                        delta_c = vi_r if isinstance(node.op, ast.Add) else f"(-({vi_r}))"
+                        return f"{self.indent()}_py_dict_add_req_int({arr_expr}, {kc_r}, {delta_c})"
                     kc = self._coerce_dict_key(node.target.slice, d_km)
                     kt_tmp = self._next_tmp("_dk")
                     cur_v_tmp = self._next_tmp("_dv")
@@ -8368,8 +8812,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             added_digs = {v for v in (self.byte_ord_vars | self.unicode_ord_vars) if v not in self.guarded_ascii_digits and _opt_analysis._cond_guards_ascii_digit(node.test, v)}
             self.guarded_ascii_digits |= added_digs
             try:
-                for s in node.body:
-                    lines.append(self.visit_stmt(s))
+                lines.extend(self._emit_stmt_block(node.body))
             finally:
                 self.guarded_ascii_digits -= added_digs
             self.scopes.pop()
@@ -8413,8 +8856,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     lines.append(f"{self.indent()}else:")
                     self.indent_level += 1
                     self.scopes.append(set())
-                    for s in curr_orelse:
-                        lines.append(self.visit_stmt(s))
+                    lines.extend(self._emit_stmt_block(curr_orelse))
                     self.scopes.pop()
                     self.indent_level -= 1
                     break
@@ -8531,8 +8973,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 self._dp_init_ivar = var_name
             self._loop_broke_vars.append(strict_info[0] if strict_info is not None else None)
             try:
-                for s in node.body:
-                    lines.append(self.visit_stmt(s))
+                lines.extend(self._emit_stmt_block(node.body))
             finally:
                 self._loop_broke_vars.pop()
             self._dp_init_ivar = _prev_dp_iv
@@ -8666,8 +9107,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
                 self._loop_broke_vars.append(None)
                 try:
-                    for s in node.body:
-                        lines.append(self.visit_stmt(s))
+                    lines.extend(self._emit_stmt_block(node.body))
                 finally:
                     self._loop_broke_vars.pop()
                 self.scopes.pop()
@@ -8802,8 +9242,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             self.guarded_ascii_digits |= w_digs
             self._loop_broke_vars.append(None)
             try:
-                for s in node.body:
-                    lines.append(self.visit_stmt(s))
+                lines.extend(self._emit_stmt_block(node.body))
             finally:
                 self._loop_broke_vars.pop()
                 self.guarded_ascii_digits -= w_digs
@@ -9039,7 +9478,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     raise ASTTranspileError("Slice is not supported on dict")
                 d_km, _ = kv
                 d_expr = self.visit_expr(node.value)
-                kc = self._coerce_dict_key(node.slice, d_km)
+                kc = self._coerce_dict_key(node.slice, d_km, own=False)
                 return f"_py_dict_get_req({d_expr}, {kc})"
             val = self.visit_expr(node.value)
             val_type = self.var_types.get(node.value.id) if isinstance(node.value, ast.Name) else None
@@ -9405,7 +9844,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 kv_d = self._parse_dict_mojo_kv(rhs_t)
                 if kv_d is not None:
                     d_km, _ = kv_d
-                    kc = self._coerce_dict_key(lhs_n, d_km)
+                    kc = self._coerce_dict_key(lhs_n, d_km, own=False)
                     rhs_code = self.visit_expr(rhs_n)
                     return _wrap_in_res(f"({kc} in {rhs_code})")
 
@@ -9920,7 +10359,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         raise ASTTranspileError("dict.get() requires typed dict and 2 positional arguments (key, default)")
                     d_km, d_vm = kv
                     d_expr = self.visit_expr(node.func.value)
-                    kc = self._coerce_dict_key(node.args[0], d_km)
+                    kc = self._coerce_dict_key(node.args[0], d_km, own=False)
                     dt = self._infer_expr_mojo_type(node.args[1])
                     dc = self.visit_expr(node.args[1])
                     db = self._coerce_typed_val(dc, dt, d_vm)
@@ -9932,7 +10371,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         raise ASTTranspileError("dict.setdefault() requires typed dict and 2 positional arguments (key, default)")
                     d_km, d_vm = kv
                     d_expr = self.visit_expr(node.func.value)
-                    kc = self._coerce_dict_key(node.args[0], d_km)
+                    kc = self._coerce_dict_key(node.args[0], d_km, own=False)
                     dt = self._infer_expr_mojo_type(node.args[1])
                     dc = self.visit_expr(node.args[1])
                     db = self._coerce_typed_val(dc, dt, d_vm)
@@ -9958,7 +10397,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             raise ASTTranspileError("dict.pop() expects 1 or 2 positional arguments")
                         d_km, d_vm = kv
                         d_expr = self.visit_expr(node.func.value)
-                        kc = self._coerce_dict_key(node.args[0], d_km)
+                        kc = self._coerce_dict_key(node.args[0], d_km, own=False)
                         if len(node.args) == 1:
                             return f"_py_dict_pop_req({d_expr}, {kc})"
                         dt = self._infer_expr_mojo_type(node.args[1])
@@ -10110,7 +10549,6 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             max_n = kw.value
                         else:
                             raise ASTTranspileError(f"Unsupported keyword argument in str.split(): {kw.arg}")
-                    s_sl = self._emit_utf8_slice_expr(node.func.value)
                     if max_n is None:
                         max_c = "-1"
                     else:
@@ -10119,6 +10557,30 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             raise ASTTranspileError("str.split() maxsplit must be int")
                         mc = self.visit_expr(max_n)
                         max_c = f"(1 if {mc} else 0)" if mt_k == "Bool" else mc
+                    # Fuse x.replace(c1, c2).split(c2) when c1, c2 are single-byte ASCII literals
+                    if (
+                        isinstance(node.func.value, ast.Call)
+                        and isinstance(node.func.value.func, ast.Attribute)
+                        and node.func.value.func.attr == "replace"
+                        and not node.func.value.keywords
+                        and len(node.func.value.args) == 2
+                        and isinstance(sep_n, ast.Constant)
+                        and isinstance(sep_n.value, str)
+                        and len(sep_n.value) == 1
+                        and ord(sep_n.value) < 128
+                        and isinstance(node.func.value.args[0], ast.Constant)
+                        and isinstance(node.func.value.args[0].value, str)
+                        and len(node.func.value.args[0].value) == 1
+                        and ord(node.func.value.args[0].value) < 128
+                        and isinstance(node.func.value.args[1], ast.Constant)
+                        and node.func.value.args[1].value == sep_n.value
+                        and self._infer_expr_mojo_type(node.func.value.func.value) in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint")
+                    ):
+                        inner_sl = self._emit_utf8_slice_expr(node.func.value.func.value)
+                        b1 = ord(node.func.value.args[0].value)
+                        b2 = ord(sep_n.value)
+                        return f"_utf8_split_2bytes_vec({inner_sl}, UInt8({b1}), UInt8({b2}), {max_c})"
+                    s_sl = self._emit_utf8_slice_expr(node.func.value)
                     if sep_n is None or (isinstance(sep_n, ast.Constant) and sep_n.value is None):
                         return f"_utf8_split_vec({s_sl}, False, '', {max_c})"
                     st_k = self._infer_expr_mojo_type(sep_n)
@@ -10132,8 +10594,26 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     recv_t = self._infer_expr_mojo_type(node.func.value)
                     if recv_t not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
                         raise ASTTranspileError(f"Unsupported receiver type '{recv_t}' for .{node.func.attr}()")
-                    s_sl = self._emit_utf8_slice_expr(node.func.value)
                     to_up = "True" if node.func.attr == "upper" else "False"
+                    if (
+                        isinstance(node.func.value, ast.Call)
+                        and isinstance(node.func.value.func, ast.Attribute)
+                        and node.func.value.func.attr in ("strip", "lstrip", "rstrip")
+                        and not node.func.value.keywords
+                        and len(node.func.value.args) <= 1
+                        and self._infer_expr_mojo_type(node.func.value.func.value) in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint")
+                    ):
+                        st_call = node.func.value
+                        st_attr = st_call.func.attr  # type: ignore[union-attr]
+                        do_l = "True" if st_attr in ("strip", "lstrip") else "False"
+                        do_r = "True" if st_attr in ("strip", "rstrip") else "False"
+                        inner_sl = self._emit_utf8_slice_expr(st_call.func.value)  # type: ignore[union-attr]
+                        if not st_call.args or (isinstance(st_call.args[0], ast.Constant) and st_call.args[0].value is None):
+                            return f"_utf8_strip_ascii_case({inner_sl}, {do_l}, {do_r}, False, '', {to_up})"
+                        if self._infer_expr_mojo_type(st_call.args[0]) in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                            c_sl = self._emit_utf8_slice_expr(st_call.args[0])
+                            return f"_utf8_strip_ascii_case({inner_sl}, {do_l}, {do_r}, True, {c_sl}, {to_up})"
+                    s_sl = self._emit_utf8_slice_expr(node.func.value)
                     return f"_utf8_ascii_case({s_sl}, {to_up})"
                 elif node.func.attr in ("isascii", "isdigit", "isalpha", "isalnum", "isspace"):
                     if node.keywords or node.args:
