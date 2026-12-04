@@ -1,7 +1,7 @@
 from std.python import Python, PythonObject
 from std.python._cpython import PyObjectPtr
 from std.python.bindings import PythonModuleBuilder
-from std.collections import List
+from std.collections import Dict, List
 from std.ffi import external_call
 from std.memory import Pointer, UnsafePointer
 from std.os import abort
@@ -150,6 +150,10 @@ def _len(l: List[_PyStr]) -> Int:
     return len(l)
 
 @always_inline
+def _len[K: KeyElement, V: Copyable](d: Dict[K, V]) -> Int:
+    return len(d)
+
+@always_inline
 def _bytes_is_ascii(ptr: UnsafePointer[UInt8, _], n: Int) -> Bool:
     var acc = SIMD[DType.uint8, 32](0)
     var k = 0
@@ -164,10 +168,75 @@ def _bytes_is_ascii(ptr: UnsafePointer[UInt8, _], n: Int) -> Bool:
         k += 1
     return True
 
+struct _StrView(Sized, ImplicitlyCopyable, Copyable, Movable):
+    var _ptr: UnsafePointer[UInt8, ImmUntrackedOrigin]
+    var _blen: Int
+    var _cplen: Int
+
+    @always_inline
+    def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], blen: Int, cplen: Int):
+        self._ptr = ptr
+        self._blen = blen
+        self._cplen = cplen
+
+    @always_inline
+    def __len__(self) -> Int:
+        return self._cplen
+
+    @always_inline
+    def to_string(self) -> String:
+        if self._blen <= 0:
+            return String()
+        return String(unsafe_from_utf8=Span(unsafe_ptr=self._ptr, length=self._blen))
+
+    @always_inline
+    def as_slice(self) -> StringSlice[ImmUntrackedOrigin]:
+        return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ptr, length=self._blen))
+
+    @always_inline
+    def startswith_lit(self, lptr: UnsafePointer[UInt8, _], plen: Int) -> Bool:
+        if plen > self._blen:
+            return False
+        for k in range(plen):
+            if self._ptr[unsafe_offset=k] != lptr[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def startswith(self, prefix: String) -> Bool:
+        return self.startswith_lit(prefix.as_bytes().unsafe_ptr(), prefix.byte_length())
+
+    @always_inline
+    def startswith(self, prefix: _StrView) -> Bool:
+        return self.startswith_lit(prefix._ptr, prefix._blen)
+
+    @always_inline
+    def endswith_lit(self, lptr: UnsafePointer[UInt8, _], slen: Int) -> Bool:
+        if slen > self._blen:
+            return False
+        var off = self._blen - slen
+        for k in range(slen):
+            if self._ptr[unsafe_offset=off + k] != lptr[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def endswith(self, suffix: String) -> Bool:
+        return self.endswith_lit(suffix.as_bytes().unsafe_ptr(), suffix.byte_length())
+
+    @always_inline
+    def endswith(self, suffix: _StrView) -> Bool:
+        return self.endswith_lit(suffix._ptr, suffix._blen)
+
+@always_inline
+def _len(s: _StrView) -> Int:
+    return s._cplen
+
 struct _PyStr(Sized, Copyable, Movable):
     var _s: String
     var _ext_ptr: Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]
     var _ext_len: Int
+    var _py_len: Int
     var _cps: List[Codepoint]
     var _is_ascii: Bool
 
@@ -185,6 +254,9 @@ struct _PyStr(Sized, Copyable, Movable):
             self._cps = List[Codepoint](capacity=n)
             for cp in self._s.codepoints():
                 self._cps.append(cp)
+            self._py_len = len(self._cps)
+        else:
+            self._py_len = n
 
     @always_inline
     def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], byte_len: Int):
@@ -199,12 +271,16 @@ struct _PyStr(Sized, Copyable, Movable):
             self._cps = List[Codepoint](capacity=byte_len)
             for cp in sp.codepoints():
                 self._cps.append(cp)
+            self._py_len = len(self._cps)
+        else:
+            self._py_len = byte_len
 
     @always_inline
     def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], byte_len: Int, py_len: Int):
         self._s = String()
         self._ext_ptr = ptr
         self._ext_len = byte_len
+        self._py_len = py_len
         var is_ascii = (byte_len == py_len)
         self._is_ascii = is_ascii
         self._cps = List[Codepoint]()
@@ -213,6 +289,12 @@ struct _PyStr(Sized, Copyable, Movable):
             self._cps = List[Codepoint](capacity=py_len)
             for cp in sp.codepoints():
                 self._cps.append(cp)
+
+    @always_inline
+    def _byte_ptr(self) -> UnsafePointer[UInt8, ImmUntrackedOrigin]:
+        if self._ext_ptr:
+            return self._ext_ptr.unsafe_value()
+        return self._s.as_bytes().unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
 
     @always_inline
     def _byte_at(self, i: Int) -> UInt8:
@@ -226,9 +308,7 @@ struct _PyStr(Sized, Copyable, Movable):
 
     @always_inline
     def __len__(self) -> Int:
-        if self._is_ascii:
-            return self._byte_len()
-        return len(self._cps)
+        return self._py_len
 
     @always_inline
     def to_string(self) -> String:
@@ -402,6 +482,10 @@ struct _PyStr(Sized, Copyable, Movable):
         return self.startswith(prefix.to_string())
 
     @always_inline
+    def startswith(self, prefix: _ByteSpan) -> Bool:
+        return self.startswith(prefix.to_string())
+
+    @always_inline
     def startswith(self, prefix: String, start: Int) -> Bool:
         if self._is_ascii:
             if self._ext_ptr:
@@ -428,6 +512,10 @@ struct _PyStr(Sized, Copyable, Movable):
         return self.endswith(suffix.to_string())
 
     @always_inline
+    def endswith(self, suffix: _ByteSpan) -> Bool:
+        return self.endswith(suffix.to_string())
+
+    @always_inline
     def endswith(self, suffix: String, start: Int) -> Bool:
         if self._is_ascii:
             if self._ext_ptr:
@@ -451,6 +539,16 @@ def _len(s: _PyStr) -> Int:
 def _raw_ob_type_addr(raw_ptr: PyObjectPtr) -> Int:
     var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
     return p[unsafe_offset=1]
+
+@always_inline
+def _raw_list_size(raw_ptr: PyObjectPtr) -> Int:
+    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
+    return p[unsafe_offset=2]
+
+@always_inline
+def _raw_list_items(raw_ptr: PyObjectPtr) -> UnsafePointer[PyObjectPtr, ImmutAnyOrigin]:
+    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[UnsafePointer[PyObjectPtr, ImmutAnyOrigin], ImmutAnyOrigin]]()[]
+    return p[unsafe_offset=3]
 
 @always_inline
 def _py_obj_addr(obj: PythonObject) -> Int:
@@ -517,10 +615,11 @@ def _capi_check_float(arg: PythonObject, float_tp: Int) raises -> Float64:
 def _capi_unbox_float_list_ptr(p: PyObjectPtr, list_tp: Int, float_tp: Int) raises -> List[Float64]:
     if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
-    var n = external_call["PyList_Size", Int](p)
+    var n = _raw_list_size(p)
+    var items = _raw_list_items(p)
     var out = List[Float64](capacity=n)
     for i in range(n):
-        var item = external_call["PyList_GetItem", PyObjectPtr](p, i)
+        var item = items[unsafe_offset=i]
         if _raw_ob_type_addr(item) != float_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
         out.append(external_call["PyFloat_AsDouble", Float64](item))
@@ -612,6 +711,58 @@ struct _ByteSpan(Sized, ImplicitlyCopyable, Copyable, Movable):
         for k in range(self._len):
             out.append(Codepoint(self._ptr[unsafe_offset=self._start + k]))
         return out^
+
+    @always_inline
+    def startswith(self, prefix: String) -> Bool:
+        var plen = prefix.byte_length()
+        if plen > self._len:
+            return False
+        var p = prefix.as_bytes().unsafe_ptr()
+        for k in range(plen):
+            if self._ptr[unsafe_offset=self._start + k] != p[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def startswith(self, prefix: _ByteSpan) -> Bool:
+        var plen = prefix._len
+        if plen > self._len:
+            return False
+        for k in range(plen):
+            if self._ptr[unsafe_offset=self._start + k] != prefix._ptr[unsafe_offset=prefix._start + k]:
+                return False
+        return True
+
+    @always_inline
+    def startswith(self, prefix: _PyStr) -> Bool:
+        return self.startswith(prefix.to_string())
+
+    @always_inline
+    def endswith(self, suffix: String) -> Bool:
+        var slen = suffix.byte_length()
+        if slen > self._len:
+            return False
+        var p = suffix.as_bytes().unsafe_ptr()
+        var off = self._start + self._len - slen
+        for k in range(slen):
+            if self._ptr[unsafe_offset=off + k] != p[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def endswith(self, suffix: _ByteSpan) -> Bool:
+        var slen = suffix._len
+        if slen > self._len:
+            return False
+        var off = self._start + self._len - slen
+        for k in range(slen):
+            if self._ptr[unsafe_offset=off + k] != suffix._ptr[unsafe_offset=suffix._start + k]:
+                return False
+        return True
+
+    @always_inline
+    def endswith(self, suffix: _PyStr) -> Bool:
+        return self.endswith(suffix.to_string())
 
     @always_inline
     def to_string(self) -> String:

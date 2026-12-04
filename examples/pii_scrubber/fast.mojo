@@ -302,7 +302,7 @@ def _len(s: _StrView) -> Int:
 
 @always_inline
 def _py_bool(x: _StrView) -> Bool:
-    return x._cplen > 0
+    return x._blen > 0
 
 struct _PyStr(Sized, Copyable, Movable):
     var _s: String
