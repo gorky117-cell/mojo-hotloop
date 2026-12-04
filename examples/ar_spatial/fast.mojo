@@ -592,6 +592,16 @@ def _raw_ob_type_addr(raw_ptr: PyObjectPtr) -> Int:
     return p[unsafe_offset=1]
 
 @always_inline
+def _raw_list_size(raw_ptr: PyObjectPtr) -> Int:
+    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
+    return p[unsafe_offset=2]
+
+@always_inline
+def _raw_list_items(raw_ptr: PyObjectPtr) -> UnsafePointer[PyObjectPtr, ImmutAnyOrigin]:
+    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[UnsafePointer[PyObjectPtr, ImmutAnyOrigin], ImmutAnyOrigin]]()[]
+    return p[unsafe_offset=3]
+
+@always_inline
 def _py_obj_addr(obj: PythonObject) -> Int:
     return Pointer(to=obj).unsafe_bitcast[Int]()[]
 
@@ -788,10 +798,11 @@ def _capi_check_float(arg: PythonObject, float_tp: Int) raises -> Float64:
 def _capi_unbox_float_list_ptr(p: PyObjectPtr, list_tp: Int, float_tp: Int) raises -> List[Float64]:
     if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
-    var n = external_call["PyList_Size", Int](p)
+    var n = _raw_list_size(p)
+    var items = _raw_list_items(p)
     var out = List[Float64](capacity=n)
     for i in range(n):
-        var item = external_call["PyList_GetItem", PyObjectPtr](p, i)
+        var item = items[unsafe_offset=i]
         if _raw_ob_type_addr(item) != float_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
         out.append(external_call["PyFloat_AsDouble", Float64](item))

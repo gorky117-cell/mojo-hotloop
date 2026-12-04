@@ -509,6 +509,21 @@ def _raw_ob_type_addr(raw_ptr: PyObjectPtr) -> Int:
     return p[unsafe_offset=1]
 
 @always_inline
+def _raw_unicode_is_compact_ascii(raw_ptr: PyObjectPtr) -> Bool:
+    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[UInt8, ImmutAnyOrigin]]()[]
+    return (Int(p[unsafe_offset=32]) & 0x7C) == 0x64
+
+@always_inline
+def _raw_ascii_len(raw_ptr: PyObjectPtr) -> Int:
+    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
+    return p[unsafe_offset=2]
+
+@always_inline
+def _raw_ascii_bytes(raw_ptr: PyObjectPtr) -> UnsafePointer[UInt8, ImmUntrackedOrigin]:
+    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[UInt8, ImmUntrackedOrigin]]()[]
+    return p.unsafe_offset(40)
+
+@always_inline
 def _py_obj_addr(obj: PythonObject) -> Int:
     return Pointer(to=obj).unsafe_bitcast[Int]()[]
 
@@ -583,6 +598,9 @@ def _capi_check_int(arg: PythonObject, int_tp: Int) raises -> Int:
 def _capi_unbox_pystr_ptr(p: PyObjectPtr, str_tp: Int) raises -> _PyStr:
     if _raw_ob_type_addr(p) != str_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    if _raw_unicode_is_compact_ascii(p):
+        var alen = _raw_ascii_len(p)
+        return _PyStr(_raw_ascii_bytes(p), alen, alen)
     var sz: Int = 0
     var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=sz))
     if not cptr:
@@ -631,6 +649,10 @@ def _capi_init_unicode_uptr(
     mut out_kind: Int,
     mut out_ptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
 ) -> Int:
+    if _raw_unicode_is_compact_ascii(p):
+        out_kind = 1
+        out_ptr = _raw_ascii_bytes(p)
+        return _raw_ascii_len(p)
     if uraw_addr != 0:
         var fn_ptr = Pointer(to=uraw_addr).unsafe_bitcast[
             def(

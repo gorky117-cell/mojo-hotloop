@@ -490,6 +490,21 @@ def _raw_ob_type_addr(raw_ptr: PyObjectPtr) -> Int:
     return p[unsafe_offset=1]
 
 @always_inline
+def _raw_unicode_is_compact_ascii(raw_ptr: PyObjectPtr) -> Bool:
+    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[UInt8, ImmutAnyOrigin]]()[]
+    return (Int(p[unsafe_offset=32]) & 0x7C) == 0x64
+
+@always_inline
+def _raw_ascii_len(raw_ptr: PyObjectPtr) -> Int:
+    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
+    return p[unsafe_offset=2]
+
+@always_inline
+def _raw_ascii_bytes(raw_ptr: PyObjectPtr) -> UnsafePointer[UInt8, ImmUntrackedOrigin]:
+    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[UInt8, ImmUntrackedOrigin]]()[]
+    return p.unsafe_offset(40)
+
+@always_inline
 def _py_obj_addr(obj: PythonObject) -> Int:
     return Pointer(to=obj).unsafe_bitcast[Int]()[]
 
@@ -851,6 +866,9 @@ def _capi_unbox_utf8_slow(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
 def _capi_unbox_utf8_ptr(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
     if _raw_ob_type_addr(p) != str_tp:
         return _capi_unbox_utf8_slow(p, str_tp)
+    if _raw_unicode_is_compact_ascii(p):
+        var alen = _raw_ascii_len(p)
+        return _ByteSpan(_raw_ascii_bytes(p), 0, alen, alen)
     var sz: Int = 0
     var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=sz))
     if not cptr:
