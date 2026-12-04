@@ -646,7 +646,9 @@ class ReturnOrigin:
             return self.expression_type(node.operand)
         if isinstance(node,ast.BinOp):
             left,right=self.expression_type(node.left),self.expression_type(node.right)
-            if left==right=="str": return "str"
+            if left==right=="str" and isinstance(node.op, ast.Add): return "str"
+            if isinstance(node.op, ast.Mult) and ((left == "str" and right in ("int", "bool")) or (right == "str" and left in ("int", "bool"))):
+                return "str"
             if left in ("int","float") and right in ("int","float"):
                 return "float" if "float" in (left,right) or isinstance(node.op,ast.Div) else "int"
         if isinstance(node,ast.Subscript):
@@ -727,6 +729,11 @@ class ReturnOrigin:
                     if set(ts) <= {"int", "bool"}:
                         return "int"
             if node.func.id=="chr": return "str"
+            if node.func.id == "sorted" and node.args:
+                st = self.expression_type(node.args[0])
+                if st == "str":
+                    return "list[str]"
+                return st
             fn=self.layout.function_nodes.get(node.func.id)
             if fn and fn.returns: return ast.unparse(fn.returns)
         if isinstance(node,ast.Compare):
@@ -734,14 +741,20 @@ class ReturnOrigin:
         if isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute):
             if node.func.attr in ("count", "index", "find", "rfind", "rindex"):
                 return "int"
-            if node.func.attr in ("get", "pop"):
-                dt = self.expression_type(node.func.value)
-                if dt and dt.startswith(("dict[", "Dict[")) and dt.endswith("]") and "," in dt:
-                    return dt[5:-1].split(",", 1)[1].strip()
+            if node.func.attr in ("get", "pop", "setdefault"):
+                rt = self.expression_type(node.func.value)
+                if rt and rt.startswith(("dict[", "Dict[")) and rt.endswith("]") and "," in rt:
+                    return rt[5:-1].split(",", 1)[1].strip()
+                if node.func.attr == "pop" and rt and rt.startswith("list["):
+                    return rt[5:-1]
+            if node.func.attr == "copy":
+                return self.expression_type(node.func.value)
             if node.func.attr in ("startswith", "endswith"):
                 return "bool"
-            if node.func.attr == "join":
+            if node.func.attr in ("join", "strip", "lstrip", "rstrip", "replace"):
                 return "str"
+            if node.func.attr == "split":
+                return "list[str]"
         return None
 
     def origins(self, node):
@@ -783,13 +796,32 @@ class ReturnOrigin:
                 return self.origins(node.left)
             left,right=self.expression_type(node.left),self.expression_type(node.right)
             if left=="str" or right=="str":
-                return self.origins(node.left) | self.origins(node.right) | ({UNKNOWN} if self.expression_type(node)!="str" else set())
+                if isinstance(node.op, ast.Mult):
+                    return self.origins(node.left if left == "str" else node.right)
+                def _prov_nonempty(ex):
+                    if isinstance(ex, ast.Constant) and isinstance(ex.value, str):
+                        return len(ex.value) > 0
+                    if isinstance(ex, ast.BinOp) and isinstance(ex.op, ast.Add) and self.expression_type(ex) == "str":
+                        return _prov_nonempty(ex.left) or _prov_nonempty(ex.right)
+                    return False
+                res = set()
+                if not _prov_nonempty(node.right):
+                    res |= self.origins(node.left)
+                if not _prov_nonempty(node.left):
+                    res |= self.origins(node.right)
+                if self.expression_type(node) != "str":
+                    res.add(UNKNOWN)
+                return res
             return set()
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
                 name = node.func.id
                 if name=="str" and len(node.args)==1 and self.expression_type(node.args[0])!="str":
                     return {UNKNOWN}
+                if name == "int" and node.args and self.expression_type(node.args[0]) in ("str", "float"):
+                    return set()
+                if name == "float" and node.args and self.expression_type(node.args[0]) in ("str", "int"):
+                    return set()
                 if name in {"len", "range", "ord", "chr", "bool", "any", "all"}:
                     return set()
                 if name == "sum":
@@ -812,6 +844,8 @@ class ReturnOrigin:
                     dt = self.expression_type(node.func.value)
                     if dt and dt.startswith(("dict[", "Dict[")):
                         return self.origins(node.func.value) | (self.origins(node.args[1]) if len(node.args) >= 2 else set())
+                if node.func.attr in ("strip", "lstrip", "rstrip", "replace", "split"):
+                    return self.origins(node.func.value)
                 if node.func.attr == "join" and len(node.args) == 1 and not node.keywords:
                     arg0 = node.args[0]
                     if isinstance(arg0, ast.List):
@@ -915,12 +949,16 @@ class ReturnOrigin:
             return name
         for node in self.assignments:
             aliases=[]
-            if isinstance(node.value,ast.Name): aliases=[node.value.id]
-            if isinstance(node.value,ast.Call) and isinstance(node.value.func,ast.Name):
-                if node.value.func.id in {"int","float","str","abs","min","max"} or any(v>=0 for v in self.summaries.get(node.value.func.id,())):
-                    aliases=[arg.id for arg in node.value.args if isinstance(arg,ast.Name)]
-            if isinstance(node.value,ast.BinOp) and isinstance(node.value.op,ast.Mod) and isinstance(node.value.left,ast.Name):
-                aliases=[node.value.left.id]
+            if isinstance(node, ast.AugAssign):
+                if isinstance(node.op, ast.Add) and isinstance(node.value, ast.Name) and self.expression_type(node.value) == "str":
+                    aliases = [node.value.id]
+            else:
+                if isinstance(node.value,ast.Name): aliases=[node.value.id]
+                if isinstance(node.value,ast.Call) and isinstance(node.value.func,ast.Name):
+                    if node.value.func.id in {"int","float","str","abs","min","max"} or any(v>=0 for v in self.summaries.get(node.value.func.id,())):
+                        aliases=[arg.id for arg in node.value.args if isinstance(arg,ast.Name)]
+                if isinstance(node.value,ast.BinOp) and isinstance(node.value.op,ast.Mod) and isinstance(node.value.left,ast.Name):
+                    aliases=[node.value.left.id]
             for alias in aliases:
                 for name in _targets(node): groups[root(name)]=root(alias)
         def escaped(value):
@@ -979,8 +1017,13 @@ class ReturnOrigin:
                 return self.expression_type(value) in ("int","float") and not isinstance(value.op,ast.Mod)
             if isinstance(value,ast.UnaryOp) and not isinstance(value.op,ast.UAdd):
                 return self.expression_type(value) in ("int","float")
-            if isinstance(value,ast.Call) and isinstance(value.func,ast.Name) and value.func.id in {"len","ord","bool"}:
-                return True
+            if isinstance(value,ast.Call) and isinstance(value.func,ast.Name):
+                if value.func.id in {"len","ord","bool"}:
+                    return True
+                if value.func.id == "int" and value.args and self.expression_type(value.args[0]) in ("str", "float"):
+                    return True
+                if value.func.id == "float" and value.args and self.expression_type(value.args[0]) in ("str", "int"):
+                    return True
             if isinstance(value,ast.Name) and value.id not in seen:
                 values=[n for n in self.assignments if value.id in _targets(n)]
                 return bool(values) and all(
@@ -1000,8 +1043,17 @@ class ReturnOrigin:
                      (not isinstance(n,ast.AugAssign) and fresh(n.value,(name,))))]
                 if not fresh(ast.Name(id=name,ctx=ast.Load())):
                     return False
-                if not assigns or any(isinstance(n,ast.Continue) for n in ast.walk(loop)):
+                if not assigns:
                     return False
+                if any(isinstance(n,ast.Continue) for n in ast.walk(loop)):
+                    top_stmt = node
+                    while top_stmt in parents and parents[top_stmt] is not loop:
+                        top_stmt = parents[top_stmt]
+                    if top_stmt not in loop.body:
+                        return False
+                    top_idx = loop.body.index(top_stmt)
+                    if not any(loop.body.index(a) < top_idx for a in assigns):
+                        return False
         return True
 
     def _restriction(self):

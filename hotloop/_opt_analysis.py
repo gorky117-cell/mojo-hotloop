@@ -3807,7 +3807,14 @@ def collect_strview_params(
     Identify unmutated, unsubscripted `str` parameters safely lowerable as zero-copy
     `_StrView` (borrowed CPython UTF-8 pointer + byte_len + cp_len).
     """
-    _SAFE_STR_METHODS = frozenset({"startswith", "endswith", "find", "rfind", "index", "rindex", "count"})
+    _SAFE_STR_METHODS = frozenset({
+        "startswith", "endswith", "find", "rfind", "index", "rindex", "count",
+        "strip", "lstrip", "rstrip", "replace", "split", "join",
+    })
+    _SAFE_STR_ARG_METHODS = frozenset({
+        "find", "rfind", "index", "rindex", "count",
+        "strip", "lstrip", "rstrip", "replace", "split", "startswith", "endswith", "join",
+    })
     func_map = {fn.name: fn for fn in all_nodes}
     strview_params: Dict[str, Set[int]] = {fn.name: set() for fn in all_nodes}
     call_deps: Dict[Tuple[str, int], List[Tuple[str, int]]] = {}
@@ -3843,13 +3850,15 @@ def collect_strview_params(
                         break
                     p = parent_map.get(id(node))
                     if isinstance(p, ast.Call) and isinstance(p.func, ast.Name):
-                        if p.func.id in ("len", "bool") and len(p.args) == 1 and p.args[0] is node and not p.keywords:
+                        if p.func.id in ("len", "bool", "str", "int") and len(p.args) == 1 and p.args[0] is node and not p.keywords:
                             continue
                         if p.func.id in func_map and not p.keywords:
                             matched = [c_i for c_i, ca in enumerate(p.args) if ca is node]
                             if len(matched) == 1 and len(p.args) == len(func_map[p.func.id].args.args):
                                 deps.append((p.func.id, matched[0]))
                                 continue
+                    if isinstance(p, ast.BinOp) and isinstance(p.op, ast.Add):
+                        continue
                     if isinstance(p, ast.UnaryOp) and isinstance(p.op, ast.Not):
                         continue
                     if isinstance(p, (ast.If, ast.While, ast.IfExp)) and p.test is node:
@@ -3869,8 +3878,8 @@ def collect_strview_params(
                         gp = parent_map.get(id(p))
                         if isinstance(gp, ast.Call) and gp.func is p and not gp.keywords:
                             continue
-                    if isinstance(p, ast.Call) and isinstance(p.func, ast.Attribute) and p.func.attr in _SAFE_STR_METHODS and not p.keywords:
-                        if p.args and p.args[0] is node and (p.func.attr in ("find", "rfind", "index", "rindex", "count")):
+                    if isinstance(p, ast.Call) and isinstance(p.func, ast.Attribute) and p.func.attr in _SAFE_STR_ARG_METHODS and not p.keywords:
+                        if p.args and node in p.args:
                             continue
                     ok = False
                     break
