@@ -623,7 +623,7 @@ def _len(s: _StrView) -> Int:
 
 @always_inline
 def _py_bool(x: _StrView) -> Bool:
-    return x._cplen > 0
+    return x._blen > 0
 
 struct _PyStr(Sized, Copyable, Movable):
     var _s: String
@@ -2822,6 +2822,151 @@ def _utf8_split_vec(
     return out^
 
 @always_inline
+def _utf8_cp_count(ptr: UnsafePointer[UInt8, _], blen: Int) -> Int:
+    var cp: Int = 0
+    for k in range(blen):
+        if (Int(ptr[unsafe_offset=k]) & 0xC0) != 0x80:
+            cp += 1
+    return cp
+
+@always_inline
+def _utf8_strip_view(
+    v: _StrView,
+    do_left: Bool,
+    do_right: Bool,
+    has_chars: Bool,
+    chars: StringSlice,
+) -> _StrView:
+    var s_ptr = v._ptr
+    var s_blen = v._blen
+    var c_ptr = chars.unsafe_ptr()
+    var c_blen = chars.byte_length()
+    var lo = 0
+    var hi = s_blen
+    if not has_chars:
+        if do_left:
+            while lo < hi:
+                var b = Int(s_ptr[unsafe_offset=lo])
+                if b < 128:
+                    if b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31):
+                        lo += 1
+                        continue
+                    break
+                var step = _utf8_py_ws_bytes(s_ptr, lo, hi)
+                if step == 0:
+                    break
+                lo += step
+        if do_right:
+            while hi > lo:
+                var b = Int(s_ptr[unsafe_offset=hi - 1])
+                if b < 128:
+                    if b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31):
+                        hi -= 1
+                        continue
+                    break
+                var step = _utf8_py_ws_prev_bytes(s_ptr, hi)
+                if step == 0:
+                    break
+                hi -= step
+    else:
+        if do_left:
+            while lo < hi:
+                var cw = _utf8_cp_len_at(s_ptr, lo, hi)
+                if not _utf8_bytes_in_chars(s_ptr.unsafe_offset(lo), cw, c_ptr, c_blen):
+                    break
+                lo += cw
+        if do_right:
+            while hi > lo:
+                var cw = _utf8_cp_prev_len(s_ptr, hi)
+                if not _utf8_bytes_in_chars(s_ptr.unsafe_offset(hi - cw), cw, c_ptr, c_blen):
+                    break
+                hi -= cw
+    _ = chars
+    if hi <= lo:
+        return _StrView(s_ptr, 0, 0)
+    var nb = hi - lo
+    var cp = nb if (v._blen == v._cplen) else _utf8_cp_count(s_ptr.unsafe_offset(lo), nb)
+    return _StrView(s_ptr.unsafe_offset(lo), nb, cp)
+
+@always_inline
+def _utf8_next_splitlines_view(v: _StrView, keepends: Bool, mut pos: Int) -> _StrView:
+    var s_ptr = v._ptr
+    var s_blen = v._blen
+    var start = pos
+    var i = start
+    var all_ascii = (v._blen == v._cplen)
+    var non_ascii_seen = False
+    while i < s_blen:
+        var b = Int(s_ptr[unsafe_offset=i])
+        if (b >= 32 and b < 128) or b == 9:
+            i += 1
+            continue
+        if not all_ascii and b >= 128:
+            non_ascii_seen = True
+        var brk = 0
+        if b == 13:
+            brk = 2 if (i + 1 < s_blen and Int(s_ptr[unsafe_offset=i + 1]) == 10) else 1
+        elif b == 10 or b == 11 or b == 12 or b == 28 or b == 29 or b == 30:
+            brk = 1
+        elif b == 0xC2 and i + 1 < s_blen and Int(s_ptr[unsafe_offset=i + 1]) == 0x85:
+            brk = 2
+        elif b == 0xE2 and i + 2 < s_blen and Int(s_ptr[unsafe_offset=i + 1]) == 0x80:
+            var b2 = Int(s_ptr[unsafe_offset=i + 2])
+            if b2 == 0xA8 or b2 == 0xA9:
+                brk = 3
+        if brk == 0:
+            i += 1
+            continue
+        var end_idx = (i + brk) if keepends else i
+        pos = i + brk
+        var nb = end_idx - start
+        if nb <= 0:
+            return _StrView(s_ptr, 0, 0)
+        var cp = nb if not non_ascii_seen else _utf8_cp_count(s_ptr.unsafe_offset(start), nb)
+        return _StrView(s_ptr.unsafe_offset(start), nb, cp)
+    pos = s_blen
+    var nb_t = s_blen - start
+    if nb_t <= 0:
+        return _StrView(s_ptr, 0, 0)
+    var cp_t = nb_t if not non_ascii_seen else _utf8_cp_count(s_ptr.unsafe_offset(start), nb_t)
+    return _StrView(s_ptr.unsafe_offset(start), nb_t, cp_t)
+
+@always_inline
+def _utf8_next_split_view(v: _StrView, sep: StringSlice, mut pos: Int, mut more: Bool) -> _StrView:
+    var s_ptr = v._ptr
+    var s_blen = v._blen
+    var sep_ptr = sep.unsafe_ptr()
+    var sep_blen = sep.byte_length()
+    var hit = -1
+    if sep_blen == 1:
+        var sb = sep_ptr[unsafe_offset=0]
+        for k in range(pos, s_blen):
+            if s_ptr[unsafe_offset=k] == sb:
+                hit = k
+                break
+    else:
+        hit = _utf8_find_bytes(s_ptr, pos, s_blen, sep_ptr, sep_blen)
+    _ = sep
+    var all_ascii = (v._blen == v._cplen)
+    if hit < 0:
+        var nb = s_blen - pos
+        var start_p = s_ptr.unsafe_offset(pos)
+        pos = s_blen
+        more = False
+        if nb <= 0:
+            return _StrView(s_ptr, 0, 0)
+        var cp = nb if all_ascii else _utf8_cp_count(start_p, nb)
+        return _StrView(start_p, nb, cp)
+    var nb = hit - pos
+    var start_p = s_ptr.unsafe_offset(pos)
+    pos = hit + sep_blen
+    more = True
+    if nb <= 0:
+        return _StrView(s_ptr, 0, 0)
+    var cp = nb if all_ascii else _utf8_cp_count(start_p, nb)
+    return _StrView(start_p, nb, cp)
+
+@always_inline
 def _utf8_ascii_case_span(s_ptr: UnsafePointer[UInt8, _], lo: Int, hi: Int, to_upper: Bool) raises -> String:
     var olen = hi - lo
     if olen <= 0:
@@ -4279,6 +4424,9 @@ class MojoASTTranspiler:
         self.return_origins = return_origins or {}
         self.meta_idx = meta_idx
         self.func_pystr_params: Dict[str, Set[int]] = func_pystr_params or {}
+        self.param_strview_vars: Set[str] = set()
+        self.safe_local_strview_vars: Set[str] = set()
+        self.unused_dead_vars: Set[str] = set()
         self.func_pystr_list_params: Dict[str, Set[int]] = func_pystr_list_params or {}
         self.func_strview_params: Dict[str, Set[int]] = func_strview_params or {}
         self.bytespan_helpers: Dict[str, Tuple[str, int]] = bytespan_helpers or {}
@@ -5569,6 +5717,7 @@ class MojoASTTranspiler:
         # The existing provenance prefix excludes every source name.
         self._list_rhs_prefix = self.return_origins[func_def.name].prefix + "_list_rhs"
         self.borrowed_names = set()
+        self.param_strview_vars = set()
 
         sig_args: List[str] = []
         body_prep: List[str] = []
@@ -5609,6 +5758,7 @@ class MojoASTTranspiler:
                     self.borrowed_names.add(name)
                 self.var_types[name] = "_PyStr"
             elif idx in fn_strview_params and mojo_type == "String":
+                self.param_strview_vars.add(name)
                 sig_args.append(f"{name}: _StrView")
                 self.borrowed_names.add(name)
                 self.var_types[name] = "_StrView"
@@ -5623,6 +5773,7 @@ class MojoASTTranspiler:
                 self.borrowed_names.add(name)
 
         self.indent_level = 1
+        self.safe_local_strview_vars = self._collect_safe_local_strviews(func_def, self.param_strview_vars)
         if self.origin_plan is not None:
             for name, tag in self.origin_plan.tags.items():
                 initial = self.origin_plan.arguments.get(name, -1)
@@ -6661,6 +6812,123 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         if pl_v == bv and pl_off >= c_add:
                             lst.append((pl_seq, -start_min, pl_off - c_add))
 
+    def _collect_safe_local_strviews(self, func_def: ast.FunctionDef, root_sv: Set[str]) -> Set[str]:
+        if not root_sv:
+            return set()
+        def_count: Dict[str, int] = {}
+        bad_vars: Set[str] = set()
+        parent_map: Dict[int, ast.AST] = {}
+        for parent in ast.walk(func_def):
+            for child in ast.iter_child_nodes(parent):
+                parent_map[id(child)] = parent
+
+        for node in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+            if isinstance(node, ast.Assign):
+                if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
+                    for t in node.targets:
+                        for sub in ast.walk(t):
+                            if isinstance(sub, ast.Name):
+                                bad_vars.add(sub.id)
+                else:
+                    vn = node.targets[0].id
+                    def_count[vn] = def_count.get(vn, 0) + 1
+            elif isinstance(node, ast.AnnAssign):
+                if isinstance(node.target, ast.Name):
+                    vn = node.target.id
+                    def_count[vn] = def_count.get(vn, 0) + 1
+                else:
+                    bad_vars.update(n.id for n in ast.walk(node.target) if isinstance(n, ast.Name))
+            elif isinstance(node, ast.AugAssign):
+                for sub in ast.walk(node.target):
+                    if isinstance(sub, ast.Name):
+                        bad_vars.add(sub.id)
+            elif isinstance(node, ast.For):
+                if isinstance(node.target, ast.Name):
+                    vn = node.target.id
+                    def_count[vn] = def_count.get(vn, 0) + 1
+                else:
+                    for sub in ast.walk(node.target):
+                        if isinstance(sub, ast.Name):
+                            bad_vars.add(sub.id)
+            elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+                bad_vars.add(node.value.id)
+            elif isinstance(node, ast.Name):
+                par = parent_map.get(id(node))
+                # Exclude user-defined function args / collection escapes if needed; conversions exist,
+                # but skip direct subscript / return-str-var confusion if referenced outside defining For body
+                if isinstance(par, ast.Subscript) and par.value is node:
+                    bad_vars.add(node.id)
+
+        # Ensure For targets are not read outside their For loop body
+        for node in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+            if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+                vn = node.target.id
+                if def_count.get(vn, 0) == 1 and vn not in bad_vars:
+                    in_body_ids = {id(x) for x in ast.walk(ast.Module(body=node.body, type_ignores=[]))} | {id(node.target)}
+                    for other in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+                        if isinstance(other, ast.Name) and other.id == vn and id(other) not in in_body_ids:
+                            bad_vars.add(vn)
+                            break
+
+        split_alias_srcs: Dict[str, str] = {}
+        for node in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                tgt = node.targets[0] if isinstance(node, ast.Assign) else node.target
+                val = node.value
+                if (
+                    isinstance(tgt, ast.Name)
+                    and def_count.get(tgt.id, 0) == 1
+                    and isinstance(val, ast.Call)
+                    and isinstance(val.func, ast.Attribute)
+                    and val.func.attr in ("split", "splitlines")
+                    and isinstance(val.func.value, ast.Name)
+                    and val.func.value.id in root_sv
+                ):
+                    split_alias_srcs[tgt.id] = val.func.value.id
+
+        # Fixed-point propagate root_sv through:
+        # 1) for v in src.splitlines()/split(sep) (or single-use alias `rows = root.split(...)`)
+        # 2) v = src.strip/lstrip/rstrip(...) (v single-def, not bad, str annotation if AnnAssign)
+        sv_vars = set(root_sv)
+        changed = True
+        while changed:
+            changed = False
+            for node in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+                if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
+                    vn = node.target.id
+                    if def_count.get(vn, 0) == 1 and vn not in bad_vars and vn not in sv_vars:
+                        if isinstance(node.iter, ast.Call) and isinstance(node.iter.func, ast.Attribute):
+                            if node.iter.func.attr in ("splitlines", "split") and isinstance(node.iter.func.value, ast.Name) and node.iter.func.value.id in sv_vars:
+                                sv_vars.add(vn)
+                                changed = True
+                        elif isinstance(node.iter, ast.Name) and node.iter.id in split_alias_srcs:
+                            sv_vars.add(vn)
+                            changed = True
+                elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                    tgt = node.targets[0] if isinstance(node, ast.Assign) else node.target
+                    val = node.value
+                    if isinstance(tgt, ast.Name) and val is not None:
+                        vn = tgt.id
+                        if isinstance(node, ast.AnnAssign):
+                            if parse_local_dict_type(node.annotation) is not None:
+                                continue
+                            _, mt, _ = parse_type_annotation(node.annotation)
+                            if mt != "String":
+                                continue
+                        if def_count.get(vn, 0) == 1 and vn not in bad_vars and vn not in sv_vars:
+                            if (
+                                isinstance(val, ast.Call)
+                                and isinstance(val.func, ast.Attribute)
+                                and val.func.attr in ("strip", "lstrip", "rstrip")
+                                and not val.keywords
+                                and len(val.args) <= 1
+                                and isinstance(val.func.value, ast.Name)
+                                and val.func.value.id in sv_vars
+                            ):
+                                sv_vars.add(vn)
+                                changed = True
+        return sv_vars - root_sv
+
     def _prepare_for_iter(
         self,
         target: ast.expr,
@@ -7086,6 +7354,23 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             setup_lines.extend(_kp)
                             _kt = self._infer_expr_mojo_type(_ke_n)
                             _ke_c = _kc if _kt == "Bool" else f"_py_bool({_kc})"
+                        if (
+                            not use_comp_temps
+                            and t_orig in self.safe_local_strview_vars
+                            and isinstance(_src_n, ast.Name)
+                            and _src_n.id in self.param_strview_vars
+                        ):
+                            _rn = self._resolve_var_name(_src_n.id)
+                            _pos_v = self._next_tmp("_sl_pos")
+                            _len_v = self._next_tmp("_sl_len")
+                            _ke_v = self._next_tmp("_sl_ke")
+                            setup_lines.append(f"{ind}var {_len_v}: Int = {_rn}._blen")
+                            setup_lines.append(f"{ind}var {_pos_v}: Int = 0")
+                            setup_lines.append(f"{ind}var {_ke_v}: Bool = {_ke_c}")
+                            header_line = f"{ind}while {_pos_v} < {_len_v}:"
+                            body_prefix.append(f"{ind}    var {t_bind}: _StrView = _utf8_next_splitlines_view({_rn}, {_ke_v}, {_pos_v})")
+                            bound_types.append((t_bind, "_StrView"))
+                            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
                         _sl_v = _emit_lazy_src_slice()
                         _pos_v = self._next_tmp("_sl_pos")
                         _len_v = self._next_tmp("_sl_len")
@@ -7102,6 +7387,29 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     _sep_n = iter_node.args[0]
                     _sep_t = self._infer_expr_mojo_type(_sep_n)
                     if _sep_t in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint") and not (isinstance(_sep_n, ast.Constant) and _sep_n.value is None):
+                        if (
+                            not use_comp_temps
+                            and t_orig in self.safe_local_strview_vars
+                            and isinstance(_src_n, ast.Name)
+                            and _src_n.id in self.param_strview_vars
+                        ):
+                            _rn = self._resolve_var_name(_src_n.id)
+                            _sep_hold = self._next_tmp("_sp_seph")
+                            _sep_sl = self._next_tmp("_sp_sep")
+                            _sep_p, _sep_e = self._capture_pre_stmt(lambda: self._emit_utf8_slice_expr(_sep_n))
+                            setup_lines.extend(_sep_p)
+                            setup_lines.append(f"{ind}var {_sep_hold}: String = String({_sep_e})")
+                            setup_lines.append(f"{ind}if {_sep_hold}.byte_length() == 0:")
+                            setup_lines.append(f'{ind}    raise Error("HOTLOOP_VALUE_ERROR: empty separator")')
+                            setup_lines.append(f"{ind}var {_sep_sl} = StringSlice(unsafe_from_utf8=Span(unsafe_ptr={_sep_hold}.as_bytes().unsafe_ptr(), length={_sep_hold}.byte_length()))")
+                            _pos_v = self._next_tmp("_sp_pos")
+                            _more_v = self._next_tmp("_sp_more")
+                            setup_lines.append(f"{ind}var {_pos_v}: Int = 0")
+                            setup_lines.append(f"{ind}var {_more_v}: Bool = True")
+                            header_line = f"{ind}while {_more_v}:"
+                            body_prefix.append(f"{ind}    var {t_bind}: _StrView = _utf8_next_split_view({_rn}, {_sep_sl}, {_pos_v}, {_more_v})")
+                            bound_types.append((t_bind, "_StrView"))
+                            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
                         _sl_v = _emit_lazy_src_slice()
                         _sep_hold = self._next_tmp("_sp_seph")
                         _sep_sl = self._next_tmp("_sp_sep")
@@ -7522,16 +7830,105 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 self._pre_stmt_lines.append(f'{ind}    raise Error("HOTLOOP_VALUE_ERROR: {kind}() iterable argument is empty")')
         return res_v
 
+    @staticmethod
+    def _name_used_in_stmts(var_name: str, stmts: List[ast.stmt]) -> bool:
+        for st in stmts:
+            for nd in ast.walk(st):
+                if isinstance(nd, ast.Name) and nd.id == var_name:
+                    return True
+        return False
+
     def _emit_stmt_block(self, stmts: List[ast.stmt]) -> List[str]:
         out: List[str] = []
         i = 0
         n = len(stmts)
         while i < n:
-            fused = self._try_fuse_dict_setdefault_pair(stmts[i], stmts[i + 1]) if i + 1 < n else None
-            if fused is not None:
-                out.append(fused)
-                i += 2
-                continue
+            if i + 1 < n:
+                fused = self._try_fuse_dict_setdefault_pair(stmts[i], stmts[i + 1])
+                if fused is not None:
+                    out.append(fused)
+                    i += 2
+                    continue
+                # Fuse `rows = src.split(sep)` + `for x in rows:` when rows is not used after the loop
+                s1, s2 = stmts[i], stmts[i + 1]
+                if isinstance(s2, ast.For) and isinstance(s2.iter, ast.Name) and not s2.orelse:
+                    tgt_n = None
+                    val_call = None
+                    if isinstance(s1, ast.Assign) and len(s1.targets) == 1 and isinstance(s1.targets[0], ast.Name) and isinstance(s1.value, ast.Call):
+                        tgt_n, val_call = s1.targets[0].id, s1.value
+                    elif isinstance(s1, ast.AnnAssign) and isinstance(s1.target, ast.Name) and isinstance(s1.value, ast.Call):
+                        tgt_n, val_call = s1.target.id, s1.value
+                    if (
+                        tgt_n is not None
+                        and tgt_n == s2.iter.id
+                        and not self._name_used_in_stmts(tgt_n, stmts[i + 2:])
+                        and isinstance(val_call.func, ast.Attribute)
+                        and val_call.func.attr in ("split", "splitlines")
+                        and not any(isinstance(nd, ast.Name) and nd.id == tgt_n for nd in ast.walk(ast.Module(body=s2.body, type_ignores=[])))
+                    ):
+                        # Only safe if tgt_n wasn't previously bound in an outer scope that reads it later
+                        if not any(tgt_n in sc for sc in self.scopes):
+                            rewritten_for = ast.For(
+                                target=s2.target,
+                                iter=val_call,
+                                body=s2.body,
+                                orelse=s2.orelse,
+                                type_comment=getattr(s2, "type_comment", None),
+                            )
+                            ast.copy_location(rewritten_for, s2)
+                            out.append(self.visit_stmt(rewritten_for))
+                            i += 2
+                            continue
+                # Fuse `norm = line.replace(c1, c2)` + `parts = norm.split(c2)` when norm is unused after s2
+                if isinstance(s2, (ast.Assign, ast.AnnAssign)):
+                    n1_tgt = None
+                    n1_val = None
+                    if isinstance(s1, ast.Assign) and len(s1.targets) == 1 and isinstance(s1.targets[0], ast.Name):
+                        n1_tgt, n1_val = s1.targets[0].id, s1.value
+                    elif isinstance(s1, ast.AnnAssign) and isinstance(s1.target, ast.Name):
+                        n1_tgt, n1_val = s1.target.id, s1.value
+                    n2_val = s2.value
+                    if (
+                        n1_tgt is not None
+                        and not any(n1_tgt in sc for sc in self.scopes)
+                        and isinstance(n1_val, ast.Call)
+                        and isinstance(n1_val.func, ast.Attribute)
+                        and n1_val.func.attr == "replace"
+                        and not n1_val.keywords
+                        and len(n1_val.args) == 2
+                        and isinstance(n1_val.args[0], ast.Constant)
+                        and isinstance(n1_val.args[0].value, str)
+                        and len(n1_val.args[0].value) == 1
+                        and ord(n1_val.args[0].value) < 128
+                        and isinstance(n1_val.args[1], ast.Constant)
+                        and isinstance(n1_val.args[1].value, str)
+                        and len(n1_val.args[1].value) == 1
+                        and ord(n1_val.args[1].value) < 128
+                        and isinstance(n2_val, ast.Call)
+                        and isinstance(n2_val.func, ast.Attribute)
+                        and n2_val.func.attr == "split"
+                        and not n2_val.keywords
+                        and len(n2_val.args) == 1
+                        and isinstance(n2_val.func.value, ast.Name)
+                        and n2_val.func.value.id == n1_tgt
+                        and isinstance(n2_val.args[0], ast.Constant)
+                        and n2_val.args[0].value == n1_val.args[1].value
+                        and not self._name_used_in_stmts(n1_tgt, stmts[i + 2:])
+                    ):
+                        chained = ast.Call(
+                            func=ast.Attribute(value=n1_val, attr="split", ctx=ast.Load()),
+                            args=n2_val.args,
+                            keywords=n2_val.keywords,
+                        )
+                        ast.copy_location(chained, n2_val)
+                        if isinstance(s2, ast.Assign):
+                            rewritten_s2 = ast.Assign(targets=s2.targets, value=chained)
+                        else:
+                            rewritten_s2 = ast.AnnAssign(target=s2.target, annotation=s2.annotation, value=chained, simple=s2.simple)
+                        ast.copy_location(rewritten_s2, s2)
+                        out.append(self.visit_stmt(rewritten_s2))
+                        i += 2
+                        continue
             out.append(self.visit_stmt(stmts[i]))
             i += 1
         return out
@@ -8100,6 +8497,31 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 mv = "^" if expr_code in self._owned_tmps else ".copy()"
                 return f"{decl_pfx}{expr_code}{mv}"
             py_type, mojo_type, elem_type = parse_type_annotation(node.annotation)
+            if (
+                var_name in self.safe_local_strview_vars
+                and mojo_type == "String"
+                and node.value is not None
+                and isinstance(node.value, ast.Call)
+                and isinstance(node.value.func, ast.Attribute)
+                and node.value.func.attr in ("strip", "lstrip", "rstrip")
+                and isinstance(node.value.func.value, ast.Name)
+                and self.var_types.get(node.value.func.value.id) == "_StrView"
+                and not node.value.keywords
+                and len(node.value.args) <= 1
+            ):
+                _st_attr = node.value.func.attr
+                _do_l = "True" if _st_attr in ("strip", "lstrip") else "False"
+                _do_r = "True" if _st_attr in ("strip", "rstrip") else "False"
+                _src_sv = self._resolve_var_name(node.value.func.value.id)
+                if not node.value.args or (isinstance(node.value.args[0], ast.Constant) and node.value.args[0].value is None):
+                    self.var_types[var_name] = "_StrView"
+                    self.scopes[-1].add(var_name)
+                    return f"{self.indent()}var {var_name}: _StrView = _utf8_strip_view({_src_sv}, {_do_l}, {_do_r}, False, '')"
+                elif self._infer_expr_mojo_type(node.value.args[0]) in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                    _c_sl = self._emit_utf8_slice_expr(node.value.args[0])
+                    self.var_types[var_name] = "_StrView"
+                    self.scopes[-1].add(var_name)
+                    return f"{self.indent()}var {var_name}: _StrView = _utf8_strip_view({_src_sv}, {_do_l}, {_do_r}, True, {_c_sl})"
             self.var_types[var_name] = mojo_type
 
             if node.value is None:
@@ -8579,6 +9001,36 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         expr_code = f"String(){reserve_call}"
                     else:
                         expr_code = f"String({repr(node.value.value)})"
+                elif (
+                    not is_declared
+                    and var_name in self.safe_local_strview_vars
+                    and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Attribute)
+                    and node.value.func.attr in ("strip", "lstrip", "rstrip")
+                    and isinstance(node.value.func.value, ast.Name)
+                    and self.var_types.get(node.value.func.value.id) == "_StrView"
+                    and not node.value.keywords
+                    and len(node.value.args) <= 1
+                ):
+                    _st_attr = node.value.func.attr
+                    _do_l = "True" if _st_attr in ("strip", "lstrip") else "False"
+                    _do_r = "True" if _st_attr in ("strip", "rstrip") else "False"
+                    _src_sv = self._resolve_var_name(node.value.func.value.id)
+                    if not node.value.args or (isinstance(node.value.args[0], ast.Constant) and node.value.args[0].value is None):
+                        self.var_types[var_name] = "_StrView"
+                        self.scopes[-1].add(var_name)
+                        return f"{self.indent()}var {var_name}: _StrView = _utf8_strip_view({_src_sv}, {_do_l}, {_do_r}, False, '')"
+                    elif self._infer_expr_mojo_type(node.value.args[0]) in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                        _c_sl = self._emit_utf8_slice_expr(node.value.args[0])
+                        self.var_types[var_name] = "_StrView"
+                        self.scopes[-1].add(var_name)
+                        return f"{self.indent()}var {var_name}: _StrView = _utf8_strip_view({_src_sv}, {_do_l}, {_do_r}, True, {_c_sl})"
+                    else:
+                        inferred_mt = self._infer_expr_mojo_type(node.value)
+                        norm_mt = "String"
+                        self.var_types[var_name] = norm_mt
+                        inferred_annot = ": String"
+                        expr_code = self.visit_expr(node.value)
                 elif isinstance(node.value, ast.Name) and self.var_types.get(node.value.id) in ("_PyStr", "_StrView", "_ByteSpan"):
                     self.var_types.setdefault(var_name, "String")
                     expr_code = f"{node.value.id}.to_string()"
