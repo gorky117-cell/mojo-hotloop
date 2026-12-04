@@ -115,6 +115,20 @@ def parse_type_annotation(node: Optional[ast.AST]) -> Tuple[str, str, Optional[s
 
     raise ASTTranspileError(f"Unsupported type annotation expression: {type(node).__name__}")
 
+
+def parse_local_dict_type(node: Optional[ast.AST]) -> Optional[Tuple[str, str, str]]:
+    """Parse local-only typed dict annotation (`dict[int|str, int|float|bool|str]`)."""
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in ("dict", "Dict"):
+        if isinstance(node.slice, ast.Tuple) and len(node.slice.elts) == 2:
+            try:
+                k_py, k_mj, k_el = parse_type_annotation(node.slice.elts[0])
+                v_py, v_mj, v_el = parse_type_annotation(node.slice.elts[1])
+            except ASTTranspileError:
+                return None
+            if k_el is None and v_el is None and k_py in ("int", "str") and v_py in ("int", "float", "bool", "str"):
+                return f"Dict[{k_mj}, {v_mj}]", k_mj, v_mj
+    return None
+
 CHECKED_HELPERS_MOJO = """# Checked Arithmetic and Error Signaling Helpers (Mojo 1.2.0)
 @no_inline
 def _raise_int_err(msg: StringLiteral) raises -> Int:
@@ -126,6 +140,10 @@ def _raise_math_err(msg: StringLiteral) raises -> Float64:
 
 @no_inline
 def _raise_pyobj_err(msg: StringLiteral) raises -> PyObjectPtr:
+    raise Error(msg)
+
+@no_inline
+def _raise_key_err(msg: StringLiteral) raises:
     raise Error(msg)
 
 @always_inline
@@ -512,6 +530,10 @@ def _len(l: List[_PyStr]) -> Int:
     return len(l)
 
 @always_inline
+def _len[K: KeyElement, V: Copyable](d: Dict[K, V]) -> Int:
+    return len(d)
+
+@always_inline
 def _bytes_is_ascii(ptr: UnsafePointer[UInt8, _], n: Int) -> Bool:
     var acc = SIMD[DType.uint8, 32](0)
     var k = 0
@@ -773,6 +795,10 @@ struct _PyStr(Sized, Copyable, Movable):
         return self.startswith(prefix.to_string())
 
     @always_inline
+    def startswith(self, prefix: _ByteSpan) -> Bool:
+        return self.startswith(prefix.to_string())
+
+    @always_inline
     def startswith(self, prefix: String, start: Int) -> Bool:
         if self._is_ascii:
             if self._ext_ptr:
@@ -796,6 +822,10 @@ struct _PyStr(Sized, Copyable, Movable):
 
     @always_inline
     def endswith(self, suffix: _PyStr) -> Bool:
+        return self.endswith(suffix.to_string())
+
+    @always_inline
+    def endswith(self, suffix: _ByteSpan) -> Bool:
         return self.endswith(suffix.to_string())
 
     @always_inline
@@ -1659,6 +1689,58 @@ struct _ByteSpan(Sized, ImplicitlyCopyable, Copyable, Movable):
         return out^
 
     @always_inline
+    def startswith(self, prefix: String) -> Bool:
+        var plen = prefix.byte_length()
+        if plen > self._len:
+            return False
+        var p = prefix.as_bytes().unsafe_ptr()
+        for k in range(plen):
+            if self._ptr[unsafe_offset=self._start + k] != p[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def startswith(self, prefix: _ByteSpan) -> Bool:
+        var plen = prefix._len
+        if plen > self._len:
+            return False
+        for k in range(plen):
+            if self._ptr[unsafe_offset=self._start + k] != prefix._ptr[unsafe_offset=prefix._start + k]:
+                return False
+        return True
+
+    @always_inline
+    def startswith(self, prefix: _PyStr) -> Bool:
+        return self.startswith(prefix.to_string())
+
+    @always_inline
+    def endswith(self, suffix: String) -> Bool:
+        var slen = suffix.byte_length()
+        if slen > self._len:
+            return False
+        var p = suffix.as_bytes().unsafe_ptr()
+        var off = self._start + self._len - slen
+        for k in range(slen):
+            if self._ptr[unsafe_offset=off + k] != p[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def endswith(self, suffix: _ByteSpan) -> Bool:
+        var slen = suffix._len
+        if slen > self._len:
+            return False
+        var off = self._start + self._len - slen
+        for k in range(slen):
+            if self._ptr[unsafe_offset=off + k] != suffix._ptr[unsafe_offset=suffix._start + k]:
+                return False
+        return True
+
+    @always_inline
+    def endswith(self, suffix: _PyStr) -> Bool:
+        return self.endswith(suffix.to_string())
+
+    @always_inline
     def to_string(self) -> String:
         if self._len <= 0:
             return String()
@@ -1946,14 +2028,14 @@ def _py_cps_count(s_cps: List[Codepoint], sub_cps: List[Codepoint], has_s: Bool,
     return cnt
 
 @always_inline
-def _py_cps_index(s_cps: List[Codepoint], sub_cps: List[Codepoint], has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) raises -> Int:
+def _py_cps_find(s_cps: List[Codepoint], sub_cps: List[Codepoint], has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) -> Int:
     var n = len(s_cps)
     var m = len(sub_cps)
     var b = _py_adj_bounds(has_s, s_in, has_e, e_in, n)
     var s_c = b[0]
     var e_c = b[1]
     if s_c > e_c:
-        raise Error("HOTLOOP_VALUE_ERROR: substring not found")
+        return -1
     if m == 0:
         return s_c
     var limit = e_c - m
@@ -1967,7 +2049,181 @@ def _py_cps_index(s_cps: List[Codepoint], sub_cps: List[Codepoint], has_s: Bool,
         if ok:
             return i
         i += 1
-    raise Error("HOTLOOP_VALUE_ERROR: substring not found")
+    return -1
+
+@always_inline
+def _py_cps_rfind(s_cps: List[Codepoint], sub_cps: List[Codepoint], has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) -> Int:
+    var n = len(s_cps)
+    var m = len(sub_cps)
+    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, n)
+    var s_c = b[0]
+    var e_c = b[1]
+    if s_c > e_c:
+        return -1
+    if m == 0:
+        return e_c
+    var i = e_c - m
+    while i >= s_c:
+        var ok = True
+        for k in range(m):
+            if s_cps[i + k] != sub_cps[k]:
+                ok = False
+                break
+        if ok:
+            return i
+        i -= 1
+    return -1
+
+@always_inline
+def _py_cps_index(s_cps: List[Codepoint], sub_cps: List[Codepoint], has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) raises -> Int:
+    var idx = _py_cps_find(s_cps, sub_cps, has_s, s_in, has_e, e_in)
+    if idx < 0:
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: substring not found")
+    return idx
+
+@always_inline
+def _py_cps_rindex(s_cps: List[Codepoint], sub_cps: List[Codepoint], has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) raises -> Int:
+    var idx = _py_cps_rfind(s_cps, sub_cps, has_s, s_in, has_e, e_in)
+    if idx < 0:
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: substring not found")
+    return idx
+
+@always_inline
+def _bs_contains_lit(s: _ByteSpan, lptr: UnsafePointer[UInt8, _], m: Int) -> Bool:
+    if m == 0:
+        return True
+    var n = s._len
+    if m > n:
+        return False
+    var limit = n - m
+    var sp = s._ptr
+    var base = s._start
+    var first = lptr[unsafe_offset=0]
+    for i in range(limit + 1):
+        if sp[unsafe_offset=base + i] == first:
+            var ok = True
+            for k in range(1, m):
+                if sp[unsafe_offset=base + i + k] != lptr[unsafe_offset=k]:
+                    ok = False
+                    break
+            if ok:
+                return True
+    return False
+
+@always_inline
+def _py_range_contains_int(v: Int, start: Int, stop: Int, step: Int) raises -> Bool:
+    if step == 0:
+        _ = _raise_int_err("HOTLOOP_VALUE_ERROR: range() arg 3 must not be zero")
+    if step > 0:
+        if v < start or v >= stop:
+            return False
+        return (Int128(v) - Int128(start)) % Int128(step) == 0
+    if v > start or v <= stop:
+        return False
+    return (Int128(start) - Int128(v)) % Int128(-step) == 0
+
+@always_inline
+def _py_range_contains_float(v: Float64, start: Int, stop: Int, step: Int) raises -> Bool:
+    if step == 0:
+        _ = _raise_int_err("HOTLOOP_VALUE_ERROR: range() arg 3 must not be zero")
+    if not math.isfinite(v) or math.trunc(v) != v:
+        return False
+    if v < -9223372036854775808.0 or v > 9223372036854774784.0:
+        return False
+    return _py_range_contains_int(Int(v), start, stop, step)
+
+@always_inline
+def _py_list_contains_int(xs: List[Int], v: Int) -> Bool:
+    for k in range(len(xs)):
+        if xs[k] == v:
+            return True
+    return False
+
+@always_inline
+def _py_ptr_contains_int(xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, v: Int) -> Bool:
+    for k in range(n):
+        if xs[unsafe_offset=k] == v:
+            return True
+    return False
+
+@always_inline
+def _py_list_contains_float_of_int(xs: List[Int], v: Float64) -> Bool:
+    if not math.isfinite(v) or math.trunc(v) != v or v < -9223372036854775808.0 or v > 9223372036854774784.0:
+        return False
+    return _py_list_contains_int(xs, Int(v))
+
+@always_inline
+def _py_list_contains_float(xs: List[Float64], v: Float64) raises -> Bool:
+    if v != v:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: NaN identity check requires Python")
+    for k in range(len(xs)):
+        if xs[k] == v:
+            return True
+    return False
+
+@always_inline
+def _py_ptr_contains_float(xs: UnsafePointer[Float64, ImmUntrackedOrigin], n: Int, v: Float64) raises -> Bool:
+    if v != v:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: NaN identity check requires Python")
+    for k in range(n):
+        if xs[unsafe_offset=k] == v:
+            return True
+    return False
+
+@always_inline
+def _py_list_contains_bool(xs: List[Bool], v: Int) -> Bool:
+    for k in range(len(xs)):
+        if (1 if xs[k] else 0) == v:
+            return True
+    return False
+
+@always_inline
+def _py_list_contains_str(xs: List[String], v: String) -> Bool:
+    for k in range(len(xs)):
+        if xs[k] == v:
+            return True
+    return False
+
+@always_inline
+def _py_list_contains_pystr(xs: List[_PyStr], v: String) -> Bool:
+    for k in range(len(xs)):
+        if _py_pystr_eq(xs[k], v):
+            return True
+    return False
+
+@always_inline
+def _py_dict_get_req[K: KeyElement, V: Copyable](d: Dict[K, V], k: K) raises -> V:
+    try:
+        return d[k].copy()
+    except:
+        _raise_key_err("HOTLOOP_KEY_ERROR: key not found")
+        raise Error("HOTLOOP_KEY_ERROR: key not found")
+
+@always_inline
+def _py_dict_get_def[K: KeyElement, V: Copyable](d: Dict[K, V], k: K, default_v: V) -> V:
+    try:
+        return d[k].copy()
+    except:
+        return default_v.copy()
+
+@always_inline
+def _py_dict_pop_req[K: KeyElement & Deinitable, V: Copyable](mut d: Dict[K, V], k: K) raises -> V:
+    if k not in d:
+        _raise_key_err("HOTLOOP_KEY_ERROR: key not found")
+    return d.pop(k)
+
+@always_inline
+def _py_dict_pop_def[K: KeyElement & Deinitable, V: Copyable](mut d: Dict[K, V], k: K, default_v: V) -> V:
+    if k in d:
+        try:
+            return d.pop(k)
+        except:
+            pass
+    return default_v.copy()
+
+@always_inline
+def _py_bool[K: KeyElement, V: Copyable](d: Dict[K, V]) -> Bool:
+    return len(d) > 0
 
 @always_inline
 def _py_list_count_int(xs: List[Int], v: Int) -> Int:
@@ -2194,6 +2450,13 @@ def _is_ptr_safe_arg(func_def: ast.FunctionDef, arg_name: str) -> bool:
                 and not isinstance(parent.slice, ast.Slice)
             ):
                 continue
+            if (
+                isinstance(parent, ast.Compare)
+                and parent.left is not node
+                and len(parent.ops) == len(parent.comparators)
+                and all(comp is not node or isinstance(op, (ast.In, ast.NotIn)) for op, comp in zip(parent.ops, parent.comparators))
+            ):
+                continue
             return False
     return True
 
@@ -2403,6 +2666,13 @@ def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> boo
                 and parent.value is node
                 and isinstance(parent.ctx, ast.Load)
                 and not isinstance(parent.slice, ast.Slice)
+            ):
+                continue
+            if (
+                isinstance(parent, ast.Compare)
+                and parent.left is not node
+                and len(parent.ops) == len(parent.comparators)
+                and all(comp is not node or isinstance(op, (ast.In, ast.NotIn)) for op, comp in zip(parent.ops, parent.comparators))
             ):
                 continue
             return False
@@ -3333,6 +3603,47 @@ class MojoASTTranspiler:
         return captured, res
 
     @staticmethod
+    def _parse_dict_mojo_kv(mojo_t: Optional[str]) -> Optional[Tuple[str, str]]:
+        if mojo_t and mojo_t.startswith("Dict[") and mojo_t.endswith("]") and "," in mojo_t:
+            inner = mojo_t[5:-1]
+            k_t, v_t = [p.strip() for p in inner.split(",", 1)]
+            return k_t, v_t
+        return None
+
+    def _coerce_dict_key(self, key_node: ast.expr, k_mj: str) -> str:
+        kt = self._infer_expr_mojo_type(key_node)
+        kc = self.visit_expr(key_node)
+        if k_mj == "Int":
+            if kt == "Int":
+                return kc
+            if kt == "Bool":
+                return f"(1 if {kc} else 0)"
+            raise ASTTranspileError(f"Incompatible dict key type '{kt}' for int key")
+        if k_mj == "String":
+            if kt == "String":
+                return f"{kc}.copy()" if isinstance(key_node, ast.Name) else kc
+            if kt in ("_PyStr", "_ByteSpan"):
+                return f"{kc}.to_string()"
+            if kt == "Codepoint":
+                return f"String({kc})"
+            raise ASTTranspileError(f"Incompatible dict key type '{kt}' for str key")
+        raise ASTTranspileError(f"Unsupported dict key type '{k_mj}'")
+
+    def _analyze_dict_iter(self, iter_node: ast.AST) -> Optional[Tuple[str, ast.expr, str, str]]:
+        if isinstance(iter_node, ast.Call) and isinstance(iter_node.func, ast.Attribute) and not iter_node.args and not iter_node.keywords:
+            if iter_node.func.attr in ("keys", "values", "items"):
+                dt = self._infer_expr_mojo_type(iter_node.func.value)
+                kv = self._parse_dict_mojo_kv(dt)
+                if kv is not None:
+                    return iter_node.func.attr, iter_node.func.value, kv[0], kv[1]
+        if isinstance(iter_node, ast.expr):
+            dt = self._infer_expr_mojo_type(iter_node)
+            kv = self._parse_dict_mojo_kv(dt)
+            if kv is not None:
+                return "keys", iter_node, kv[0], kv[1]
+        return None
+
+    @staticmethod
     def _normalize_list_elem_type(mojo_t: Optional[str]) -> Optional[str]:
         if mojo_t in ("_PyStr", "Codepoint", "_ByteSpan", "_ByteBuf"):
             return "String"
@@ -3403,6 +3714,18 @@ class MojoASTTranspiler:
                 for sub_t, sub_seq in zip(tgt.elts, zip_info[0]):
                     _bind_comp_target(sub_t, sub_seq)
                 return
+            d_iter = self._analyze_dict_iter(it_node)
+            if d_iter is not None and d_iter[0] == "items" and isinstance(tgt, (ast.Tuple, ast.List)) and len(tgt.elts) == 2:
+                _, _, k_t, v_t = d_iter
+                if isinstance(tgt.elts[0], ast.Name):
+                    tmp_k = f"__tc_{tgt.elts[0].id}"
+                    self._comp_var_map[tgt.elts[0].id] = tmp_k
+                    self.var_types[tmp_k] = k_t
+                if isinstance(tgt.elts[1], ast.Name):
+                    tmp_v = f"__tc_{tgt.elts[1].id}"
+                    self._comp_var_map[tgt.elts[1].id] = tmp_v
+                    self.var_types[tmp_v] = v_t
+                return
             if isinstance(tgt, ast.Name):
                 it_t = self._infer_expr_mojo_type(it_node)
                 elem_t = self._iter_elem_mojo_type(it_node, it_t) or "Int"
@@ -3429,6 +3752,15 @@ class MojoASTTranspiler:
             return "Codepoint"
         if iter_t and iter_t.startswith("List[") and iter_t.endswith("]"):
             return iter_t[5:-1]
+        d_iter = self._analyze_dict_iter(iter_node)
+        if d_iter is not None:
+            dkind, _, k_t, v_t = d_iter
+            if dkind == "keys":
+                return k_t
+            if dkind == "values":
+                return v_t
+        if isinstance(iter_node, ast.Tuple) and iter_node.elts:
+            return self._normalize_list_elem_type(self._infer_expr_mojo_type(iter_node.elts[0]))
         if iter_t and iter_t.startswith("StaticTuple[") and "," in iter_t:
             return iter_t[12:iter_t.index(",")].strip()
         if iter_t and iter_t.startswith("UnsafePointer["):
@@ -3487,6 +3819,9 @@ class MojoASTTranspiler:
             return self._normalize_list_elem_type(bt or et)
         if isinstance(node, ast.Subscript):
             vt = self._infer_expr_mojo_type(node.value)
+            kv = self._parse_dict_mojo_kv(vt)
+            if kv is not None:
+                return kv[1]
             if isinstance(node.slice, ast.Slice):
                 return "String" if vt in ("String", "_PyStr", "_ByteSpan") else vt
             if vt in ("String", "_PyStr", "_ByteSpan"):
@@ -3503,6 +3838,26 @@ class MojoASTTranspiler:
                 lambda: self._normalize_list_elem_type(self._infer_expr_mojo_type(node.elt)),
             )
             return f"List[{elt_t}]" if elt_t else None
+        if isinstance(node, ast.Dict):
+            if not node.keys or not node.values:
+                return None
+            kt = self._normalize_list_elem_type(self._infer_expr_mojo_type(node.keys[0]))
+            vt = self._normalize_list_elem_type(self._infer_expr_mojo_type(node.values[0]))
+            if kt in ("Int", "String") and vt in ("Int", "Float64", "Bool", "String"):
+                return f"Dict[{kt}, {vt}]"
+            return None
+        if isinstance(node, ast.DictComp):
+            kt = self._with_comp_type_bindings(
+                node.generators,
+                lambda: self._normalize_list_elem_type(self._infer_expr_mojo_type(node.key)),
+            )
+            vt = self._with_comp_type_bindings(
+                node.generators,
+                lambda: self._normalize_list_elem_type(self._infer_expr_mojo_type(node.value)),
+            )
+            if kt in ("Int", "String") and vt in ("Int", "Float64", "Bool", "String"):
+                return f"Dict[{kt}, {vt}]"
+            return None
         if isinstance(node, ast.GeneratorExp):
             return self._with_comp_type_bindings(node.generators, lambda: self._infer_expr_mojo_type(node.elt))
         if isinstance(node, ast.Call):
@@ -3560,10 +3915,14 @@ class MojoASTTranspiler:
                     return "Bool" if node.func.attr in ("isnan", "isinf") else "Float64"
                 if node.func.attr in ("startswith", "endswith"):
                     return "Bool"
-                if node.func.attr in ("count", "index"):
+                if node.func.attr in ("count", "index", "find", "rfind", "rindex"):
                     return "Int"
                 if node.func.attr == "join":
                     return "String"
+                if node.func.attr in ("get", "pop"):
+                    kv = self._parse_dict_mojo_kv(self._infer_expr_mojo_type(node.func.value))
+                    if kv is not None:
+                        return kv[1]
         return None
 
     def _expr_is_float64(self, node: ast.expr) -> bool:
@@ -4183,6 +4542,8 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                 "raise ", "_checked_", "_raise_", "_capi_", "_py_int", "_py_ord", "_py_chr",
                 "_str_", "String", "_PyStr", "_ByteBuf", ".get_cp(", ".get_ord(",
                 ".slice_step(", ".to_pyobject_ptr(", "_unqualified_math", "PythonObject", "_hl_mat",
+                "_py_ptr_contains_float", "_py_list_contains_float", "_py_ptr_index_",
+                "_py_list_index_", "_py_dict_", "_py_cps_rindex",
             )
             _no_raise_markers = not any(m in ptr_body_code for m in _RAISE_MARKERS)
             _called_mods = re.findall(r"\b(_(?:ptr|native)_[A-Za-z0-9_]+)\s*\(", ptr_body_code)
@@ -4688,6 +5049,39 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             return [],self.visit_expr(node),tag,slot
         if kind=="value":
             return [],self.visit_expr(node),"-1","-1"
+        if kind=="ifexp":
+            res_t=self._infer_expr_mojo_type(node) or "Int"
+            bt=self._infer_expr_mojo_type(node.body)
+            et=self._infer_expr_mojo_type(node.orelse)
+            if res_t in ("_PyStr", "_ByteSpan") and bt != et:
+                res_t="String"
+            cond_c=self._emit_cond_expr(node.test)
+            result,tag,slot=(plan.temporary() for _ in range(3))
+            lines=[emit(f"var {result}: {res_t}"), emit(f"var {tag}: Int = -1"), emit(f"var {slot}: Int = -1")]
+            self.indent_level += 1
+            try:
+                blines, bval, btag, bslot = self._origin_expr(node.body)
+                elines, eval_, etag, eslot = self._origin_expr(node.orelse)
+            finally:
+                self.indent_level -= 1
+            bc=self._coerce_typed_val(bval, bt, res_t)
+            ec=self._coerce_typed_val(eval_, et, res_t)
+            if bval in self._owned_tmps and bc == bval:
+                bc=f"{bc}^"
+            elif (res_t == "String" or res_t.startswith(("List[", "Dict["))) and isinstance(node.body, ast.Name) and bc == bval:
+                bc=f"{bc}.copy()"
+            if eval_ in self._owned_tmps and ec == eval_:
+                ec=f"{ec}^"
+            elif (res_t == "String" or res_t.startswith(("List[", "Dict["))) and isinstance(node.orelse, ast.Name) and ec == eval_:
+                ec=f"{ec}.copy()"
+            lines.append(emit(f"if {cond_c}:"))
+            lines.extend(blines)
+            lines.extend([emit(f"    {result} = {bc}"), emit(f"    {tag} = {btag}"), emit(f"    {slot} = {bslot}")])
+            lines.append(emit("else:"))
+            lines.extend(elines)
+            lines.extend([emit(f"    {result} = {ec}"), emit(f"    {tag} = {etag}"), emit(f"    {slot} = {eslot}")])
+            self.var_types[result]=res_t
+            return lines,result,tag,slot
         if kind=="item":
             index=plan.temporary()
             container=source.value.id
@@ -4882,13 +5276,15 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 
         def _hold_if_needed(src_node: ast.expr, tag_pfx: str) -> Tuple[str, Optional[str]]:
             expr_s = self.visit_expr(src_node)
-            is_plain_name = isinstance(src_node, ast.Name) and src_node.id not in self._comp_var_map
-            if not is_plain_name or expr_s in self._owned_tmps:
+            is_comp_alias = isinstance(src_node, ast.Name) and src_node.id in self._comp_var_map
+            if not isinstance(src_node, ast.Name) or expr_s in self._owned_tmps:
                 hvar = self._next_tmp(tag_pfx)
-                mv = "^" if expr_s in self._owned_tmps else ""
+                src_t = self._infer_expr_mojo_type(src_node)
+                is_non_ic = src_t in ("String", "_PyStr") or (src_t is not None and src_t.startswith(("List[", "Dict[")))
+                mv = "^" if expr_s in self._owned_tmps else (".copy()" if is_non_ic else "")
                 setup_lines.append(f"{ind}var {hvar} = {expr_s}{mv}")
                 return hvar, None
-            return expr_s, src_node.id  # type: ignore[union-attr]
+            return expr_s, (None if is_comp_alias else src_node.id)  # type: ignore[union-attr]
 
         def _bind_seq_var(tgt_orig: str, acc_expr: str, elem_t: str, seq_name: Optional[str]) -> None:
             tgt_v = _emit_name(tgt_orig)
@@ -4945,6 +5341,44 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 else:
                     setup_lines.append(f"{ind}var {cp_v} = {seq_expr}.codepoints()")
                 return f"len({cp_v})", "Codepoint", (lambda k, cv=cp_v: f"{cv}[{k}]"), None
+
+            if isinstance(seq_node, ast.Tuple):
+                if not seq_node.elts:
+                    return "0", "Int", (lambda k: "0"), None
+                elt_ts = [self._normalize_list_elem_type(self._infer_expr_mojo_type(e)) for e in seq_node.elts]
+                if "Float64" in elt_ts:
+                    elem_t = "Float64"
+                elif elt_ts[0] in ("Int", "Bool", "String") and all(t == elt_ts[0] or (elt_ts[0] in ("Int", "Bool") and t in ("Int", "Bool")) for t in elt_ts):
+                    elem_t = "Int" if "Int" in elt_ts else elt_ts[0]  # type: ignore[assignment]
+                else:
+                    raise ASTTranspileError(f"Unsupported heterogeneous tuple in {ctx_label}")
+                tp_l = self._next_tmp("_it_tpl")
+                setup_lines.append(f"{ind}var {tp_l} = List[{elem_t}](capacity={len(seq_node.elts)})")
+                for e in seq_node.elts:
+                    et = self._infer_expr_mojo_type(e)
+                    ec = self.visit_expr(e)
+                    coerced = self._coerce_typed_val(ec, et, elem_t)
+                    if ec in self._owned_tmps and coerced == ec:
+                        coerced = f"{coerced}^"
+                    elif elem_t == "String" and isinstance(e, ast.Name) and et == "String":
+                        coerced = f"{coerced}.copy()"
+                    setup_lines.append(f"{ind}{tp_l}.append({coerced})")
+                return f"len({tp_l})", elem_t, (lambda k, lv=tp_l: f"{lv}[{k}]"), None
+
+            d_iter = self._analyze_dict_iter(seq_node)
+            if d_iter is not None:
+                dkind, d_node, k_t, v_t = d_iter
+                if dkind == "items":
+                    raise ASTTranspileError(f"dict.items() not supported as nested sequence reader in {ctx_label}")
+                d_expr, _ = _hold_if_needed(d_node, "_it_d")
+                el_t = k_t if dkind == "keys" else v_t
+                dl_v = self._next_tmp("_it_dl")
+                setup_lines.append(f"{ind}var {dl_v} = List[{el_t}]()")
+                src_m = "keys()" if dkind == "keys" else "values()"
+                setup_lines.append(f"{ind}for _di_e in {d_expr}.{src_m}:")
+                item_push = "_di_e.copy()" if el_t == "String" else "_di_e"
+                setup_lines.append(f"{ind}    {dl_v}.append({item_push})")
+                return f"len({dl_v})", el_t, (lambda k, lv=dl_v: f"{lv}[{k}]"), None
 
             elem_t = self._iter_elem_mojo_type(seq_node, seq_t)
             if elem_t is None:
@@ -5128,6 +5562,26 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 body_prefix.append(f"{ind}    var {elem_v}: {elem_t} = {elem_acc}")
             return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
 
+        d_iter_direct = self._analyze_dict_iter(iter_node)
+        if d_iter_direct is not None and d_iter_direct[0] == "items":
+            if not (isinstance(target, (ast.Tuple, ast.List)) and len(target.elts) == 2 and isinstance(target.elts[0], ast.Name) and isinstance(target.elts[1], ast.Name)):
+                raise ASTTranspileError("dict.items() requires a 2-variable target (k, v)")
+            _, d_node, k_t, v_t = d_iter_direct
+            if target.elts[0].id == target.elts[1].id:
+                raise ASTTranspileError("dict.items() duplicate loop target variable requires Python")
+            k_v = _emit_name(target.elts[0].id)
+            v_v = _emit_name(target.elts[1].id)
+            bound_types.append((k_v, k_t))
+            bound_types.append((v_v, v_t))
+            d_expr, _ = _hold_if_needed(d_node, "_it_d")
+            it_entry = self._next_tmp("_de")
+            header_line = f"{ind}for {it_entry} in {d_expr}.items():"
+            k_acc = f"{it_entry}.key.copy()" if k_t == "String" else f"{it_entry}.key"
+            v_acc = f"{it_entry}.value.copy()" if v_t == "String" else f"{it_entry}.value"
+            body_prefix.append(f"{ind}    var {k_v}: {k_t} = {k_acc}")
+            body_prefix.append(f"{ind}    var {v_v}: {v_t} = {v_acc}")
+            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
+
         if not isinstance(target, ast.Name):
             raise ASTTranspileError("Only simple, enumerate(), or zip() loop targets are supported")
         t_orig = target.id
@@ -5144,6 +5598,28 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             header_line = f"{ind}for {t_bind} in range({', '.join(range_args)}):"
             bound_types.append((t_bind, "Int"))
             self._apply_range_bounds(t_bind, iter_node.args, t_orig not in body_mutated)
+            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
+
+        if d_iter_direct is not None and d_iter_direct[0] in ("keys", "values"):
+            dkind, d_node, k_t, v_t = d_iter_direct
+            d_expr, _ = _hold_if_needed(d_node, "_it_d")
+            el_t = k_t if dkind == "keys" else v_t
+            t_bind = _emit_name(t_orig)
+            bound_types.append((t_bind, el_t))
+            src_m = "keys()" if dkind == "keys" else "values()"
+            if el_t == "String":
+                it_entry = self._next_tmp("_de")
+                header_line = f"{ind}for {it_entry} in {d_expr}.{src_m}:"
+                body_prefix.append(f"{ind}    var {t_bind}: String = {it_entry}.copy()")
+            else:
+                header_line = f"{ind}for {t_bind} in {d_expr}.{src_m}:"
+            return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
+
+        if isinstance(iter_node, ast.Tuple):
+            len_expr, elem_t, acc_fn, sname = _prepare_seq_reader(iter_node, "tuple iteration")
+            k_v = self._next_tmp("_tpk")
+            header_line = f"{ind}for {k_v} in range({len_expr}):"
+            _bind_seq_var(t_orig, acc_fn(k_v), elem_t, sname)
             return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
 
         iter_t = self._infer_expr_mojo_type(iter_node)
@@ -5242,7 +5718,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
         return "0"
 
     def _coerce_typed_val(self, expr_code: str, src_mt: Optional[str], dst_t: str) -> str:
-        if src_mt == "_PyStr":
+        if src_mt in ("_PyStr", "_ByteSpan"):
             base = f"{expr_code}.to_string()" if dst_t == "String" else expr_code
         elif src_mt == "Codepoint" and dst_t == "String":
             base = f"String({expr_code})"
@@ -5255,6 +5731,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 return f"(1.0 if {base} else 0.0)"
         elif dst_t == "Int" and src_mt == "Bool":
             return f"(1 if {base} else 0)"
+        elif dst_t == "Bool" and src_mt != "Bool":
+            return f"_py_bool({base})"
         return base
 
     def _emit_iter_lowered(
@@ -5266,6 +5744,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
         acc_type: Optional[str] = None,
         default_arg: Optional[ast.expr] = None,
         key_arg: Optional[ast.expr] = None,
+        val_node: Optional[ast.expr] = None,
     ) -> str:
         ind = self.indent()
         res_v = self._next_tmp(f"_{kind}_r")
@@ -5279,6 +5758,11 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             self._pre_stmt_lines.append(f"{ind}var {res_v}: List[{elt_t}] = List[{elt_t}]()")
             self._owned_tmps.add(res_v)
             self.var_types[res_v] = f"List[{elt_t}]"
+        elif kind == "dictcomp":
+            dt_str = acc_type or "Dict[Int, Int]"
+            self._pre_stmt_lines.append(f"{ind}var {res_v}: {dt_str} = {dt_str}()")
+            self._owned_tmps.add(res_v)
+            self.var_types[res_v] = dt_str
         elif kind in ("any", "all"):
             init_b = "False" if kind == "any" else "True"
             self._pre_stmt_lines.append(f"{ind}var {res_v}: Bool = {init_b}")
@@ -5377,6 +5861,29 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         else:
                             append_arg = elt_code
                         self._pre_stmt_lines.append(f"{cur_ind}{res_v}.append({append_arg})")
+                    elif kind == "dictcomp":
+                        kv = self._parse_dict_mojo_kv(acc_type)
+                        assert kv is not None and val_node is not None
+                        k_mj, v_mj = kv
+                        k_mt = self._infer_expr_mojo_type(elt_node)
+                        k_coerced = self._coerce_typed_val(elt_code, k_mt, k_mj)
+                        if elt_code in self._owned_tmps and k_coerced == elt_code:
+                            k_bind = f"{k_coerced}^"
+                        elif k_mj == "String" and isinstance(elt_node, ast.Name) and k_mt == "String":
+                            k_bind = f"{k_coerced}.copy()"
+                        else:
+                            k_bind = k_coerced
+                        v_pre, v_code = self._capture_pre_stmt(lambda: self.visit_expr(val_node))
+                        self._pre_stmt_lines.extend(v_pre)
+                        v_mt = self._infer_expr_mojo_type(val_node)
+                        v_coerced = self._coerce_typed_val(v_code, v_mt, v_mj)
+                        if v_code in self._owned_tmps and v_coerced == v_code:
+                            v_bind = f"{v_coerced}^"
+                        elif v_mj == "String" and isinstance(val_node, ast.Name) and v_mt == "String":
+                            v_bind = f"{v_coerced}.copy()"
+                        else:
+                            v_bind = v_coerced
+                        self._pre_stmt_lines.append(f"{cur_ind}{res_v}[{k_bind}] = {v_bind}")
                     elif kind == "any":
                         self._pre_stmt_lines.append(f"{cur_ind}if _py_bool({elt_code}):")
                         self._pre_stmt_lines.append(f"{cur_ind}    {res_v} = True")
@@ -5913,6 +6420,39 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             if not isinstance(node.target, ast.Name):
                 raise ASTTranspileError("Annotated assignment target must be a simple variable name")
             var_name = node.target.id
+            local_dict = parse_local_dict_type(node.annotation)
+            if local_dict is not None:
+                mojo_type, d_km, d_vm = local_dict
+                self.var_types[var_name] = mojo_type
+                is_declared = any(var_name in s for s in self.scopes)
+                ind = self.indent()
+                if not is_declared:
+                    self.scopes[-1].add(var_name)
+                    decl_pfx = f"{ind}var {var_name}: {mojo_type} = "
+                else:
+                    decl_pfx = f"{ind}{var_name} = "
+                if node.value is None:
+                    if not is_declared:
+                        return f"{ind}var {var_name}: {mojo_type}"
+                    return f"{ind}{var_name} = {mojo_type}()"
+                if isinstance(node.value, ast.Dict):
+                    lines_d = [f"{decl_pfx}{mojo_type}()"]
+                    for k_n, v_n in zip(node.value.keys, node.value.values):
+                        if k_n is None:
+                            raise ASTTranspileError("Dict unpacking ** is not supported in native AST compilation")
+                        kc = self._coerce_dict_key(k_n, d_km)
+                        vt = self._infer_expr_mojo_type(v_n)
+                        vc = self.visit_expr(v_n)
+                        v_bind = self._coerce_typed_val(vc, vt, d_vm)
+                        if vc in self._owned_tmps and v_bind == vc:
+                            v_bind = f"{v_bind}^"
+                        elif d_vm == "String" and isinstance(v_n, ast.Name) and vt == "String":
+                            v_bind = f"{v_bind}.copy()"
+                        lines_d.append(f"{ind}{var_name}[{kc}] = {v_bind}")
+                    return "\n".join(lines_d)
+                expr_code = self.visit_expr(node.value)
+                mv = "^" if expr_code in self._owned_tmps else ".copy()"
+                return f"{decl_pfx}{expr_code}{mv}"
             py_type, mojo_type, elem_type = parse_type_annotation(node.annotation)
             self.var_types[var_name] = mojo_type
 
@@ -6193,6 +6733,23 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         return "\n".join(lines_u)
                 raise ASTTranspileError("Unsupported tuple unpacking expression")
             if isinstance(target, ast.Subscript):
+                arr_t = self._infer_expr_mojo_type(target.value)
+                kv = self._parse_dict_mojo_kv(arr_t)
+                if kv is not None:
+                    if isinstance(target.slice, ast.Slice):
+                        raise ASTTranspileError("Slice assignment is not supported on dict")
+                    d_km, d_vm = kv
+                    arr_expr = self.visit_expr(target.value)
+                    kc = self._coerce_dict_key(target.slice, d_km)
+                    vt = self._infer_expr_mojo_type(node.value)
+                    val_code = self.visit_expr(node.value)
+                    v_bind = self._coerce_typed_val(val_code, vt, d_vm)
+                    if val_code in self._owned_tmps and v_bind == val_code:
+                        v_bind = f"{v_bind}^"
+                    elif d_vm == "String" and isinstance(node.value, ast.Name) and vt == "String":
+                        v_bind = f"{v_bind}.copy()"
+                    self._invalidate_bounds(set())
+                    return f"{self.indent()}{arr_expr}[{kc}] = {v_bind}"
                 target_code = self.visit_expr(target)
                 expr_code = self.visit_expr(node.value)
                 if self._is_python_list(target.value):
@@ -6310,9 +6867,21 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 elif isinstance(node.value, ast.List):
                     inferred_list = _infer_list_mojo_type(node.value.elts)
                     expr_code = self.visit_expr(node.value)
+                    if expr_code in self._owned_tmps:
+                        expr_code = f"{expr_code}^"
                     if not is_declared and inferred_list:
                         self.var_types[var_name] = inferred_list
                         inferred_annot = f": {inferred_list}"
+                elif isinstance(node.value, (ast.Dict, ast.DictComp)):
+                    dt = self._infer_expr_mojo_type(node.value)
+                    if not dt:
+                        raise ASTTranspileError("Empty or untyped dict literal requires type annotation (e.g. d: dict[str, int] = {})")
+                    expr_code = self.visit_expr(node.value)
+                    if expr_code in self._owned_tmps:
+                        expr_code = f"{expr_code}^"
+                    if not is_declared:
+                        self.var_types[var_name] = dt
+                        inferred_annot = f": {dt}"
                 elif isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                     self.var_types.setdefault(var_name, "String")
                     if node.value.value == "":
@@ -6362,6 +6931,27 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     raise ASTTranspileError("Augmented subscript target must be a variable")
                 if isinstance(node.target.slice, ast.Slice):
                     raise ASTTranspileError("Slice augmented assignment is not supported")
+                arr_t = self._infer_expr_mojo_type(node.target.value)
+                kv = self._parse_dict_mojo_kv(arr_t)
+                if kv is not None:
+                    d_km, d_vm = kv
+                    arr_expr = self.visit_expr(node.target.value)
+                    kc = self._coerce_dict_key(node.target.slice, d_km)
+                    kt_tmp = self._next_tmp("_dk")
+                    cur_v_tmp = self._next_tmp("_dv")
+                    ind = self.indent()
+                    lines = [
+                        f"{ind}var {kt_tmp}: {d_km} = {kc}",
+                        f"{ind}var {cur_v_tmp}: {d_vm} = _py_dict_get_req({arr_expr}, {kt_tmp})",
+                    ]
+                    val_code = self.visit_expr(node.value)
+                    helper = next((h for cls, h in op_helper_map.items() if isinstance(node.op, cls)), None)
+                    if helper and d_vm in ("Int", "Float64", "String"):
+                        lines.append(f"{ind}{arr_expr}[{kt_tmp}] = {helper}({cur_v_tmp}, {val_code})")
+                    else:
+                        op = self.visit_op(node.op)
+                        lines.append(f"{ind}{arr_expr}[{kt_tmp}] = ({cur_v_tmp} {op} {val_code})")
+                    return "\n".join(lines)
                 arr_name = node.target.value.id
                 arr_type = self.var_types.get(arr_name)
                 idx_code = self.visit_expr(node.target.slice)
@@ -7183,6 +7773,15 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     idx_expr = f"{hlp}({idx}, {slen})"
                 raw_acc = f"{acc_tgt}[unsafe_offset={idx_expr}]" if use_uoff else f"{acc_tgt}[{idx_expr}]"
                 return f"Int({raw_acc})" if u8_sym is not None else raw_acc
+            val_t = self._infer_expr_mojo_type(node.value)
+            kv = self._parse_dict_mojo_kv(val_t)
+            if kv is not None:
+                if isinstance(node.slice, ast.Slice):
+                    raise ASTTranspileError("Slice is not supported on dict")
+                d_km, _ = kv
+                d_expr = self.visit_expr(node.value)
+                kc = self._coerce_dict_key(node.slice, d_km)
+                return f"_py_dict_get_req({d_expr}, {kc})"
             val = self.visit_expr(node.value)
             val_type = self.var_types.get(node.value.id) if isinstance(node.value, ast.Name) else None
             if val_type == "_ByteSpan":
@@ -7445,6 +8044,149 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 if sl_opt is not None:
                     return sl_opt
 
+            if len(node.ops) == 1 and isinstance(node.ops[0], (ast.In, ast.NotIn)):
+                is_not_in = isinstance(node.ops[0], ast.NotIn)
+                lhs_n = node.left
+                rhs_n = node.comparators[0]
+                lhs_t = self._infer_expr_mojo_type(lhs_n)
+                rhs_t = self._infer_expr_mojo_type(rhs_n)
+
+                def _wrap_in_res(expr_s: str) -> str:
+                    return f"(not ({expr_s}))" if is_not_in else expr_s
+
+                # 1. String containment: sub in s / sub not in s
+                if rhs_t in ("String", "_PyStr", "_ByteSpan", "Codepoint") and lhs_t in ("String", "_PyStr", "_ByteSpan", "Codepoint"):
+                    rhs_code = self.visit_expr(rhs_n)
+                    if rhs_t == "_ByteSpan" and isinstance(lhs_n, ast.Constant) and isinstance(lhs_n.value, str) and lhs_n.value.isascii():
+                        l_ptr = f"{repr(lhs_n.value)}.as_bytes().unsafe_ptr()"
+                        return _wrap_in_res(f"_bs_contains_lit({rhs_code}, {l_ptr}, {len(lhs_n.value)})")
+                    lhs_code = self.visit_expr(lhs_n)
+                    if rhs_t == "_ByteSpan" and lhs_t == "_ByteSpan":
+                        return _wrap_in_res(f"_bs_contains_lit({rhs_code}, {lhs_code}._ptr.unsafe_offset({lhs_code}._start), {lhs_code}._len)")
+                    r_arg = f"_py_cp_list_str(String({rhs_code}))" if rhs_t == "Codepoint" else (f"_py_cp_list_str({rhs_code})" if rhs_t == "String" else f"{rhs_code}.codepoints()")
+                    l_arg = f"_py_cp_list_str(String({lhs_code}))" if lhs_t == "Codepoint" else (f"_py_cp_list_str({lhs_code})" if lhs_t == "String" else f"{lhs_code}.codepoints()")
+                    return _wrap_in_res(f"(_py_cps_find({r_arg}, {l_arg}, False, 0, False, 0) >= 0)")
+
+                # 2. Range containment: v in range(...)
+                if isinstance(rhs_n, ast.Call) and isinstance(rhs_n.func, ast.Name) and rhs_n.func.id == "range" and not rhs_n.keywords and 1 <= len(rhs_n.args) <= 3:
+                    for ra in rhs_n.args:
+                        if self._infer_expr_mojo_type(ra) == "Float64":
+                            raise ASTTranspileError("range() integer step/bounds cannot be float")
+                    if len(rhs_n.args) == 1:
+                        r_s, r_e, r_st = "0", self.visit_expr(rhs_n.args[0]), "1"
+                    elif len(rhs_n.args) == 2:
+                        r_s, r_e, r_st = self.visit_expr(rhs_n.args[0]), self.visit_expr(rhs_n.args[1]), "1"
+                    else:
+                        r_s, r_e, r_st = self.visit_expr(rhs_n.args[0]), self.visit_expr(rhs_n.args[1]), self.visit_expr(rhs_n.args[2])
+                    lhs_code = self.visit_expr(lhs_n)
+                    if lhs_t == "Int":
+                        return _wrap_in_res(f"_py_range_contains_int({lhs_code}, {r_s}, {r_e}, {r_st})")
+                    if lhs_t == "Bool":
+                        return _wrap_in_res(f"_py_range_contains_int((1 if {lhs_code} else 0), {r_s}, {r_e}, {r_st})")
+                    if lhs_t == "Float64":
+                        return _wrap_in_res(f"_py_range_contains_float({lhs_code}, {r_s}, {r_e}, {r_st})")
+                    raise ASTTranspileError(f"Unsupported range membership operand type '{lhs_t}'")
+
+                # 3. Inline tuple / list literal containment: v in (a, b) / v in [a, b]
+                if isinstance(rhs_n, (ast.Tuple, ast.List)):
+                    if not rhs_n.elts:
+                        return "True" if is_not_in else "False"
+                    lhs_code = self.visit_expr(lhs_n)
+                    ind = self.indent()
+                    lv_tmp = self._next_tmp("_in_v")
+                    lt_m = lhs_t or "Int"
+                    if lt_m == "_PyStr":
+                        self._pre_stmt_lines.append(f"{ind}var {lv_tmp}: String = {lhs_code}.to_string()")
+                        lt_m = "String"
+                    elif lt_m == "_ByteSpan":
+                        self._pre_stmt_lines.append(f"{ind}var {lv_tmp}: String = {lhs_code}.to_string()")
+                        lt_m = "String"
+                    elif lt_m == "Codepoint":
+                        self._pre_stmt_lines.append(f"{ind}var {lv_tmp}: String = String({lhs_code})")
+                        lt_m = "String"
+                    else:
+                        bind_l = f"{lhs_code}.copy()" if lt_m == "String" and isinstance(lhs_n, ast.Name) else lhs_code
+                        self._pre_stmt_lines.append(f"{ind}var {lv_tmp}: {lt_m} = {bind_l}")
+                    disj = []
+                    for elt in rhs_n.elts:
+                        et = self._infer_expr_mojo_type(elt)
+                        ec = self.visit_expr(elt)
+                        if lt_m == "String" and et in ("_PyStr", "_ByteSpan"):
+                            disj.append(f"({lv_tmp} == {ec}.to_string())")
+                        elif lt_m == "String" and et == "Codepoint":
+                            disj.append(f"({lv_tmp} == String({ec}))")
+                        elif lt_m == "Float64" or et == "Float64":
+                            raise ASTTranspileError("Float tuple/list literal membership requires Python NaN identity check")
+                        elif lt_m == "Bool" and et == "Int":
+                            disj.append(f"((1 if {lv_tmp} else 0) == {ec})")
+                        elif lt_m == "Int" and et == "Bool":
+                            disj.append(f"({lv_tmp} == (1 if {ec} else 0))")
+                        elif lt_m == et:
+                            disj.append(f"({lv_tmp} == {ec})")
+                        else:
+                            raise ASTTranspileError("Incompatible element type in literal membership test")
+                    return _wrap_in_res(f"({' or '.join(disj)})")
+
+                # 4a. Typed dict key membership: k in d
+                kv_d = self._parse_dict_mojo_kv(rhs_t)
+                if kv_d is not None:
+                    d_km, _ = kv_d
+                    kc = self._coerce_dict_key(lhs_n, d_km)
+                    rhs_code = self.visit_expr(rhs_n)
+                    return _wrap_in_res(f"({kc} in {rhs_code})")
+
+                # 4. Typed list / active ptr buffer containment: v in xs
+                rhs_name = self._resolve_var_name(rhs_n.id) if isinstance(rhs_n, ast.Name) else None
+                if rhs_name and (rhs_name in self.stack_reused_lists or rhs_name in self.unicode_ptr_vars):
+                    raise ASTTranspileError("Membership test not supported on internal stack buffer")
+                is_ptr = bool(rhs_name and rhs_name in self.active_ptr_lens)
+                if is_ptr or (rhs_t and rhs_t.startswith("List[") and rhs_t.endswith("]")):
+                    elem_t = self._iter_elem_mojo_type(rhs_n, rhs_t)
+                    lhs_code = self.visit_expr(lhs_n)
+                    rhs_code = self.visit_expr(rhs_n)
+                    if elem_t == "Int":
+                        if lhs_t == "Int":
+                            call_s = f"_py_ptr_contains_int({rhs_code}, {self.active_ptr_lens[rhs_name]}, {lhs_code})" if is_ptr else f"_py_list_contains_int({rhs_code}, {lhs_code})"
+                            return _wrap_in_res(call_s)
+                        if lhs_t == "Bool":
+                            v_c = f"(1 if {lhs_code} else 0)"
+                            call_s = f"_py_ptr_contains_int({rhs_code}, {self.active_ptr_lens[rhs_name]}, {v_c})" if is_ptr else f"_py_list_contains_int({rhs_code}, {v_c})"
+                            return _wrap_in_res(call_s)
+                        if lhs_t == "Float64" and not is_ptr:
+                            return _wrap_in_res(f"_py_list_contains_float_of_int({rhs_code}, {lhs_code})")
+                        raise ASTTranspileError("Incompatible membership operand for list[int]")
+                    if elem_t == "Float64":
+                        if lhs_t == "Float64":
+                            v_c = lhs_code
+                        elif lhs_t == "Bool":
+                            v_c = f"(1.0 if {lhs_code} else 0.0)"
+                        elif lhs_t == "Int":
+                            # Guard exact float64 precision range before coercion
+                            ind = self.indent()
+                            iv_t = self._next_tmp("_in_iv")
+                            self._pre_stmt_lines.append(f"{ind}var {iv_t}: Int = {lhs_code}")
+                            self._pre_stmt_lines.append(f"{ind}if {iv_t} > 9007199254740992 or {iv_t} < -9007199254740992:")
+                            self._pre_stmt_lines.append(f'{ind}    _ = _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: large int float equality requires Python")')
+                            v_c = f"Float64({iv_t})"
+                        else:
+                            raise ASTTranspileError("Incompatible membership operand for list[float]")
+                        call_s = f"_py_ptr_contains_float({rhs_code}, {self.active_ptr_lens[rhs_name]}, {v_c})" if is_ptr else f"_py_list_contains_float({rhs_code}, {v_c})"
+                        return _wrap_in_res(call_s)
+                    if elem_t == "Bool":
+                        if lhs_t not in ("Int", "Bool"):
+                            raise ASTTranspileError("Incompatible membership operand for list[bool]")
+                        v_c = f"(1 if {lhs_code} else 0)" if lhs_t == "Bool" else lhs_code
+                        return _wrap_in_res(f"_py_list_contains_bool({rhs_code}, {v_c})")
+                    if elem_t in ("String", "_PyStr"):
+                        if lhs_t not in ("String", "_PyStr", "_ByteSpan", "Codepoint"):
+                            raise ASTTranspileError("Incompatible membership operand for list[str]")
+                        v_c = f"String({lhs_code})" if lhs_t == "Codepoint" else (f"{lhs_code}.to_string()" if lhs_t in ("_PyStr", "_ByteSpan") else lhs_code)
+                        helper_nm = "_py_list_contains_pystr" if elem_t == "_PyStr" else "_py_list_contains_str"
+                        return _wrap_in_res(f"{helper_nm}({rhs_code}, {v_c})")
+                    raise ASTTranspileError(f"Unsupported element type '{elem_t}' in membership test")
+
+                raise ASTTranspileError("Unsupported 'in' / 'not in' membership target")
+
             def _cmp_expr(n: ast.expr) -> str:
                 if isinstance(n, ast.Name) and self.var_types.get(n.id) == "_PyStr":
                     return f"{n.id}.to_string()"
@@ -7495,12 +8237,105 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             self.var_types[bo_v] = "Bool" if all_bool else (self._infer_expr_mojo_type(node.values[0]) or "Bool")
             return bo_v
 
+        elif isinstance(node, ast.IfExp):
+            res_t = self._infer_expr_mojo_type(node)
+            if res_t is None:
+                res_t = "Int"
+            bt = self._infer_expr_mojo_type(node.body)
+            et = self._infer_expr_mojo_type(node.orelse)
+            if res_t in ("_PyStr", "_ByteSpan") and bt != et:
+                res_t = "String"
+            cond_c = self._emit_cond_expr(node.test)
+            snap = self._snapshot_bounds()
+            try:
+                self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
+                self.indent_level += 1
+                try:
+                    pre_b, code_b = self._capture_pre_stmt(lambda: self.visit_expr(node.body))
+                finally:
+                    self.indent_level -= 1
+            finally:
+                self._restore_bounds(snap)
+            snap_e = self._snapshot_bounds()
+            try:
+                self._add_neg_cond_bounds(node.test, self.bound_facts, self.var_min_val)
+                self.indent_level += 1
+                try:
+                    pre_e, code_e = self._capture_pre_stmt(lambda: self.visit_expr(node.orelse))
+                finally:
+                    self.indent_level -= 1
+            finally:
+                self._restore_bounds(snap_e)
+            cb = self._coerce_typed_val(code_b, bt, res_t)
+            ce = self._coerce_typed_val(code_e, et, res_t)
+            is_owned_t = res_t == "String" or res_t.startswith(("List[", "Dict["))
+            if (
+                not pre_b
+                and not pre_e
+                and res_t in ("Int", "Float64", "Bool")
+                and isinstance(node.body, (ast.Constant, ast.Name))
+                and isinstance(node.orelse, (ast.Constant, ast.Name))
+            ):
+                return f"({cb} if {cond_c} else {ce})"
+            if code_b in self._owned_tmps and cb == code_b:
+                cb = f"{cb}^"
+            elif is_owned_t and isinstance(node.body, ast.Name) and cb == code_b:
+                cb = f"{cb}.copy()"
+            if code_e in self._owned_tmps and ce == code_e:
+                ce = f"{ce}^"
+            elif is_owned_t and isinstance(node.orelse, ast.Name) and ce == code_e:
+                ce = f"{ce}.copy()"
+            if_v = self._next_tmp("_ifexp")
+            ind = self.indent()
+            self._pre_stmt_lines.append(f"{ind}var {if_v}: {res_t}")
+            self._pre_stmt_lines.append(f"{ind}if {cond_c}:")
+            self._pre_stmt_lines.extend(pre_b)
+            self._pre_stmt_lines.append(f"{ind}    {if_v} = {cb}")
+            self._pre_stmt_lines.append(f"{ind}else:")
+            self._pre_stmt_lines.extend(pre_e)
+            self._pre_stmt_lines.append(f"{ind}    {if_v} = {ce}")
+            if is_owned_t:
+                self._owned_tmps.add(if_v)
+            self.var_types[if_v] = res_t
+            return if_v
+
         elif isinstance(node, ast.ListComp):
             lc_mt = self._infer_expr_mojo_type(node)
             if not (lc_mt and lc_mt.startswith("List[") and lc_mt.endswith("]")):
                 raise ASTTranspileError("Unable to infer typed element representation for list comprehension")
             elt_t = lc_mt[5:-1]
             return self._emit_iter_lowered("listcomp", node.generators, node.elt, acc_type=elt_t)
+
+        elif isinstance(node, ast.Dict):
+            dt = self._infer_expr_mojo_type(node)
+            kv = self._parse_dict_mojo_kv(dt)
+            if kv is None:
+                raise ASTTranspileError("Empty or untyped dict literal requires type annotation (e.g. d: dict[str, int] = {})")
+            d_km, d_vm = kv
+            ind = self.indent()
+            dv = self._next_tmp("_dict_lit")
+            self._pre_stmt_lines.append(f"{ind}var {dv}: {dt} = {dt}()")
+            for k_n, v_n in zip(node.keys, node.values):
+                if k_n is None:
+                    raise ASTTranspileError("Dict unpacking ** is not supported in native AST compilation")
+                kc = self._coerce_dict_key(k_n, d_km)
+                vt = self._infer_expr_mojo_type(v_n)
+                vc = self.visit_expr(v_n)
+                vb = self._coerce_typed_val(vc, vt, d_vm)
+                if vc in self._owned_tmps and vb == vc:
+                    vb = f"{vb}^"
+                elif d_vm == "String" and isinstance(v_n, ast.Name) and vt == "String":
+                    vb = f"{vb}.copy()"
+                self._pre_stmt_lines.append(f"{ind}{dv}[{kc}] = {vb}")
+            self._owned_tmps.add(dv)
+            self.var_types[dv] = dt  # type: ignore[assignment]
+            return dv
+
+        elif isinstance(node, ast.DictComp):
+            dt = self._infer_expr_mojo_type(node)
+            if not dt or self._parse_dict_mojo_kv(dt) is None:
+                raise ASTTranspileError("Unable to infer typed dict representation for dict comprehension")
+            return self._emit_iter_lowered("dictcomp", node.generators, node.key, acc_type=dt, val_node=node.value)
 
         elif isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
@@ -7703,6 +8538,31 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 elif node.func.attr == "clear":
                     obj = self.visit_expr(node.func.value)
                     return f"{obj}.clear()"
+                elif node.func.attr == "get":
+                    kv = self._parse_dict_mojo_kv(self._infer_expr_mojo_type(node.func.value))
+                    if kv is None or node.keywords or len(node.args) != 2:
+                        raise ASTTranspileError("dict.get() requires typed dict and 2 positional arguments (key, default)")
+                    d_km, d_vm = kv
+                    d_expr = self.visit_expr(node.func.value)
+                    kc = self._coerce_dict_key(node.args[0], d_km)
+                    dt = self._infer_expr_mojo_type(node.args[1])
+                    dc = self.visit_expr(node.args[1])
+                    db = self._coerce_typed_val(dc, dt, d_vm)
+                    return f"_py_dict_get_def({d_expr}, {kc}, {db})"
+                elif node.func.attr == "pop":
+                    kv = self._parse_dict_mojo_kv(self._infer_expr_mojo_type(node.func.value))
+                    if kv is not None:
+                        if node.keywords or not (1 <= len(node.args) <= 2):
+                            raise ASTTranspileError("dict.pop() expects 1 or 2 positional arguments")
+                        d_km, d_vm = kv
+                        d_expr = self.visit_expr(node.func.value)
+                        kc = self._coerce_dict_key(node.args[0], d_km)
+                        if len(node.args) == 1:
+                            return f"_py_dict_pop_req({d_expr}, {kc})"
+                        dt = self._infer_expr_mojo_type(node.args[1])
+                        dc = self.visit_expr(node.args[1])
+                        db = self._coerce_typed_val(dc, dt, d_vm)
+                        return f"_py_dict_pop_def({d_expr}, {kc}, {db})"
                 elif node.func.attr == "write":
                     obj = self.visit_expr(node.func.value)
                     arg = self.visit_expr(node.args[0])
@@ -7710,7 +8570,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 elif node.func.attr in ("startswith", "endswith"):
                     if len(node.args) < 1 or len(node.args) > 3:
                         raise ASTTranspileError(f"{node.func.attr}() expects 1 to 3 arguments")
+                    obj_t = self._infer_expr_mojo_type(node.func.value)
                     obj = self.visit_expr(node.func.value)
+                    if obj_t == "Codepoint":
+                        obj = f"String({obj})"
                     # Support tuple of prefixes/suffixes: line.startswith(('a', 'b'))
                     if isinstance(node.args[0], ast.Tuple):
                         tuple_elts = node.args[0].elts
@@ -7721,18 +8584,23 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         disjuncts = []
                         for elt in tuple_elts:
                             elt_expr = self.visit_expr(elt)
-                            elt_type = self.var_types.get(elt.id) if isinstance(elt, ast.Name) else None
-                            if elt_type == "_PyStr":
+                            elt_type = self._infer_expr_mojo_type(elt)
+                            if elt_type in ("_PyStr", "_ByteSpan"):
                                 elt_expr = f"{elt_expr}.to_string()"
+                            elif elt_type == "Codepoint":
+                                elt_expr = f"String({elt_expr})"
                             disjuncts.append(f"{obj}.{node.func.attr}({elt_expr}{rest_suffix})")
                         return f"({' or '.join(disjuncts)})"
 
                     arg_strs = []
-                    for a in node.args:
+                    for idx_a, a in enumerate(node.args):
                         a_expr = self.visit_expr(a)
-                        a_type = self.var_types.get(a.id) if isinstance(a, ast.Name) else None
-                        if a_type == "_PyStr":
-                            a_expr = f"{a_expr}.to_string()"
+                        a_type = self._infer_expr_mojo_type(a)
+                        if idx_a == 0:
+                            if a_type in ("_PyStr", "_ByteSpan"):
+                                a_expr = f"{a_expr}.to_string()"
+                            elif a_type == "Codepoint":
+                                a_expr = f"String({a_expr})"
                         arg_strs.append(a_expr)
                     return f"{obj}.{node.func.attr}({', '.join(arg_strs)})"
                 elif node.func.attr == "join":
@@ -7755,7 +8623,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     else:
                         parts_expr = self.visit_expr(parts_node)
                     return f"_str_join({sep_expr}, {parts_expr})"
-                elif node.func.attr in ("count", "index"):
+                elif node.func.attr in ("count", "index", "find", "rfind", "rindex"):
                     attr = node.func.attr
                     if node.keywords:
                         raise ASTTranspileError(f"{attr}() takes no keyword arguments")
@@ -7777,19 +8645,27 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     hs, sv = _opt_slice_bound(node.args[1]) if len(node.args) >= 2 else ("False", "0")
                     he, ev = _opt_slice_bound(node.args[2]) if len(node.args) >= 3 else ("False", "0")
 
-                    if recv_t in ("String", "_PyStr", "_ByteSpan"):
+                    if recv_t in ("String", "_PyStr", "_ByteSpan", "Codepoint"):
                         if not (1 <= len(node.args) <= 3):
                             raise ASTTranspileError(f"str.{attr}() expects 1 to 3 positional arguments")
                         sub_node = node.args[0]
                         sub_t = self._infer_expr_mojo_type(sub_node)
-                        if sub_t not in ("String", "_PyStr", "_ByteSpan"):
+                        if sub_t not in ("String", "_PyStr", "_ByteSpan", "Codepoint"):
                             raise ASTTranspileError(f"str.{attr}() substring argument must be str")
                         recv_code = self.visit_expr(recv_node)
                         sub_code = self.visit_expr(sub_node)
-                        s_arg = f"_py_cp_list_str({recv_code})" if recv_t == "String" else f"{recv_code}.codepoints()"
-                        sub_arg = f"_py_cp_list_str({sub_code})" if sub_t == "String" else f"{sub_code}.codepoints()"
-                        helper_nm = "_py_cps_count" if attr == "count" else "_py_cps_index"
+                        s_arg = f"_py_cp_list_str(String({recv_code}))" if recv_t == "Codepoint" else (f"_py_cp_list_str({recv_code})" if recv_t == "String" else f"{recv_code}.codepoints()")
+                        sub_arg = f"_py_cp_list_str(String({sub_code}))" if sub_t == "Codepoint" else (f"_py_cp_list_str({sub_code})" if sub_t == "String" else f"{sub_code}.codepoints()")
+                        helper_nm = {
+                            "count": "_py_cps_count",
+                            "index": "_py_cps_index",
+                            "find": "_py_cps_find",
+                            "rfind": "_py_cps_rfind",
+                            "rindex": "_py_cps_rindex",
+                        }[attr]
                         return f"{helper_nm}({s_arg}, {sub_arg}, {hs}, {sv}, {he}, {ev})"
+                    if attr in ("find", "rfind", "rindex"):
+                        raise ASTTranspileError(f"{attr}() is only supported on str")
 
                     is_ptr = bool(recv_name and recv_name in self.active_ptr_lens)
                     if is_ptr or (recv_t and recv_t.startswith("List[") and recv_t.endswith("]")):
@@ -7893,7 +8769,7 @@ _MOJO_STD_IMPORTS: Tuple[Tuple[str, Tuple[str, ...], bool], ...] = (
     ("from std.python._cpython", ("PyObjectPtr",), True),
     ("from std.python.bindings", ("PythonModuleBuilder",), True),
     ("from std.bit", ("count_trailing_zeros",), False),
-    ("from std.collections", ("List",), False),
+    ("from std.collections", ("Dict", "List",), False),
     ("from std.utils", ("StaticTuple",), False),
     ("from std.ffi", ("c_int", "c_double", "external_call"), False),
     ("from std.memory", ("Pointer", "UnsafePointer", "bitcast", "stack_allocation"), False),

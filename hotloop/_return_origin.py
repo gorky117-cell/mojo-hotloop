@@ -223,6 +223,12 @@ class ReturnOrigin:
                         if node.value.id in self.types:
                             self.types[name] = self.types[node.value.id]
             for node in ast.walk(fn):
+                if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                        and isinstance(node.targets[0], ast.Subscript)
+                        and isinstance(node.targets[0].value, ast.Name)):
+                    dn = node.targets[0].value.id
+                    if self.types.get(dn, "").startswith("dict[") or self.types.get(dn, "").startswith("Dict["):
+                        self.sources.setdefault(dn, set()).update(self.origins(node.value))
                 if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                         and node.func.attr == "append" and isinstance(node.func.value, ast.Name)):
                     self.sources.setdefault(node.func.value.id, set()).update(
@@ -570,11 +576,27 @@ class ReturnOrigin:
                     return _iter_spec(it.args[0])
                 if fid == "range":
                     return ("scalar", set(), "int")
+            if isinstance(it, ast.Call) and isinstance(it.func, ast.Attribute) and isinstance(it.func.value, ast.Name):
+                dt = self.types.get(it.func.value.id, "")
+                if dt.startswith(("dict[", "Dict[")) and dt.endswith("]") and "," in dt:
+                    inner = dt[5:-1]
+                    kt, vt = [p.strip() for p in inner.split(",", 1)]
+                    if it.func.attr == "keys":
+                        return ("scalar", set(), kt)
+                    if it.func.attr == "values":
+                        return ("scalar", self.origins(it.func.value), vt)
+                    if it.func.attr == "items":
+                        return ("tuple", [("scalar", set(), kt), ("scalar", self.origins(it.func.value), vt)])
+            if isinstance(it, ast.Tuple) and it.elts:
+                elem_t = self.expression_type(it.elts[0])
+                return ("scalar", set().union(*(self.origins(e) for e in it.elts)), elem_t)
             it_t = self.expression_type(it)
             if it_t == "str":
                 elem_t = "str"
             elif it_t and it_t.startswith("list["):
                 elem_t = it_t[5:-1]
+            elif it_t and it_t.startswith(("dict[", "Dict[")) and it_t.endswith("]") and "," in it_t:
+                elem_t = it_t[5:-1].split(",", 1)[0].strip()
             else:
                 elem_t = None
             return ("scalar", self.origins(it), elem_t)
@@ -631,6 +653,8 @@ class ReturnOrigin:
             value=self.expression_type(node.value)
             if value=="str": return "str"
             if value and value.startswith("list["): return value[5:-1]
+            if value and value.startswith(("dict[", "Dict[")) and value.endswith("]") and "," in value:
+                return value[5:-1].split(",", 1)[1].strip()
         if isinstance(node,ast.IfExp):
             bt = self.expression_type(node.body)
             et = self.expression_type(node.orelse)
@@ -647,6 +671,16 @@ class ReturnOrigin:
             et = self.expression_type(node.elts[0])
             if et:
                 return f"list[{et}]"
+        if isinstance(node, ast.Dict) and node.keys and node.values:
+            kt = self.expression_type(node.keys[0])
+            vt = self.expression_type(node.values[0])
+            if kt and vt:
+                return f"dict[{kt}, {vt}]"
+        if isinstance(node, ast.DictComp):
+            kt = self._with_comp_generators(node.generators, lambda: self.expression_type(node.key))
+            vt = self._with_comp_generators(node.generators, lambda: self.expression_type(node.value))
+            if kt and vt:
+                return f"dict[{kt}, {vt}]"
         if isinstance(node,ast.Call) and isinstance(node.func,ast.Name):
             if node.func.id in ("str","int","float","bool"): return node.func.id
             if node.func.id in ("len","ord"): return "int"
@@ -695,9 +729,15 @@ class ReturnOrigin:
             if node.func.id=="chr": return "str"
             fn=self.layout.function_nodes.get(node.func.id)
             if fn and fn.returns: return ast.unparse(fn.returns)
+        if isinstance(node,ast.Compare):
+            return "bool"
         if isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute):
-            if node.func.attr in ("count", "index"):
+            if node.func.attr in ("count", "index", "find", "rfind", "rindex"):
                 return "int"
+            if node.func.attr in ("get", "pop"):
+                dt = self.expression_type(node.func.value)
+                if dt and dt.startswith(("dict[", "Dict[")) and dt.endswith("]") and "," in dt:
+                    return dt[5:-1].split(",", 1)[1].strip()
             if node.func.attr in ("startswith", "endswith"):
                 return "bool"
             if node.func.attr == "join":
@@ -725,9 +765,14 @@ class ReturnOrigin:
             # retain its source; without a slice identity proof, fall back.
             value_type = self.types.get(node.value.id) if isinstance(node.value, ast.Name) else None
             if value_type and (value_type.startswith("list[") or
+                               value_type.startswith(("dict[", "Dict[")) or
                                (value_type == "str" and isinstance(node.slice, ast.Slice))):
                 return self.origins(node.value)
             return set()
+        if isinstance(node, ast.Dict):
+            return set().union(*(self.origins(v) for v in node.values))
+        if isinstance(node, ast.DictComp):
+            return self._with_comp_generators(node.generators, lambda: self.origins(node.value))
         if isinstance(node, (ast.BoolOp, ast.List, ast.Tuple)):
             children = node.values if isinstance(node, ast.BoolOp) else node.elts
             return set().union(*(self.origins(n) for n in children))
@@ -763,6 +808,10 @@ class ReturnOrigin:
                 return set().union(*(self.origins(n) for n in
                                          [*node.args, *(kw.value for kw in node.keywords)]))
             if isinstance(node.func, ast.Attribute):
+                if node.func.attr in ("get", "pop"):
+                    dt = self.expression_type(node.func.value)
+                    if dt and dt.startswith(("dict[", "Dict[")):
+                        return self.origins(node.func.value) | (self.origins(node.args[1]) if len(node.args) >= 2 else set())
                 if node.func.attr == "join" and len(node.args) == 1 and not node.keywords:
                     arg0 = node.args[0]
                     if isinstance(arg0, ast.List):
@@ -810,6 +859,8 @@ class ReturnOrigin:
                 return self._alias_names(node.value)
             if isinstance(node,ast.BinOp):
                 return self._alias_names(node.left)+self._alias_names(node.right)
+            if isinstance(node,ast.IfExp):
+                return self._alias_names(node.body)+self._alias_names(node.orelse)
             if isinstance(node,ast.Call):
                 return [name for arg in node.args for name in self._alias_names(arg)]
         return []
@@ -844,8 +895,14 @@ class ReturnOrigin:
         if isinstance(node,ast.BinOp) and isinstance(node.op,ast.Add):
             if self.expression_type(node)=="str":
                 return "concat",node
+        if isinstance(node,(ast.List,ast.ListComp)) and self.fn.returns is not None and ast.unparse(self.fn.returns).startswith("list["):
+            return "container",node
+        if isinstance(node,ast.IfExp):
+            return "ifexp",node
         if isinstance(node,ast.Call) and isinstance(node.func,ast.Name) and node.func.id in self.summaries:
             return "helper",node
+        if all(token in self.layout.canonical_tokens for token in self.origins(node)):
+            return "value", None
         return "unknown", None
 
     def _container_aliases_safe(self):
@@ -970,6 +1027,10 @@ class ReturnOrigin:
             return "return provenance for this signature is unproven"
         if self.slice_list_str is not None:
             return None
+        if ast.unparse(self.fn.returns).startswith(("dict[", "Dict[")):
+            return "dict returns require Python execution"
+        if any(ast.unparse(a.annotation).startswith(("dict[", "Dict[")) for a in self.fn.args.args if a.annotation):
+            return "dict arguments require Python execution"
         if ast.unparse(self.fn.returns).startswith("list["):
             canonical = self.layout.canonical_tokens
             if any(token not in canonical for token in self.returned):

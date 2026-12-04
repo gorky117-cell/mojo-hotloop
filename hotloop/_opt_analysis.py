@@ -212,9 +212,31 @@ def _eval_int_interval_raw(
         if node.id not in intervals:
             return _UNINIT
         return intervals[node.id]
+    if isinstance(node, ast.IfExp):
+        biv = _eval_int_interval_raw(node.body, intervals, pure_int_vars)
+        eiv = _eval_int_interval_raw(node.orelse, intervals, pure_int_vars)
+        if biv is None or eiv is None:
+            return None
+        if biv is _UNINIT or eiv is _UNINIT:
+            return _UNINIT
+        blo, bhi = biv
+        elo, ehi = eiv
+        lo = None if (blo is None or elo is None) else min(blo, elo)
+        hi = None if (bhi is None or ehi is None) else max(bhi, ehi)
+        return (lo, hi)
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
         if node.func.id == "len" and len(node.args) == 1:
             return (0, _MAX_MEM_LEN)
+        if node.func.id == "ord" and len(node.args) == 1 and not node.keywords:
+            return (0, 0x10FFFF)
+        if node.func.id == "int" and len(node.args) == 1 and not node.keywords:
+            sub = _eval_int_interval_raw(node.args[0], intervals, pure_int_vars)
+            if sub is not None:
+                return sub
+            if isinstance(node.args[0], ast.Constant) and type(node.args[0].value) is bool:
+                v = int(node.args[0].value)
+                return (v, v)
+            return None
         if node.func.id in ("min", "max") and len(node.args) >= 2:
             sub = [_eval_int_interval_raw(a, intervals, pure_int_vars) for a in node.args]
             if any(s is None for s in sub):
@@ -284,6 +306,18 @@ def _eval_int_interval_raw(
             if lo < _INT62_MIN or hi > _INT62_MAX:
                 return None
             return (lo, hi)
+        if isinstance(node.op, ast.FloorDiv):
+            if lb is not None and hb is not None and lb == hb and 0 < lb <= _INT62_MAX:
+                lo = None if la is None else (la // lb)
+                hi = None if ha is None else (ha // lb)
+                return (lo, hi)
+            return None
+        if isinstance(node.op, ast.RShift):
+            if lb is not None and hb is not None and lb == hb and 0 <= lb <= 62:
+                lo = None if la is None else (la >> lb)
+                hi = None if ha is None else (ha >> lb)
+                return (lo, hi)
+            return None
     return None
 
 
