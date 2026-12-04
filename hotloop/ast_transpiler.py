@@ -557,10 +557,79 @@ def _py_int_cp(cp: Codepoint) raises -> Int:
         raise Error("HOTLOOP_VALUE_ERROR: invalid literal for int() with base 10")
     raise Error("HOTLOOP_PYTHON_SEMANTICS: non-ASCII int() requires Python")
 
+struct _StrView(Sized, ImplicitlyCopyable, Copyable, Movable):
+    var _ptr: UnsafePointer[UInt8, ImmUntrackedOrigin]
+    var _blen: Int
+    var _cplen: Int
+
+    @always_inline
+    def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], blen: Int, cplen: Int):
+        self._ptr = ptr
+        self._blen = blen
+        self._cplen = cplen
+
+    @always_inline
+    def __len__(self) -> Int:
+        return self._cplen
+
+    @always_inline
+    def to_string(self) -> String:
+        if self._blen <= 0:
+            return String()
+        return String(unsafe_from_utf8=Span(unsafe_ptr=self._ptr, length=self._blen))
+
+    @always_inline
+    def as_slice(self) -> StringSlice[ImmUntrackedOrigin]:
+        return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ptr, length=self._blen))
+
+    @always_inline
+    def startswith_lit(self, lptr: UnsafePointer[UInt8, _], plen: Int) -> Bool:
+        if plen > self._blen:
+            return False
+        for k in range(plen):
+            if self._ptr[unsafe_offset=k] != lptr[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def startswith(self, prefix: String) -> Bool:
+        return self.startswith_lit(prefix.as_bytes().unsafe_ptr(), prefix.byte_length())
+
+    @always_inline
+    def startswith(self, prefix: _StrView) -> Bool:
+        return self.startswith_lit(prefix._ptr, prefix._blen)
+
+    @always_inline
+    def endswith_lit(self, lptr: UnsafePointer[UInt8, _], slen: Int) -> Bool:
+        if slen > self._blen:
+            return False
+        var off = self._blen - slen
+        for k in range(slen):
+            if self._ptr[unsafe_offset=off + k] != lptr[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def endswith(self, suffix: String) -> Bool:
+        return self.endswith_lit(suffix.as_bytes().unsafe_ptr(), suffix.byte_length())
+
+    @always_inline
+    def endswith(self, suffix: _StrView) -> Bool:
+        return self.endswith_lit(suffix._ptr, suffix._blen)
+
+@always_inline
+def _len(s: _StrView) -> Int:
+    return s._cplen
+
+@always_inline
+def _py_bool(x: _StrView) -> Bool:
+    return x._cplen > 0
+
 struct _PyStr(Sized, Copyable, Movable):
     var _s: String
     var _ext_ptr: Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]
     var _ext_len: Int
+    var _py_len: Int
     var _cps: List[Codepoint]
     var _is_ascii: Bool
 
@@ -578,6 +647,9 @@ struct _PyStr(Sized, Copyable, Movable):
             self._cps = List[Codepoint](capacity=n)
             for cp in self._s.codepoints():
                 self._cps.append(cp)
+            self._py_len = len(self._cps)
+        else:
+            self._py_len = n
 
     @always_inline
     def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], byte_len: Int):
@@ -592,12 +664,16 @@ struct _PyStr(Sized, Copyable, Movable):
             self._cps = List[Codepoint](capacity=byte_len)
             for cp in sp.codepoints():
                 self._cps.append(cp)
+            self._py_len = len(self._cps)
+        else:
+            self._py_len = byte_len
 
     @always_inline
     def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], byte_len: Int, py_len: Int):
         self._s = String()
         self._ext_ptr = ptr
         self._ext_len = byte_len
+        self._py_len = py_len
         var is_ascii = (byte_len == py_len)
         self._is_ascii = is_ascii
         self._cps = List[Codepoint]()
@@ -606,6 +682,12 @@ struct _PyStr(Sized, Copyable, Movable):
             self._cps = List[Codepoint](capacity=py_len)
             for cp in sp.codepoints():
                 self._cps.append(cp)
+
+    @always_inline
+    def _byte_ptr(self) -> UnsafePointer[UInt8, ImmUntrackedOrigin]:
+        if self._ext_ptr:
+            return self._ext_ptr.unsafe_value()
+        return self._s.as_bytes().unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
 
     @always_inline
     def _byte_at(self, i: Int) -> UInt8:
@@ -619,9 +701,7 @@ struct _PyStr(Sized, Copyable, Movable):
 
     @always_inline
     def __len__(self) -> Int:
-        if self._is_ascii:
-            return self._byte_len()
-        return len(self._cps)
+        return self._py_len
 
     @always_inline
     def to_string(self) -> String:
@@ -1230,6 +1310,22 @@ def _capi_unbox_pystr_ptr(p: PyObjectPtr, str_tp: Int) raises -> _PyStr:
 @always_inline
 def _capi_unbox_pystr(arg: PythonObject, str_tp: Int) raises -> _PyStr:
     return _capi_unbox_pystr_ptr(arg._obj_ptr, str_tp)
+
+@always_inline
+def _capi_unbox_strview_ptr(p: PyObjectPtr, str_tp: Int) raises -> _StrView:
+    if _raw_ob_type_addr(p) != str_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    var sz: Int = 0
+    var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=sz))
+    if not cptr:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+    var py_len = external_call["PyUnicode_GetLength", Int](p)
+    return _StrView(cptr.unsafe_value(), sz, py_len)
+
+@always_inline
+def _capi_unbox_strview(arg: PythonObject, str_tp: Int) raises -> _StrView:
+    return _capi_unbox_strview_ptr(arg._obj_ptr, str_tp)
 
 @always_inline
 def _capi_check_str_ptr_raw(p: PyObjectPtr, str_tp: Int) raises -> PyObjectPtr:
@@ -1980,11 +2076,278 @@ def _py_adj_bounds(has_start: Bool, start_in: Int, has_end: Bool, end_in: Int, n
     return (s, e)
 
 @always_inline
-def _py_cp_list_str(s: String) -> List[Codepoint]:
-    var out = List[Codepoint](capacity=s.byte_length())
-    for cp in s.codepoints():
-        out.append(cp)
-    return out^
+def _utf8_count_cps(ptr: UnsafePointer[UInt8, _], start_b: Int, end_b: Int) -> Int:
+    var n = end_b - start_b
+    if n <= 0:
+        return 0
+    var p = ptr.unsafe_offset(start_b)
+    var cnt: Int = 0
+    var i: Int = 0
+    while i + 224 <= n:
+        var acc = SIMD[DType.uint8, 32](0)
+        for _k in range(7):
+            var v = p.unsafe_load[width=32](i)
+            var lead = (v & 0xC0).ne(0x80)
+            acc += lead.select(SIMD[DType.uint8, 32](1), SIMD[DType.uint8, 32](0))
+            i += 32
+        cnt += Int(acc.reduce_add())
+    while i + 32 <= n:
+        var v = p.unsafe_load[width=32](i)
+        var lead = (v & 0xC0).ne(0x80)
+        cnt += Int(lead.select(SIMD[DType.uint8, 32](1), SIMD[DType.uint8, 32](0)).reduce_add())
+        i += 32
+    while i < n:
+        if (p[unsafe_offset=i] & 0xC0) != 0x80:
+            cnt += 1
+        i += 1
+    return cnt
+
+@always_inline
+def _utf8_advance_cps(ptr: UnsafePointer[UInt8, _], blen: Int, target_cp: Int) -> Int:
+    if target_cp <= 0:
+        return 0
+    var seen: Int = 0
+    for i in range(blen):
+        if (ptr[unsafe_offset=i] & 0xC0) != 0x80:
+            if seen == target_cp:
+                return i
+            seen += 1
+    return blen
+
+@always_inline
+def _utf8_find_bytes(
+    h_ptr: UnsafePointer[UInt8, _],
+    lo_b: Int,
+    hi_b: Int,
+    n_ptr: UnsafePointer[UInt8, _],
+    m: Int,
+) -> Int:
+    if m == 0:
+        return lo_b
+    var hay_len = hi_b - lo_b
+    if m > hay_len:
+        return -1
+    if m == 1:
+        var c = n_ptr[unsafe_offset=0]
+        if hay_len <= 48:
+            for i in range(lo_b, hi_b):
+                if h_ptr[unsafe_offset=i] == c:
+                    return i
+            return -1
+        var hit = external_call["memchr", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](
+            h_ptr.unsafe_offset(lo_b), Int(c), hay_len
+        )
+        if not hit:
+            return -1
+        return Int(hit.unsafe_value()) - Int(h_ptr)
+    if hay_len <= 48:
+        var limit = hi_b - m
+        var first = n_ptr[unsafe_offset=0]
+        var last = n_ptr[unsafe_offset=m - 1]
+        for i in range(lo_b, limit + 1):
+            if h_ptr[unsafe_offset=i] == first and h_ptr[unsafe_offset=i + m - 1] == last:
+                var ok = True
+                for k in range(1, m - 1):
+                    if h_ptr[unsafe_offset=i + k] != n_ptr[unsafe_offset=k]:
+                        ok = False
+                        break
+                if ok:
+                    return i
+        return -1
+    var hit = external_call["memmem", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](
+        h_ptr.unsafe_offset(lo_b), hay_len, n_ptr, m
+    )
+    if not hit:
+        return -1
+    return Int(hit.unsafe_value()) - Int(h_ptr)
+
+@always_inline
+def _utf8_rfind_bytes(
+    h_ptr: UnsafePointer[UInt8, _],
+    lo_b: Int,
+    hi_b: Int,
+    n_ptr: UnsafePointer[UInt8, _],
+    m: Int,
+) -> Int:
+    if m == 0:
+        return hi_b
+    if m > (hi_b - lo_b):
+        return -1
+    var first = n_ptr[unsafe_offset=0]
+    var last = n_ptr[unsafe_offset=m - 1]
+    var i = hi_b - m
+    while i >= lo_b:
+        if h_ptr[unsafe_offset=i] == first and h_ptr[unsafe_offset=i + m - 1] == last:
+            var ok = True
+            for k in range(1, m - 1):
+                if h_ptr[unsafe_offset=i + k] != n_ptr[unsafe_offset=k]:
+                    ok = False
+                    break
+            if ok:
+                return i
+        i -= 1
+    return -1
+
+@always_inline
+def _utf8_contains_raw(
+    s_ptr: UnsafePointer[UInt8, _],
+    s_blen: Int,
+    sub_ptr: UnsafePointer[UInt8, _],
+    sub_blen: Int,
+) -> Bool:
+    return _utf8_find_bytes(s_ptr, 0, s_blen, sub_ptr, sub_blen) >= 0
+
+@always_inline
+def _utf8_find_raw(
+    s_ptr: UnsafePointer[UInt8, _],
+    s_blen: Int,
+    s_cplen_in: Int,
+    sub_ptr: UnsafePointer[UInt8, _],
+    sub_blen: Int,
+    sub_cplen_in: Int,
+    has_s: Bool,
+    s_in: Int,
+    has_e: Bool,
+    e_in: Int,
+) -> Int:
+    if not has_s and not has_e:
+        if sub_blen == 0:
+            return 0
+        var hit_b = _utf8_find_bytes(s_ptr, 0, s_blen, sub_ptr, sub_blen)
+        if hit_b < 0:
+            return -1
+        if s_cplen_in >= 0 and s_cplen_in == s_blen:
+            return hit_b
+        if _bytes_is_ascii(s_ptr, hit_b):
+            return hit_b
+        return _utf8_count_cps(s_ptr, 0, hit_b)
+    var s_cp = s_cplen_in if s_cplen_in >= 0 else (s_blen if _bytes_is_ascii(s_ptr, s_blen) else _utf8_count_cps(s_ptr, 0, s_blen))
+    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, s_cp)
+    var s_c = b[0]
+    var e_c = b[1]
+    if s_c > e_c:
+        return -1
+    if sub_blen == 0:
+        return s_c
+    if s_cp == s_blen:
+        if sub_cplen_in >= 0 and sub_cplen_in != sub_blen:
+            return -1
+        return _utf8_find_bytes(s_ptr, s_c, e_c, sub_ptr, sub_blen)
+    var lo_b = 0 if s_c == 0 else _utf8_advance_cps(s_ptr, s_blen, s_c)
+    var hi_b = s_blen if e_c == s_cp else _utf8_advance_cps(s_ptr, s_blen, e_c)
+    var hit_b = _utf8_find_bytes(s_ptr, lo_b, hi_b, sub_ptr, sub_blen)
+    if hit_b < 0:
+        return -1
+    return s_c + _utf8_count_cps(s_ptr, lo_b, hit_b)
+
+@always_inline
+def _utf8_rfind_raw(
+    s_ptr: UnsafePointer[UInt8, _],
+    s_blen: Int,
+    s_cplen_in: Int,
+    sub_ptr: UnsafePointer[UInt8, _],
+    sub_blen: Int,
+    sub_cplen_in: Int,
+    has_s: Bool,
+    s_in: Int,
+    has_e: Bool,
+    e_in: Int,
+) -> Int:
+    var s_cp = s_cplen_in if s_cplen_in >= 0 else (s_blen if _bytes_is_ascii(s_ptr, s_blen) else _utf8_count_cps(s_ptr, 0, s_blen))
+    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, s_cp)
+    var s_c = b[0]
+    var e_c = b[1]
+    if s_c > e_c:
+        return -1
+    if sub_blen == 0:
+        return e_c
+    if s_cp == s_blen:
+        if sub_cplen_in >= 0 and sub_cplen_in != sub_blen:
+            return -1
+        return _utf8_rfind_bytes(s_ptr, s_c, e_c, sub_ptr, sub_blen)
+    var lo_b = 0 if s_c == 0 else _utf8_advance_cps(s_ptr, s_blen, s_c)
+    var hi_b = s_blen if e_c == s_cp else _utf8_advance_cps(s_ptr, s_blen, e_c)
+    var hit_b = _utf8_rfind_bytes(s_ptr, lo_b, hi_b, sub_ptr, sub_blen)
+    if hit_b < 0:
+        return -1
+    return s_c + _utf8_count_cps(s_ptr, lo_b, hit_b)
+
+@always_inline
+def _utf8_count_raw(
+    s_ptr: UnsafePointer[UInt8, _],
+    s_blen: Int,
+    s_cplen_in: Int,
+    sub_ptr: UnsafePointer[UInt8, _],
+    sub_blen: Int,
+    sub_cplen_in: Int,
+    has_s: Bool,
+    s_in: Int,
+    has_e: Bool,
+    e_in: Int,
+) -> Int:
+    var s_cp = s_cplen_in if s_cplen_in >= 0 else (s_blen if _bytes_is_ascii(s_ptr, s_blen) else _utf8_count_cps(s_ptr, 0, s_blen))
+    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, s_cp)
+    var s_c = b[0]
+    var e_c = b[1]
+    if s_c > e_c:
+        return 0
+    if sub_blen == 0:
+        return (e_c - s_c) + 1
+    var lo_b: Int
+    var hi_b: Int
+    if s_cp == s_blen:
+        if sub_cplen_in >= 0 and sub_cplen_in != sub_blen:
+            return 0
+        lo_b = s_c
+        hi_b = e_c
+    else:
+        lo_b = 0 if s_c == 0 else _utf8_advance_cps(s_ptr, s_blen, s_c)
+        hi_b = s_blen if e_c == s_cp else _utf8_advance_cps(s_ptr, s_blen, e_c)
+    var cnt: Int = 0
+    var cur = lo_b
+    while cur <= hi_b - sub_blen:
+        var hit = _utf8_find_bytes(s_ptr, cur, hi_b, sub_ptr, sub_blen)
+        if hit < 0:
+            break
+        cnt += 1
+        cur = hit + sub_blen
+    return cnt
+
+@always_inline
+def _utf8_index_raw(
+    s_ptr: UnsafePointer[UInt8, _],
+    s_blen: Int,
+    s_cplen_in: Int,
+    sub_ptr: UnsafePointer[UInt8, _],
+    sub_blen: Int,
+    sub_cplen_in: Int,
+    has_s: Bool,
+    s_in: Int,
+    has_e: Bool,
+    e_in: Int,
+) raises -> Int:
+    var idx = _utf8_find_raw(s_ptr, s_blen, s_cplen_in, sub_ptr, sub_blen, sub_cplen_in, has_s, s_in, has_e, e_in)
+    if idx < 0:
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: substring not found")
+    return idx
+
+@always_inline
+def _utf8_rindex_raw(
+    s_ptr: UnsafePointer[UInt8, _],
+    s_blen: Int,
+    s_cplen_in: Int,
+    sub_ptr: UnsafePointer[UInt8, _],
+    sub_blen: Int,
+    sub_cplen_in: Int,
+    has_s: Bool,
+    s_in: Int,
+    has_e: Bool,
+    e_in: Int,
+) raises -> Int:
+    var idx = _utf8_rfind_raw(s_ptr, s_blen, s_cplen_in, sub_ptr, sub_blen, sub_cplen_in, has_s, s_in, has_e, e_in)
+    if idx < 0:
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: substring not found")
+    return idx
 
 @always_inline
 def _py_pystr_eq(a: _PyStr, b: String) -> Bool:
@@ -1999,94 +2362,6 @@ def _py_pystr_eq(a: _PyStr, b: String) -> Bool:
                 return False
         return True
     return a._s == b
-
-@always_inline
-def _py_cps_count(s_cps: List[Codepoint], sub_cps: List[Codepoint], has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) -> Int:
-    var n = len(s_cps)
-    var m = len(sub_cps)
-    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, n)
-    var s_c = b[0]
-    var e_c = b[1]
-    if s_c > e_c:
-        return 0
-    if m == 0:
-        return (e_c - s_c) + 1
-    var limit = e_c - m
-    var cnt: Int = 0
-    var i = s_c
-    while i <= limit:
-        var ok = True
-        for k in range(m):
-            if s_cps[i + k] != sub_cps[k]:
-                ok = False
-                break
-        if ok:
-            cnt += 1
-            i += m
-        else:
-            i += 1
-    return cnt
-
-@always_inline
-def _py_cps_find(s_cps: List[Codepoint], sub_cps: List[Codepoint], has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) -> Int:
-    var n = len(s_cps)
-    var m = len(sub_cps)
-    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, n)
-    var s_c = b[0]
-    var e_c = b[1]
-    if s_c > e_c:
-        return -1
-    if m == 0:
-        return s_c
-    var limit = e_c - m
-    var i = s_c
-    while i <= limit:
-        var ok = True
-        for k in range(m):
-            if s_cps[i + k] != sub_cps[k]:
-                ok = False
-                break
-        if ok:
-            return i
-        i += 1
-    return -1
-
-@always_inline
-def _py_cps_rfind(s_cps: List[Codepoint], sub_cps: List[Codepoint], has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) -> Int:
-    var n = len(s_cps)
-    var m = len(sub_cps)
-    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, n)
-    var s_c = b[0]
-    var e_c = b[1]
-    if s_c > e_c:
-        return -1
-    if m == 0:
-        return e_c
-    var i = e_c - m
-    while i >= s_c:
-        var ok = True
-        for k in range(m):
-            if s_cps[i + k] != sub_cps[k]:
-                ok = False
-                break
-        if ok:
-            return i
-        i -= 1
-    return -1
-
-@always_inline
-def _py_cps_index(s_cps: List[Codepoint], sub_cps: List[Codepoint], has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) raises -> Int:
-    var idx = _py_cps_find(s_cps, sub_cps, has_s, s_in, has_e, e_in)
-    if idx < 0:
-        return _raise_int_err("HOTLOOP_VALUE_ERROR: substring not found")
-    return idx
-
-@always_inline
-def _py_cps_rindex(s_cps: List[Codepoint], sub_cps: List[Codepoint], has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) raises -> Int:
-    var idx = _py_cps_rfind(s_cps, sub_cps, has_s, s_in, has_e, e_in)
-    if idx < 0:
-        return _raise_int_err("HOTLOOP_VALUE_ERROR: substring not found")
-    return idx
 
 @always_inline
 def _bs_contains_lit(s: _ByteSpan, lptr: UnsafePointer[UInt8, _], m: Int) -> Bool:
@@ -2897,6 +3172,7 @@ class MojoASTTranspiler:
         meta_idx: int = 0,
         func_pystr_params: Optional[Dict[str, Set[int]]] = None,
         func_pystr_list_params: Optional[Dict[str, Set[int]]] = None,
+        func_strview_params: Optional[Dict[str, Set[int]]] = None,
         bytespan_helpers: Optional[Dict[str, Tuple[str, int]]] = None,
         byte_stream_plans: Optional[Dict[str, Dict[str, Any]]] = None,
         func_map: Optional[Dict[str, ast.FunctionDef]] = None,
@@ -2908,6 +3184,7 @@ class MojoASTTranspiler:
         self.meta_idx = meta_idx
         self.func_pystr_params: Dict[str, Set[int]] = func_pystr_params or {}
         self.func_pystr_list_params: Dict[str, Set[int]] = func_pystr_list_params or {}
+        self.func_strview_params: Dict[str, Set[int]] = func_strview_params or {}
         self.bytespan_helpers: Dict[str, Tuple[str, int]] = bytespan_helpers or {}
         self.byte_stream_plans: Dict[str, Dict[str, Any]] = byte_stream_plans or {}
         self.func_map: Dict[str, ast.FunctionDef] = func_map or {}
@@ -3645,7 +3922,7 @@ class MojoASTTranspiler:
 
     @staticmethod
     def _normalize_list_elem_type(mojo_t: Optional[str]) -> Optional[str]:
-        if mojo_t in ("_PyStr", "Codepoint", "_ByteSpan", "_ByteBuf"):
+        if mojo_t in ("_PyStr", "Codepoint", "_ByteSpan", "_ByteBuf", "_StrView"):
             return "String"
         if mojo_t in ("_ByteOrd", "_UnicodeOrd"):
             return "Int"
@@ -3748,7 +4025,7 @@ class MojoASTTranspiler:
             if iter_node.func.id == "reversed" and len(iter_node.args) == 1 and not iter_node.keywords:
                 inner = iter_node.args[0]
                 return self._iter_elem_mojo_type(inner, self._infer_expr_mojo_type(inner))
-        if iter_t in ("String", "_PyStr", "_ByteSpan"):
+        if iter_t in ("String", "_PyStr", "_ByteSpan", "_StrView"):
             return "Codepoint"
         if iter_t and iter_t.startswith("List[") and iter_t.endswith("]"):
             return iter_t[5:-1]
@@ -4013,6 +4290,7 @@ class MojoASTTranspiler:
         self.primary_str_arg = next((name for name, py_t, _, _ in args if py_t == "str"), None)
         fn_pystr_params = self.func_pystr_params.get(func_def.name, set())
         fn_pystr_list_params = self.func_pystr_list_params.get(func_def.name, set())
+        fn_strview_params = self.func_strview_params.get(func_def.name, set())
         self.pystr_list_arg_names = {
             name for idx, (name, _, _, _) in enumerate(args) if idx in fn_pystr_list_params
         }
@@ -4213,6 +4491,10 @@ class MojoASTTranspiler:
                     sig_args.append(f"{name}: _PyStr")
                     self.borrowed_names.add(name)
                 self.var_types[name] = "_PyStr"
+            elif idx in fn_strview_params and mojo_type == "String":
+                sig_args.append(f"{name}: _StrView")
+                self.borrowed_names.add(name)
+                self.var_types[name] = "_StrView"
             elif name in reassigned_vars:
                 sig_args.append(f"_arg_{name}: {mojo_type}")
                 if elem_type is not None:
@@ -4543,7 +4825,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                 "_str_", "String", "_PyStr", "_ByteBuf", ".get_cp(", ".get_ord(",
                 ".slice_step(", ".to_pyobject_ptr(", "_unqualified_math", "PythonObject", "_hl_mat",
                 "_py_ptr_contains_float", "_py_list_contains_float", "_py_ptr_index_",
-                "_py_list_index_", "_py_dict_", "_py_cps_rindex",
+                "_py_list_index_", "_py_dict_", "_py_cps_rindex", "_utf8_index_raw", "_utf8_rindex_raw",
             )
             _no_raise_markers = not any(m in ptr_body_code for m in _RAISE_MARKERS)
             _called_mods = re.findall(r"\b(_(?:ptr|native)_[A-Za-z0-9_]+)\s*\(", ptr_body_code)
@@ -4560,6 +4842,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
 
         fn_pystr_params = self.func_pystr_params.get(func_def.name, set())
         fn_pystr_list_params = self.func_pystr_list_params.get(func_def.name, set())
+        fn_strview_params = self.func_strview_params.get(func_def.name, set())
         fn_slice_list_str = plan.slice_list_str if plan is not None else None
         fn_unicode_ptr_names = fn_slice_list_str[1] if fn_slice_list_str is not None else set()
         fn_bs_plan = self.byte_stream_plans.get(func_def.name)
@@ -4604,6 +4887,8 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                         return f"{indent}var {name} = _capi_unbox_utf8{sfx}({arg_ref}, {tp_pfx}str_tp)"
                     if i in fn_pystr_params or name in subscripted_args:
                         return f"{indent}var {name} = _capi_unbox_pystr{sfx}({arg_ref}, {tp_pfx}str_tp)"
+                    if i in fn_strview_params:
+                        return f"{indent}var {name} = _capi_unbox_strview{sfx}({arg_ref}, {tp_pfx}str_tp)"
                     fn_n = "_capi_check_str_val_ptr" if ptr_mode else "_capi_check_str"
                     return f"{indent}var {name} = {fn_n}({arg_ref}, {tp_pfx}str_tp)"
             else:
@@ -4638,6 +4923,14 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                 legacy_convs.append(f"    var {name} = _ByteSpan(_leg_cptr_{name}.unsafe_value(), 0, _leg_sz_{name}, _leg_sz_{name})")
             elif py_type == "str" and (i in fn_pystr_params or name in subscripted_args):
                 legacy_convs.append(f"    var {name} = _PyStr(String(py=_input{i}))")
+            elif py_type == "str" and i in fn_strview_params:
+                legacy_convs.append(f"    var _leg_svsz_{name}: Int = 0")
+                legacy_convs.append(f'    var _leg_svcptr_{name} = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](_input{i}._obj_ptr, Pointer(to=_leg_svsz_{name}))')
+                legacy_convs.append(f"    if not _leg_svcptr_{name}:")
+                legacy_convs.append('        external_call["PyErr_Clear", NoneType]()')
+                legacy_convs.append('        raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")')
+                legacy_convs.append(f'    var _leg_svcp_{name} = external_call["PyUnicode_GetLength", Int](_input{i}._obj_ptr)')
+                legacy_convs.append(f"    var {name} = _StrView(_leg_svcptr_{name}.unsafe_value(), _leg_svsz_{name}, _leg_svcp_{name})")
             else:
                 legacy_convs.append(f"    var {name} = {mojo_type}(py=_input{i})")
             capi_convs.append(_build_capi_unbox_stmt(i, name, py_type, mojo_type, elem_type, "        "))
@@ -5117,11 +5410,11 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             # Capture the left operand before evaluating the right operand.
             lv=plan.temporary()
             ltype=self.var_types.get(lval)
-            left.append(emit(f"var {lv} = {lval}.to_string()" if ltype=="_PyStr" else f"var {lv} = String({lval})"))
+            left.append(emit(f"var {lv} = {lval}.to_string()" if ltype in ("_PyStr", "_StrView") else f"var {lv} = String({lval})"))
             right,rval,rt,rs=self._origin_expr(node.right)
             rv=plan.temporary()
             rtype=self.var_types.get(rval)
-            right.append(emit(f"var {rv} = {rval}.to_string()" if rtype=="_PyStr" else f"var {rv} = String({rval})"))
+            right.append(emit(f"var {rv} = {rval}.to_string()" if rtype in ("_PyStr", "_StrView") else f"var {rv} = String({rval})"))
             result,tag,slot=(plan.temporary() for _ in range(3))
             lines=left+right+[emit(f"var {result} = _checked_add({lv}, {rv})"),
                 emit(f"var {tag}: Int = -1"),emit(f"var {slot}: Int = -1"),
@@ -5331,12 +5624,16 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 return len_v, "Int", (lambda k, sv=start_v, stv=step_v: f"_checked_add({sv}, _checked_mul({k}, {stv}))"), None
 
             seq_t = self._infer_expr_mojo_type(seq_node)
-            if seq_t in ("String", "_PyStr", "_ByteSpan"):
+            if seq_t in ("String", "_PyStr", "_ByteSpan", "_StrView"):
                 seq_expr, _ = _hold_if_needed(seq_node, "_it_s")
                 cp_v = self._next_tmp("_zcp")
                 if seq_t == "String":
                     setup_lines.append(f"{ind}var {cp_v} = List[Codepoint](capacity={seq_expr}.byte_length())")
                     setup_lines.append(f"{ind}for _cp_it in {seq_expr}.codepoints():")
+                    setup_lines.append(f"{ind}    {cp_v}.append(_cp_it)")
+                elif seq_t == "_StrView":
+                    setup_lines.append(f"{ind}var {cp_v} = List[Codepoint](capacity={seq_expr}._cplen)")
+                    setup_lines.append(f"{ind}for _cp_it in {seq_expr}.as_slice().codepoints():")
                     setup_lines.append(f"{ind}    {cp_v}.append(_cp_it)")
                 else:
                     setup_lines.append(f"{ind}var {cp_v} = {seq_expr}.codepoints()")
@@ -5491,7 +5788,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 
             is_range = isinstance(seq_node, ast.Call) and isinstance(seq_node.func, ast.Name) and seq_node.func.id == "range"
             seq_t = "IntRange" if is_range else self._infer_expr_mojo_type(seq_node)
-            if is_range or seq_t in ("String", "_PyStr", "_ByteSpan"):
+            if is_range or seq_t in ("String", "_PyStr", "_ByteSpan", "_StrView"):
                 step_v = self._next_tmp("_en_st")
                 setup_lines.append(f"{ind}var {step_v}: Int = -1")
                 start_v = None
@@ -5504,7 +5801,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     elem_t = "Int"
                 else:
                     seq_expr, _ = _hold_if_needed(seq_node, "_en_seq")
-                    iter_code = f"{seq_expr}.codepoints()"
+                    iter_code = f"{seq_expr}.as_slice().codepoints()" if seq_t == "_StrView" else f"{seq_expr}.codepoints()"
                     elem_t = "Codepoint"
                 bound_types.append((elem_v, elem_t))
                 same_name = idx_orig == elem_orig
@@ -5624,8 +5921,9 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 
         iter_t = self._infer_expr_mojo_type(iter_node)
         seq_expr, seq_name = _hold_if_needed(iter_node, "_it_seq")
-        if iter_t in ("String", "_PyStr", "_ByteSpan"):
-            header_line = f"{ind}for {t_bind} in {seq_expr}.codepoints():"
+        if iter_t in ("String", "_PyStr", "_ByteSpan", "_StrView"):
+            cp_iter = f"{seq_expr}.as_slice().codepoints()" if iter_t == "_StrView" else f"{seq_expr}.codepoints()"
+            header_line = f"{ind}for {t_bind} in {cp_iter}:"
             bound_types.append((t_bind, "Codepoint"))
             return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
 
@@ -5717,8 +6015,51 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             return "String()"
         return "0"
 
+    def _emit_utf8_span_args(self, expr_node: ast.expr) -> Tuple[str, str, str]:
+        """Return `(ptr_expr, byte_len_expr, cp_len_expr)` for any str-like AST expr."""
+        if isinstance(expr_node, ast.Constant) and isinstance(expr_node.value, str):
+            sv = expr_node.value
+            blen = len(sv.encode("utf-8"))
+            cplen = len(sv)
+            return f"{repr(sv)}.as_bytes().unsafe_ptr()", str(blen), str(cplen)
+        code = self.visit_expr(expr_node)
+        mt = self._infer_expr_mojo_type(expr_node)
+        ind = self.indent()
+        if mt == "Codepoint":
+            tmp = self._next_tmp("_u8s")
+            self._pre_stmt_lines.append(f"{ind}var {tmp}: String = String({code})")
+            return f"{tmp}.as_bytes().unsafe_ptr()", f"{tmp}.byte_length()", "1"
+        if mt == "_StrView":
+            if isinstance(expr_node, ast.Name):
+                ref_v = self._resolve_var_name(expr_node.id)
+            else:
+                ref_v = self._next_tmp("_u8sv")
+                self._pre_stmt_lines.append(f"{ind}var {ref_v}: _StrView = {code}")
+            return f"{ref_v}._ptr", f"{ref_v}._blen", f"{ref_v}._cplen"
+        if mt == "_ByteSpan":
+            if isinstance(expr_node, ast.Name):
+                ref_v = self._resolve_var_name(expr_node.id)
+            else:
+                ref_v = self._next_tmp("_u8bs")
+                self._pre_stmt_lines.append(f"{ind}var {ref_v}: _ByteSpan = {code}")
+            return f"{ref_v}._ptr.unsafe_offset({ref_v}._start)", f"{ref_v}._len", f"{ref_v}._len"
+        if mt == "_PyStr":
+            if isinstance(expr_node, ast.Name):
+                ref_v = self._resolve_var_name(expr_node.id)
+                return f"{ref_v}._byte_ptr()", f"{ref_v}._byte_len()", f"{ref_v}._py_len"
+            ref_v = self._next_tmp("_u8ps")
+            mv = "^" if code in self._owned_tmps else ".copy()"
+            self._pre_stmt_lines.append(f"{ind}var {ref_v}: _PyStr = {code}{mv}")
+            return f"{ref_v}._byte_ptr()", f"{ref_v}._byte_len()", f"{ref_v}._py_len"
+        if isinstance(expr_node, ast.Name):
+            ref_v = self._resolve_var_name(expr_node.id)
+            return f"{ref_v}.as_bytes().unsafe_ptr()", f"{ref_v}.byte_length()", "-1"
+        ref_v = self._next_tmp("_u8s")
+        self._pre_stmt_lines.append(f"{ind}var {ref_v}: String = {code}")
+        return f"{ref_v}.as_bytes().unsafe_ptr()", f"{ref_v}.byte_length()", "-1"
+
     def _coerce_typed_val(self, expr_code: str, src_mt: Optional[str], dst_t: str) -> str:
-        if src_mt in ("_PyStr", "_ByteSpan"):
+        if src_mt in ("_PyStr", "_ByteSpan", "_StrView"):
             base = f"{expr_code}.to_string()" if dst_t == "String" else expr_code
         elif src_mt == "Codepoint" and dst_t == "String":
             base = f"String({expr_code})"
@@ -6404,7 +6745,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 return f"{self.indent()}return {val}^"
             if self.ret_mojo_type == "String" and isinstance(node.value, ast.Name) and self.var_types.get(node.value.id) == "_ByteBuf":
                 return f"{self.indent()}return {val}.to_string()"
-            if self.ret_mojo_type == "String" and isinstance(node.value, ast.Name) and self.var_types.get(node.value.id) == "_PyStr":
+            if self.ret_mojo_type == "String" and isinstance(node.value, ast.Name) and self.var_types.get(node.value.id) in ("_PyStr", "_StrView"):
                 return f"{self.indent()}return {val}.to_string()"
             if (self.ret_elem_type is not None or self.ret_mojo_type == "String") and isinstance(node.value, ast.Name):
                 if node.value.id in self.borrowed_names:
@@ -8055,17 +8396,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     return f"(not ({expr_s}))" if is_not_in else expr_s
 
                 # 1. String containment: sub in s / sub not in s
-                if rhs_t in ("String", "_PyStr", "_ByteSpan", "Codepoint") and lhs_t in ("String", "_PyStr", "_ByteSpan", "Codepoint"):
-                    rhs_code = self.visit_expr(rhs_n)
-                    if rhs_t == "_ByteSpan" and isinstance(lhs_n, ast.Constant) and isinstance(lhs_n.value, str) and lhs_n.value.isascii():
-                        l_ptr = f"{repr(lhs_n.value)}.as_bytes().unsafe_ptr()"
-                        return _wrap_in_res(f"_bs_contains_lit({rhs_code}, {l_ptr}, {len(lhs_n.value)})")
-                    lhs_code = self.visit_expr(lhs_n)
-                    if rhs_t == "_ByteSpan" and lhs_t == "_ByteSpan":
-                        return _wrap_in_res(f"_bs_contains_lit({rhs_code}, {lhs_code}._ptr.unsafe_offset({lhs_code}._start), {lhs_code}._len)")
-                    r_arg = f"_py_cp_list_str(String({rhs_code}))" if rhs_t == "Codepoint" else (f"_py_cp_list_str({rhs_code})" if rhs_t == "String" else f"{rhs_code}.codepoints()")
-                    l_arg = f"_py_cp_list_str(String({lhs_code}))" if lhs_t == "Codepoint" else (f"_py_cp_list_str({lhs_code})" if lhs_t == "String" else f"{lhs_code}.codepoints()")
-                    return _wrap_in_res(f"(_py_cps_find({r_arg}, {l_arg}, False, 0, False, 0) >= 0)")
+                if rhs_t in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint") and lhs_t in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                    sp, sbl, _ = self._emit_utf8_span_args(rhs_n)
+                    lp, lbl, _ = self._emit_utf8_span_args(lhs_n)
+                    return _wrap_in_res(f"_utf8_contains_raw({sp}, {sbl}, {lp}, {lbl})")
 
                 # 2. Range containment: v in range(...)
                 if isinstance(rhs_n, ast.Call) and isinstance(rhs_n.func, ast.Name) and rhs_n.func.id == "range" and not rhs_n.keywords and 1 <= len(rhs_n.args) <= 3:
@@ -8098,7 +8432,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     if lt_m == "_PyStr":
                         self._pre_stmt_lines.append(f"{ind}var {lv_tmp}: String = {lhs_code}.to_string()")
                         lt_m = "String"
-                    elif lt_m == "_ByteSpan":
+                    elif lt_m in ("_ByteSpan", "_StrView"):
                         self._pre_stmt_lines.append(f"{ind}var {lv_tmp}: String = {lhs_code}.to_string()")
                         lt_m = "String"
                     elif lt_m == "Codepoint":
@@ -8178,9 +8512,9 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         v_c = f"(1 if {lhs_code} else 0)" if lhs_t == "Bool" else lhs_code
                         return _wrap_in_res(f"_py_list_contains_bool({rhs_code}, {v_c})")
                     if elem_t in ("String", "_PyStr"):
-                        if lhs_t not in ("String", "_PyStr", "_ByteSpan", "Codepoint"):
+                        if lhs_t not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
                             raise ASTTranspileError("Incompatible membership operand for list[str]")
-                        v_c = f"String({lhs_code})" if lhs_t == "Codepoint" else (f"{lhs_code}.to_string()" if lhs_t in ("_PyStr", "_ByteSpan") else lhs_code)
+                        v_c = f"String({lhs_code})" if lhs_t == "Codepoint" else (f"{lhs_code}.to_string()" if lhs_t in ("_PyStr", "_ByteSpan", "_StrView") else lhs_code)
                         helper_nm = "_py_list_contains_pystr" if elem_t == "_PyStr" else "_py_list_contains_str"
                         return _wrap_in_res(f"{helper_nm}({rhs_code}, {v_c})")
                     raise ASTTranspileError(f"Unsupported element type '{elem_t}' in membership test")
@@ -8188,7 +8522,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 raise ASTTranspileError("Unsupported 'in' / 'not in' membership target")
 
             def _cmp_expr(n: ast.expr) -> str:
-                if isinstance(n, ast.Name) and self.var_types.get(n.id) == "_PyStr":
+                if isinstance(n, ast.Name) and self.var_types.get(n.id) in ("_PyStr", "_StrView"):
                     return f"{n.id}.to_string()"
                 return self.visit_expr(n)
 
@@ -8243,7 +8577,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 res_t = "Int"
             bt = self._infer_expr_mojo_type(node.body)
             et = self._infer_expr_mojo_type(node.orelse)
-            if res_t in ("_PyStr", "_ByteSpan") and bt != et:
+            if res_t in ("_PyStr", "_ByteSpan", "_StrView") and bt != et:
                 res_t = "String"
             cond_c = self._emit_cond_expr(node.test)
             snap = self._snapshot_bounds()
@@ -8520,13 +8854,22 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         _rl_a = node.args[0].id
                         return f"_ptr_{fn_name}(_rl_ptr(_rl_st_{_rl_a}.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_{_rl_a}, _rl_cnt_{_rl_a}), _rl_cnt_{_rl_a}, False)[0]"
                     callee_pystr = self.func_pystr_params.get(fn_name, set())
+                    callee_strview = self.func_strview_params.get(fn_name, set())
                     conv_args = []
                     for idx_a, (a_node, a_str) in enumerate(zip(node.args, args)):
-                        is_ps = isinstance(a_node, ast.Name) and self.var_types.get(a_node.id) == "_PyStr"
+                        amt = self.var_types.get(a_node.id) if isinstance(a_node, ast.Name) else None
+                        is_ps = amt == "_PyStr"
+                        is_sv = amt == "_StrView"
                         if idx_a in callee_pystr:
-                            conv_args.append(a_str if is_ps else f"_PyStr({a_str})")
+                            conv_args.append(a_str if is_ps else (f"_PyStr({a_str}.to_string())" if is_sv else f"_PyStr({a_str})"))
+                        elif idx_a in callee_strview:
+                            if is_sv:
+                                conv_args.append(a_str)
+                            else:
+                                sp, sbl, scp = self._emit_utf8_span_args(a_node)
+                                conv_args.append(f"_StrView({sp}, {sbl}, ({scp} if ({scp}) >= 0 else (_len({a_str}))))")
                         else:
-                            conv_args.append(f"{a_str}.to_string()" if is_ps else a_str)
+                            conv_args.append(f"{a_str}.to_string()" if (is_ps or is_sv) else a_str)
                     return f"_native_{fn_name}({', '.join(conv_args)})"
                 else:
                     return f"{fn_name}({', '.join(args)})"
@@ -8583,21 +8926,34 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         rest_suffix = (", " + ", ".join(rest_args)) if rest_args else ""
                         disjuncts = []
                         for elt in tuple_elts:
+                            if obj_t == "_StrView" and not rest_args and isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                                bl = len(elt.value.encode("utf-8"))
+                                disjuncts.append(f"{obj}.{node.func.attr}_lit({repr(elt.value)}.as_bytes().unsafe_ptr(), {bl})")
+                                continue
                             elt_expr = self.visit_expr(elt)
                             elt_type = self._infer_expr_mojo_type(elt)
-                            if elt_type in ("_PyStr", "_ByteSpan"):
+                            if elt_type in ("_PyStr", "_ByteSpan", "_StrView"):
                                 elt_expr = f"{elt_expr}.to_string()"
                             elif elt_type == "Codepoint":
                                 elt_expr = f"String({elt_expr})"
                             disjuncts.append(f"{obj}.{node.func.attr}({elt_expr}{rest_suffix})")
                         return f"({' or '.join(disjuncts)})"
 
+                    if obj_t == "_StrView" and len(node.args) == 1:
+                        a0 = node.args[0]
+                        if isinstance(a0, ast.Constant) and isinstance(a0.value, str):
+                            bl = len(a0.value.encode("utf-8"))
+                            return f"{obj}.{node.func.attr}_lit({repr(a0.value)}.as_bytes().unsafe_ptr(), {bl})"
+                        a0_t = self._infer_expr_mojo_type(a0)
+                        a0_c = self.visit_expr(a0)
+                        if a0_t == "_StrView":
+                            return f"{obj}.{node.func.attr}({a0_c})"
                     arg_strs = []
                     for idx_a, a in enumerate(node.args):
                         a_expr = self.visit_expr(a)
                         a_type = self._infer_expr_mojo_type(a)
                         if idx_a == 0:
-                            if a_type in ("_PyStr", "_ByteSpan"):
+                            if a_type in ("_PyStr", "_ByteSpan", "_StrView"):
                                 a_expr = f"{a_expr}.to_string()"
                             elif a_type == "Codepoint":
                                 a_expr = f"String({a_expr})"
@@ -8645,25 +9001,23 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     hs, sv = _opt_slice_bound(node.args[1]) if len(node.args) >= 2 else ("False", "0")
                     he, ev = _opt_slice_bound(node.args[2]) if len(node.args) >= 3 else ("False", "0")
 
-                    if recv_t in ("String", "_PyStr", "_ByteSpan", "Codepoint"):
+                    if recv_t in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
                         if not (1 <= len(node.args) <= 3):
                             raise ASTTranspileError(f"str.{attr}() expects 1 to 3 positional arguments")
                         sub_node = node.args[0]
                         sub_t = self._infer_expr_mojo_type(sub_node)
-                        if sub_t not in ("String", "_PyStr", "_ByteSpan", "Codepoint"):
+                        if sub_t not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
                             raise ASTTranspileError(f"str.{attr}() substring argument must be str")
-                        recv_code = self.visit_expr(recv_node)
-                        sub_code = self.visit_expr(sub_node)
-                        s_arg = f"_py_cp_list_str(String({recv_code}))" if recv_t == "Codepoint" else (f"_py_cp_list_str({recv_code})" if recv_t == "String" else f"{recv_code}.codepoints()")
-                        sub_arg = f"_py_cp_list_str(String({sub_code}))" if sub_t == "Codepoint" else (f"_py_cp_list_str({sub_code})" if sub_t == "String" else f"{sub_code}.codepoints()")
+                        sp, sbl, scp = self._emit_utf8_span_args(recv_node)
+                        np_, nbl, ncp = self._emit_utf8_span_args(sub_node)
                         helper_nm = {
-                            "count": "_py_cps_count",
-                            "index": "_py_cps_index",
-                            "find": "_py_cps_find",
-                            "rfind": "_py_cps_rfind",
-                            "rindex": "_py_cps_rindex",
+                            "count": "_utf8_count_raw",
+                            "index": "_utf8_index_raw",
+                            "find": "_utf8_find_raw",
+                            "rfind": "_utf8_rfind_raw",
+                            "rindex": "_utf8_rindex_raw",
                         }[attr]
-                        return f"{helper_nm}({s_arg}, {sub_arg}, {hs}, {sv}, {he}, {ev})"
+                        return f"{helper_nm}({sp}, {sbl}, {scp}, {np_}, {nbl}, {ncp}, {hs}, {sv}, {he}, {ev})"
                     if attr in ("find", "rfind", "rindex"):
                         raise ASTTranspileError(f"{attr}() is only supported on str")
 
@@ -8694,9 +9048,9 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                                 raise ASTTranspileError(f"list.{attr}() requires numeric target for list[float]")
                             tag = "float"
                         else:
-                            if val_t not in ("String", "_PyStr", "_ByteSpan"):
+                            if val_t not in ("String", "_PyStr", "_ByteSpan", "_StrView"):
                                 raise ASTTranspileError(f"list.{attr}() requires str target for list[str]")
-                            v_code = f"{raw_v}.to_string()" if val_t in ("_PyStr", "_ByteSpan") else raw_v
+                            v_code = f"{raw_v}.to_string()" if val_t in ("_PyStr", "_ByteSpan", "_StrView") else raw_v
                             tag = "pystr" if elem_t == "_PyStr" else "str"
                         recv_code = self.visit_expr(recv_node)
                         if is_ptr:
@@ -8982,6 +9336,9 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
                 bytespan_helpers_called |= bs_plan["span_helpers_called"]
 
     helper_names_set = {fn.name for fn in helper_nodes}
+    func_strview_params = _opt_analysis.collect_strview_params(
+        all_nodes_list, parse_type_annotation, func_pystr_params, byte_stream_plans, return_origins
+    )
     helper_list_bounds = _opt_analysis.collect_caller_list_elem_bounds(
         all_nodes_list, helper_names_set, parse_type_annotation, _borrowed_list_is_read_only
     )
@@ -8993,6 +9350,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         meta_idx=len(layout.constants),
         func_pystr_params=func_pystr_params,
         func_pystr_list_params=func_pystr_list_params,
+        func_strview_params=func_strview_params,
         bytespan_helpers=bytespan_helpers,
         byte_stream_plans=byte_stream_plans,
         func_map=func_map,

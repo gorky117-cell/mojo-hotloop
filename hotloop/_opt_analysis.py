@@ -3795,3 +3795,102 @@ def collect_caller_list_elem_bounds(
             out.setdefault(hname, {})[pname] = (min(lo for lo, _ in ivs), max(hi for _, hi in ivs))
     return out
 
+
+def collect_strview_params(
+    all_nodes: List[ast.FunctionDef],
+    parse_type_annotation,
+    func_pystr_params: Dict[str, Set[int]],
+    byte_stream_plans: Dict[str, Dict[str, Any]],
+    return_origins: Dict[str, object],
+) -> Dict[str, Set[int]]:
+    """
+    Identify unmutated, unsubscripted `str` parameters safely lowerable as zero-copy
+    `_StrView` (borrowed CPython UTF-8 pointer + byte_len + cp_len).
+    """
+    _SAFE_STR_METHODS = frozenset({"startswith", "endswith", "find", "rfind", "index", "rindex", "count"})
+    func_map = {fn.name: fn for fn in all_nodes}
+    strview_params: Dict[str, Set[int]] = {fn.name: set() for fn in all_nodes}
+    call_deps: Dict[Tuple[str, int], List[Tuple[str, int]]] = {}
+
+    for fn in all_nodes:
+        body_mod = ast.Module(body=fn.body, type_ignores=[])
+        parent_map: Dict[int, ast.AST] = {}
+        for p in ast.walk(body_mod):
+            for c in ast.iter_child_nodes(p):
+                parent_map[id(c)] = p
+        assigned = collect_assigned_names(body_mod)
+        ps = func_pystr_params.get(fn.name, set())
+        bs_param = byte_stream_plans[fn.name]["str_param"] if fn.name in byte_stream_plans else None
+        ro = return_origins.get(fn.name)
+        slice_spec = getattr(ro, "slice_list_str", None) if ro is not None else None
+        slice_names = set(slice_spec[1]) if slice_spec is not None else set()
+
+        for idx, arg in enumerate(fn.args.args):
+            if not arg.annotation:
+                continue
+            py_t, m_t, elem_t = parse_type_annotation(arg.annotation)
+            if elem_t is not None or py_t != "str" or m_t != "String":
+                continue
+            if idx in ps or arg.arg == bs_param or arg.arg in slice_names or arg.arg in assigned:
+                continue
+
+            ok = True
+            deps: List[Tuple[str, int]] = []
+            for node in ast.walk(body_mod):
+                if isinstance(node, ast.Name) and node.id == arg.arg:
+                    if not isinstance(node.ctx, ast.Load):
+                        ok = False
+                        break
+                    p = parent_map.get(id(node))
+                    if isinstance(p, ast.Call) and isinstance(p.func, ast.Name):
+                        if p.func.id in ("len", "bool") and len(p.args) == 1 and p.args[0] is node and not p.keywords:
+                            continue
+                        if p.func.id in func_map and not p.keywords:
+                            matched = [c_i for c_i, ca in enumerate(p.args) if ca is node]
+                            if len(matched) == 1 and len(p.args) == len(func_map[p.func.id].args.args):
+                                deps.append((p.func.id, matched[0]))
+                                continue
+                    if isinstance(p, ast.UnaryOp) and isinstance(p.op, ast.Not):
+                        continue
+                    if isinstance(p, (ast.If, ast.While, ast.IfExp)) and p.test is node:
+                        continue
+                    if isinstance(p, ast.BoolOp) or (isinstance(p, ast.comprehension) and node in p.ifs):
+                        continue
+                    if isinstance(p, (ast.For, ast.comprehension)) and p.iter is node:
+                        continue
+                    if isinstance(p, ast.Return) and p.value is node:
+                        continue
+                    if isinstance(p, ast.Compare) and all(
+                        isinstance(op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.In, ast.NotIn))
+                        for op in p.ops
+                    ):
+                        continue
+                    if isinstance(p, ast.Attribute) and p.value is node and p.attr in _SAFE_STR_METHODS:
+                        gp = parent_map.get(id(p))
+                        if isinstance(gp, ast.Call) and gp.func is p and not gp.keywords:
+                            continue
+                    if isinstance(p, ast.Call) and isinstance(p.func, ast.Attribute) and p.func.attr in _SAFE_STR_METHODS and not p.keywords:
+                        if p.args and p.args[0] is node and (p.func.attr in ("find", "rfind", "index", "rindex", "count")):
+                            continue
+                    ok = False
+                    break
+            if ok:
+                strview_params[fn.name].add(idx)
+                if deps:
+                    call_deps[(fn.name, idx)] = deps
+
+    changed = True
+    while changed:
+        changed = False
+        for (fname, idx), deps in list(call_deps.items()):
+            if idx not in strview_params.get(fname, ()):
+                continue
+            for callee, c_i in deps:
+                if c_i not in strview_params.get(callee, ()):
+                    strview_params[fname].discard(idx)
+                    changed = True
+                    break
+
+    return strview_params
+
+
