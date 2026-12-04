@@ -2808,6 +2808,123 @@ def _utf8_split_vec(
     return out^
 
 @always_inline
+def _utf8_ascii_case(s: StringSlice, to_upper: Bool) raises -> String:
+    var s_ptr = s.unsafe_ptr()
+    var s_blen = s.byte_length()
+    for k in range(s_blen):
+        if Int(s_ptr[unsafe_offset=k]) >= 128:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: non-ASCII case mapping requires Python")
+    if s_blen == 0:
+        return String()
+    if s_blen <= 256:
+        var st_buf = stack_allocation[256, UInt8]()
+        if to_upper:
+            for k in range(s_blen):
+                var b = s_ptr[unsafe_offset=k]
+                st_buf[unsafe_offset=k] = (b - 32) if (b >= 97 and b <= 122) else b
+        else:
+            for k in range(s_blen):
+                var b = s_ptr[unsafe_offset=k]
+                st_buf[unsafe_offset=k] = (b + 32) if (b >= 65 and b <= 90) else b
+        var res = String(unsafe_from_utf8=Span(unsafe_ptr=st_buf, length=s_blen))
+        _ = s
+        return res^
+    var out_b = List[UInt8](capacity=s_blen)
+    out_b.resize(unsafe_uninit_length=s_blen)
+    var dst = out_b.unsafe_ptr()
+    if to_upper:
+        for k in range(s_blen):
+            var b = s_ptr[unsafe_offset=k]
+            dst[unsafe_offset=k] = (b - 32) if (b >= 97 and b <= 122) else b
+    else:
+        for k in range(s_blen):
+            var b = s_ptr[unsafe_offset=k]
+            dst[unsafe_offset=k] = (b + 32) if (b >= 65 and b <= 90) else b
+    var res_hp = String(unsafe_from_utf8=Span(unsafe_ptr=dst, length=s_blen))
+    _ = out_b
+    _ = s
+    return res_hp^
+
+@always_inline
+def _utf8_ascii_pred(s: StringSlice, kind: Int) raises -> Bool:
+    var s_ptr = s.unsafe_ptr()
+    var s_blen = s.byte_length()
+    if kind == 0:
+        for k in range(s_blen):
+            if Int(s_ptr[unsafe_offset=k]) >= 128:
+                _ = s
+                return False
+        _ = s
+        return True
+    for k in range(s_blen):
+        if Int(s_ptr[unsafe_offset=k]) >= 128:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: non-ASCII string predicate requires Python")
+    if s_blen == 0:
+        _ = s
+        return False
+    if kind == 1:
+        for k in range(s_blen):
+            var b = Int(s_ptr[unsafe_offset=k])
+            if b < 48 or b > 57:
+                _ = s
+                return False
+    elif kind == 2:
+        for k in range(s_blen):
+            var b = Int(s_ptr[unsafe_offset=k])
+            if not ((b >= 65 and b <= 90) or (b >= 97 and b <= 122)):
+                _ = s
+                return False
+    elif kind == 3:
+        for k in range(s_blen):
+            var b = Int(s_ptr[unsafe_offset=k])
+            if not ((b >= 48 and b <= 57) or (b >= 65 and b <= 90) or (b >= 97 and b <= 122)):
+                _ = s
+                return False
+    else:
+        for k in range(s_blen):
+            var b = Int(s_ptr[unsafe_offset=k])
+            if not (b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31)):
+                _ = s
+                return False
+    _ = s
+    return True
+
+@always_inline
+def _utf8_splitlines_vec(s: StringSlice, keepends: Bool) -> List[String]:
+    var s_ptr = s.unsafe_ptr()
+    var s_blen = s.byte_length()
+    var out = List[String](capacity=8)
+    if s_blen == 0:
+        _ = s
+        return out^
+    var line_start = 0
+    var i = 0
+    while i < s_blen:
+        var b = Int(s_ptr[unsafe_offset=i])
+        var brk = 0
+        if b == 13:
+            brk = 2 if (i + 1 < s_blen and Int(s_ptr[unsafe_offset=i + 1]) == 10) else 1
+        elif b == 10 or b == 11 or b == 12 or b == 28 or b == 29 or b == 30:
+            brk = 1
+        elif b == 0xC2 and i + 1 < s_blen and Int(s_ptr[unsafe_offset=i + 1]) == 0x85:
+            brk = 2
+        elif b == 0xE2 and i + 2 < s_blen and Int(s_ptr[unsafe_offset=i + 1]) == 0x80:
+            var b2 = Int(s_ptr[unsafe_offset=i + 2])
+            if b2 == 0xA8 or b2 == 0xA9:
+                brk = 3
+        if brk == 0:
+            i += 1
+            continue
+        var end_idx = (i + brk) if keepends else i
+        out.append(String() if end_idx == line_start else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr.unsafe_offset(line_start), length=end_idx - line_start)))
+        i += brk
+        line_start = i
+    if line_start < s_blen:
+        out.append(String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr.unsafe_offset(line_start), length=s_blen - line_start)))
+    _ = s
+    return out^
+
+@always_inline
 def _py_str_to_int(s: StringSlice) raises -> Int:
     var ptr = s.unsafe_ptr()
     var blen = s.byte_length()
@@ -3122,14 +3239,17 @@ def _py_sorted_int(xs: List[Int], rev: Bool) -> List[Int]:
     return out^
 
 @always_inline
-def _py_sorted_float(xs: List[Float64], rev: Bool) -> List[Float64]:
+def _py_sorted_float(xs: List[Float64], rev: Bool) raises -> List[Float64]:
     var n = len(xs)
     var out = xs.copy()
     if n <= 1:
         return out^
     var tmp = List[Float64](capacity=n)
     for k in range(n):
-        tmp.append(out[k])
+        var val = out[k]
+        if val != val:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: NaN ordering in sorted() requires Python")
+        tmp.append(val)
     var w: Int = 1
     while w < n:
         var lo: Int = 0
@@ -3593,7 +3713,7 @@ def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> boo
                 return True
             if cid == "sum" and 1 <= len(consumer.args) <= 2 and consumer.args[0] is iter_expr and not consumer.keywords:
                 return True
-            if cid == "sorted" and len(consumer.args) == 1 and consumer.args[0] is iter_expr and all(kw.arg == "reverse" for kw in consumer.keywords):
+            if cid == "sorted" and len(consumer.args) == 1 and consumer.args[0] is iter_expr and all(kw.arg == "reverse" or (kw.arg == "key" and isinstance(kw.value, ast.Constant) and kw.value.value is None) for kw in consumer.keywords):
                 return True
             if (
                 cid in ("min", "max")
@@ -3650,7 +3770,7 @@ def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> boo
                         continue
                     if parent.func.id == "sum" and len(parent.args) <= 2 and not parent.keywords:
                         continue
-                    if parent.func.id == "sorted" and len(parent.args) == 1 and all(kw.arg == "reverse" for kw in parent.keywords):
+                    if parent.func.id == "sorted" and len(parent.args) == 1 and all(kw.arg == "reverse" or (kw.arg == "key" and isinstance(kw.value, ast.Constant) and kw.value.value is None) for kw in parent.keywords):
                         continue
                     if (
                         parent.func.id in ("min", "max")
@@ -4957,13 +5077,13 @@ class MojoASTTranspiler:
             elif isinstance(node.func, ast.Attribute):
                 if isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
                     return "Bool" if node.func.attr in ("isnan", "isinf") else "Float64"
-                if node.func.attr in ("startswith", "endswith"):
+                if node.func.attr in ("startswith", "endswith", "isdigit", "isalpha", "isalnum", "isascii", "isspace"):
                     return "Bool"
                 if node.func.attr in ("count", "index", "find", "rfind", "rindex"):
                     return "Int"
-                if node.func.attr in ("join", "strip", "lstrip", "rstrip", "replace"):
+                if node.func.attr in ("join", "strip", "lstrip", "rstrip", "replace", "lower", "upper"):
                     return "String"
-                if node.func.attr == "split":
+                if node.func.attr in ("split", "splitlines"):
                     return "List[String]"
                 if node.func.attr == "copy":
                     return self._infer_expr_mojo_type(node.func.value)
@@ -9666,6 +9786,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             rt_kw = self._infer_expr_mojo_type(kw.value)
                             rc_kw = self.visit_expr(kw.value)
                             rev_expr = rc_kw if rt_kw == "Bool" else f"_py_bool({rc_kw})"
+                        elif kw.arg == "key" and isinstance(kw.value, ast.Constant) and kw.value.value is None:
+                            continue
                         else:
                             raise ASTTranspileError(f"Unsupported sorted() keyword argument '{kw.arg}'")
                     src_n = node.args[0]
@@ -10004,6 +10126,44 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         raise ASTTranspileError("str.split() separator must be str or None")
                     sep_sl = self._emit_utf8_slice_expr(sep_n)
                     return f"_utf8_split_vec({s_sl}, True, {sep_sl}, {max_c})"
+                elif node.func.attr in ("lower", "upper"):
+                    if node.keywords or node.args:
+                        raise ASTTranspileError(f"str.{node.func.attr}() takes no arguments")
+                    recv_t = self._infer_expr_mojo_type(node.func.value)
+                    if recv_t not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                        raise ASTTranspileError(f"Unsupported receiver type '{recv_t}' for .{node.func.attr}()")
+                    s_sl = self._emit_utf8_slice_expr(node.func.value)
+                    to_up = "True" if node.func.attr == "upper" else "False"
+                    return f"_utf8_ascii_case({s_sl}, {to_up})"
+                elif node.func.attr in ("isascii", "isdigit", "isalpha", "isalnum", "isspace"):
+                    if node.keywords or node.args:
+                        raise ASTTranspileError(f"str.{node.func.attr}() takes no arguments")
+                    recv_t = self._infer_expr_mojo_type(node.func.value)
+                    if recv_t not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                        raise ASTTranspileError(f"Unsupported receiver type '{recv_t}' for .{node.func.attr}()")
+                    s_sl = self._emit_utf8_slice_expr(node.func.value)
+                    k_id = {"isascii": 0, "isdigit": 1, "isalpha": 2, "isalnum": 3, "isspace": 4}[node.func.attr]
+                    return f"_utf8_ascii_pred({s_sl}, {k_id})"
+                elif node.func.attr == "splitlines":
+                    recv_t = self._infer_expr_mojo_type(node.func.value)
+                    if recv_t not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                        raise ASTTranspileError(f"Unsupported receiver type '{recv_t}' for .splitlines()")
+                    if len(node.args) > 1:
+                        raise ASTTranspileError("str.splitlines() takes at most 1 positional argument")
+                    ke_n: Optional[ast.expr] = node.args[0] if len(node.args) == 1 else None
+                    for kw in node.keywords:
+                        if kw.arg == "keepends" and ke_n is None:
+                            ke_n = kw.value
+                        else:
+                            raise ASTTranspileError(f"Unsupported keyword argument in str.splitlines(): {kw.arg}")
+                    s_sl = self._emit_utf8_slice_expr(node.func.value)
+                    if ke_n is None:
+                        ke_c = "False"
+                    else:
+                        kt = self._infer_expr_mojo_type(ke_n)
+                        kc = self.visit_expr(ke_n)
+                        ke_c = kc if kt == "Bool" else f"_py_bool({kc})"
+                    return f"_utf8_splitlines_vec({s_sl}, {ke_c})"
                 elif node.func.attr in ("count", "index", "find", "rfind", "rindex"):
                     attr = node.func.attr
                     if node.keywords:

@@ -749,11 +749,11 @@ class ReturnOrigin:
                     return rt[5:-1]
             if node.func.attr == "copy":
                 return self.expression_type(node.func.value)
-            if node.func.attr in ("startswith", "endswith"):
+            if node.func.attr in ("startswith", "endswith", "isascii", "isdigit", "isalpha", "isalnum", "isspace"):
                 return "bool"
-            if node.func.attr in ("join", "strip", "lstrip", "rstrip", "replace"):
+            if node.func.attr in ("join", "strip", "lstrip", "rstrip", "replace", "lower", "upper"):
                 return "str"
-            if node.func.attr == "split":
+            if node.func.attr in ("split", "splitlines"):
                 return "list[str]"
         return None
 
@@ -844,7 +844,7 @@ class ReturnOrigin:
                     dt = self.expression_type(node.func.value)
                     if dt and dt.startswith(("dict[", "Dict[")):
                         return self.origins(node.func.value) | (self.origins(node.args[1]) if len(node.args) >= 2 else set())
-                if node.func.attr in ("strip", "lstrip", "rstrip", "replace", "split"):
+                if node.func.attr in ("strip", "lstrip", "rstrip", "replace", "split", "lower", "upper", "splitlines"):
                     return self.origins(node.func.value)
                 if node.func.attr == "join" and len(node.args) == 1 and not node.keywords:
                     arg0 = node.args[0]

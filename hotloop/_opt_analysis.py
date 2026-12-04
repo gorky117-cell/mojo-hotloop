@@ -3809,7 +3809,7 @@ def collect_strview_params(
     """
     _SAFE_STR_METHODS = frozenset({
         "startswith", "endswith", "find", "rfind", "index", "rindex", "count",
-        "strip", "lstrip", "rstrip", "replace", "split", "join",
+        "strip", "lstrip", "rstrip", "replace", "split", "join", "lower", "upper", "isascii", "isdigit", "isalpha", "isalnum", "isspace", "splitlines",
     })
     _SAFE_STR_ARG_METHODS = frozenset({
         "find", "rfind", "index", "rindex", "count",
