@@ -13,8 +13,11 @@
 #include <cpuid.h>
 #endif
 
-#if PY_VERSION_HEX < 0x030c0000
-#error "hotloop._fast_dispatch requires Python >= 3.12"
+#if PY_VERSION_HEX < 0x030c0000 || PY_VERSION_HEX >= 0x030d0000
+#error "hotloop._fast_dispatch requires CPython 3.12 (PyListObject/PyASCIIObject ABI)"
+#endif
+#ifdef Py_GIL_DISABLED
+#error "hotloop._fast_dispatch does not support free-threaded CPython builds"
 #endif
 
 /* Direct C-ABI capsule entrypoint exported by compiled Mojo fast.so modules. */
@@ -1399,6 +1402,14 @@ static struct PyModuleDef fastdispatchmodule = {
 PyMODINIT_FUNC
 PyInit__fast_dispatch(void)
 {
+    if (((Py_Version >> 16) & 0xFFFFUL) != 0x030CUL) {
+        PyErr_Format(
+            PyExc_ImportError,
+            "hotloop._fast_dispatch requires CPython 3.12 runtime (got Py_Version=0x%08lx)",
+            Py_Version
+        );
+        return NULL;
+    }
     if (PyType_Ready(&HotloopDispatcherType) < 0) {
         return NULL;
     }
