@@ -3245,6 +3245,348 @@ def _utf8_splitlines_vec(s: StringSlice, keepends: Bool) -> List[String]:
     return out^
 
 @always_inline
+def _utf8_removeprefix(s: StringSlice, pfx: StringSlice) -> String:
+    var s_ptr = s.unsafe_ptr()
+    var s_blen = s.byte_length()
+    var p_ptr = pfx.unsafe_ptr()
+    var p_blen = pfx.byte_length()
+    if s_blen >= p_blen:
+        var eq = True
+        for k in range(p_blen):
+            if s_ptr[unsafe_offset=k] != p_ptr[unsafe_offset=k]:
+                eq = False
+                break
+        if eq:
+            var rem = s_blen - p_blen
+            var res = String() if rem == 0 else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr.unsafe_offset(p_blen), length=rem))
+            _ = s
+            _ = pfx
+            return res^
+    var res0 = String() if s_blen == 0 else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr, length=s_blen))
+    _ = s
+    _ = pfx
+    return res0^
+
+@always_inline
+def _utf8_removesuffix(s: StringSlice, sfx: StringSlice) -> String:
+    var s_ptr = s.unsafe_ptr()
+    var s_blen = s.byte_length()
+    var f_ptr = sfx.unsafe_ptr()
+    var f_blen = sfx.byte_length()
+    if s_blen >= f_blen:
+        var off = s_blen - f_blen
+        var eq = True
+        for k in range(f_blen):
+            if s_ptr[unsafe_offset=off + k] != f_ptr[unsafe_offset=k]:
+                eq = False
+                break
+        if eq:
+            var res = String() if off == 0 else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr, length=off))
+            _ = s
+            _ = sfx
+            return res^
+    var res0 = String() if s_blen == 0 else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr, length=s_blen))
+    _ = s
+    _ = sfx
+    return res0^
+
+@always_inline
+def _utf8_zfill(s: StringSlice, width: Int) raises -> String:
+    var s_ptr = s.unsafe_ptr()
+    var s_blen = s.byte_length()
+    var cp_len = _utf8_cp_count(s_ptr, s_blen)
+    var pad = width - cp_len
+    if pad <= 0:
+        var res0 = String() if s_blen == 0 else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr, length=s_blen))
+        _ = s
+        return res0^
+    if pad > 1073741824 - s_blen:
+        raise Error("HOTLOOP_INTEGER_OVERFLOW: zfill width too large")
+    var out_len = s_blen + pad
+    var buf = _ByteBuf(max(32, out_len))
+    var start = 0
+    if s_blen > 0:
+        var b0 = Int(s_ptr[unsafe_offset=0])
+        if b0 == 43 or b0 == 45:
+            buf.write_byte(UInt8(b0))
+            start = 1
+    for _ in range(pad):
+        buf.write_byte(UInt8(48))
+    if start < s_blen:
+        buf.write_bytes(s_ptr.unsafe_offset(start), s_blen - start)
+    _ = s
+    return buf.to_string()
+
+@always_inline
+def _utf8_skip_ws(ptr: UnsafePointer[UInt8, _], blen: Int, pos_in: Int) -> Int:
+    var i = pos_in
+    while i < blen:
+        var b = Int(ptr[unsafe_offset=i])
+        if b < 128:
+            if b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31):
+                i += 1
+                continue
+            break
+        var st = _utf8_py_ws_bytes(ptr, i, blen)
+        if st == 0:
+            break
+        i += st
+    return i
+
+@always_inline
+def _utf8_next_split_ws_view(v: _StrView, mut pos: Int) -> _StrView:
+    var s_ptr = v._ptr
+    var s_blen = v._blen
+    var start = pos
+    var i = start
+    var all_ascii = (v._blen == v._cplen)
+    var non_ascii_seen = False
+    while i < s_blen:
+        var b = Int(s_ptr[unsafe_offset=i])
+        if b < 128:
+            if b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31):
+                break
+            i += 1
+            continue
+        if not all_ascii:
+            non_ascii_seen = True
+        var st = _utf8_py_ws_bytes(s_ptr, i, s_blen)
+        if st > 0:
+            break
+        i += _utf8_cp_len_at(s_ptr, i, s_blen)
+    pos = _utf8_skip_ws(s_ptr, s_blen, i)
+    var nb = i - start
+    if nb <= 0:
+        return _StrView(s_ptr, 0, 0)
+    var cp = nb if not non_ascii_seen else _utf8_cp_count(s_ptr.unsafe_offset(start), nb)
+    return _StrView(s_ptr.unsafe_offset(start), nb, cp)
+
+@always_inline
+def _utf8_next_split_ws_str(s: StringSlice, mut pos: Int) -> String:
+    var s_ptr = s.unsafe_ptr()
+    var s_blen = s.byte_length()
+    var start = pos
+    var i = start
+    while i < s_blen:
+        var b = Int(s_ptr[unsafe_offset=i])
+        if b < 128:
+            if b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31):
+                break
+            i += 1
+            continue
+        var st = _utf8_py_ws_bytes(s_ptr, i, s_blen)
+        if st > 0:
+            break
+        i += _utf8_cp_len_at(s_ptr, i, s_blen)
+    pos = _utf8_skip_ws(s_ptr, s_blen, i)
+    var res = String() if i <= start else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr.unsafe_offset(start), length=i - start))
+    _ = s
+    return res^
+
+@always_inline
+def _utf8_rsplit_vec(
+    s: StringSlice,
+    has_sep: Bool,
+    sep: StringSlice,
+    maxsplit_in: Int,
+) raises -> List[String]:
+    var s_ptr = s.unsafe_ptr()
+    var s_blen = s.byte_length()
+    var sep_ptr = sep.unsafe_ptr()
+    var sep_blen = sep.byte_length()
+    var rem = maxsplit_in if maxsplit_in >= 0 else -1
+    var rev = List[String](capacity=(rem + 1) if (rem >= 0 and rem < 4) else 4)
+    if not has_sep:
+        var hi = s_blen
+        while hi > 0:
+            var st = _utf8_py_ws_prev_bytes(s_ptr, hi)
+            if st == 0:
+                break
+            hi -= st
+        if hi <= 0:
+            _ = s
+            return rev^
+        if rem == 0:
+            var lo0 = 0
+            while lo0 < hi:
+                var st = _utf8_py_ws_bytes(s_ptr, lo0, hi)
+                if st == 0:
+                    break
+                lo0 += st
+            var out0 = List[String](capacity=1)
+            out0.append(String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr.unsafe_offset(lo0), length=hi - lo0)))
+            _ = s
+            return out0^
+        while hi > 0:
+            if rem == 0:
+                var lo_rem = 0
+                while lo_rem < hi:
+                    var st = _utf8_py_ws_bytes(s_ptr, lo_rem, hi)
+                    if st == 0:
+                        break
+                    lo_rem += st
+                if hi > lo_rem:
+                    rev.append(String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr.unsafe_offset(lo_rem), length=hi - lo_rem)))
+                break
+            var j = hi
+            while j > 0:
+                var st = _utf8_py_ws_prev_bytes(s_ptr, j)
+                if st > 0:
+                    break
+                j -= _utf8_cp_prev_len(s_ptr, j)
+            rev.append(String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr.unsafe_offset(j), length=hi - j)))
+            hi = j
+            while hi > 0:
+                var st = _utf8_py_ws_prev_bytes(s_ptr, hi)
+                if st == 0:
+                    break
+                hi -= st
+            if rem > 0:
+                rem -= 1
+    else:
+        if sep_blen == 0:
+            raise Error("HOTLOOP_VALUE_ERROR: empty separator")
+        var cur = s_blen
+        while rem != 0 and cur >= sep_blen:
+            var hit = -1
+            if sep_blen == 1:
+                var sb = sep_ptr[unsafe_offset=0]
+                var k = cur - 1
+                while k >= 0:
+                    if s_ptr[unsafe_offset=k] == sb:
+                        hit = k
+                        break
+                    k -= 1
+            else:
+                var k = cur - sep_blen
+                while k >= 0:
+                    var ok = True
+                    for m in range(sep_blen):
+                        if s_ptr[unsafe_offset=k + m] != sep_ptr[unsafe_offset=m]:
+                            ok = False
+                            break
+                    if ok:
+                        hit = k
+                        break
+                    k -= 1
+            if hit < 0:
+                break
+            var piece_len = cur - (hit + sep_blen)
+            rev.append(String() if piece_len == 0 else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr.unsafe_offset(hit + sep_blen), length=piece_len)))
+            cur = hit
+            if rem > 0:
+                rem -= 1
+        rev.append(String() if cur == 0 else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr, length=cur)))
+    var n_rev = len(rev)
+    var out = List[String](capacity=n_rev)
+    var idx = n_rev - 1
+    while idx >= 0:
+        out.append(rev[idx].copy())
+        idx -= 1
+    _ = s
+    _ = sep
+    return out^
+
+@always_inline
+def _py_str_to_int_base(s: StringSlice, base_in: Int) raises -> Int:
+    if base_in != 0 and (base_in < 2 or base_in > 36):
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: int() base must be >= 2 and <= 36, or 0")
+    var ptr = s.unsafe_ptr()
+    var blen = s.byte_length()
+    var lo = 0
+    var hi = blen
+    while lo < hi:
+        var st = _utf8_py_ws_bytes(ptr, lo, hi)
+        if st == 0:
+            break
+        lo += st
+    while hi > lo:
+        var st = _utf8_py_ws_prev_bytes(ptr, hi)
+        if st == 0:
+            break
+        hi -= st
+    if lo >= hi:
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: invalid literal for int()")
+    var neg = False
+    var b0 = Int(ptr[unsafe_offset=lo])
+    if b0 == 45:
+        neg = True
+        lo += 1
+    elif b0 == 43:
+        lo += 1
+    if lo >= hi:
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: invalid literal for int()")
+    var base = base_in
+    var had_pfx = False
+    if lo + 1 < hi and Int(ptr[unsafe_offset=lo]) == 48:
+        var b1 = Int(ptr[unsafe_offset=lo + 1])
+        if (b1 == 120 or b1 == 88) and (base == 0 or base == 16):
+            base = 16
+            lo += 2
+            had_pfx = True
+        elif (b1 == 98 or b1 == 66) and (base == 0 or base == 2):
+            base = 2
+            lo += 2
+            had_pfx = True
+        elif (b1 == 111 or b1 == 79) and (base == 0 or base == 8):
+            base = 8
+            lo += 2
+            had_pfx = True
+    if base == 0:
+        base = 10
+        if Int(ptr[unsafe_offset=lo]) == 48:
+            for k in range(lo, hi):
+                var ch = Int(ptr[unsafe_offset=k])
+                if ch == 95:
+                    if k + 1 < hi and Int(ptr[unsafe_offset=k + 1]) == 95:
+                        return _raise_int_err("HOTLOOP_VALUE_ERROR: invalid literal for int() with base 0")
+                    continue
+                if ch != 48:
+                    return _raise_int_err("HOTLOOP_VALUE_ERROR: invalid literal for int() with base 0")
+            if Int(ptr[unsafe_offset=hi - 1]) == 95:
+                return _raise_int_err("HOTLOOP_VALUE_ERROR: invalid literal for int() with base 0")
+            _ = s
+            return 0
+    if lo >= hi:
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: invalid literal for int()")
+    if (not had_pfx and Int(ptr[unsafe_offset=lo]) == 95) or Int(ptr[unsafe_offset=hi - 1]) == 95:
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: invalid literal for int()")
+    var acc: Int128 = 0
+    var prev_us = False
+    var saw_digit = False
+    for k in range(lo, hi):
+        var c = Int(ptr[unsafe_offset=k])
+        if c == 95:
+            if prev_us:
+                return _raise_int_err("HOTLOOP_VALUE_ERROR: invalid literal for int()")
+            prev_us = True
+            continue
+        if c >= 128:
+            return _raise_int_err("HOTLOOP_PYTHON_SEMANTICS: non-ASCII int() requires Python")
+        var dv = -1
+        if c >= 48 and c <= 57:
+            dv = c - 48
+        elif c >= 97 and c <= 122:
+            dv = c - 87
+        elif c >= 65 and c <= 90:
+            dv = c - 55
+        if dv < 0 or dv >= base:
+            return _raise_int_err("HOTLOOP_VALUE_ERROR: invalid literal for int()")
+        acc = acc * Int128(base) + Int128(dv)
+        if acc > Int128(9223372036854775808):
+            return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
+        prev_us = False
+        saw_digit = True
+    _ = s
+    if not saw_digit:
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: invalid literal for int()")
+    var signed = -acc if neg else acc
+    var out = Int(signed)
+    if Int128(out) != signed:
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
+    return out
+
+@always_inline
 def _py_str_to_int(s: StringSlice) raises -> Int:
     var ptr = s.unsafe_ptr()
     var blen = s.byte_length()
@@ -5451,9 +5793,9 @@ class MojoASTTranspiler:
                     return "Bool"
                 if node.func.attr in ("count", "index", "find", "rfind", "rindex"):
                     return "Int"
-                if node.func.attr in ("join", "strip", "lstrip", "rstrip", "replace", "lower", "upper"):
+                if node.func.attr in ("join", "strip", "lstrip", "rstrip", "replace", "lower", "upper", "removeprefix", "removesuffix", "zfill"):
                     return "String"
-                if node.func.attr in ("split", "splitlines"):
+                if node.func.attr in ("split", "rsplit", "splitlines"):
                     return "List[String]"
                 if node.func.attr == "copy":
                     return self._infer_expr_mojo_type(node.func.value)
@@ -7382,6 +7724,32 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         body_prefix.append(f"{ind}    var {t_bind}: String = _utf8_next_splitlines_str({_sl_v}, {_ke_v}, {_pos_v})")
                         bound_types.append((t_bind, "String"))
                         return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
+
+                if _attr == "split" and len(iter_node.args) == 0 and not iter_node.keywords:
+                    if (
+                        not use_comp_temps
+                        and t_orig in self.safe_local_strview_vars
+                        and isinstance(_src_n, ast.Name)
+                        and _src_n.id in self.param_strview_vars
+                    ):
+                        _rn = self._resolve_var_name(_src_n.id)
+                        _pos_v = self._next_tmp("_spw_pos")
+                        _len_v = self._next_tmp("_spw_len")
+                        setup_lines.append(f"{ind}var {_len_v}: Int = {_rn}._blen")
+                        setup_lines.append(f"{ind}var {_pos_v}: Int = _utf8_skip_ws({_rn}._ptr, {_len_v}, 0)")
+                        header_line = f"{ind}while {_pos_v} < {_len_v}:"
+                        body_prefix.append(f"{ind}    var {t_bind}: _StrView = _utf8_next_split_ws_view({_rn}, {_pos_v})")
+                        bound_types.append((t_bind, "_StrView"))
+                        return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
+                    _sl_v = _emit_lazy_src_slice()
+                    _pos_v = self._next_tmp("_spw_pos")
+                    _len_v = self._next_tmp("_spw_len")
+                    setup_lines.append(f"{ind}var {_len_v}: Int = {_sl_v}.byte_length()")
+                    setup_lines.append(f"{ind}var {_pos_v}: Int = _utf8_skip_ws({_sl_v}.unsafe_ptr(), {_len_v}, 0)")
+                    header_line = f"{ind}while {_pos_v} < {_len_v}:"
+                    body_prefix.append(f"{ind}    var {t_bind}: String = _utf8_next_split_ws_str({_sl_v}, {_pos_v})")
+                    bound_types.append((t_bind, "String"))
+                    return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
 
                 if _attr == "split" and len(iter_node.args) == 1 and not iter_node.keywords:
                     _sep_n = iter_node.args[0]
@@ -10716,6 +11084,23 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             if a0t in ("String", "_PyStr", "_ByteSpan", "_StrView"):
                                 s_sl = self._emit_utf8_slice_expr(a0)
                                 return f"_py_str_to_int({s_sl})"
+                        elif len(node.args) <= 2:
+                            s_n: Optional[ast.expr] = node.args[0] if len(node.args) >= 1 else None
+                            b_n: Optional[ast.expr] = node.args[1] if len(node.args) >= 2 else None
+                            kw_ok = True
+                            for kw in node.keywords:
+                                if kw.arg == "base" and b_n is None:
+                                    b_n = kw.value
+                                else:
+                                    kw_ok = False
+                            if kw_ok and s_n is not None and b_n is not None:
+                                st = self._infer_expr_mojo_type(s_n)
+                                bt = self._infer_expr_mojo_type(b_n)
+                                if st in ("String", "_PyStr", "_ByteSpan", "_StrView") and bt in ("Int", "Bool"):
+                                    s_sl = self._emit_utf8_slice_expr(s_n)
+                                    bc = self.visit_expr(b_n)
+                                    bi = f"(1 if {bc} else 0)" if bt == "Bool" else bc
+                                    return f"_py_str_to_int_base({s_sl}, {bi})"
                         return f"Int({', '.join(args)})"
                     if fn_name == "float":
                         return f"Float64({', '.join(args)})"
@@ -11076,6 +11461,60 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     s_sl = self._emit_utf8_slice_expr(node.func.value)
                     k_id = {"isascii": 0, "isdigit": 1, "isalpha": 2, "isalnum": 3, "isspace": 4}[node.func.attr]
                     return f"_utf8_ascii_pred({s_sl}, {k_id})"
+                elif node.func.attr in ("removeprefix", "removesuffix"):
+                    attr = node.func.attr
+                    if node.keywords or len(node.args) != 1:
+                        raise ASTTranspileError(f"str.{attr}() expects 1 positional argument")
+                    recv_t = self._infer_expr_mojo_type(node.func.value)
+                    arg_t = self._infer_expr_mojo_type(node.args[0])
+                    if recv_t not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint") or arg_t not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                        raise ASTTranspileError(f"Unsupported types for str.{attr}()")
+                    s_sl = self._emit_utf8_slice_expr(node.func.value)
+                    p_sl = self._emit_utf8_slice_expr(node.args[0])
+                    hlp = "_utf8_removeprefix" if attr == "removeprefix" else "_utf8_removesuffix"
+                    return f"{hlp}({s_sl}, {p_sl})"
+                elif node.func.attr == "zfill":
+                    if node.keywords or len(node.args) != 1:
+                        raise ASTTranspileError("str.zfill() expects 1 positional argument")
+                    recv_t = self._infer_expr_mojo_type(node.func.value)
+                    wt = self._infer_expr_mojo_type(node.args[0])
+                    if recv_t not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint") or wt not in ("Int", "Bool"):
+                        raise ASTTranspileError("Unsupported argument types for str.zfill()")
+                    s_sl = self._emit_utf8_slice_expr(node.func.value)
+                    wc = self.visit_expr(node.args[0])
+                    wi = f"(1 if {wc} else 0)" if wt == "Bool" else wc
+                    return f"_utf8_zfill({s_sl}, {wi})"
+                elif node.func.attr == "rsplit":
+                    recv_t = self._infer_expr_mojo_type(node.func.value)
+                    if recv_t not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                        raise ASTTranspileError(f"Unsupported receiver type '{recv_t}' for .rsplit()")
+                    if len(node.args) > 2:
+                        raise ASTTranspileError("str.rsplit() takes at most 2 positional arguments")
+                    sep_n: Optional[ast.expr] = node.args[0] if len(node.args) >= 1 else None
+                    max_n: Optional[ast.expr] = node.args[1] if len(node.args) >= 2 else None
+                    for kw in node.keywords:
+                        if kw.arg == "sep" and sep_n is None:
+                            sep_n = kw.value
+                        elif kw.arg == "maxsplit" and max_n is None:
+                            max_n = kw.value
+                        else:
+                            raise ASTTranspileError(f"Unsupported keyword argument in str.rsplit(): {kw.arg}")
+                    s_sl = self._emit_utf8_slice_expr(node.func.value)
+                    if max_n is None:
+                        max_c = "-1"
+                    else:
+                        mt_k = self._infer_expr_mojo_type(max_n)
+                        if mt_k not in ("Int", "Bool"):
+                            raise ASTTranspileError("str.rsplit() maxsplit must be int")
+                        mc = self.visit_expr(max_n)
+                        max_c = f"(1 if {mc} else 0)" if mt_k == "Bool" else mc
+                    if sep_n is None or (isinstance(sep_n, ast.Constant) and sep_n.value is None):
+                        return f"_utf8_rsplit_vec({s_sl}, False, '', {max_c})"
+                    st_k = self._infer_expr_mojo_type(sep_n)
+                    if st_k not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                        raise ASTTranspileError("str.rsplit() separator must be str or None")
+                    sep_sl = self._emit_utf8_slice_expr(sep_n)
+                    return f"_utf8_rsplit_vec({s_sl}, True, {sep_sl}, {max_c})"
                 elif node.func.attr == "splitlines":
                     recv_t = self._infer_expr_mojo_type(node.func.value)
                     if recv_t not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
