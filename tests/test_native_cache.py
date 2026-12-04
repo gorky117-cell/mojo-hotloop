@@ -153,3 +153,34 @@ def test_shared_cache_rejected_before_loading(artifact, monkeypatch, target):
     fn = load(artifact, monkeypatch)
     assert fn._compiled is None
     assert fn(7) == 21
+
+
+def test_locked_stage_dir_deterministic_cleanup_and_symlink_rejection(tmp_path):
+    from hotloop.backends.mojo import _locked_stage_dir
+
+    cache_dir = tmp_path / "__mojocache__"
+    cache_dir.mkdir(mode=0o700)
+
+    paths = []
+    for _ in range(2):
+        with _locked_stage_dir(cache_dir, "fast") as stage:
+            paths.append(stage)
+            (stage / "fast.mojo").write_text("# dummy\n", encoding="utf-8")
+            (stage / "fast.so").write_bytes(b"ELF")
+        assert not any(stage.iterdir())
+    assert paths[0] == paths[1] == cache_dir / ".stage_fast"
+
+    # Cleanup also runs when compilation raises
+    with pytest.raises(RuntimeError):
+        with _locked_stage_dir(cache_dir, "fast") as stage:
+            (stage / "fast.mojo").write_text("# err\n", encoding="utf-8")
+            raise RuntimeError("compile failure")
+    assert not any((cache_dir / ".stage_fast").iterdir())
+
+    # Symlink stage directory or symlink lock must fail closed
+    bad_cache = tmp_path / "bad_cache"
+    bad_cache.mkdir(mode=0o700)
+    (bad_cache / ".fast.stage.lock").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(OSError):
+        with _locked_stage_dir(bad_cache, "fast"):
+            pass

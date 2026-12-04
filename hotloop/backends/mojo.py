@@ -1,6 +1,7 @@
 # Copyright 2026 Gaurav Kumar Singh
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import contextmanager
 import fcntl
 import hashlib
 import json
@@ -35,6 +36,38 @@ def _atomic_publish(target: Path, data: bytes) -> None:
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+@contextmanager
+def _locked_stage_dir(cache_dir: Path, mod_name: str):
+    """Yield a deterministic, flock-guarded staging directory for Mojo builds."""
+    verify_cache_directory(cache_dir)
+    lock_path = cache_dir / f".{mod_name}.stage.lock"
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(lock_fd, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        stage_dir = cache_dir / f".stage_{mod_name}"
+        stage_dir.mkdir(mode=0o700, exist_ok=True)
+        verify_cache_directory(stage_dir)
+
+        def _clean_stage():
+            for entry in stage_dir.iterdir():
+                if entry.is_dir() and not entry.is_symlink():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink(missing_ok=True)
+
+        _clean_stage()
+        try:
+            yield stage_dir
+        finally:
+            _clean_stage()
+    finally:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        finally:
+            os.close(lock_fd)
 
 
 class MojoBackend(BaseBackend):
@@ -242,8 +275,7 @@ class MojoBackend(BaseBackend):
 
         cache_hit = cached is not None
         if not cache_hit:
-            with tempfile.TemporaryDirectory(dir=source_path.parent, prefix=".hotloop-build-") as work:
-                work_dir = Path(work)
+            with _locked_stage_dir(cache_dir, mod_name) as work_dir:
                 generated = work_dir / f"{mod_name}.mojo"
                 generated.write_bytes(mojo_code)
                 built = work_dir / f"{mod_name}.so"
