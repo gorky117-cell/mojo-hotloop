@@ -24,7 +24,7 @@ assert sys.platform=="linux" and platform.machine()=="x86_64" and struct.calcsiz
 assert sys.byteorder=="little" and sys.int_info.bits_per_digit==30
 assert not sysconfig.get_config_var("Py_GIL_DISABLED")
 assert getattr(sys,"_is_gil_enabled",lambda:True)()
-assert importlib.metadata.version("mojo-hotloop")=="0.3.0a4"
+assert importlib.metadata.version("mojo-hotloop")==hotloop.__version__ and hotloop.__version__=="0.3.0a6.dev0"
 for name in ("mojo", "mojo-compiler", "mojo-lldb-libs"):
     assert importlib.metadata.version(name)=="1.2.0", name
 assert not Path(hotloop.__file__).resolve().is_relative_to(Path(__file__).resolve().parents[1]/"hotloop"),"source checkout shadows installation"
