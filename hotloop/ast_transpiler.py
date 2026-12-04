@@ -10291,26 +10291,27 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         _visit_helper_order(hnode.name, set())
 
     for node in ordered_helpers:
+        if node.name in restricted:
+            continue
         _, _, nat = transpiler.transpile_function_components(node)
-        if node.name not in restricted:
-            native_funcs.append(nat)
-            if node.name in bytespan_helpers_called:
-                p_name, _ = bytespan_helpers[node.name]
-                bs_args, bs_body = transpiler._transpile_body(
-                    copy.deepcopy(node),
-                    [(p_name, "str", "String", None)],
-                    {p_name},
-                    set(),
-                    bytespan_param=p_name,
-                )
-                native_funcs.append(f"def _bs_{node.name}({', '.join(bs_args)}) raises -> Bool:\n{bs_body}")
+        native_funcs.append(nat)
+        if node.name in bytespan_helpers_called:
+            p_name, _ = bytespan_helpers[node.name]
+            bs_args, bs_body = transpiler._transpile_body(
+                copy.deepcopy(node),
+                [(p_name, "str", "String", None)],
+                {p_name},
+                set(),
+                bytespan_param=p_name,
+            )
+            native_funcs.append(f"def _bs_{node.name}({', '.join(bs_args)}) raises -> Bool:\n{bs_body}")
 
     # Next, transpile @hotloop target functions with C-ABI wrappers and module export
     exported_target_names: Set[str] = set()
     for node in target_nodes:
-        reg, wrap, nat = transpiler.transpile_function_components(node)
         if node.name in restricted:
             continue
+        reg, wrap, nat = transpiler.transpile_function_components(node)
         exported_target_names.add(node.name)
         export_regs.append(reg)
         wrappers.append(wrap)

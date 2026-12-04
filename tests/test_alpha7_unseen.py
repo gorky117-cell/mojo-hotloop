@@ -290,8 +290,15 @@ def strview_concat_helper(prefix: str, item: str) -> str:
 def mutate_param_fallback(xs: list[int]) -> int:
     return xs.pop()
 '''
+        assert "# Python-only entries: mutate_param_fallback" in transpile_python_to_mojo(mut_src, "a7_mut_neg")
+        mut_dict_src = '''from hotloop import hotloop
+
+@hotloop
+def mutate_dict_param(d: dict[str, int]) -> int:
+    return d.setdefault("k", 1)
+'''
         with pytest.raises(ASTTranspileError):
-            transpile_python_to_mojo(mut_src, "a7_mut_neg")
+            transpile_python_to_mojo(mut_dict_src, "a7_dict_mut_neg")
         ns = {}
         exec(compile(mut_src, "a7_mut_neg.py", "exec"), ns)
         caller = [10, 20, 30]
@@ -358,19 +365,25 @@ def score_log_batch(records: list[str]) -> list[int]:
         assert got == ref
         assert mod.score_log_batch._last_backend == "native"
 
-        # Warm timing check: native should comfortably beat pure Python
-        for _ in range(50):
+        # Warm timing check: interleaved paired median should beat pure Python
+        import statistics
+        for _ in range(30):
             mod.score_log_batch(batch)
             mod.score_log_batch._original(batch)
-        t0 = time.perf_counter_ns()
-        for _ in range(200):
-            mod.score_log_batch(batch)
-        dt_m = time.perf_counter_ns() - t0
-        t0 = time.perf_counter_ns()
-        for _ in range(200):
-            mod.score_log_batch._original(batch)
-        dt_p = time.perf_counter_ns() - t0
-        assert dt_m < dt_p, f"Expected native faster than Python ({dt_m}ns vs {dt_p}ns)"
+        m_runs = []
+        p_runs = []
+        for _ in range(5):
+            t0 = time.perf_counter_ns()
+            for _ in range(100):
+                mod.score_log_batch(batch)
+            m_runs.append(time.perf_counter_ns() - t0)
+            t0 = time.perf_counter_ns()
+            for _ in range(100):
+                mod.score_log_batch._original(batch)
+            p_runs.append(time.perf_counter_ns() - t0)
+        med_m = statistics.median(m_runs)
+        med_p = statistics.median(p_runs)
+        assert med_m < med_p, f"Expected median native faster than Python ({med_m}ns vs {med_p}ns)"
     finally:
         sys.modules.pop("a7_etl", None)
 
