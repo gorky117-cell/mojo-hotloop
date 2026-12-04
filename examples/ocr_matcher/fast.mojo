@@ -64,7 +64,7 @@ def _checked_sub(a: Int, b: Float64) -> Float64:
 @always_inline
 def _checked_neg(a: Int) raises -> Int:
     if a == -9223372036854775808:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer negation overflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer negation overflow")
     return -a
 
 @always_inline

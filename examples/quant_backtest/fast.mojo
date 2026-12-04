@@ -92,27 +92,27 @@ def _checked_mul(a: Int, b: Float64) -> Float64:
 @always_inline
 def _checked_div(a: Float64, b: Float64) raises -> Float64:
     if llvm_intrinsic["llvm.expect.i1", Bool](b == 0.0, False):
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return a / b
 
 @always_inline
 def _checked_div(a: Int, b: Int) raises -> Float64:
     if llvm_intrinsic["llvm.expect.i1", Bool](b == 0, False):
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: division by zero")
     if llvm_intrinsic["llvm.expect.i1", Bool](a > 9007199254740992 or a < -9007199254740992 or b > 9007199254740992 or b < -9007199254740992, False):
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: integer true division requires exact rounding")
+        return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: integer true division requires exact rounding")
     return Float64(a) / Float64(b)
 
 @always_inline
 def _checked_div(a: Float64, b: Int) raises -> Float64:
     if llvm_intrinsic["llvm.expect.i1", Bool](b == 0, False):
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return a / Float64(b)
 
 @always_inline
 def _checked_div(a: Int, b: Float64) raises -> Float64:
     if llvm_intrinsic["llvm.expect.i1", Bool](b == 0.0, False):
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return Float64(a) / b
 
 @always_inline

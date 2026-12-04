@@ -23,6 +23,14 @@ typedef PyObject *(*hotloop_fast_fn_t)(
     PyObject **out_err_msg
 );
 
+#if defined(__GNUC__) || defined(__clang__)
+#define HL_LIKELY(x) __builtin_expect(!!(x), 1)
+#define HL_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define HL_LIKELY(x) (x)
+#define HL_UNLIKELY(x) (x)
+#endif
+
 #define HL_SLOW_CALL_ORIGINAL   0
 #define HL_SLOW_GENERIC         1
 #define HL_SLOW_SEMANTICS       2
@@ -87,6 +95,7 @@ typedef struct {
     int64_t last_check_ns;
     uint64_t validated_epoch;
     PyObject **guard_bdicts;
+    PyObject **guard_funcs;
     Py_ssize_t n_guard_bdicts;
     int64_t type_ptrs[13];
 
@@ -97,6 +106,7 @@ typedef struct {
     char has_ndarray_type;
     char prepared;
     char watchers_armed;
+    char has_guards;
 } HotloopDispatcherObject;
 
 static int g_dict_wid = -1;
@@ -148,8 +158,15 @@ hl_clear_guard_bdicts(HotloopDispatcherObject *d)
         }
         PyMem_Free(d->guard_bdicts);
         d->guard_bdicts = NULL;
-        d->n_guard_bdicts = 0;
     }
+    if (d->guard_funcs) {
+        for (Py_ssize_t i = 0; i < d->n_guard_bdicts; i++) {
+            Py_CLEAR(d->guard_funcs[i]);
+        }
+        PyMem_Free(d->guard_funcs);
+        d->guard_funcs = NULL;
+    }
+    d->n_guard_bdicts = 0;
 }
 
 static inline int
@@ -164,9 +181,11 @@ hl_sync_guard_bdicts(HotloopDispatcherObject *d)
         hl_clear_guard_bdicts(d);
         if (ng > 0) {
             d->guard_bdicts = (PyObject **)PyMem_Calloc((size_t)ng, sizeof(PyObject *));
-            if (!d->guard_bdicts) {
+            d->guard_funcs = (PyObject **)PyMem_Calloc((size_t)ng, sizeof(PyObject *));
+            if (!d->guard_bdicts || !d->guard_funcs) {
                 PyErr_NoMemory();
                 PyErr_Clear();
+                hl_clear_guard_bdicts(d);
                 return 0;
             }
             d->n_guard_bdicts = ng;
@@ -181,6 +200,7 @@ hl_sync_guard_bdicts(HotloopDispatcherObject *d)
         if (!PyFunction_Check(bound)) {
             return 0;
         }
+        Py_XSETREF(d->guard_funcs[i], Py_NewRef(bound));
 #if PY_VERSION_HEX >= 0x030c0000 && PY_VERSION_HEX < 0x030d0000
         PyObject *bdict = ((PyFunctionObject *)bound)->func_dict;
         if (bdict != NULL) {
@@ -657,11 +677,11 @@ HotloopDispatcher_vectorcall(
     HotloopDispatcherObject *d = (HotloopDispatcherObject *)self_obj;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
 
-    if (kwnames != NULL || nargs != d->param_count || !d->can_bind_sig) {
+    if (HL_UNLIKELY(kwnames != NULL || nargs != d->param_count || !d->can_bind_sig)) {
         return hl_call_slow(d, args, nargs, kwnames, HL_SLOW_GENERIC, NULL);
     }
 
-    if (d->compiled != d->provenance_entry || d->fast_fn == NULL) {
+    if (HL_UNLIKELY(d->compiled != d->provenance_entry || d->fast_fn == NULL)) {
         if (d->compiled != Py_None && d->compiled != d->provenance_entry) {
             if (!hl_check_root_valid(d)) {
                 return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SEMANTICS, g_str_reason_ownership);
@@ -670,7 +690,7 @@ HotloopDispatcher_vectorcall(
         return hl_call_slow(d, args, nargs, NULL, HL_SLOW_GENERIC, NULL);
     }
 
-    if (!d->prepared) {
+    if (HL_UNLIKELY(!d->prepared)) {
         PyObject *prep_res = PyObject_CallNoArgs(d->prep_helper);
         if (!prep_res) {
             PyErr_Clear();
@@ -682,34 +702,28 @@ HotloopDispatcher_vectorcall(
         }
     }
 
-    if (!hl_check_root_valid(d)) {
+    if (HL_UNLIKELY(!hl_check_root_valid(d))) {
         d->validated_epoch = 0;
         return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SEMANTICS, g_str_reason_ownership);
     }
 
-    if (d->guards_tuple || d->bg_tuple || d->mg_tuple) {
+    if (d->has_guards) {
         int watchers_ok = d->watchers_armed && (g_watcher_interp == PyInterpreterState_Get());
         int need_full_guards = !watchers_ok || (d->validated_epoch != g_guard_epoch);
-        if (!need_full_guards && d->guards_tuple) {
+        if (HL_LIKELY(!need_full_guards && d->n_guard_bdicts > 0)) {
 #if PY_VERSION_HEX >= 0x030c0000 && PY_VERSION_HEX < 0x030d0000
-            Py_ssize_t ng = PyTuple_GET_SIZE(d->guards_tuple);
-            if (ng != d->n_guard_bdicts) {
-                need_full_guards = 1;
-            } else {
-                for (Py_ssize_t i = 0; i < ng; i++) {
-                    PyObject *item = PyTuple_GET_ITEM(d->guards_tuple, i);
-                    PyObject *bound = PyTuple_GET_ITEM(item, 2);
-                    if (!PyFunction_Check(bound) || ((PyFunctionObject *)bound)->func_dict != d->guard_bdicts[i]) {
-                        need_full_guards = 1;
-                        break;
-                    }
+            Py_ssize_t ng = d->n_guard_bdicts;
+            for (Py_ssize_t i = 0; i < ng; i++) {
+                if (HL_UNLIKELY(((PyFunctionObject *)d->guard_funcs[i])->func_dict != d->guard_bdicts[i])) {
+                    need_full_guards = 1;
+                    break;
                 }
             }
 #else
             need_full_guards = 1;
 #endif
         }
-        if (need_full_guards) {
+        if (HL_UNLIKELY(need_full_guards)) {
             uint64_t snap_epoch = g_guard_epoch;
             if (!hl_check_guards(d)) {
                 d->validated_epoch = 0;
@@ -725,25 +739,24 @@ HotloopDispatcher_vectorcall(
 
     int is_forced = -1;
     int needs_slower = 0;
-    if (d->returns_list_str) {
+    if (HL_UNLIKELY(d->returns_list_str)) {
         is_forced = hl_compute_is_forced(d);
         needs_slower = !is_forced;
     }
 
-    PyObject *nd_cls = d->nd_cls;
-    PyObject *array_cls = d->array_cls;
-
     for (Py_ssize_t i = 0; i < nargs; i++) {
         PyObject *val = args[i];
         PyTypeObject *vt = Py_TYPE(val);
-        if (
+        if (HL_LIKELY(
             vt == &PyLong_Type ||
             vt == &PyFloat_Type ||
             vt == &PyUnicode_Type ||
             vt == &PyBool_Type
-        ) {
+        )) {
             continue;
         }
+        PyObject *nd_cls = d->nd_cls;
+        PyObject *array_cls = d->array_cls;
         if (vt == &PyList_Type) {
             if (!needs_slower && PyList_GET_SIZE(val) < d->min_list_len) {
                 if (is_forced < 0) {
@@ -809,13 +822,13 @@ HotloopDispatcher_vectorcall(
         return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SEMANTICS, g_str_reason_obj);
     }
 
-    if (needs_slower) {
+    if (HL_UNLIKELY(needs_slower)) {
         return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SLOWER, NULL);
     }
 
     if (d->check_interval_ns >= 0 && d->mod_file != Py_None) {
         int64_t now_ns = (d->check_interval_ns > 0) ? hl_monotonic_ns(d->check_interval_ns >= 10000000LL) : 0;
-        if (d->check_interval_ns == 0 || (now_ns - d->last_check_ns) >= d->check_interval_ns) {
+        if (HL_UNLIKELY(d->check_interval_ns == 0 || (now_ns - d->last_check_ns) >= d->check_interval_ns)) {
             d->last_check_ns = now_ns;
             PyObject *stale_res = PyObject_CallNoArgs(d->stale_checker);
             if (!stale_res) {
@@ -841,8 +854,8 @@ HotloopDispatcher_vectorcall(
         d->buf_mod,
         &err_msg
     );
-    if (res != NULL) {
-        if (d->last_backend != g_str_native) {
+    if (HL_LIKELY(res != NULL)) {
+        if (HL_UNLIKELY(d->last_backend != g_str_native)) {
             Py_SETREF(d->last_backend, Py_NewRef(g_str_native));
         }
         d->call_count_native++;
@@ -911,6 +924,11 @@ HotloopDispatcher_traverse(HotloopDispatcherObject *self, visitproc visit, void 
     if (self->guard_bdicts) {
         for (Py_ssize_t i = 0; i < self->n_guard_bdicts; i++) {
             Py_VISIT(self->guard_bdicts[i]);
+        }
+    }
+    if (self->guard_funcs) {
+        for (Py_ssize_t i = 0; i < self->n_guard_bdicts; i++) {
+            Py_VISIT(self->guard_funcs[i]);
         }
     }
     return 0;
@@ -1019,6 +1037,7 @@ HotloopDispatcher_set_prepared(PyObject *self_obj, PyObject *const *args, Py_ssi
     d->prepared = 1;
     d->validated_epoch = 0;
     d->watchers_armed = 0;
+    d->has_guards = (d->guards_tuple || d->bg_tuple || d->mg_tuple) ? 1 : 0;
     hl_clear_guard_bdicts(d);
     if (g_dict_wid >= 0 && g_func_wid >= 0 && g_watcher_interp == PyInterpreterState_Get()) {
         int ok = hl_sync_guard_bdicts(d);
@@ -1169,7 +1188,9 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     d->fast_fn = fast_fn;
     d->pool_items = NULL;
     d->guard_bdicts = NULL;
+    d->guard_funcs = NULL;
     d->n_guard_bdicts = 0;
+    d->has_guards = 0;
     PyObject_GC_Track(d);
 
     d->fn = Py_NewRef(fn);

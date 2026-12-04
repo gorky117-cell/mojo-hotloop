@@ -555,6 +555,7 @@ def _len(x: _ByteSpan) -> Int:
     return x._len
 
 struct _ByteBuf(Sized, Movable):
+    var _ptr: UnsafePointer[UInt8, MutUntrackedOrigin]
     var _inline: UnsafePointer[UInt8, MutUntrackedOrigin]
     var _buf: List[UInt8]
     var _len: Int
@@ -563,15 +564,18 @@ struct _ByteBuf(Sized, Movable):
 
     @always_inline
     def __init__(out self, init_cap: Int = 64):
-        self._inline = stack_allocation[256, UInt8]().unsafe_origin_cast[MutUntrackedOrigin]()
+        var inl = stack_allocation[256, UInt8]().unsafe_origin_cast[MutUntrackedOrigin]()
+        self._inline = inl
         self._len = 0
         if init_cap <= 256:
             self._buf = List[UInt8]()
+            self._ptr = inl
             self._cap = 256
             self._heap = False
         else:
             self._buf = List[UInt8](capacity=init_cap)
             self._buf.resize(unsafe_uninit_length=init_cap)
+            self._ptr = self._buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
             self._cap = init_cap
             self._heap = True
 
@@ -590,43 +594,37 @@ struct _ByteBuf(Sized, Movable):
         if not self._heap:
             self._buf = List[UInt8](capacity=new_cap)
             self._buf.resize(unsafe_uninit_length=new_cap)
+            var hp = self._buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
             if self._len > 0:
-                _ = external_call["memcpy", Int](self._buf.unsafe_ptr(), self._inline, self._len)
+                _ = external_call["memcpy", Int](hp, self._inline, self._len)
+            self._ptr = hp
             self._heap = True
             self._cap = new_cap
         else:
             self._buf.resize(unsafe_uninit_length=new_cap)
+            self._ptr = self._buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
             self._cap = new_cap
 
     @always_inline
     def write_byte(mut self, b: UInt8):
         if self._len >= self._cap:
             self._grow(1)
-        if self._heap:
-            self._buf.unsafe_ptr()[unsafe_offset=self._len] = b
-        else:
-            self._inline[unsafe_offset=self._len] = b
+        self._ptr[unsafe_offset=self._len] = b
         self._len += 1
 
     @always_inline
     def write_byte2(mut self, b0: UInt8, b1: UInt8):
         if self._len + 2 > self._cap:
             self._grow(2)
-        if self._heap:
-            var p = self._buf.unsafe_ptr()
-            p[unsafe_offset=self._len] = b0
-            p[unsafe_offset=self._len + 1] = b1
-        else:
-            self._inline[unsafe_offset=self._len] = b0
-            self._inline[unsafe_offset=self._len + 1] = b1
+        self._ptr[unsafe_offset=self._len] = b0
+        self._ptr[unsafe_offset=self._len + 1] = b1
         self._len += 2
 
     @always_inline
     def write_simd32_prefix(mut self, v: SIMD[DType.uint8, 32], k: Int):
         if self._len + 32 > self._cap:
             self._grow(32)
-        var base = self._buf.unsafe_ptr() if self._heap else self._inline
-        base.unsafe_store[width=32](self._len, v)
+        self._ptr.unsafe_store[width=32](self._len, v)
         self._len += k
 
     @always_inline
@@ -635,8 +633,7 @@ struct _ByteBuf(Sized, Movable):
             return
         if self._len + n > self._cap:
             self._grow(n)
-        var base = self._buf.unsafe_ptr() if self._heap else self._inline
-        var dst = base.unsafe_offset(self._len)
+        var dst = self._ptr.unsafe_offset(self._len)
         if n <= 8:
             for k in range(n):
                 dst[unsafe_offset=k] = p[unsafe_offset=k]
@@ -690,15 +687,13 @@ struct _ByteBuf(Sized, Movable):
     def to_string(self) -> String:
         if self._len == 0:
             return String()
-        var src = self._buf.unsafe_ptr() if self._heap else self._inline
-        var out = String(unsafe_from_utf8=Span(unsafe_ptr=src, length=self._len))
+        var out = String(unsafe_from_utf8=Span(unsafe_ptr=self._ptr, length=self._len))
         _ = self
         return out^
 
     @always_inline
     def to_pyobject_ptr(self) raises -> PyObjectPtr:
-        var src = self._buf.unsafe_ptr() if self._heap else self._inline
-        var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](src, self._len)
+        var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](self._ptr, self._len)
         _ = self
         if not el:
             external_call["PyErr_Clear", NoneType]()

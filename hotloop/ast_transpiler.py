@@ -205,27 +205,27 @@ def _checked_mul(a: Int, b: Float64) -> Float64:
 @always_inline
 def _checked_lshift(a: Int, count: Int) raises -> Int:
     if count < 0:
-        raise Error("HOTLOOP_VALUE_ERROR: negative shift count")
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: negative shift count")
     if a == 0:
         return 0
     if count > 63:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: left shift overflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: left shift overflow")
     var wide = Int128(a) << Int128(count)
     var result = Int(wide)
     if Int128(result) != wide:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: left shift overflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: left shift overflow")
     return result
 
 @always_inline
 def _checked_rshift(a: Int, count: Int) raises -> Int:
     if count < 0:
-        raise Error("HOTLOOP_VALUE_ERROR: negative shift count")
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: negative shift count")
     return a >> min(count, 63)
 
 @always_inline
 def _checked_neg(a: Int) raises -> Int:
     if a == -9223372036854775808:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer negation overflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer negation overflow")
     return -a
 
 @always_inline
@@ -235,7 +235,7 @@ def _checked_neg(a: Float64) -> Float64:
 @always_inline
 def _py_range_len(start: Int, stop: Int, step: Int) raises -> Int:
     if step == 0:
-        raise Error("HOTLOOP_VALUE_ERROR: range() arg 3 must not be zero")
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: range() arg 3 must not be zero")
     if step > 0:
         if stop <= start:
             return 0
@@ -247,27 +247,27 @@ def _py_range_len(start: Int, stop: Int, step: Int) raises -> Int:
 @always_inline
 def _checked_div(a: Float64, b: Float64) raises -> Float64:
     if llvm_intrinsic["llvm.expect.i1", Bool](b == 0.0, False):
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return a / b
 
 @always_inline
 def _checked_div(a: Int, b: Int) raises -> Float64:
     if llvm_intrinsic["llvm.expect.i1", Bool](b == 0, False):
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: division by zero")
     if llvm_intrinsic["llvm.expect.i1", Bool](a > 9007199254740992 or a < -9007199254740992 or b > 9007199254740992 or b < -9007199254740992, False):
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: integer true division requires exact rounding")
+        return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: integer true division requires exact rounding")
     return Float64(a) / Float64(b)
 
 @always_inline
 def _checked_div(a: Float64, b: Int) raises -> Float64:
     if llvm_intrinsic["llvm.expect.i1", Bool](b == 0, False):
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return a / Float64(b)
 
 @always_inline
 def _checked_div(a: Int, b: Float64) raises -> Float64:
     if llvm_intrinsic["llvm.expect.i1", Bool](b == 0.0, False):
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")
     return Float64(a) / b
 
 @always_inline
@@ -352,7 +352,7 @@ def _checked_pow(base: Int, exp: Int) raises -> Int:
         var b2 = _checked_mul(base, base)
         return _checked_mul(b2, base)
     if exp < 0:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: negative integer exponent requires Python")
+        return _raise_int_err("HOTLOOP_PYTHON_SEMANTICS: negative integer exponent requires Python")
     if base == 0:
         return 0
     if base == 1:
@@ -360,7 +360,7 @@ def _checked_pow(base: Int, exp: Int) raises -> Int:
     if base == -1:
         return 1 if (exp % 2 == 0) else -1
     if exp > 62:
-        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer power overflow")
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer power overflow")
     var res: Int = 1
     var cur_base: Int = base
     var cur_exp: Int = exp
@@ -375,26 +375,26 @@ def _checked_pow(base: Int, exp: Int) raises -> Int:
 @always_inline
 def _checked_pow(base: Float64, exp: Float64) raises -> Float64:
     if base == 0.0 and exp < 0.0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: 0.0 cannot be raised to a negative power")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: 0.0 cannot be raised to a negative power")
     if base < 0.0:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: negative real power")
+        return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: negative real power")
     var result = base ** exp
     if not math.isfinite(result):
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: non-finite real power")
+        return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: non-finite real power")
     return result
 
 @always_inline
 def _checked_pow(base: Float64, exp: Int) raises -> Float64:
     if base == 0.0 and exp < 0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: 0.0 cannot be raised to a negative power")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: 0.0 cannot be raised to a negative power")
     if exp > 9007199254740992 or exp < -9007199254740992:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: exponent exceeds exact float range")
+        return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: exponent exceeds exact float range")
     return _checked_pow(base, Float64(exp))
 
 @always_inline
 def _checked_pow(base: Int, exp: Float64) raises -> Float64:
     if base == 0 and exp < 0.0:
-        raise Error("HOTLOOP_ZERO_DIVISION_ERROR: 0.0 cannot be raised to a negative power")
+        return _raise_math_err("HOTLOOP_ZERO_DIVISION_ERROR: 0.0 cannot be raised to a negative power")
     return _checked_pow(Float64(base), exp)
 
 @always_inline
@@ -1688,6 +1688,7 @@ def _checked_digit_ord(c: Int) raises -> Int:
     raise Error("HOTLOOP_VALUE_ERROR: invalid literal for int() with base 10")
 
 struct _ByteBuf(Sized, Movable):
+    var _ptr: UnsafePointer[UInt8, MutUntrackedOrigin]
     var _inline: UnsafePointer[UInt8, MutUntrackedOrigin]
     var _buf: List[UInt8]
     var _len: Int
@@ -1696,15 +1697,18 @@ struct _ByteBuf(Sized, Movable):
 
     @always_inline
     def __init__(out self, init_cap: Int = 64):
-        self._inline = stack_allocation[256, UInt8]().unsafe_origin_cast[MutUntrackedOrigin]()
+        var inl = stack_allocation[256, UInt8]().unsafe_origin_cast[MutUntrackedOrigin]()
+        self._inline = inl
         self._len = 0
         if init_cap <= 256:
             self._buf = List[UInt8]()
+            self._ptr = inl
             self._cap = 256
             self._heap = False
         else:
             self._buf = List[UInt8](capacity=init_cap)
             self._buf.resize(unsafe_uninit_length=init_cap)
+            self._ptr = self._buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
             self._cap = init_cap
             self._heap = True
 
@@ -1723,43 +1727,37 @@ struct _ByteBuf(Sized, Movable):
         if not self._heap:
             self._buf = List[UInt8](capacity=new_cap)
             self._buf.resize(unsafe_uninit_length=new_cap)
+            var hp = self._buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
             if self._len > 0:
-                _ = external_call["memcpy", Int](self._buf.unsafe_ptr(), self._inline, self._len)
+                _ = external_call["memcpy", Int](hp, self._inline, self._len)
+            self._ptr = hp
             self._heap = True
             self._cap = new_cap
         else:
             self._buf.resize(unsafe_uninit_length=new_cap)
+            self._ptr = self._buf.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
             self._cap = new_cap
 
     @always_inline
     def write_byte(mut self, b: UInt8):
         if self._len >= self._cap:
             self._grow(1)
-        if self._heap:
-            self._buf.unsafe_ptr()[unsafe_offset=self._len] = b
-        else:
-            self._inline[unsafe_offset=self._len] = b
+        self._ptr[unsafe_offset=self._len] = b
         self._len += 1
 
     @always_inline
     def write_byte2(mut self, b0: UInt8, b1: UInt8):
         if self._len + 2 > self._cap:
             self._grow(2)
-        if self._heap:
-            var p = self._buf.unsafe_ptr()
-            p[unsafe_offset=self._len] = b0
-            p[unsafe_offset=self._len + 1] = b1
-        else:
-            self._inline[unsafe_offset=self._len] = b0
-            self._inline[unsafe_offset=self._len + 1] = b1
+        self._ptr[unsafe_offset=self._len] = b0
+        self._ptr[unsafe_offset=self._len + 1] = b1
         self._len += 2
 
     @always_inline
     def write_simd32_prefix(mut self, v: SIMD[DType.uint8, 32], k: Int):
         if self._len + 32 > self._cap:
             self._grow(32)
-        var base = self._buf.unsafe_ptr() if self._heap else self._inline
-        base.unsafe_store[width=32](self._len, v)
+        self._ptr.unsafe_store[width=32](self._len, v)
         self._len += k
 
     @always_inline
@@ -1768,8 +1766,7 @@ struct _ByteBuf(Sized, Movable):
             return
         if self._len + n > self._cap:
             self._grow(n)
-        var base = self._buf.unsafe_ptr() if self._heap else self._inline
-        var dst = base.unsafe_offset(self._len)
+        var dst = self._ptr.unsafe_offset(self._len)
         if n <= 8:
             for k in range(n):
                 dst[unsafe_offset=k] = p[unsafe_offset=k]
@@ -1823,15 +1820,13 @@ struct _ByteBuf(Sized, Movable):
     def to_string(self) -> String:
         if self._len == 0:
             return String()
-        var src = self._buf.unsafe_ptr() if self._heap else self._inline
-        var out = String(unsafe_from_utf8=Span(unsafe_ptr=src, length=self._len))
+        var out = String(unsafe_from_utf8=Span(unsafe_ptr=self._ptr, length=self._len))
         _ = self
         return out^
 
     @always_inline
     def to_pyobject_ptr(self) raises -> PyObjectPtr:
-        var src = self._buf.unsafe_ptr() if self._heap else self._inline
-        var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](src, self._len)
+        var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](self._ptr, self._len)
         _ = self
         if not el:
             external_call["PyErr_Clear", NoneType]()
