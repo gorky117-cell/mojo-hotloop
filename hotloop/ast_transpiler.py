@@ -3828,8 +3828,11 @@ class MojoASTTranspiler:
         func_map: Optional[Dict[str, ast.FunctionDef]] = None,
         called_funcs: Optional[Set[str]] = None,
         helper_list_bounds: Optional[Dict[str, Dict[str, Tuple[int, int]]]] = None,
+        restricted_funcs: Optional[Set[str]] = None,
     ):
         self.mod_name = mod_name
+        self.restricted_funcs: Set[str] = restricted_funcs or set()
+        self._in_restricted_fn: bool = False
         self.return_origins = return_origins or {}
         self.meta_idx = meta_idx
         self.func_pystr_params: Dict[str, Set[int]] = func_pystr_params or {}
@@ -5375,6 +5378,7 @@ class MojoASTTranspiler:
             c_abi_wrapper: wrapper function callable from Python
             native_function: native compiled implementation
         """
+        self._in_restricted_fn = func_def.name in self.restricted_funcs
         # 1. Validate argument types and reserved Mojo identifiers
         args = []
         for arg in func_def.args.args:
@@ -9641,6 +9645,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     return f"{fn_name}({', '.join(args)})"
             elif isinstance(node.func, ast.Attribute):
                 def _reject_param_mutation(attr_nm: str) -> None:
+                    if self._in_restricted_fn:
+                        return
                     if isinstance(node.func.value, ast.Name):
                         rnm = self._resolve_var_name(node.func.value.id)
                         if rnm in self.param_names:
@@ -10269,6 +10275,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         func_map=func_map,
         called_funcs={c for targets in calls.values() for c in targets},
         helper_list_bounds=helper_list_bounds,
+        restricted_funcs=restricted,
     )
     export_regs = []
     wrappers = []
@@ -10291,27 +10298,26 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         _visit_helper_order(hnode.name, set())
 
     for node in ordered_helpers:
-        if node.name in restricted:
-            continue
         _, _, nat = transpiler.transpile_function_components(node)
-        native_funcs.append(nat)
-        if node.name in bytespan_helpers_called:
-            p_name, _ = bytespan_helpers[node.name]
-            bs_args, bs_body = transpiler._transpile_body(
-                copy.deepcopy(node),
-                [(p_name, "str", "String", None)],
-                {p_name},
-                set(),
-                bytespan_param=p_name,
-            )
-            native_funcs.append(f"def _bs_{node.name}({', '.join(bs_args)}) raises -> Bool:\n{bs_body}")
+        if node.name not in restricted:
+            native_funcs.append(nat)
+            if node.name in bytespan_helpers_called:
+                p_name, _ = bytespan_helpers[node.name]
+                bs_args, bs_body = transpiler._transpile_body(
+                    copy.deepcopy(node),
+                    [(p_name, "str", "String", None)],
+                    {p_name},
+                    set(),
+                    bytespan_param=p_name,
+                )
+                native_funcs.append(f"def _bs_{node.name}({', '.join(bs_args)}) raises -> Bool:\n{bs_body}")
 
     # Next, transpile @hotloop target functions with C-ABI wrappers and module export
     exported_target_names: Set[str] = set()
     for node in target_nodes:
+        reg, wrap, nat = transpiler.transpile_function_components(node)
         if node.name in restricted:
             continue
-        reg, wrap, nat = transpiler.transpile_function_components(node)
         exported_target_names.add(node.name)
         export_regs.append(reg)
         wrappers.append(wrap)
