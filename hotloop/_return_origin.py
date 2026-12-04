@@ -1038,21 +1038,34 @@ class ReturnOrigin:
                 if terminal(node,loop): continue
                 if isinstance(loop,ast.For) and isinstance(loop.target,ast.Name) and loop.target.id==name:
                     continue
-                assigns=[n for n in loop.body if name in _targets(n) and
+                loop_assigns=[n for n in ast.walk(loop) if isinstance(n,(ast.Assign,ast.AnnAssign,ast.AugAssign)) and name in _targets(n) and
                     ((isinstance(n,ast.AugAssign) and not isinstance(n.op,ast.Mod) and self.types.get(name) in ("int","float")) or
                      (not isinstance(n,ast.AugAssign) and fresh(n.value,(name,))))]
                 if not fresh(ast.Name(id=name,ctx=ast.Load())):
                     return False
-                if not assigns:
+                if not loop_assigns:
                     return False
-                if any(isinstance(n,ast.Continue) for n in ast.walk(loop)):
-                    top_stmt = node
-                    while top_stmt in parents and parents[top_stmt] is not loop:
-                        top_stmt = parents[top_stmt]
-                    if top_stmt not in loop.body:
-                        return False
-                    top_idx = loop.body.index(top_stmt)
-                    if not any(loop.body.index(a) < top_idx for a in assigns):
+                has_continue = any(isinstance(n,ast.Continue) for n in ast.walk(loop))
+                body_assigns = [a for a in loop_assigns if a in loop.body]
+                if has_continue or not body_assigns:
+                    assigns_set = set(loop_assigns)
+                    cur = node
+                    while not isinstance(cur, ast.stmt) and cur in parents:
+                        cur = parents[cur]
+                    safe_before = False
+                    while cur in parents:
+                        par = parents[cur]
+                        for seq_attr in ("body", "orelse"):
+                            seq = getattr(par, seq_attr, None)
+                            if isinstance(seq, list) and cur in seq:
+                                idx = seq.index(cur)
+                                if any(prev in assigns_set and not any(isinstance(sub, ast.Continue) for sub in ast.walk(prev)) for prev in seq[:idx]):
+                                    safe_before = True
+                                break
+                        if safe_before or par is loop or not isinstance(par, ast.If):
+                            break
+                        cur = par
+                    if not safe_before:
                         return False
         return True
 

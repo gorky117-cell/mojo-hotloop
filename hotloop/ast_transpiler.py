@@ -1054,6 +1054,31 @@ def _raw_ob_type_addr(raw_ptr: PyObjectPtr) -> Int:
     return p[unsafe_offset=1]
 
 @always_inline
+def _raw_list_size(raw_ptr: PyObjectPtr) -> Int:
+    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
+    return p[unsafe_offset=2]
+
+@always_inline
+def _raw_list_items(raw_ptr: PyObjectPtr) -> UnsafePointer[PyObjectPtr, ImmutAnyOrigin]:
+    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[UnsafePointer[PyObjectPtr, ImmutAnyOrigin], ImmutAnyOrigin]]()[]
+    return p[unsafe_offset=3]
+
+@always_inline
+def _raw_unicode_is_compact_ascii(raw_ptr: PyObjectPtr) -> Bool:
+    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[UInt8, ImmutAnyOrigin]]()[]
+    return (Int(p[unsafe_offset=32]) & 0x7C) == 0x64
+
+@always_inline
+def _raw_ascii_len(raw_ptr: PyObjectPtr) -> Int:
+    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
+    return p[unsafe_offset=2]
+
+@always_inline
+def _raw_ascii_bytes(raw_ptr: PyObjectPtr) -> UnsafePointer[UInt8, ImmUntrackedOrigin]:
+    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[UInt8, ImmUntrackedOrigin]]()[]
+    return p.unsafe_offset(40)
+
+@always_inline
 def _py_obj_addr(obj: PythonObject) -> Int:
     return Pointer(to=obj).unsafe_bitcast[Int]()[]
 
@@ -1284,6 +1309,8 @@ def _capi_check_bool(arg: PythonObject, bool_tp: Int, true_ptr: Int) raises -> B
 def _capi_check_str_val_ptr(p: PyObjectPtr, str_tp: Int) raises -> String:
     if _raw_ob_type_addr(p) != str_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    if _raw_unicode_is_compact_ascii(p):
+        return String(unsafe_from_utf8=Span(unsafe_ptr=_raw_ascii_bytes(p), length=_raw_ascii_len(p)))
     var sz: Int = 0
     var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=sz))
     if not cptr:
@@ -1299,6 +1326,9 @@ def _capi_check_str(arg: PythonObject, str_tp: Int) raises -> String:
 def _capi_unbox_pystr_ptr(p: PyObjectPtr, str_tp: Int) raises -> _PyStr:
     if _raw_ob_type_addr(p) != str_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    if _raw_unicode_is_compact_ascii(p):
+        var alen = _raw_ascii_len(p)
+        return _PyStr(_raw_ascii_bytes(p), alen, alen)
     var sz: Int = 0
     var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=sz))
     if not cptr:
@@ -1315,6 +1345,9 @@ def _capi_unbox_pystr(arg: PythonObject, str_tp: Int) raises -> _PyStr:
 def _capi_unbox_strview_ptr(p: PyObjectPtr, str_tp: Int) raises -> _StrView:
     if _raw_ob_type_addr(p) != str_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    if _raw_unicode_is_compact_ascii(p):
+        var alen = _raw_ascii_len(p)
+        return _StrView(_raw_ascii_bytes(p), alen, alen)
     var sz: Int = 0
     var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=sz))
     if not cptr:
@@ -1363,6 +1396,10 @@ def _capi_init_unicode_uptr(
     mut out_kind: Int,
     mut out_ptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
 ) -> Int:
+    if _raw_unicode_is_compact_ascii(p):
+        out_kind = 1
+        out_ptr = _raw_ascii_bytes(p)
+        return _raw_ascii_len(p)
     if uraw_addr != 0:
         var fn_ptr = Pointer(to=uraw_addr).unsafe_bitcast[
             def(
@@ -1530,10 +1567,11 @@ def _capi_materialize_slice_list_n[M: Int](
 def _capi_unbox_float_list_ptr(p: PyObjectPtr, list_tp: Int, float_tp: Int) raises -> List[Float64]:
     if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
-    var n = external_call["PyList_Size", Int](p)
+    var n = _raw_list_size(p)
+    var items = _raw_list_items(p)
     var out = List[Float64](capacity=n)
     for i in range(n):
-        var item = external_call["PyList_GetItem", PyObjectPtr](p, i)
+        var item = items[unsafe_offset=i]
         if _raw_ob_type_addr(item) != float_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
         out.append(external_call["PyFloat_AsDouble", Float64](item))
@@ -1547,10 +1585,11 @@ def _capi_unbox_float_list(arg: PythonObject, list_tp: Int, float_tp: Int) raise
 def _capi_unbox_int_list_ptr(p: PyObjectPtr, list_tp: Int, int_tp: Int) raises -> List[Int]:
     if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
-    var n = external_call["PyList_Size", Int](p)
+    var n = _raw_list_size(p)
+    var items = _raw_list_items(p)
     var out = List[Int](capacity=n)
     for i in range(n):
-        var item = external_call["PyList_GetItem", PyObjectPtr](p, i)
+        var item = items[unsafe_offset=i]
         if _raw_ob_type_addr(item) != int_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
         var ovf = c_int(0)
@@ -1568,10 +1607,11 @@ def _capi_unbox_int_list(arg: PythonObject, list_tp: Int, int_tp: Int) raises ->
 def _capi_unbox_bool_list_ptr(p: PyObjectPtr, list_tp: Int, bool_tp: Int, true_ptr: Int) raises -> List[Bool]:
     if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
-    var n = external_call["PyList_Size", Int](p)
+    var n = _raw_list_size(p)
+    var items = _raw_list_items(p)
     var out = List[Bool](capacity=n)
     for i in range(n):
-        var item = external_call["PyList_GetItem", PyObjectPtr](p, i)
+        var item = items[unsafe_offset=i]
         if _raw_ob_type_addr(item) != bool_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
         var addr = Pointer(to=item).unsafe_bitcast[Int]()[]
@@ -1586,18 +1626,22 @@ def _capi_unbox_bool_list(arg: PythonObject, list_tp: Int, bool_tp: Int, true_pt
 def _capi_unbox_str_list_ptr(p: PyObjectPtr, list_tp: Int, str_tp: Int) raises -> List[String]:
     if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
-    var n = external_call["PyList_Size", Int](p)
+    var n = _raw_list_size(p)
+    var items = _raw_list_items(p)
     var out = List[String](capacity=n)
     for i in range(n):
-        var item = external_call["PyList_GetItem", PyObjectPtr](p, i)
+        var item = items[unsafe_offset=i]
         if _raw_ob_type_addr(item) != str_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-        var sz: Int = 0
-        var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](item, Pointer(to=sz))
-        if not cptr:
-            external_call["PyErr_Clear", NoneType]()
-            raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
-        out.append(String(unsafe_from_utf8=Span(unsafe_ptr=cptr.unsafe_value(), length=sz)))
+        if _raw_unicode_is_compact_ascii(item):
+            out.append(String(unsafe_from_utf8=Span(unsafe_ptr=_raw_ascii_bytes(item), length=_raw_ascii_len(item))))
+        else:
+            var sz: Int = 0
+            var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](item, Pointer(to=sz))
+            if not cptr:
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+            out.append(String(unsafe_from_utf8=Span(unsafe_ptr=cptr.unsafe_value(), length=sz)))
     return out^
 
 @always_inline
@@ -1608,19 +1652,24 @@ def _capi_unbox_str_list(arg: PythonObject, list_tp: Int, str_tp: Int) raises ->
 def _capi_unbox_pystr_list_ptr(p: PyObjectPtr, list_tp: Int, str_tp: Int) raises -> List[_PyStr]:
     if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
-    var n = external_call["PyList_Size", Int](p)
+    var n = _raw_list_size(p)
+    var items = _raw_list_items(p)
     var out = List[_PyStr](capacity=n)
     for i in range(n):
-        var item = external_call["PyList_GetItem", PyObjectPtr](p, i)
+        var item = items[unsafe_offset=i]
         if _raw_ob_type_addr(item) != str_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-        var sz: Int = 0
-        var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](item, Pointer(to=sz))
-        if not cptr:
-            external_call["PyErr_Clear", NoneType]()
-            raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
-        var py_len = external_call["PyUnicode_GetLength", Int](item)
-        out.append(_PyStr(cptr.unsafe_value(), sz, py_len))
+        if _raw_unicode_is_compact_ascii(item):
+            var alen = _raw_ascii_len(item)
+            out.append(_PyStr(_raw_ascii_bytes(item), alen, alen))
+        else:
+            var sz: Int = 0
+            var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](item, Pointer(to=sz))
+            if not cptr:
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+            var py_len = external_call["PyUnicode_GetLength", Int](item)
+            out.append(_PyStr(cptr.unsafe_value(), sz, py_len))
     return out^
 
 @always_inline
@@ -2539,12 +2588,24 @@ def _utf8_strip_str(
     if not has_chars:
         if do_left:
             while lo < hi:
+                var b = Int(s_ptr[unsafe_offset=lo])
+                if b < 128:
+                    if b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31):
+                        lo += 1
+                        continue
+                    break
                 var step = _utf8_py_ws_bytes(s_ptr, lo, hi)
                 if step == 0:
                     break
                 lo += step
         if do_right:
             while hi > lo:
+                var b = Int(s_ptr[unsafe_offset=hi - 1])
+                if b < 128:
+                    if b == 32 or (b >= 9 and b <= 13) or (b >= 28 and b <= 31):
+                        hi -= 1
+                        continue
+                    break
                 var step = _utf8_py_ws_prev_bytes(s_ptr, hi)
                 if step == 0:
                     break
@@ -2612,6 +2673,20 @@ def _utf8_replace_str(
         _ = s
         _ = new_s
         return buf.to_string()
+    if o_blen == 1 and n_blen == 1 and rem < 0 and s_blen <= 256:
+        if s_blen == 0:
+            return String()
+        var ob0 = o_ptr[unsafe_offset=0]
+        var nb0 = n_ptr[unsafe_offset=0]
+        var st_buf = stack_allocation[256, UInt8]()
+        for k in range(s_blen):
+            var ch = s_ptr[unsafe_offset=k]
+            st_buf[unsafe_offset=k] = nb0 if ch == ob0 else ch
+        var res_fast = String(unsafe_from_utf8=Span(unsafe_ptr=st_buf, length=s_blen))
+        _ = s
+        _ = old_s
+        _ = new_s
+        return res_fast^
     var first_hit = _utf8_find_bytes(s_ptr, 0, s_blen, o_ptr, o_blen)
     if first_hit < 0:
         if s_blen == 0:
@@ -2652,8 +2727,13 @@ def _utf8_split_vec(
     var s_blen = s.byte_length()
     var sep_ptr = sep.unsafe_ptr()
     var sep_blen = sep.byte_length()
-    var out = List[String]()
     var rem = maxsplit_in if maxsplit_in >= 0 else -1
+    var init_cap = (rem + 1) if (rem >= 0 and rem < 4) else 4
+    if has_sep and sep_blen == 1 and rem < 0 and s_blen > 256:
+        var n_hits = _utf8_count_raw(s_ptr, s_blen, -1, sep_ptr, 1, 1, False, 0, False, 0)
+        if n_hits + 1 > init_cap:
+            init_cap = n_hits + 1
+    var out = List[String](capacity=init_cap)
     if not has_sep:
         var i = 0
         while i < s_blen:
@@ -2694,6 +2774,24 @@ def _utf8_split_vec(
         _ = s
         return out^
     var cur = 0
+    if sep_blen == 1 and s_blen <= 256:
+        var sb0 = sep_ptr[unsafe_offset=0]
+        var i = 0
+        while i < s_blen:
+            if s_ptr[unsafe_offset=i] == sb0:
+                if rem == 0:
+                    break
+                out.append(String() if i == cur else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr.unsafe_offset(cur), length=i - cur)))
+                cur = i + 1
+                if rem > 0:
+                    rem -= 1
+                    if rem == 0:
+                        break
+            i += 1
+        out.append(String() if cur >= s_blen else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr.unsafe_offset(cur), length=s_blen - cur)))
+        _ = s
+        _ = sep
+        return out^
     while cur <= s_blen - sep_blen:
         if rem == 0:
             break
@@ -3277,6 +3375,9 @@ def _capi_unbox_utf8_slow(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
 def _capi_unbox_utf8_ptr(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
     if _raw_ob_type_addr(p) != str_tp:
         return _capi_unbox_utf8_slow(p, str_tp)
+    if _raw_unicode_is_compact_ascii(p):
+        var alen = _raw_ascii_len(p)
+        return _ByteSpan(_raw_ascii_bytes(p), 0, alen, alen)
     var sz: Int = 0
     var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=sz))
     if not cptr:
