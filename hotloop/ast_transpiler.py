@@ -9635,9 +9635,14 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         elif idx_a in callee_strview:
                             if is_sv:
                                 conv_args.append(a_str)
+                            elif isinstance(a_node, ast.Constant) and isinstance(a_node.value, str):
+                                sv_lit = a_node.value
+                                conv_args.append(
+                                    f"_StrView({repr(sv_lit)}.as_bytes().unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](), "
+                                    f"{len(sv_lit.encode('utf-8'))}, {len(sv_lit)})"
+                                )
                             else:
-                                sp, sbl, scp = self._emit_utf8_span_args(a_node)
-                                conv_args.append(f"_StrView({sp}, {sbl}, ({scp} if ({scp}) >= 0 else (_len({a_str}))))")
+                                raise ASTTranspileError("Helper _StrView parameter requires borrowed _StrView or constant string")
                         else:
                             conv_args.append(f"{a_str}.to_string()" if (is_ps or is_sv) else a_str)
                     return f"_native_{fn_name}({', '.join(conv_args)})"
@@ -10258,6 +10263,37 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
     func_strview_params = _opt_analysis.collect_strview_params(
         all_nodes_list, parse_type_annotation, func_pystr_params, byte_stream_plans, return_origins
     )
+    # Fixed-point safety filter: helper parameters may stay _StrView only when every
+    # call site supplies a caller _StrView parameter or a static str literal.
+    while True:
+        sv_demoted = False
+        for caller_fn in all_nodes_list:
+            caller_sv = func_strview_params.get(caller_fn.name, set())
+            caller_reassigned = _collect_reassigned_vars(caller_fn)
+            caller_param_idx = {arg.arg: idx for idx, arg in enumerate(caller_fn.args.args)}
+            for sub in ast.walk(caller_fn):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
+                    callee = sub.func.id
+                    if callee not in func_strview_params or not func_strview_params[callee]:
+                        continue
+                    if sub.keywords:
+                        func_strview_params[callee].clear()
+                        sv_demoted = True
+                        continue
+                    for a_idx, a_node in enumerate(sub.args):
+                        if a_idx not in func_strview_params[callee]:
+                            continue
+                        is_caller_sv = (
+                            isinstance(a_node, ast.Name)
+                            and caller_param_idx.get(a_node.id) in caller_sv
+                            and a_node.id not in caller_reassigned
+                        )
+                        is_str_lit = isinstance(a_node, ast.Constant) and isinstance(a_node.value, str)
+                        if not (is_caller_sv or is_str_lit):
+                            func_strview_params[callee].discard(a_idx)
+                            sv_demoted = True
+        if not sv_demoted:
+            break
     helper_list_bounds = _opt_analysis.collect_caller_list_elem_bounds(
         all_nodes_list, helper_names_set, parse_type_annotation, _borrowed_list_is_read_only
     )

@@ -7,7 +7,11 @@
 #include <structmember.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
 #include <time.h>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#endif
 
 #if PY_VERSION_HEX < 0x030c0000
 #error "hotloop._fast_dispatch requires Python >= 3.12"
@@ -239,6 +243,28 @@ static PyObject *g_str_reason_obj = NULL;
 
 static PyObject *g_set_truthy = NULL;
 static PyObject *g_set_falsy = NULL;
+
+static int g_tsc_guard_enabled = 0;
+
+static int
+hl_detect_invariant_tsc(void)
+{
+    const char *disable = getenv("HOTLOOP_NO_RDTSC");
+    if (disable && (disable[0] == '1' || disable[0] == 't' || disable[0] == 'T' ||
+                    disable[0] == 'y' || disable[0] == 'Y')) {
+        return 0;
+    }
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid_max(0x80000000u, NULL) >= 0x80000007u) {
+        __cpuid(0x80000007u, eax, ebx, ecx, edx);
+        if ((edx & (1u << 8)) != 0u) {
+            return 1;
+        }
+    }
+#endif
+    return 0;
+}
 
 static inline uint64_t
 hl_read_tsc(void)
@@ -843,9 +869,10 @@ HotloopDispatcher_vectorcall(
         int do_clock = 1;
 #if defined(__x86_64__) || defined(_M_X64)
         uint64_t tsc = 0;
-        if (d->check_interval_ns >= 10000000LL && d->last_tsc != 0) {
+        if (g_tsc_guard_enabled && d->check_interval_ns >= 10000000LL && d->last_tsc != 0) {
             tsc = hl_read_tsc();
-            if (HL_LIKELY((uint64_t)(tsc - d->last_tsc) < 100000ULL)) {
+            /* Conservative 32K-cycle window: safe down to ~3.3 MHz virtualized clocks; wrap -> >= 32768. */
+            if (HL_LIKELY((uint64_t)(tsc - d->last_tsc) < 32768ULL)) {
                 do_clock = 0;
             }
         }
@@ -853,7 +880,7 @@ HotloopDispatcher_vectorcall(
         if (HL_UNLIKELY(do_clock)) {
             int64_t now_ns = (d->check_interval_ns > 0) ? hl_monotonic_ns(d->check_interval_ns >= 10000000LL) : 0;
 #if defined(__x86_64__) || defined(_M_X64)
-            if (d->check_interval_ns >= 10000000LL) {
+            if (g_tsc_guard_enabled && d->check_interval_ns >= 10000000LL) {
                 uint64_t cur_tsc = (tsc != 0) ? tsc : hl_read_tsc();
                 d->last_tsc = cur_tsc ? cur_tsc : 1ULL;
             }
@@ -1386,6 +1413,7 @@ PyInit__fast_dispatch(void)
         return NULL;
     }
 
+    g_tsc_guard_enabled = hl_detect_invariant_tsc();
     if (!g_str_native) g_str_native = PyUnicode_InternFromString("native");
     if (!g_str_environ) g_str_environ = PyUnicode_InternFromString("environ");
     if (!g_str_get) g_str_get = PyUnicode_InternFromString("get");

@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import tempfile
 from typing import Optional, Tuple
@@ -43,13 +44,22 @@ def _locked_stage_dir(cache_dir: Path, mod_name: str):
     """Yield a deterministic, flock-guarded staging directory for Mojo builds."""
     verify_cache_directory(cache_dir)
     lock_path = cache_dir / f".{mod_name}.stage.lock"
-    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
+        lock_st = os.fstat(lock_fd)
+        uid = os.geteuid()
+        if not stat.S_ISREG(lock_st.st_mode) or lock_st.st_uid != uid or lock_st.st_nlink != 1:
+            raise ValueError("Untrusted native build stage lock file")
         os.fchmod(lock_fd, 0o600)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         stage_dir = cache_dir / f".stage_{mod_name}"
         stage_dir.mkdir(mode=0o700, exist_ok=True)
         verify_cache_directory(stage_dir)
+        stage_st = stage_dir.lstat()
+        if stage_st.st_uid != uid:
+            raise ValueError("Untrusted native build stage directory owner")
+        if stage_st.st_mode & 0o077:
+            os.chmod(stage_dir, 0o700)
 
         def _clean_stage():
             for entry in stage_dir.iterdir():
@@ -277,7 +287,15 @@ class MojoBackend(BaseBackend):
         if not cache_hit:
             with _locked_stage_dir(cache_dir, mod_name) as work_dir:
                 generated = work_dir / f"{mod_name}.mojo"
-                generated.write_bytes(mojo_code)
+                gen_fd = os.open(str(generated), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+                try:
+                    gen_st = os.fstat(gen_fd)
+                    if not stat.S_ISREG(gen_st.st_mode) or gen_st.st_nlink != 1:
+                        raise ValueError("Untrusted staged Mojo source file")
+                    with os.fdopen(gen_fd, "wb", closefd=False) as gen_stream:
+                        gen_stream.write(mojo_code)
+                finally:
+                    os.close(gen_fd)
                 built = work_dir / f"{mod_name}.so"
                 used_mojoc = self._try_compile_with_mojoc(work_dir, mod_name, mojo_code, built, env, context)
                 if not used_mojoc:
@@ -287,6 +305,9 @@ class MojoBackend(BaseBackend):
                         return False, f"Mojo compilation failed:\n{diagnostic.replace(str(generated), str(source_path.with_name(generated.name)))}", None
                 if build_context(self.mojo_bin, self._get_subprocess_env()) != context:
                     return False, "Mojo toolchain or build settings changed during compilation", None
+                built_st = built.lstat()
+                if not stat.S_ISREG(built_st.st_mode) or built_st.st_uid != os.geteuid() or built_st.st_nlink != 1:
+                    return False, "Untrusted staged native binary", None
                 binary = built.read_bytes()
             if not binary.startswith(b"\x7fELF"):
                 return False, "Mojo did not produce an ELF shared library", None
