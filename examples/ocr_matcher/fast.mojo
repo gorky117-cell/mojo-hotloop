@@ -1,7 +1,7 @@
 from std.python import Python, PythonObject
 from std.python._cpython import PyObjectPtr
 from std.python.bindings import PythonModuleBuilder
-from std.collections import List
+from std.collections import Dict, List
 from std.ffi import c_int, external_call
 from std.memory import Pointer, UnsafePointer, stack_allocation
 from std.os import abort
@@ -136,6 +136,10 @@ def _len(l: List[String]) -> Int:
 @always_inline
 def _len(l: List[_PyStr]) -> Int:
     return len(l)
+
+@always_inline
+def _len[K: KeyElement, V: Copyable](d: Dict[K, V]) -> Int:
+    return len(d)
 
 @always_inline
 def _bytes_is_ascii(ptr: UnsafePointer[UInt8, _], n: Int) -> Bool:
@@ -390,6 +394,10 @@ struct _PyStr(Sized, Copyable, Movable):
         return self.startswith(prefix.to_string())
 
     @always_inline
+    def startswith(self, prefix: _ByteSpan) -> Bool:
+        return self.startswith(prefix.to_string())
+
+    @always_inline
     def startswith(self, prefix: String, start: Int) -> Bool:
         if self._is_ascii:
             if self._ext_ptr:
@@ -413,6 +421,10 @@ struct _PyStr(Sized, Copyable, Movable):
 
     @always_inline
     def endswith(self, suffix: _PyStr) -> Bool:
+        return self.endswith(suffix.to_string())
+
+    @always_inline
+    def endswith(self, suffix: _ByteSpan) -> Bool:
         return self.endswith(suffix.to_string())
 
     @always_inline
@@ -632,6 +644,58 @@ struct _ByteSpan(Sized, ImplicitlyCopyable, Copyable, Movable):
         for k in range(self._len):
             out.append(Codepoint(self._ptr[unsafe_offset=self._start + k]))
         return out^
+
+    @always_inline
+    def startswith(self, prefix: String) -> Bool:
+        var plen = prefix.byte_length()
+        if plen > self._len:
+            return False
+        var p = prefix.as_bytes().unsafe_ptr()
+        for k in range(plen):
+            if self._ptr[unsafe_offset=self._start + k] != p[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def startswith(self, prefix: _ByteSpan) -> Bool:
+        var plen = prefix._len
+        if plen > self._len:
+            return False
+        for k in range(plen):
+            if self._ptr[unsafe_offset=self._start + k] != prefix._ptr[unsafe_offset=prefix._start + k]:
+                return False
+        return True
+
+    @always_inline
+    def startswith(self, prefix: _PyStr) -> Bool:
+        return self.startswith(prefix.to_string())
+
+    @always_inline
+    def endswith(self, suffix: String) -> Bool:
+        var slen = suffix.byte_length()
+        if slen > self._len:
+            return False
+        var p = suffix.as_bytes().unsafe_ptr()
+        var off = self._start + self._len - slen
+        for k in range(slen):
+            if self._ptr[unsafe_offset=off + k] != p[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def endswith(self, suffix: _ByteSpan) -> Bool:
+        var slen = suffix._len
+        if slen > self._len:
+            return False
+        var off = self._start + self._len - slen
+        for k in range(slen):
+            if self._ptr[unsafe_offset=off + k] != suffix._ptr[unsafe_offset=suffix._start + k]:
+                return False
+        return True
+
+    @always_inline
+    def endswith(self, suffix: _PyStr) -> Bool:
+        return self.endswith(suffix.to_string())
 
     @always_inline
     def to_string(self) -> String:

@@ -1,8 +1,8 @@
-> This guide describes AST lowering, not unconditional native qualification. `v0.3.0-alpha.5` enforces exact interpreter/platform, return-object provenance, buffer lease, and input restrictions described in [README](../README.md). Unsupported calls fall back safely to Python even when syntax lowers (or raise `HotloopNativeExecutionError` under `strict=True`).
+> This guide describes AST lowering, not unconditional native qualification. `v0.3.0-alpha.6` enforces exact interpreter/platform, return-object provenance, buffer lease, and input restrictions described in [README](../README.md). Unsupported calls fall back safely to Python even when syntax lowers (or raise `HotloopNativeExecutionError` under `strict=True`).
 
 # Supported Python Syntax — mojo-hotloop AST Transpiler
 
-> **Version**: mojo-hotloop `v0.3.0-alpha.5` (Experimental Developer Preview), Mojo 1.2.0 (`2016d0cd`) target  
+> **Version**: mojo-hotloop `v0.3.0-alpha.6` (`0.3.0a6.dev0`, Experimental Developer Preview), Mojo 1.2.0 (`2016d0cd`) target  
 > **Transpiler**: `hotloop/ast_transpiler.py`, offline AST engine (`0.3.0-ast`)
 
 This document describes which Python constructs the AST transpiler lowers natively, what runtime admission rules apply, and what triggers automatic Python fallback.
@@ -30,6 +30,8 @@ All function parameters and return types **must** be annotated:
 | `bool` | `Bool` |
 | `str` | `_ByteSpan` (ASCII byte-stream fast path) or `_PyStr` (UTF-8 / codepoints) |
 | `list[int]`, `list[float]`, `list[bool]`, `list[str]` | Read-only qualified exact builtin `list` (private copy/validated buffer) |
+| Local `dict[int\|str, int\|float\|bool\|str]` | Local Mojo `Dict[K, V]` (`dict` literals, comprehensions, `.get()`, `.pop()`, `.clear()`, `.keys()`, `.values()`, `.items()`, `in`, `d[k]` with `KeyError`); `dict` parameters and `dict` returns remain Python-only |
+| Homogeneous literal `tuple` | Local iteration (`for x in (1, 2, 3)`) and membership (`v in (10, 20, 30)`) |
 | `numpy.ndarray`, `array.array`, `memoryview` | Qualified 1D C-contiguous PEP-3118 `float64` / `int64` buffer pinned via live buffer lease |
 | Slice-list `list[str]` return (`out.append(s[a:b])`) | Two-pass slice-pair stack/heap buffer materialized via C-API (`chunks[0] is text` preserved) |
 
@@ -72,7 +74,8 @@ All function parameters and return types **must** be annotated:
 
 | Feature | Supported | Notes |
 |---------|-----------|-------|
-| List comprehensions (`[...]`) | Yes | Typed scalar/`str` element expressions, multiple `for` clauses, `if` filters, lexical isolation (`dict`/`set` comprehensions and unproven element-identity comprehensions fall back cleanly) |
+| List comprehensions (`[...]`) | Yes | Typed scalar/`str`/`List[...]` nested element expressions, multiple `for` clauses, `if` filters, lexical isolation |
+| Dict comprehensions (`{k: v ...}`) | Yes | Local typed `dict[int\|str, int\|float\|bool\|str]` comprehensions with filters and multiple `for` clauses |
 | Generator expressions inside reductions | Yes | Fused inside `sum()`, `any()`, `all()`, `min()`, `max()` |
 | `sum(it, [start])` | Yes | Overflow-checked `Int` accumulation and `Float64` accumulation |
 | `any(it)`, `all(it)` | Yes | Short-circuiting evaluation with Python truthiness (`Int`, `Float64`, `Bool`, `Codepoint`, `String`) |
@@ -83,9 +86,10 @@ All function parameters and return types **must** be annotated:
 ## Expressions, Operators & Built-ins
 
 - **Arithmetic & Bitwise**: `+`, `-`, `*`, `/`, `//`, `%`, `**`, `&`, `|`, `^`, `<<`, `>>`, unary `-`/`not`, augmented assignments (`+=`, `-=`, etc.) with Python overflow & `ZeroDivisionError` parity.
-- **Comparisons**: `==`, `!=`, `<`, `<=`, `>`, `>=` and chained comparisons (`lo <= x <= hi`, `0 <= ord(c) <= 127`).
+- **Comparisons & Membership**: `==`, `!=`, `<`, `<=`, `>`, `>=`, chained comparisons (`lo <= x <= hi`, `0 <= ord(c) <= 127`), and `in` / `not in` across `str`, `range`, local `dict`, homogeneous tuple literals, and read-only `list[*]` / contiguous buffers.
+- **Conditional Expressions (`IfExp`)**: `a if cond else b` with branch short-circuiting, bounds propagation, and scalar identity provenance tracking.
 - **Built-ins**: `len()`, `range()`, `enumerate()`, `zip()`, `reversed()`, `ord()`, `chr()`, `abs()` (with `INT64_MIN` guard), `int()`, `float()`, `str()`, `bool()`, `sum()`, `any()`, `all()`, `min()`, `max()`.
-- **Sequence & String Methods**: Read-only `list[*].count(v)`, `list[*].index(v, [start, [end]])` (with `ValueError` on missing value and safe fallback for NaN identity / large mixed ints); Unicode `str.count(sub, [start, [end]])` and `str.index(sub, [start, [end]])` using CPython index-adjustment semantics; `str.join()`, unbounded `startswith`/`endswith` (single or tuple literal prefixes/suffixes; bounded/keyword forms fall back safely to Python for exact Unicode semantics).
+- **Sequence & String Methods**: Read-only `list[*].count(v)`, `list[*].index(v, [start, [end]])` (with `ValueError` on missing value and safe fallback for NaN identity / large mixed ints); Unicode `str.count`, `str.index`, `str.find`, `str.rfind`, `str.rindex` using CPython index-adjustment semantics; `str.join()`, unbounded `startswith`/`endswith` (single or tuple literal prefixes/suffixes; bounded/keyword forms fall back safely to Python for exact Unicode semantics); local `dict.get()`, `dict.pop()`, `dict.clear()`, `dict.keys()`, `dict.values()`, `dict.items()`.
 - **Strings**: ASCII byte-stream lowering (`_ByteSpan`) + Unicode `UCS1`/`UCS2`/`UCS4` indexing/slicing (`s[i]`, `s[a:b]`, `s[a:b:step]`, with relational in-bounds clamp elision under guarded integer proofs), `+=`.
 - **Standard Library (`import math`)**: Unary `math.sin`, `math.cos`, `math.sqrt`, `math.log`, `math.exp`, binary `math.atan2`, predicates `math.isnan`/`math.isinf` (numeric `int`/`float`/`bool` operands only), `math.pi`, `math.e`. (`math.floor`/`math.ceil`, non-numeric operands, complex numbers, and aliased bindings fall back cleanly.)
 
@@ -101,7 +105,7 @@ All function parameters and return types **must** be annotated:
 ## Unsupported / Python Fallback Constructs
 
 Functions using any of the following safely fall back to pure Python (or raise `HotloopNativeExecutionError` under `@hotloop(strict=True)`):
-- `dict`, `set`, `frozenset`, custom user `class` definitions, `yield` generators, `*args` / `**kwargs` variadic signatures
-- `try` / `except` / `finally`, `with` context managers, `global` / `nonlocal`, `del`, walrus `:=`, f-strings, dict/set comprehensions, conditional `IfExp` (`a if c else b`) where unlowered
+- `dict` parameter or return annotations, `set`, `frozenset`, custom user `class` definitions, `yield` generators, `*args` / `**kwargs` variadic signatures
+- `try` / `except` / `finally`, `with` context managers, `global` / `nonlocal`, `del`, walrus `:=`, f-strings, set comprehensions, unproven `IfExp` object/container provenance
 - Bounded `s.startswith(p, start, end)` / `s.endswith(p, start, end)`, unaligned/strided/multi-dimensional NumPy buffers, arbitrary list slicing (`xs[1:3]`) except proven `str` slices
 - Mojo reserved/convention keywords (`fn`, `var`, `struct`, `ref`, `trait`, `comptime`, `Self`, `out`, `mut`, `owned`, `borrowed`, `inout`, `read`) as identifiers
