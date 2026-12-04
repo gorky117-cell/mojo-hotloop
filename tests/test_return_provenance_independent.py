@@ -292,20 +292,39 @@ def test_list_element_and_lifetime(subject):
     with pytest.raises(IndexError):
         fn([],0)
 
-def test_ternary_remains_safe_fallback(tmp_path):
+def test_ternary_native_and_set_remains_safe_fallback(subject, tmp_path):
     source=SOURCE[SOURCE.index("@hotloop\ndef conditional_expression"):]
     path=tmp_path/"conditional_owner.py"
     path.write_text("from hotloop import hotloop\n"+source)
-    ok,_,_=MojoBackend().build_ast(path)
-    assert not ok
+    ok,diag,_=MojoBackend().build_ast(path)
+    assert ok,diag
     mod=load(path,path.stem)
     try:
         x,y="arg one "*10,"arg two "*10
         assert mod.conditional_expression(x,y,True) is x
-        with pytest.raises(HotloopNativeExecutionError):
-            hotloop(strict=True)(mod.conditional_expression._original)(x,y,False)
+        assert mod.conditional_expression._last_backend=="native"
+        assert mod.conditional_expression(x,y,False) is y
+        assert mod.conditional_expression._last_backend=="native"
+        strict_fn=hotloop(strict=True)(mod.conditional_expression._original)
+        assert strict_fn(x,y,False) is y
+        assert strict_fn._last_backend=="native"
     finally:
         sys.modules.pop(path.stem,None)
+
+    bad_dir=tmp_path/"set_sub"
+    bad_dir.mkdir()
+    bad_path=bad_dir/"unsupported_set_owner.py"
+    bad_path.write_text("from hotloop import hotloop\n@hotloop\ndef set_owner(x: str) -> int:\n    return len({x})\n")
+    ok_bad,_,_=MojoBackend().build_ast(bad_path)
+    assert not ok_bad
+    bad_mod=load(bad_path,bad_path.stem)
+    try:
+        assert bad_mod.set_owner("abc")==1
+        assert bad_mod.set_owner._last_backend=="python_fallback"
+        with pytest.raises(HotloopNativeExecutionError):
+            hotloop(strict=True)(bad_mod.set_owner._original)("abc")
+    finally:
+        sys.modules.pop(bad_path.stem,None)
 
 
 @pytest.mark.parametrize("x,y",[(1000,2000),(1000,2**32),(2**40,2**41),(-1000,-2000),(-1000,-2**32),(-2**40,-2**41),(1000,-2**32),(-1000,2**32),(2**40+1,2**40+2),(-2**40-1,-2**40-2),(-(2**63),-1),(2**30,2**31),(2**60,2**61)])

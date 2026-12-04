@@ -41,7 +41,7 @@ def cases():
     for name in ["compute","nested_index"]:
         for i in [0,1,-1,-2,2,-3]:rows.append((name,lambda i=i:[[1000,2000],i],"list"))
     for name in ["local_read","literal_read","helper_list"]:
-        for i in [0,1,-1,-2,2,-3]:rows.append((name,lambda i=i:[i],"python" if name=="helper_list" else "native"))
+        for i in [0,1,-1,-2,2,-3]:rows.append((name,lambda i=i:[i],"native"))
     for name in ["read_before_div","div_before_read"]:
         for i,den in [(0,2),(2,0),(2,1),(0,0),(-3,0)]:rows.append((name,lambda i=i,den=den:[[1,2],i,den],"list"))
     for name in ["local_store","local_aug"]:

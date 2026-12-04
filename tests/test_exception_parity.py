@@ -20,7 +20,7 @@ def test_list_exception_parity_and_non_list_exception_isolation(tmp_path):
     assert process.returncode == 0, process.stdout + process.stderr
     report = json.loads((output / "observations.json").read_text())
     assert len(report["rows"]) == 390
-    assert report["counts"] == dict(A=236, B=125, C=29, D=0)
+    assert report["counts"] == dict(A=254, B=113, C=23, D=0)
     assert not report["failures"]
     geographic = [row for row in report["rows"]
                   if row["function"] == "geographic" and row["expected"].get("exception") == "IndexError"]
