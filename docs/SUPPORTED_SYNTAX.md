@@ -1,8 +1,8 @@
-> This guide describes AST lowering, not unconditional native qualification. `v0.3.0-alpha.6` enforces exact interpreter/platform, return-object provenance, buffer lease, and input restrictions described in [README](../README.md). Unsupported calls fall back safely to Python even when syntax lowers (or raise `HotloopNativeExecutionError` under `strict=True`).
+> This guide describes AST lowering, not unconditional native qualification. `v0.3.0-alpha.7` enforces exact interpreter/platform, return-object provenance, buffer lease, and input restrictions described in [README](../README.md). Unsupported calls fall back safely to Python even when syntax lowers (or raise `HotloopNativeExecutionError` under `strict=True`).
 
 # Supported Python Syntax — mojo-hotloop AST Transpiler
 
-> **Version**: mojo-hotloop `v0.3.0-alpha.6` (`0.3.0a6.dev0`, Experimental Developer Preview), Mojo 1.2.0 (`2016d0cd`) target  
+> **Version**: mojo-hotloop `v0.3.0-alpha.7` (`0.3.0a7.dev0`, Experimental Developer Preview), Mojo 1.2.0 (`2016d0cd`) target  
 > **Transpiler**: `hotloop/ast_transpiler.py`, offline AST engine (`0.3.0-ast`)
 
 This document describes which Python constructs the AST transpiler lowers natively, what runtime admission rules apply, and what triggers automatic Python fallback.
@@ -28,7 +28,7 @@ All function parameters and return types **must** be annotated:
 | `int` | `Int` (64-bit checked arithmetic; overflow falls back cleanly to Python) |
 | `float` | `Float64` (IEEE 754; `--fp-mode contract=off`) |
 | `bool` | `Bool` |
-| `str` | `_ByteSpan` (ASCII byte-stream fast path) or `_PyStr` (UTF-8 / codepoints) |
+| `str` | `_ByteSpan` (ASCII byte-stream), `_StrView` (zero-copy UTF-8 view for search/split/strip/int), or `_PyStr` (UTF-8 / codepoints) |
 | `list[int]`, `list[float]`, `list[bool]`, `list[str]` | Read-only qualified exact builtin `list` (private copy/validated buffer) |
 | Local `dict[int\|str, int\|float\|bool\|str]` | Local Mojo `Dict[K, V]` (`dict` literals, comprehensions, `.get()`, `.pop()`, `.clear()`, `.keys()`, `.values()`, `.items()`, `in`, `d[k]` with `KeyError`); `dict` parameters and `dict` returns remain Python-only |
 | Homogeneous literal `tuple` | Local iteration (`for x in (1, 2, 3)`) and membership (`v in (10, 20, 30)`) |
@@ -88,16 +88,16 @@ All function parameters and return types **must** be annotated:
 - **Arithmetic & Bitwise**: `+`, `-`, `*`, `/`, `//`, `%`, `**`, `&`, `|`, `^`, `<<`, `>>`, unary `-`/`not`, augmented assignments (`+=`, `-=`, etc.) with Python overflow & `ZeroDivisionError` parity.
 - **Comparisons & Membership**: `==`, `!=`, `<`, `<=`, `>`, `>=`, chained comparisons (`lo <= x <= hi`, `0 <= ord(c) <= 127`), and `in` / `not in` across `str`, `range`, local `dict`, homogeneous tuple literals, and read-only `list[*]` / contiguous buffers.
 - **Conditional Expressions (`IfExp`)**: `a if cond else b` with branch short-circuiting, bounds propagation, and scalar identity provenance tracking.
-- **Built-ins**: `len()`, `range()`, `enumerate()`, `zip()`, `reversed()`, `ord()`, `chr()`, `abs()` (with `INT64_MIN` guard), `int()`, `float()`, `str()`, `bool()`, `sum()`, `any()`, `all()`, `min()`, `max()`.
-- **Sequence & String Methods**: Read-only `list[*].count(v)`, `list[*].index(v, [start, [end]])` (with `ValueError` on missing value and safe fallback for NaN identity / large mixed ints); Unicode `str.count`, `str.index`, `str.find`, `str.rfind`, `str.rindex` using CPython index-adjustment semantics; `str.join()`, unbounded `startswith`/`endswith` (single or tuple literal prefixes/suffixes; bounded/keyword forms fall back safely to Python for exact Unicode semantics); local `dict.get()`, `dict.pop()`, `dict.clear()`, `dict.keys()`, `dict.values()`, `dict.items()`.
-- **Strings**: ASCII byte-stream lowering (`_ByteSpan`) + Unicode `UCS1`/`UCS2`/`UCS4` indexing/slicing (`s[i]`, `s[a:b]`, `s[a:b:step]`, with relational in-bounds clamp elision under guarded integer proofs), `+=`.
+- **Built-ins**: `len()`, `range()`, `enumerate()`, `zip()`, `reversed()`, `sorted()` (stable bottom-up merge sort on `int`/`float` with `-0.0` parity/`bool`/`str`), `ord()`, `chr()`, `abs()` (with `INT64_MIN` guard), `int()` (including base-10 `str` parsing with whitespace, signs, `_` separators, `ValueError` parity, and overflow/non-ASCII fallback), `float()`, `str()`, `bool()`, `sum()`, `any()`, `all()`, `min()`, `max()`.
+- **Sequence & String Methods**: Read-only `list[*].count(v)`, `list[*].index(v, [start, [end]])` (`ValueError` parity + safe fallback on NaN/large mixed ints), and local list `.append()`, `.extend()`, `.pop([idx])`, `.reverse()`, `.clear()`; AVX2/SIMD UTF-8 `str.count`, `str.index`, `str.find`, `str.rfind`, `str.rindex` via zero-copy `_StrView`/`memchr`/`memmem`; `str.strip`/`lstrip`/`rstrip` (exact CPython Unicode whitespace), `str.replace(old, new, [count])`, `str.split([sep, [maxsplit]])`, `str * int`, `str.join()` (including generator expressions), unbounded `startswith`/`endswith` (single or tuple literals); local `dict.get()`, `dict.setdefault()`, `dict.update()`, `dict.copy()`, `dict.pop()`, `dict.clear()`, `dict.keys()`, `dict.values()`, `dict.items()`.
+- **Strings**: ASCII byte-stream lowering (`_ByteSpan`), zero-copy `_StrView` borrowed UTF-8 search/parsing, + Unicode `UCS1`/`UCS2`/`UCS4` indexing/slicing (`s[i]`, `s[a:b]`, `s[a:b:step]`, with relational in-bounds clamp elision under guarded integer proofs), `+`, `*`, `+=`.
 - **Standard Library (`import math`)**: Unary `math.sin`, `math.cos`, `math.sqrt`, `math.log`, `math.exp`, binary `math.atan2`, predicates `math.isnan`/`math.isinf` (numeric `int`/`float`/`bool` operands only), `math.pi`, `math.e`. (`math.floor`/`math.ceil`, non-numeric operands, complex numbers, and aliased bindings fall back cleanly.)
 
 ---
 
 ## Compilation Modes
 
-- `hotloop build file.py --engine=ast`: Offline tree-shaken standalone `.mojo` generation and `mojo build -O3 --fp-mode contract=off --emit shared-lib` compilation cached in `__mojocache__/` with SHA-256 verification.
+- `hotloop build file.py --engine=ast`: Offline tree-shaken standalone `.mojo` generation and `mojo build -O3 --fp-mode contract=off --emit shared-lib` compilation via deterministic `flock`-guarded `__mojocache__/.stage_<module>/` staging (reusing Mojo's incremental compiler cache across edit/rebuild cycles) and cached in `__mojocache__/` with SHA-256 verification.
 - `HOTLOOP_PRECOMPILE=1`: Optional verified `hotloop_rt.mojoc` precompiled preamble cache (`HOTLOOP_RUNTIME_CACHE_DIR` or `~/.cache/mojo-hotloop/rt_mojoc`), with `flock` locking, permission/SHA-256 checks, and automatic standalone fallback.
 
 ---
