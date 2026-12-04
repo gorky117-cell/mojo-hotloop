@@ -2162,6 +2162,18 @@ def _utf8_find_bytes(
     return Int(hit.unsafe_value()) - Int(h_ptr)
 
 @always_inline
+def _utf8_pmovmskb(m: SIMD[DType.bool, 32]) -> UInt32:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = m.select(SIMD[DType.int8, 32](-1), SIMD[DType.int8, 32](0))
+        return llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+    else:
+        var res: UInt32 = 0
+        for k in range(32):
+            if m[k]:
+                res |= UInt32(1) << UInt32(k)
+        return res
+
+@always_inline
 def _utf8_rfind_bytes(
     h_ptr: UnsafePointer[UInt8, _],
     lo_b: Int,
@@ -2175,7 +2187,30 @@ def _utf8_rfind_bytes(
         return -1
     var first = n_ptr[unsafe_offset=0]
     var last = n_ptr[unsafe_offset=m - 1]
-    var i = hi_b - m
+    var limit = hi_b - m
+    var vf = SIMD[DType.uint8, 32](first)
+    while limit - lo_b >= 31:
+        var base = limit - 31
+        var v = h_ptr.unsafe_load[width=32](base)
+        var mv = v.eq(vf)
+        if any(mv):
+            var mask = _utf8_pmovmskb(mv)
+            while mask != 0:
+                var lane = 31 - Int(count_leading_zeros(mask))
+                var pos = base + lane
+                if m == 1:
+                    return pos
+                if h_ptr[unsafe_offset=pos + m - 1] == last:
+                    var ok = True
+                    for k in range(1, m - 1):
+                        if h_ptr[unsafe_offset=pos + k] != n_ptr[unsafe_offset=k]:
+                            ok = False
+                            break
+                    if ok:
+                        return pos
+                mask &= ~(UInt32(1) << UInt32(lane))
+        limit = base - 1
+    var i = limit
     while i >= lo_b:
         if h_ptr[unsafe_offset=i] == first and h_ptr[unsafe_offset=i + m - 1] == last:
             var ok = True
@@ -2220,6 +2255,8 @@ def _utf8_find_raw(
             return hit_b
         if _bytes_is_ascii(s_ptr, hit_b):
             return hit_b
+        if s_cplen_in >= 0 and hit_b > (s_blen >> 1):
+            return s_cplen_in - _utf8_count_cps(s_ptr, hit_b, s_blen)
         return _utf8_count_cps(s_ptr, 0, hit_b)
     var s_cp = s_cplen_in if s_cplen_in >= 0 else (s_blen if _bytes_is_ascii(s_ptr, s_blen) else _utf8_count_cps(s_ptr, 0, s_blen))
     var b = _py_adj_bounds(has_s, s_in, has_e, e_in, s_cp)
@@ -2238,6 +2275,8 @@ def _utf8_find_raw(
     var hit_b = _utf8_find_bytes(s_ptr, lo_b, hi_b, sub_ptr, sub_blen)
     if hit_b < 0:
         return -1
+    if hit_b > ((lo_b + hi_b) >> 1) and (hi_b - hit_b) < (hit_b - lo_b):
+        return e_c - _utf8_count_cps(s_ptr, hit_b, hi_b)
     return s_c + _utf8_count_cps(s_ptr, lo_b, hit_b)
 
 @always_inline
@@ -2270,6 +2309,8 @@ def _utf8_rfind_raw(
     var hit_b = _utf8_rfind_bytes(s_ptr, lo_b, hi_b, sub_ptr, sub_blen)
     if hit_b < 0:
         return -1
+    if (hi_b - hit_b) < (hit_b - lo_b):
+        return e_c - _utf8_count_cps(s_ptr, hit_b, hi_b)
     return s_c + _utf8_count_cps(s_ptr, lo_b, hit_b)
 
 @always_inline
@@ -2285,32 +2326,90 @@ def _utf8_count_raw(
     has_e: Bool,
     e_in: Int,
 ) -> Int:
-    var s_cp = s_cplen_in if s_cplen_in >= 0 else (s_blen if _bytes_is_ascii(s_ptr, s_blen) else _utf8_count_cps(s_ptr, 0, s_blen))
-    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, s_cp)
-    var s_c = b[0]
-    var e_c = b[1]
-    if s_c > e_c:
-        return 0
-    if sub_blen == 0:
-        return (e_c - s_c) + 1
     var lo_b: Int
     var hi_b: Int
-    if s_cp == s_blen:
-        if sub_cplen_in >= 0 and sub_cplen_in != sub_blen:
+    if not has_s and not has_e and sub_blen > 0:
+        if s_cplen_in >= 0 and s_cplen_in == s_blen and sub_cplen_in >= 0 and sub_cplen_in != sub_blen:
             return 0
-        lo_b = s_c
-        hi_b = e_c
+        lo_b = 0
+        hi_b = s_blen
     else:
-        lo_b = 0 if s_c == 0 else _utf8_advance_cps(s_ptr, s_blen, s_c)
-        hi_b = s_blen if e_c == s_cp else _utf8_advance_cps(s_ptr, s_blen, e_c)
+        var s_cp = s_cplen_in if s_cplen_in >= 0 else (s_blen if _bytes_is_ascii(s_ptr, s_blen) else _utf8_count_cps(s_ptr, 0, s_blen))
+        var b = _py_adj_bounds(has_s, s_in, has_e, e_in, s_cp)
+        var s_c = b[0]
+        var e_c = b[1]
+        if s_c > e_c:
+            return 0
+        if sub_blen == 0:
+            return (e_c - s_c) + 1
+        if s_cp == s_blen:
+            if sub_cplen_in >= 0 and sub_cplen_in != sub_blen:
+                return 0
+            lo_b = s_c
+            hi_b = e_c
+        else:
+            lo_b = 0 if s_c == 0 else _utf8_advance_cps(s_ptr, s_blen, s_c)
+            hi_b = s_blen if e_c == s_cp else _utf8_advance_cps(s_ptr, s_blen, e_c)
     var cnt: Int = 0
     var cur = lo_b
-    while cur <= hi_b - sub_blen:
-        var hit = _utf8_find_bytes(s_ptr, cur, hi_b, sub_ptr, sub_blen)
-        if hit < 0:
-            break
-        cnt += 1
-        cur = hit + sub_blen
+    if sub_blen == 1:
+        var c = sub_ptr[unsafe_offset=0]
+        var vc = SIMD[DType.uint8, 32](c)
+        while cur + 32 <= hi_b:
+            var v = s_ptr.unsafe_load[width=32](cur)
+            var mv = v.eq(vc)
+            if any(mv):
+                cnt += Int(pop_count(_utf8_pmovmskb(mv)))
+            cur += 32
+        while cur < hi_b:
+            if s_ptr[unsafe_offset=cur] == c:
+                cnt += 1
+            cur += 1
+        return cnt
+    var limit = hi_b - sub_blen
+    var first = sub_ptr[unsafe_offset=0]
+    var last = sub_ptr[unsafe_offset=sub_blen - 1]
+    var vf = SIMD[DType.uint8, 32](first)
+    while cur + 31 <= limit:
+        var v = s_ptr.unsafe_load[width=32](cur)
+        var mv = v.eq(vf)
+        var jumped = False
+        if any(mv):
+            var mask = _utf8_pmovmskb(mv)
+            while mask != 0:
+                var lane = Int(count_trailing_zeros(mask))
+                var pos = cur + lane
+                if s_ptr[unsafe_offset=pos + sub_blen - 1] == last:
+                    var ok = True
+                    for k in range(1, sub_blen - 1):
+                        if s_ptr[unsafe_offset=pos + k] != sub_ptr[unsafe_offset=k]:
+                            ok = False
+                            break
+                    if ok:
+                        cnt += 1
+                        var nxt = pos + sub_blen
+                        var shift = nxt - cur
+                        if shift >= 32:
+                            cur = nxt
+                            jumped = True
+                            break
+                        mask &= (UInt32(0xFFFFFFFF) << UInt32(shift))
+                        continue
+                mask &= mask - 1
+        if not jumped:
+            cur += 32
+    while cur <= limit:
+        if s_ptr[unsafe_offset=cur] == first and s_ptr[unsafe_offset=cur + sub_blen - 1] == last:
+            var ok = True
+            for k in range(1, sub_blen - 1):
+                if s_ptr[unsafe_offset=cur + k] != sub_ptr[unsafe_offset=k]:
+                    ok = False
+                    break
+            if ok:
+                cnt += 1
+                cur += sub_blen
+                continue
+        cur += 1
     return cnt
 
 @always_inline
@@ -9122,7 +9221,7 @@ _MOJO_STD_IMPORTS: Tuple[Tuple[str, Tuple[str, ...], bool], ...] = (
     ("from std.python", ("Python", "PythonObject"), True),
     ("from std.python._cpython", ("PyObjectPtr",), True),
     ("from std.python.bindings", ("PythonModuleBuilder",), True),
-    ("from std.bit", ("count_trailing_zeros",), False),
+    ("from std.bit", ("count_leading_zeros", "count_trailing_zeros", "pop_count"), False),
     ("from std.collections", ("Dict", "List",), False),
     ("from std.utils", ("StaticTuple",), False),
     ("from std.ffi", ("c_int", "c_double", "external_call"), False),

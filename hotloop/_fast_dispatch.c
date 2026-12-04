@@ -93,6 +93,7 @@ typedef struct {
     Py_ssize_t call_count_fallback;
     int64_t check_interval_ns;
     int64_t last_check_ns;
+    uint64_t last_tsc;
     uint64_t validated_epoch;
     PyObject **guard_bdicts;
     PyObject **guard_funcs;
@@ -238,6 +239,18 @@ static PyObject *g_str_reason_obj = NULL;
 
 static PyObject *g_set_truthy = NULL;
 static PyObject *g_set_falsy = NULL;
+
+static inline uint64_t
+hl_read_tsc(void)
+{
+#if defined(__x86_64__) || defined(_M_X64)
+    uint32_t lo, hi;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+#else
+    return 0;
+#endif
+}
 
 static inline int64_t
 hl_monotonic_ns(int use_coarse)
@@ -827,20 +840,38 @@ HotloopDispatcher_vectorcall(
     }
 
     if (d->check_interval_ns >= 0 && d->mod_file != Py_None) {
-        int64_t now_ns = (d->check_interval_ns > 0) ? hl_monotonic_ns(d->check_interval_ns >= 10000000LL) : 0;
-        if (HL_UNLIKELY(d->check_interval_ns == 0 || (now_ns - d->last_check_ns) >= d->check_interval_ns)) {
-            d->last_check_ns = now_ns;
-            PyObject *stale_res = PyObject_CallNoArgs(d->stale_checker);
-            if (!stale_res) {
-                return NULL;
+        int do_clock = 1;
+#if defined(__x86_64__) || defined(_M_X64)
+        uint64_t tsc = 0;
+        if (d->check_interval_ns >= 10000000LL && d->last_tsc != 0) {
+            tsc = hl_read_tsc();
+            if (HL_LIKELY((uint64_t)(tsc - d->last_tsc) < 100000ULL)) {
+                do_clock = 0;
             }
-            int is_stale = PyObject_IsTrue(stale_res);
-            Py_DECREF(stale_res);
-            if (is_stale < 0) {
-                return NULL;
+        }
+#endif
+        if (HL_UNLIKELY(do_clock)) {
+            int64_t now_ns = (d->check_interval_ns > 0) ? hl_monotonic_ns(d->check_interval_ns >= 10000000LL) : 0;
+#if defined(__x86_64__) || defined(_M_X64)
+            if (d->check_interval_ns >= 10000000LL) {
+                uint64_t cur_tsc = (tsc != 0) ? tsc : hl_read_tsc();
+                d->last_tsc = cur_tsc ? cur_tsc : 1ULL;
             }
-            if (is_stale || d->compiled != d->provenance_entry) {
-                return hl_call_slow(d, args, nargs, NULL, HL_SLOW_GENERIC, NULL);
+#endif
+            if (HL_UNLIKELY(d->check_interval_ns == 0 || (now_ns - d->last_check_ns) >= d->check_interval_ns)) {
+                d->last_check_ns = now_ns;
+                PyObject *stale_res = PyObject_CallNoArgs(d->stale_checker);
+                if (!stale_res) {
+                    return NULL;
+                }
+                int is_stale = PyObject_IsTrue(stale_res);
+                Py_DECREF(stale_res);
+                if (is_stale < 0) {
+                    return NULL;
+                }
+                if (is_stale || d->compiled != d->provenance_entry) {
+                    return hl_call_slow(d, args, nargs, NULL, HL_SLOW_GENERIC, NULL);
+                }
             }
         }
     }
@@ -1212,6 +1243,7 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     d->cache_check = Py_NewRef(args[8]);
     d->check_interval_ns = PyLong_AsLongLong(args[9]);
     d->last_check_ns = 0;
+    d->last_tsc = 0;
 
     d->param_count = PyLong_AsSsize_t(args[10]);
     d->can_bind_sig = (char)PyObject_IsTrue(args[11]);

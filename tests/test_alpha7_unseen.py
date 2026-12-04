@@ -69,6 +69,13 @@ def strview_iter_and_compare(a: str, b: str) -> list[int]:
             ("a🚀नमस्ते🚀b", "", 2, 2),
             ("a🚀नमस्ते🚀b", "", 50, 2),
             ("aaaa", "aa", 0, 4),
+            ("a" * 35 + "aa", "aa", 0, 37),
+            ("a" * 31 + "XYZ" + "b" * 33, "XYZ", 0, 67),
+            ("a" * 31 + "XY" + "a" * 31 + "XY" + "z", "XY", 0, 67),
+            ("z" + "🚀" * 16 + "🛰️" + "a" * 40 + "🚀", "🚀", 0, 100),
+            ("नमस्ते🚀" * 20 + "अन्त", "🚀", 1, 140),
+            ("x" * 65, "x", 0, 65),
+            ("x" * 64 + "y", "y", 0, 65),
             ("", "x", -5, 5),
         ]:
             assert mod.unicode_search_bounds(s, sub, a, b) == mod.unicode_search_bounds._original(s, sub, a, b)
