@@ -1,8 +1,8 @@
-> This guide describes AST lowering, not unconditional native qualification. `v0.3.0-alpha.8` enforces exact interpreter/platform, return-object provenance, buffer lease, and input restrictions described in [README](../README.md). Unsupported calls fall back safely to Python even when syntax lowers (or raise `HotloopNativeExecutionError` under `strict=True`).
+> This guide describes AST lowering, not unconditional native qualification. `v0.3.0-alpha.10` enforces exact interpreter/platform, return-object provenance, buffer lease, and input restrictions described in [README](../README.md). Unsupported calls fall back safely to Python even when syntax lowers (or raise `HotloopNativeExecutionError` under `strict=True`).
 
 # Supported Python Syntax — mojo-hotloop AST Transpiler
 
-> **Version**: mojo-hotloop `v0.3.0-alpha.8` (`0.3.0a8.dev0`, Experimental Developer Preview), Mojo 1.2.0 (`2016d0cd`) target  
+> **Version**: mojo-hotloop `v0.3.0-alpha.8` (`0.3.0a10.dev0`, Experimental Developer Preview), Mojo 1.2.0 (`2016d0cd`) target  
 > **Transpiler**: `hotloop/ast_transpiler.py`, offline AST engine (`0.3.0-ast`)
 
 This document describes which Python constructs the AST transpiler lowers natively, what runtime admission rules apply, and what triggers automatic Python fallback.
@@ -25,11 +25,11 @@ All function parameters and return types **must** be annotated:
 
 | Python annotation | Native representation & notes |
 |-------------------|-------------------------------|
-| `int` | `Int` (64-bit checked arithmetic; overflow falls back cleanly to Python) |
-| `float` | `Float64` (IEEE 754; `--fp-mode contract=off`) |
+| `int` | `Int` (64-bit checked arithmetic with 1-digit `PyLong` ABI fast unbox; overflow falls back cleanly to Python) |
+| `float` | `Float64` (IEEE 754 with inline `PyFloat` fast unbox; `--fp-mode contract=off`) |
 | `bool` | `Bool` |
-| `str` | `_ByteSpan` (ASCII byte-stream), `_StrView` (zero-copy UTF-8 view for search/split/strip/int), or `_PyStr` (UTF-8 / codepoints) |
-| `list[int]`, `list[float]`, `list[bool]`, `list[str]` | Read-only qualified exact builtin `list` (private copy/validated buffer) |
+| `str` | `_ByteSpan` (ASCII byte-stream with empty passthrough), `_StrView` (zero-copy UTF-8 view for compact ASCII & compact non-ASCII via CPython 3.12 layout), or `_PyStr` (UTF-8 / codepoints) |
+| `list[int]`, `list[float]`, `list[bool]`, `list[str]` | Read-only qualified exact builtin `list` (private copy/validated buffer, or zero-copy read-only `_PyListStrView` when `list[str]` is proven non-mutated and non-escaping) |
 | Local `dict[int\|str, int\|float\|bool\|str]` | Local Mojo `Dict[K, V]` (`dict` literals, comprehensions, `.get()`, `.pop()`, `.clear()`, `.keys()`, `.values()`, `.items()`, `in`, `d[k]` with `KeyError`); `dict` parameters and `dict` returns remain Python-only |
 | Homogeneous literal `tuple` | Local iteration (`for x in (1, 2, 3)`) and membership (`v in (10, 20, 30)`) |
 | `numpy.ndarray`, `array.array`, `memoryview` | Qualified 1D C-contiguous PEP-3118 `float64` / `int64` buffer pinned via live buffer lease |
@@ -50,6 +50,7 @@ All function parameters and return types **must** be annotated:
   a, b = 0, 1
   a, b = b, a + b
   x, (y, z) = 1, (2, 3)
+  head, sep, tail = line.partition("=")
   ```
 - Constant-folded tuple loads (`LOAD_CONST` / `RETURN_CONST`) preserve CPython `co_consts` identity provenance when leaf elements are proven canonical or owned constants; unproven tuple provenance falls back cleanly.
 
@@ -89,7 +90,8 @@ All function parameters and return types **must** be annotated:
 - **Comparisons & Membership**: `==`, `!=`, `<`, `<=`, `>`, `>=`, chained comparisons (`lo <= x <= hi`, `0 <= ord(c) <= 127`), and `in` / `not in` across `str`, `range`, local `dict`, homogeneous tuple literals, and read-only `list[*]` / contiguous buffers.
 - **Conditional Expressions (`IfExp`)**: `a if cond else b` with branch short-circuiting, bounds propagation, and scalar identity provenance tracking.
 - **Built-ins**: `len()`, `range()`, `enumerate()`, `zip()`, `reversed()`, `sorted()` (stable bottom-up merge sort on `int`/`float` with `-0.0` parity/`bool`/`str`, `reverse=...`, `key=None`; `NaN` multi-element inputs and custom `key=` / incomparable elements safely fall back to CPython Timsort), `ord()`, `chr()`, `abs()` (with `INT64_MIN` guard), `int()` (base-10 fast 64-bit `<= 18`-digit path plus `int(s, base)` / `base=0` with `0x`/`0b`/`0o` prefixes, whitespace, signs, `_` separators, `ValueError` parity, and overflow/non-ASCII fallback), `float()`, `str()`, `bool()`, `sum()`, `any()`, `all()`, `min()`, `max()`.
-- **Sequence & String Methods**: Read-only `list[*].count(v)`, `list[*].index(v, [start, [end]])` (`ValueError` parity + safe fallback on NaN/large mixed ints), and local list `.append()`, `.extend()`, `.pop([idx])`, `.reverse()`, `.clear()`; AVX2/SIMD UTF-8 `str.count`, `str.index`, `str.find`, `str.rfind`, `str.rindex` via zero-copy `_StrView`/`memchr`/`memmem`; `str.strip`/`lstrip`/`rstrip` (exact CPython Unicode whitespace + zero-copy `_StrView` propagation across parameter-rooted loops/locals + fused `.strip().upper()/lower()`), `str.removeprefix()`, `str.removesuffix()`, `str.zfill()`, `str.replace(old, new, [count])` (with 1-byte ASCII stack path and fused `.replace(c1, c2).split(c2)`), `str.split([sep, [maxsplit]])` and `str.rsplit([sep, [maxsplit]])` (plus lazy zero-`List` iteration for `for x in s.splitlines()/split([sep]):`), `str * int`, `str.join()` (including generator expressions), unbounded `startswith`/`endswith` (single or tuple literals), single-pass `str.lower()`/`upper()`, `str.isascii()`/`isdigit()`/`isalpha()`/`isalnum()`/`isspace()` (exact ASCII fast path with safe non-ASCII Python fallback), `str.splitlines([keepends])`; local `dict.get()`, `dict.setdefault()` (plus single-probe `setdefault`/`get`/`+=` integer updates), `dict.update()`, `dict.copy()`, `dict.pop()`, `dict.clear()`, `dict.keys()`, `dict.values()`, `dict.items()`.
+- **Sequence & String Methods**: Read-only `list[*].count(v)`, `list[*].index(v, [start, [end]])` (`ValueError` parity + safe fallback on NaN/large mixed ints), and local list `.append()`, `.extend()`, `.pop([idx])`, `.reverse()`, `.clear()`; AVX2/SIMD UTF-8 `str.count`, `str.index`, `str.find`, `str.rfind`, `str.rindex` via zero-copy `_StrView`/`memchr`/`memmem`; `str.strip`/`lstrip`/`rstrip` (exact CPython Unicode whitespace + zero-copy `_StrView` propagation across parameter-rooted loops/locals + fused `.strip().upper()/lower()`), `str.removeprefix()`, `str.removesuffix()`, `str.zfill()`, `str.replace(old, new, [count])` (with 1-byte ASCII stack path and fused `.replace(c1, c2).split(c2)`), `str.split([sep, [maxsplit]])` and `str.rsplit([sep, [maxsplit]])` (plus lazy zero-`List` iteration for `for x in s.splitlines()/split([sep]):`), `str * int`, `str.join()` (including generator expressions), unbounded `startswith`/`endswith` (single or tuple literals), single-pass `str.lower()`/`upper()`, `str.isascii()`/`isdigit()`/`isalpha()`/`isalnum()`/`isspace()` (exact ASCII fast path with safe non-ASCII Python fallback), `str.splitlines([keepends])`, `str.partition(sep)` / `str.rpartition(sep)` (including tuple unpacking, static `[0..2]` indexing, `ValueError` on empty separator); AVX2 32-byte SIMD scan in `_utf8_find_bytes` (`find`/`in`); `sorted(list[str])` & `x in list[str]` on `_PyListStrView`; local `dict.get()`, `dict.setdefault()` (plus single-probe `setdefault`/`get`/`+=` integer updates), `dict.update()`, `dict.copy()`, `dict.pop()`, `dict.clear()`, `dict.keys()`, `dict.values()`, `dict.items()`.
+- **F-Strings (Basic)**: `f"...{expr}..."` (`ast.JoinedStr`) for `str`, `int`, `bool`, `Codepoint`, `_StrView`, and `_PyStr` expressions; format specifiers (`:spec`), conversions (`!r`/`!a`/`!s`), and `float` expressions fall back cleanly to Python.
 - **Strings**: ASCII byte-stream lowering (`_ByteSpan`), zero-copy `_StrView` borrowed UTF-8 search/parsing, + Unicode `UCS1`/`UCS2`/`UCS4` indexing/slicing (`s[i]`, `s[a:b]`, `s[a:b:step]`, with relational in-bounds clamp elision under guarded integer proofs), `+`, `*`, `+=`.
 - **Standard Library (`import math`)**: Unary `math.sin`, `math.cos`, `math.sqrt`, `math.log`, `math.exp`, binary `math.atan2`, predicates `math.isnan`/`math.isinf` (numeric `int`/`float`/`bool` operands only), `math.pi`, `math.e`. (`math.floor`/`math.ceil`, non-numeric operands, complex numbers, and aliased bindings fall back cleanly.)
 
@@ -106,6 +108,6 @@ All function parameters and return types **must** be annotated:
 
 Functions using any of the following safely fall back to pure Python (or raise `HotloopNativeExecutionError` under `@hotloop(strict=True)`):
 - `dict` parameter or return annotations, `set`, `frozenset`, custom user `class` definitions, `yield` generators, `*args` / `**kwargs` variadic signatures
-- `try` / `except` / `finally`, `with` context managers, `global` / `nonlocal`, `del`, walrus `:=`, f-strings, set comprehensions, unproven `IfExp` object/container provenance
+- `try` / `except` / `finally`, `with` context managers, `global` / `nonlocal`, `del`, walrus `:=`, f-strings with `:spec`/`!r`/`float`, set comprehensions, unproven `IfExp` object/container provenance
 - Bounded `s.startswith(p, start, end)` / `s.endswith(p, start, end)`, unaligned/strided/multi-dimensional NumPy buffers, arbitrary list slicing (`xs[1:3]`) except proven `str` slices
 - Mojo reserved/convention keywords (`fn`, `var`, `struct`, `ref`, `trait`, `comptime`, `Self`, `out`, `mut`, `owned`, `borrowed`, `inout`, `read`) as identifiers
