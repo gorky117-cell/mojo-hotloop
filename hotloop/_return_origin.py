@@ -213,13 +213,24 @@ class ReturnOrigin:
                         if isinstance(rhs_elt, ast.Name) and name not in self.types and rhs_elt.id in self.types:
                             self.types[name] = self.types[rhs_elt.id]
                     continue
-                for name in _targets(node):
+                t_names = _targets(node)
+                inferred = self.expression_type(node.value)
+                if (
+                    isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and isinstance(node.targets[0], (ast.Tuple, ast.List))
+                    and not isinstance(node.value, (ast.Tuple, ast.List))
+                    and inferred
+                    and inferred.startswith("list[")
+                    and inferred.endswith("]")
+                ):
+                    inferred = inferred[5:-1]
+                for name in t_names:
                     if not isinstance(node,ast.AugAssign) or self.types.get(name)=="str":
                         self.sources.setdefault(name, set()).update(self.origins(node.value))
-                    inferred=self.expression_type(node.value)
                     if inferred and name not in self.types:
                         self.types[name]=inferred
-                    if isinstance(node.value, ast.Name) and name not in self.types:
+                    if isinstance(node.value, ast.Name) and name not in self.types and not (isinstance(node, ast.Assign) and isinstance(node.targets[0], (ast.Tuple, ast.List))):
                         if node.value.id in self.types:
                             self.types[name] = self.types[node.value.id]
             for node in ast.walk(fn):
@@ -728,9 +739,15 @@ class ReturnOrigin:
                         return ts[0]
                     if set(ts) <= {"int", "bool"}:
                         return "int"
+            if node.func.id == "pow" and len(node.args) == 2 and not node.keywords:
+                return self.expression_type(ast.BinOp(left=node.args[0], op=ast.Pow(), right=node.args[1]))
             if node.func.id=="chr": return "str"
             if node.func.id == "sorted" and node.args:
-                st = self.expression_type(node.args[0])
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.GeneratorExp):
+                    et = self._with_comp_generators(arg0.generators, lambda: self.expression_type(arg0.elt))
+                    return f"list[{et}]" if et else None
+                st = self.expression_type(arg0)
                 if st == "str":
                     return "list[str]"
                 return st

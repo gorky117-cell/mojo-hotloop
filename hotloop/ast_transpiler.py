@@ -4350,20 +4350,22 @@ def _py_list_contains_pystr(xs: List[_PyStr], v: String) -> Bool:
     return False
 
 @always_inline
+def _sv_slice_eq(sv: _StrView, vp: UnsafePointer[UInt8, _], vl: Int) -> Bool:
+    if sv._blen != vl:
+        return False
+    for j in range(vl):
+        if sv._ptr[unsafe_offset=j] != vp[unsafe_offset=j]:
+            return False
+    return True
+
+@always_inline
 def _py_list_contains_strview(xs: _PyListStrView, v: StringSlice) raises -> Bool:
     var vp = v.unsafe_ptr()
     var vl = v.byte_length()
     for k in range(xs._len):
-        var sv = xs[k]
-        if sv._blen == vl:
-            var ok = True
-            for j in range(vl):
-                if sv._ptr[unsafe_offset=j] != vp[unsafe_offset=j]:
-                    ok = False
-                    break
-            if ok:
-                _ = v
-                return True
+        if _sv_slice_eq(xs[k], vp, vl):
+            _ = v
+            return True
     _ = v
     return False
 
@@ -4833,6 +4835,29 @@ def _py_list_index_pystr(xs: List[_PyStr], v: String, has_s: Bool, s_in: Int, ha
             return k
     raise Error("HOTLOOP_VALUE_ERROR: value is not in list")
 
+@always_inline
+def _py_list_count_strview(xs: _PyListStrView, v: StringSlice) raises -> Int:
+    var vp = v.unsafe_ptr()
+    var vl = v.byte_length()
+    var cnt: Int = 0
+    for k in range(xs._len):
+        if _sv_slice_eq(xs[k], vp, vl):
+            cnt += 1
+    _ = v
+    return cnt
+
+@always_inline
+def _py_list_index_strview(xs: _PyListStrView, v: StringSlice, has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) raises -> Int:
+    var vp = v.unsafe_ptr()
+    var vl = v.byte_length()
+    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, xs._len)
+    for k in range(b[0], b[1]):
+        if _sv_slice_eq(xs[k], vp, vl):
+            _ = v
+            return k
+    _ = v
+    raise Error("HOTLOOP_VALUE_ERROR: value is not in list")
+
 @no_inline
 def _capi_unbox_utf8_slow(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
     if _raw_ob_type_addr(p) != str_tp:
@@ -5265,6 +5290,13 @@ def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> boo
                 and all(comp is not node or isinstance(op, (ast.In, ast.NotIn)) for op, comp in zip(parent.ops, parent.comparators))
             ):
                 continue
+            if (
+                isinstance(parent, ast.Assign)
+                and len(parent.targets) == 1
+                and isinstance(parent.targets[0], (ast.Tuple, ast.List))
+                and parent.value is node
+            ):
+                continue
             return False
     return True
 
@@ -5571,6 +5603,9 @@ class MojoASTTranspiler:
         self.reusable_loop_lists_map: Dict[int, List[Tuple[str, str]]] = {}
         self.reused_list_vars: Set[str] = set()
         self.direct_pyobj_builder: bool = False
+        self.direct_pystr_ret: bool = False
+        self._want_direct_pystr: bool = False
+        self._direct_pystr_tmps: Set[str] = set()
         self.licm_expr_map: Dict[str, str] = {}
         self.dp_plan: Optional[Dict[str, Any]] = None
         self.dp_stack_mode: bool = False
@@ -5685,6 +5720,62 @@ class MojoASTTranspiler:
             ])
         lines.append(f"{ind}return {tout}")
         return "\n".join(lines)
+
+    @staticmethod
+    def _has_direct_bytebuf_return(func_def: ast.FunctionDef) -> bool:
+        """Return True if a -> str function returns a _ByteBuf, multi-part f-string, or literal str.join."""
+        if _opt_analysis.analyze_byte_builder_var(func_def, parse_type_annotation) is not None:
+            return True
+        for node in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+            if not isinstance(node, ast.Return) or node.value is None:
+                continue
+            v = node.value
+            if isinstance(v, ast.JoinedStr):
+                nonempty = sum(
+                    1 for p in v.values
+                    if isinstance(p, ast.FormattedValue) or (isinstance(p, ast.Constant) and isinstance(p.value, str) and p.value != "")
+                )
+                if nonempty >= 2:
+                    return True
+            elif (
+                isinstance(v, ast.Call)
+                and isinstance(v.func, ast.Attribute)
+                and v.func.attr == "join"
+                and not v.keywords
+                and len(v.args) == 1
+                and isinstance(v.args[0], (ast.List, ast.Tuple))
+                and len(v.args[0].elts) >= 2
+            ):
+                return True
+        return False
+
+    def _finish_bytebuf_value(self, buf_v: str, ind: str, want_ptr: bool, pfx: str) -> str:
+        """Materialize a _ByteBuf directly into a PyObjectPtr (when returning) or a Mojo String."""
+        if want_ptr:
+            fp_v = self._next_tmp(f"{pfx}_ptr")
+            self._pre_stmt_lines.append(f"{ind}var {fp_v}: PyObjectPtr = {buf_v}.to_pyobject_ptr()")
+            self._direct_pystr_tmps.add(fp_v)
+            return fp_v
+        fs_v = self._next_tmp(pfx)
+        self._pre_stmt_lines.append(f"{ind}var {fs_v}: String = {buf_v}.to_string()")
+        self.var_types[fs_v] = "String"
+        self._owned_tmps.add(fs_v)
+        return fs_v
+
+    def _format_direct_pystr_expr(self, value_node: Optional[ast.AST], val: str) -> str:
+        """Convert a return string expression into an owned PyObjectPtr without extra String copies."""
+        if val in self._direct_pystr_tmps:
+            return val
+        if isinstance(value_node, ast.Name) and self.var_types.get(value_node.id) == "_ByteBuf":
+            return f"{val}.to_pyobject_ptr()"
+        vtype = self.var_types.get(val)
+        if vtype is None and isinstance(value_node, ast.Name):
+            vtype = self.var_types.get(value_node.id)
+        if vtype in ("_PyStr", "_StrView", "_ByteSpan"):
+            return f"_capi_box_str_ptr({val}.to_string())"
+        if vtype == "Codepoint":
+            return f"_capi_box_str_ptr(String({val}))"
+        return f"_capi_box_str_ptr({val})"
 
     def _emit_static_tuple_decl(self, var_name: str, is_declared: bool) -> str:
         st_elem, st_len, st_node = self.static_tuple_lists[var_name]
@@ -6494,6 +6585,8 @@ class MojoASTTranspiler:
                     return "Float64"
                 if fn_id in ("str", "chr"):
                     return "String"
+                if fn_id == "pow" and len(node.args) == 2 and not node.keywords:
+                    return self._infer_expr_mojo_type(ast.BinOp(left=node.args[0], op=ast.Pow(), right=node.args[1]))
                 if fn_id == "abs" and node.args:
                     arg_ts = [self._infer_expr_mojo_type(a) for a in node.args]
                     return "Float64" if "Float64" in arg_ts else "Int"
@@ -6532,10 +6625,12 @@ class MojoASTTranspiler:
                     st = self._infer_expr_mojo_type(node.args[1]) if len(node.args) > 1 else None
                     return "Float64" if "Float64" in (et, st) else "Int"
                 if fn_id == "sorted" and node.args:
-                    st = self._infer_expr_mojo_type(node.args[0])
-                    if st in ("String", "_PyStr", "_ByteSpan", "_StrView"):
-                        return "List[String]"
-                    if st == "List[_PyStr]":
+                    a0 = node.args[0]
+                    st = self._infer_expr_mojo_type(a0)
+                    if isinstance(a0, ast.GeneratorExp):
+                        et = self._normalize_list_elem_type(st)
+                        return f"List[{et}]" if et else None
+                    if st in ("String", "_PyStr", "_ByteSpan", "_StrView", "List[_PyStr]", "_PyListStrView"):
                         return "List[String]"
                     return st
                 if fn_id in self.return_origins and self.return_origins[fn_id].fn.returns is not None:
@@ -6638,6 +6733,8 @@ class MojoASTTranspiler:
     ) -> Tuple[List[str], str]:
         self.scopes = [set()]
         self.var_types.clear()
+        self._want_direct_pystr = False
+        self._direct_pystr_tmps = set()
         self.active_ptr_lens = dict(ptr_coll_names) if ptr_coll_names else {}
         self.ptr_np_tracking = bool(ptr_coll_names)
         if self.ptr_np_tracking:
@@ -7111,6 +7208,16 @@ class MojoASTTranspiler:
         fn_exact_slices: Set[Tuple[int, int]] = set()
         bounded_info = _opt_analysis.prove_bounded_int_ops(func_def, args, fn_st_lists, out_exact_slices=fn_exact_slices)
         plan_pre = self.return_origins.get(func_def.name)
+        fn_slice_list_str_pre = plan_pre.slice_list_str if plan_pre is not None else None
+        has_tagged_pre = plan_pre is not None and bool(plan_pre.scalar and plan_pre.returned)
+        has_bb_ret = (
+            ret_mojo_type == "String"
+            and func_def.name not in self.called_funcs
+            and fn_slice_list_str_pre is None
+            and not (plan_pre is not None and plan_pre.reason)
+            and self._has_direct_bytebuf_return(func_def)
+        )
+        use_direct_pystr_native = bool(has_bb_ret and not has_tagged_pre)
         is_str_kernel = bool(self.byte_stream_plans.get(func_def.name) is not None)
         is_small_helper = (
             func_def.name in self.called_funcs
@@ -7118,30 +7225,34 @@ class MojoASTTranspiler:
             and sum(1 for _ in ast.walk(func_def)) <= 120
         )
         slow_native_code = ""
-        if bounded_info is not None:
-            b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices = bounded_info
-            slow_fn_name = f"_native_{func_def.name}_slow"
-            self._in_slow_clone = True
-            try:
-                slow_args, slow_body = self._transpile_body(copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
-            finally:
-                self._in_slow_clone = False
-            native_args, body_code = self._transpile_body(
-                copy.deepcopy(func_def),
-                args,
-                subscripted_args,
-                reassigned_vars,
-                bounded_guard=(slow_fn_name, b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices),
-                bounded_exact_slices=fn_exact_slices,
-            )
-            _slow_ret_t = "PyObjectPtr" if (plan_pre is not None and plan_pre.slice_list_str is not None) else ret_mojo_type
-            slow_native_code = f"""@no_inline
+        self.direct_pystr_ret = use_direct_pystr_native
+        try:
+            if bounded_info is not None:
+                b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices = bounded_info
+                slow_fn_name = f"_native_{func_def.name}_slow"
+                self._in_slow_clone = True
+                try:
+                    slow_args, slow_body = self._transpile_body(copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
+                finally:
+                    self._in_slow_clone = False
+                native_args, body_code = self._transpile_body(
+                    copy.deepcopy(func_def),
+                    args,
+                    subscripted_args,
+                    reassigned_vars,
+                    bounded_guard=(slow_fn_name, b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices),
+                    bounded_exact_slices=fn_exact_slices,
+                )
+                _slow_ret_t = "PyObjectPtr" if ((plan_pre is not None and plan_pre.slice_list_str is not None) or use_direct_pystr_native) else ret_mojo_type
+                slow_native_code = f"""@no_inline
 def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
 {slow_body}
 
 """
-        else:
-            native_args, body_code = self._transpile_body(copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
+            else:
+                native_args, body_code = self._transpile_body(copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
+        finally:
+            self.direct_pystr_ret = False
 
         safe_coll_args = [
             (name, py_type, mojo_type, elem_type, i)
@@ -7319,8 +7430,8 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
             fc_capi_convs.append(_build_capi_unbox_stmt(i, name, py_type, mojo_type, elem_type, "        ", ptr_mode=True))
             call_args.append(name)
 
-        native_ret_type = "PyObjectPtr" if fn_slice_list_str is not None else ret_mojo_type
-        _nat_deco = "@always_inline\n" if (is_str_kernel or is_small_helper or fn_slice_list_str is not None) else ""
+        native_ret_type = "PyObjectPtr" if (fn_slice_list_str is not None or use_direct_pystr_native) else ret_mojo_type
+        _nat_deco = "@always_inline\n" if (is_str_kernel or is_small_helper or fn_slice_list_str is not None or (use_direct_pystr_native and bounded_info is None)) else ""
         native_code = f"""{slow_native_code}{_nat_deco}def _native_{func_def.name}({", ".join(native_args)}) raises -> {native_ret_type}:
 {body_code}"""
 
@@ -7335,18 +7446,11 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
         has_tagged = plan is not None and bool(plan.scalar and plan.returned)
         if has_tagged:
             tagged_name = self.tagged_names[func_def.name]
-            bb_name = _opt_analysis.analyze_byte_builder_var(func_def, parse_type_annotation)
-            use_direct_pyobj = (
-                bb_name is not None
-                and ret_mojo_type == "String"
+            use_direct_pyobj = bool(
+                ret_mojo_type == "String"
                 and func_def.name not in self.called_funcs
                 and fn_slice_list_str is None
-                and all(
-                    isinstance(r_n.value, ast.Constant) and isinstance(r_n.value.value, str)
-                    or (isinstance(r_n.value, ast.Name) and r_n.value.id == bb_name)
-                    for r_n in ast.walk(ast.Module(body=func_def.body, type_ignores=[]))
-                    if isinstance(r_n, ast.Return) and r_n.value is not None
-                )
+                and has_bb_ret
             )
             self.origin_plan = plan
             self.direct_pyobj_builder = use_direct_pyobj
@@ -7449,6 +7553,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             capi_call_block = f"        return PythonObject(from_owned=_native_{func_def.name}({', '.join(call_args)}))"
             legacy_call_block = f"    return PythonObject(from_owned=_native_{func_def.name}({', '.join(call_args)}))"
             fc_call_block = f"        return _native_{func_def.name}({', '.join(fc_sl_args)})"
+        elif use_direct_pystr_native:
+            capi_call_block = f"        return PythonObject(from_owned=_native_{func_def.name}({', '.join(call_args)}))"
+            legacy_call_block = f"    return PythonObject(from_owned=_native_{func_def.name}({', '.join(call_args)}))"
+            fc_call_block = f"        return _native_{func_def.name}({', '.join(call_args)})"
         else:
             capi_call_block = self._box_return_block(f"_native_{func_def.name}({', '.join(call_args)})", "        ", has_builtins=False)
             legacy_call_block = self._box_return_block(f"_native_{func_def.name}({', '.join(call_args)})", "    ", has_builtins=False)
@@ -9707,7 +9815,13 @@ def _fc_{func_def.name}(
             if value is None:
                 raise ASTTranspileError("Unproven annotation-only/empty return")
             _pre_cnt = len(self._pre_stmt_lines)
-            lines,code,tag,slot=self._origin_expr(value)
+            _old_want = self._want_direct_pystr
+            if isinstance(node, ast.Return) and self.direct_pyobj_builder and self._no_pre_stmt_depth == 0:
+                self._want_direct_pystr = isinstance(value, (ast.JoinedStr, ast.Call))
+            try:
+                lines,code,tag,slot=self._origin_expr(value)
+            finally:
+                self._want_direct_pystr = _old_want
             if isinstance(node, ast.Return) and plan.static_returns is not None:
                 _rk = (getattr(node, "lineno", -1), getattr(node, "col_offset", -1))
                 if _rk in plan.static_returns:
@@ -9716,9 +9830,12 @@ def _fc_{func_def.name}(
             # Simple aliases keep existing _PyStr/Codepoint-aware statement lowering.
             if len(self._pre_stmt_lines) > _pre_cnt:
                 replacement.value = ast.Name(id=code, ctx=ast.Load())
-                _inferred_c = self._infer_expr_mojo_type(value)
-                if _inferred_c:
-                    self.var_types[code] = _inferred_c
+                if code in self._direct_pystr_tmps:
+                    self.var_types[code] = "PyObjectPtr"
+                else:
+                    _inferred_c = self._infer_expr_mojo_type(value)
+                    if _inferred_c:
+                        self.var_types[code] = _inferred_c
             elif lines or code != self._capture_pre_stmt(lambda: self.visit_expr(value))[1]:
                 tmp=plan.temporary()
                 lines.append(self.indent()+f"var {tmp} = {code}")
@@ -9742,6 +9859,14 @@ def _fc_{func_def.name}(
                             f"{ind}if {tag} != -1:\n"
                             f"{ind}    return (PyObjectPtr(), {tag}, {slot})\n"
                             f"{ind}return ({value.id}.to_pyobject_ptr(), -1, -1)"
+                        )
+                    elif isinstance(replacement.value, ast.Name) and replacement.value.id in self._direct_pystr_tmps:
+                        ind = self.indent()
+                        ret_p = result[len(prefix):]
+                        result = (
+                            f"{ind}if {tag} != -1:\n"
+                            f"{ind}    return (PyObjectPtr(), {tag}, {slot})\n"
+                            f"{ind}return ({ret_p}, -1, -1)"
                         )
                     else:
                         ind = self.indent()
@@ -10020,7 +10145,26 @@ def _fc_{func_def.name}(
                 if self.dp_ptr_pool is not None:
                     return f"{self.indent()}_ = {self.dp_ptr_pool}\n{self.indent()}return {self.ret_mojo_type}()"
                 return f"{self.indent()}return {self.ret_mojo_type}()"
-            val = self.visit_expr(node.value)
+            _old_want = self._want_direct_pystr
+            if self.direct_pystr_ret and self._no_pre_stmt_depth == 0:
+                self._want_direct_pystr = isinstance(node.value, (ast.JoinedStr, ast.Call))
+            try:
+                val = self.visit_expr(node.value)
+            finally:
+                self._want_direct_pystr = _old_want
+            if val in self._direct_pystr_tmps:
+                if self.direct_pystr_ret and self.dp_ptr_pool is not None:
+                    rv = self._next_tmp("_dp_rv")
+                    ind = self.indent()
+                    return f"{ind}var {rv} = {val}\n{ind}_ = {self.dp_ptr_pool}\n{ind}return {rv}"
+                return f"{self.indent()}return {val}"
+            if self.direct_pystr_ret:
+                pval = self._format_direct_pystr_expr(node.value, val)
+                if self.dp_ptr_pool is not None:
+                    rv = self._next_tmp("_dp_rv")
+                    ind = self.indent()
+                    return f"{ind}var {rv} = {pval}\n{ind}_ = {self.dp_ptr_pool}\n{ind}return {rv}"
+                return f"{self.indent()}return {pval}"
             if val in self._owned_tmps:
                 return f"{self.indent()}return {val}^"
             if self.ret_mojo_type == "String" and isinstance(node.value, ast.Name) and self.var_types.get(node.value.id) == "_ByteBuf":
@@ -10340,6 +10484,23 @@ def _fc_{func_def.name}(
                     return "\n".join(lines_u)
                 if any(not isinstance(t, (ast.Name, ast.Subscript)) for t in target.elts):
                     raise ASTTranspileError("Unsupported unpacked assignment target")
+                def _bind_seq_unpack(elts_src: List[Tuple[str, str, bool]], initial_lines: List[str]) -> str:
+                    lines_u = list(initial_lines)
+                    self._invalidate_bounds({t.id for t in target.elts if isinstance(t, ast.Name)})
+                    for t_elt, (elem_expr, elt_mt, needs_copy) in zip(target.elts, elts_src):
+                        final_e = f"{elem_expr}.copy()" if needs_copy else elem_expr
+                        if isinstance(t_elt, ast.Subscript):
+                            lines_u.append(f"{ind}{self.visit_expr(t_elt)} = {final_e}")
+                        else:
+                            tname = t_elt.id  # type: ignore[union-attr]
+                            if any(tname in s for s in self.scopes):
+                                lines_u.append(f"{ind}{tname} = {final_e}")
+                            else:
+                                self.scopes[-1].add(tname)
+                                self.var_types[tname] = elt_mt
+                                lines_u.append(f"{ind}var {tname}: {elt_mt} = {final_e}")
+                    return "\n".join(lines_u)
+
                 rhs_mt = self._infer_expr_mojo_type(node.value)
                 if rhs_mt and rhs_mt.startswith("Tuple[") and rhs_mt.endswith("]"):
                     inner_ts = [s.strip() for s in rhs_mt[6:-1].split(",")]
@@ -10364,23 +10525,39 @@ def _fc_{func_def.name}(
                                     inner_ts = ["_StrView", "_StrView", "_StrView"]
                         tmp_tp = self._next_tmp("_tp")
                         rhs_code = sv_tp_rhs if sv_tp_rhs is not None else self.visit_expr(node.value)
-                        lines_u = [f"{ind}var {tmp_tp} = {rhs_code}"]
-                        self._invalidate_bounds({t.id for t in target.elts if isinstance(t, ast.Name)})
-                        for idx_p, (t_elt, elt_mt) in enumerate(zip(target.elts, inner_ts)):
-                            elem_expr = f"{tmp_tp}[{idx_p}]"
-                            if elt_mt == "String" or elt_mt.startswith("List["):
-                                elem_expr = f"{elem_expr}.copy()"
-                            if isinstance(t_elt, ast.Subscript):
-                                lines_u.append(f"{ind}{self.visit_expr(t_elt)} = {elem_expr}")
-                            else:
-                                tname = t_elt.id  # type: ignore[union-attr]
-                                if any(tname in s for s in self.scopes):
-                                    lines_u.append(f"{ind}{tname} = {elem_expr}")
-                                else:
-                                    self.scopes[-1].add(tname)
-                                    self.var_types[tname] = elt_mt
-                                    lines_u.append(f"{ind}var {tname}: {elt_mt} = {elem_expr}")
-                        return "\n".join(lines_u)
+                        elts_src = [
+                            (f"{tmp_tp}[{idx_p}]", elt_mt, elt_mt == "String" or elt_mt.startswith("List["))
+                            for idx_p, elt_mt in enumerate(inner_ts)
+                        ]
+                        return _bind_seq_unpack(elts_src, [f"{ind}var {tmp_tp} = {rhs_code}"])
+                rhs_u_name = self._resolve_var_name(node.value.id) if isinstance(node.value, ast.Name) else None
+                if (
+                    (rhs_mt == "_PyListStrView" or (rhs_mt and rhs_mt.startswith("List[") and rhs_mt.endswith("]")))
+                    and not (rhs_u_name and (rhs_u_name in self.active_ptr_lens or rhs_u_name in self.stack_reused_lists or rhs_u_name in self.unicode_ptr_vars))
+                ):
+                    n_elts = len(target.elts)
+                    setup_u: List[str] = []
+                    if isinstance(node.value, ast.Name):
+                        seq_u_ref = self._resolve_var_name(node.value.id)
+                    else:
+                        seq_u_ref = self._next_tmp("_tl")
+                        rhs_u_code = self.visit_expr(node.value)
+                        bind_u = f"{rhs_u_code}^" if rhs_u_code in self._owned_tmps else rhs_u_code
+                        setup_u.append(f"{ind}var {seq_u_ref} = {bind_u}")
+                    setup_u.append(f"{ind}if len({seq_u_ref}) != {n_elts}:")
+                    setup_u.append(f'{ind}    raise Error("HOTLOOP_PYTHON_SEMANTICS: unpack length mismatch")')
+                    if rhs_mt == "_PyListStrView":
+                        elts_src = [(f"{seq_u_ref}[{i_u}].to_string()", "String", False) for i_u in range(n_elts)]
+                    else:
+                        raw_et = rhs_mt[5:-1]
+                        is_ps = raw_et == "_PyStr"
+                        tgt_et = "String" if is_ps else raw_et
+                        need_cp = (not is_ps) and (tgt_et == "String" or tgt_et.startswith("List["))
+                        elts_src = [
+                            (f"{seq_u_ref}[{i_u}].to_string()" if is_ps else f"{seq_u_ref}[{i_u}]", tgt_et, need_cp)
+                            for i_u in range(n_elts)
+                        ]
+                    return _bind_seq_unpack(elts_src, setup_u)
                 raise ASTTranspileError("Unsupported tuple unpacking expression")
             if isinstance(target, ast.Subscript):
                 arr_t = self._infer_expr_mojo_type(target.value)
@@ -11910,12 +12087,17 @@ def _fc_{func_def.name}(
                             raise ASTTranspileError("Incompatible element type in literal membership test")
                     return _wrap_in_res(f"({' or '.join(disj)})")
 
-                # 4a. Typed dict key membership: k in d
+                # 4a. Typed dict key membership: k in d / k in d.keys()
                 kv_d = self._parse_dict_mojo_kv(rhs_t)
                 if kv_d is not None:
                     d_km, _ = kv_d
                     kc = self._coerce_dict_key(lhs_n, d_km, own=False)
                     rhs_code = self.visit_expr(rhs_n)
+                    return _wrap_in_res(f"({kc} in {rhs_code})")
+                _d_in_iter = self._analyze_dict_iter(rhs_n)
+                if _d_in_iter is not None and _d_in_iter[0] == "keys":
+                    kc = self._coerce_dict_key(lhs_n, _d_in_iter[2], own=False)
+                    rhs_code = self.visit_expr(_d_in_iter[1])
                     return _wrap_in_res(f"({kc} in {rhs_code})")
 
                 # 4. Typed list / active ptr buffer containment: v in xs
@@ -12236,6 +12418,44 @@ def _fc_{func_def.name}(
                     v_el = self._next_tmp(f"_{fn_name}_el")
                     comp = ast.comprehension(target=ast.Name(id=v_el, ctx=ast.Store()), iter=arg0, ifs=[], is_async=0)
                     return self._emit_iter_lowered(fn_name, [comp], ast.Name(id=v_el, ctx=ast.Load()), acc_type=mm_t, default_arg=def_arg, key_arg=key_arg)
+                if fn_name == "sorted":
+                    if len(node.args) != 1:
+                        raise ASTTranspileError("sorted() expects exactly 1 positional iterable argument")
+                    rev_expr = "False"
+                    for kw in node.keywords:
+                        if kw.arg == "reverse":
+                            rt_kw = self._infer_expr_mojo_type(kw.value)
+                            rc_kw = self.visit_expr(kw.value)
+                            rev_expr = rc_kw if rt_kw == "Bool" else f"_py_bool({rc_kw})"
+                        elif kw.arg == "key" and isinstance(kw.value, ast.Constant) and kw.value.value is None:
+                            continue
+                        else:
+                            raise ASTTranspileError(f"Unsupported sorted() keyword argument '{kw.arg}'")
+                    src_n = node.args[0]
+                    if isinstance(src_n, ast.GeneratorExp):
+                        src_n = ast.ListComp(elt=src_n.elt, generators=src_n.generators)
+                    if isinstance(src_n, ast.Name) and self._resolve_var_name(src_n.id) in self.active_ptr_lens:
+                        raise ASTTranspileError("sorted() on pointer buffer requires Python execution")
+                    if isinstance(src_n, ast.Name) and self._resolve_var_name(src_n.id) in self.stack_reused_lists:
+                        raise ASTTranspileError("sorted() on internal buffer requires Python execution")
+                    src_t = self._infer_expr_mojo_type(src_n)
+                    if src_t in ("String", "_PyStr", "_ByteSpan", "_StrView"):
+                        s_sl = self._emit_utf8_slice_expr(src_n)
+                        return f"_py_sorted_utf8({s_sl}, {rev_expr})"
+                    src_c = self.visit_expr(src_n)
+                    if src_t == "List[Int]":
+                        return f"_py_sorted_int({src_c}, {rev_expr})"
+                    if src_t == "List[Float64]":
+                        return f"_py_sorted_float({src_c}, {rev_expr})"
+                    if src_t == "List[Bool]":
+                        return f"_py_sorted_bool({src_c}, {rev_expr})"
+                    if src_t == "List[String]":
+                        return f"_py_sorted_str({src_c}, {rev_expr})"
+                    if src_t == "List[_PyStr]":
+                        return f"_py_sorted_pystr({src_c}, {rev_expr})"
+                    if src_t == "_PyListStrView":
+                        return f"_py_sorted_strview({src_c}, {rev_expr})"
+                    raise ASTTranspileError(f"Unsupported iterable type '{src_t}' in sorted()")
                 args = [self.visit_expr(a) for a in node.args]
                 if fn_name == "len":
                     if len(node.args) == 1:
@@ -12293,6 +12513,10 @@ def _fc_{func_def.name}(
                     return f"_py_ord({args[0]})"
                 elif fn_name == "chr":
                     return f"_py_chr({', '.join(args)})"
+                elif fn_name == "pow":
+                    if node.keywords or len(node.args) != 2:
+                        raise ASTTranspileError("pow() expects 2 positional arguments")
+                    return self.visit_expr(ast.BinOp(left=node.args[0], op=ast.Pow(), right=node.args[1]))
                 elif fn_name == "abs":
                     return f"_checked_abs({', '.join(args)})"
                 elif fn_name == "bool":
@@ -12303,42 +12527,6 @@ def _fc_{func_def.name}(
                         if a0t in ("_PyStr", "_ByteSpan", "_StrView"):
                             return f"{args[0]}.to_string()"
                     return f"String({', '.join(args)})"
-                elif fn_name == "sorted":
-                    if len(node.args) != 1:
-                        raise ASTTranspileError("sorted() expects exactly 1 positional iterable argument")
-                    rev_expr = "False"
-                    for kw in node.keywords:
-                        if kw.arg == "reverse":
-                            rt_kw = self._infer_expr_mojo_type(kw.value)
-                            rc_kw = self.visit_expr(kw.value)
-                            rev_expr = rc_kw if rt_kw == "Bool" else f"_py_bool({rc_kw})"
-                        elif kw.arg == "key" and isinstance(kw.value, ast.Constant) and kw.value.value is None:
-                            continue
-                        else:
-                            raise ASTTranspileError(f"Unsupported sorted() keyword argument '{kw.arg}'")
-                    src_n = node.args[0]
-                    if isinstance(src_n, ast.Name) and self._resolve_var_name(src_n.id) in self.active_ptr_lens:
-                        raise ASTTranspileError("sorted() on pointer buffer requires Python execution")
-                    if isinstance(src_n, ast.Name) and self._resolve_var_name(src_n.id) in self.stack_reused_lists:
-                        raise ASTTranspileError("sorted() on internal buffer requires Python execution")
-                    src_t = self._infer_expr_mojo_type(src_n)
-                    if src_t in ("String", "_PyStr", "_ByteSpan", "_StrView"):
-                        s_sl = self._emit_utf8_slice_expr(src_n)
-                        return f"_py_sorted_utf8({s_sl}, {rev_expr})"
-                    src_c = self.visit_expr(src_n)
-                    if src_t == "List[Int]":
-                        return f"_py_sorted_int({src_c}, {rev_expr})"
-                    if src_t == "List[Float64]":
-                        return f"_py_sorted_float({src_c}, {rev_expr})"
-                    if src_t == "List[Bool]":
-                        return f"_py_sorted_bool({src_c}, {rev_expr})"
-                    if src_t == "List[String]":
-                        return f"_py_sorted_str({src_c}, {rev_expr})"
-                    if src_t == "List[_PyStr]":
-                        return f"_py_sorted_pystr({src_c}, {rev_expr})"
-                    if src_t == "_PyListStrView":
-                        return f"_py_sorted_strview({src_c}, {rev_expr})"
-                    raise ASTTranspileError(f"Unsupported iterable type '{src_t}' in sorted()")
                 elif fn_name in ("int", "float"):
                     if fn_name == "int":
                         if len(node.args) == 1 and not node.keywords:
@@ -12592,6 +12780,8 @@ def _fc_{func_def.name}(
                         for e in parts_node.elts:
                             if self._infer_expr_mojo_type(e) not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
                                 raise ASTTranspileError("str.join() elements must be str")
+                        want_ptr_j = self._want_direct_pystr
+                        self._want_direct_pystr = False
                         if not parts_node.elts:
                             _ = self.visit_expr(node.func.value)
                             return 'String("")'
@@ -12638,11 +12828,7 @@ def _fc_{func_def.name}(
                             et = self._infer_expr_mojo_type(e)
                             assert et is not None
                             self._emit_bytebuf_write_expr(buf_j, e, et, ind)
-                        js = self._next_tmp("_joins")
-                        self._pre_stmt_lines.append(f"{ind}var {js}: String = {buf_j}.to_string()")
-                        self._owned_tmps.add(js)
-                        self.var_types[js] = "String"
-                        return js
+                        return self._finish_bytebuf_value(buf_j, ind, want_ptr_j, "_joins")
                     sep_expr = self.visit_expr(node.func.value)
                     if sep_t in ("_PyStr", "_ByteSpan", "_StrView"):
                         sep_expr = f"{sep_expr}.to_string()"
@@ -12922,10 +13108,20 @@ def _fc_{func_def.name}(
                         raise ASTTranspileError(f"{attr}() is only supported on str")
 
                     is_ptr = bool(recv_name and recv_name in self.active_ptr_lens)
-                    if is_ptr or (recv_t and recv_t.startswith("List[") and recv_t.endswith("]")):
+                    if is_ptr or recv_t == "_PyListStrView" or (recv_t and recv_t.startswith("List[") and recv_t.endswith("]")):
                         max_args = 1 if attr == "count" else 3
                         if not (1 <= len(node.args) <= max_args):
                             raise ASTTranspileError(f"list.{attr}() invalid positional argument count")
+                        val_node = node.args[0]
+                        val_t = self._infer_expr_mojo_type(val_node)
+                        if recv_t == "_PyListStrView":
+                            if val_t not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                                raise ASTTranspileError(f"list.{attr}() requires str target for list[str]")
+                            v_sl = self._emit_utf8_slice_expr(val_node)
+                            recv_code = self.visit_expr(recv_node)
+                            if attr == "count":
+                                return f"_py_list_count_strview({recv_code}, {v_sl})"
+                            return f"_py_list_index_strview({recv_code}, {v_sl}, {hs}, {sv}, {he}, {ev})"
                         elem_t = self._iter_elem_mojo_type(recv_node, recv_t)
                         if elem_t not in ("Int", "Float64", "Bool", "String", "_PyStr"):
                             raise ASTTranspileError(f"list.{attr}() unsupported element type '{elem_t}'")
@@ -12976,6 +13172,8 @@ def _fc_{func_def.name}(
                 raise ASTTranspileError(f"Unsupported function call expression: {type(node.func).__name__}")
 
         elif isinstance(node, ast.JoinedStr):
+            want_ptr_f = self._want_direct_pystr
+            self._want_direct_pystr = False
             if not node.values:
                 return 'String("")'
             spec_parts = []
@@ -13018,11 +13216,7 @@ def _fc_{func_def.name}(
                         self._emit_bytebuf_write_lit(buf_v, sp[1], ind)
                     else:
                         self._emit_bytebuf_write_expr(buf_v, sp[1], sp[2], ind)
-                fs_v = self._next_tmp("_fs")
-                self._pre_stmt_lines.append(f"{ind}var {fs_v}: String = {buf_v}.to_string()")
-                self.var_types[fs_v] = "String"
-                self._owned_tmps.add(fs_v)
-                return fs_v
+                return self._finish_bytebuf_value(buf_v, ind, want_ptr_f, "_fs")
 
             pieces: List[str] = []
             for sp in spec_parts:

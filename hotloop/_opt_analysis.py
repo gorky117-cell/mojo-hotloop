@@ -3975,6 +3975,17 @@ def collect_strview_list_params(
                             continue
                         if cid == "enumerate" and p.args and p.args[0] is node and all(kw.arg == "start" for kw in p.keywords):
                             continue
+                    if isinstance(p, ast.Attribute) and p.value is node and p.attr in ("count", "index"):
+                        gp = parent_map.get(id(p))
+                        if isinstance(gp, ast.Call) and gp.func is p and not gp.keywords:
+                            continue
+                    if (
+                        isinstance(p, ast.Assign)
+                        and len(p.targets) == 1
+                        and isinstance(p.targets[0], (ast.Tuple, ast.List))
+                        and p.value is node
+                    ):
+                        continue
                     ok = False
                     break
             if ok:
