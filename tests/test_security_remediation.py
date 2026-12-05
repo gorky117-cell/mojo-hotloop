@@ -260,7 +260,7 @@ def test_generated_bounds_and_buffer_contract(subject):
     source = Path(subject.__file__).with_name("fast.mojo").read_text()
     assert "unsafe_from_address" not in source and "ctypes.data" not in source
     assert "_safe_array_index" not in source and "get_cp_fast" not in source
-    assert "_checked_index(" in source
+    assert "_checked_index(" in source or "_checked_list_index(" in source
     assert "_pywrap_through_helper" not in source
 
 

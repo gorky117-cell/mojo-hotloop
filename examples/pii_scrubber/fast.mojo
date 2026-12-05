@@ -2,7 +2,7 @@ from std.python import Python, PythonObject
 from std.python._cpython import PyObjectPtr
 from std.python.bindings import PythonModuleBuilder
 from std.bit import count_trailing_zeros
-from std.collections import Dict, List
+from std.collections import List
 from std.utils import StaticTuple
 from std.ffi import external_call
 from std.memory import Pointer, UnsafePointer, stack_allocation
@@ -22,6 +22,12 @@ def _raise_math_err(msg: StringLiteral) raises -> Float64:
 @no_inline
 def _raise_pyobj_err(msg: StringLiteral) raises -> PyObjectPtr:
     raise Error(msg)
+
+@no_inline
+def _capi_set_err_out(e: Error, err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin]) -> PyObjectPtr:
+    var _err_s = String(e)
+    err_out[] = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](_err_s.as_bytes().unsafe_ptr(), _err_s.byte_length())
+    return PyObjectPtr()
 
 @always_inline
 def _checked_add(a: Int, b: Int) raises -> Int:
@@ -218,10 +224,6 @@ def _len(l: List[_PyStr]) -> Int:
     return len(l)
 
 @always_inline
-def _len[K: KeyElement, V: Copyable](d: Dict[K, V]) -> Int:
-    return len(d)
-
-@always_inline
 def _bytes_is_ascii(ptr: UnsafePointer[UInt8, _], n: Int) -> Bool:
     var acc = SIMD[DType.uint8, 32](0)
     var k = 0
@@ -235,109 +237,6 @@ def _bytes_is_ascii(ptr: UnsafePointer[UInt8, _], n: Int) -> Bool:
             return False
         k += 1
     return True
-
-struct _StrView(Sized, ImplicitlyCopyable, Copyable, Movable):
-    var _ptr: UnsafePointer[UInt8, ImmUntrackedOrigin]
-    var _blen: Int
-    var _cplen: Int
-
-    @always_inline
-    def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], blen: Int, cplen: Int):
-        self._ptr = ptr
-        self._blen = blen
-        self._cplen = cplen
-
-    @always_inline
-    def __len__(self) -> Int:
-        return self._cplen
-
-    @always_inline
-    def to_string(self) -> String:
-        if self._blen <= 0:
-            return String()
-        return String(unsafe_from_utf8=Span(unsafe_ptr=self._ptr, length=self._blen))
-
-    @always_inline
-    def as_slice(self) -> StringSlice[ImmUntrackedOrigin]:
-        return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ptr, length=self._blen))
-
-    @always_inline
-    def startswith_lit(self, lptr: UnsafePointer[UInt8, _], plen: Int) -> Bool:
-        if plen > self._blen:
-            return False
-        for k in range(plen):
-            if self._ptr[unsafe_offset=k] != lptr[unsafe_offset=k]:
-                return False
-        return True
-
-    @always_inline
-    def startswith(self, prefix: String) -> Bool:
-        return self.startswith_lit(prefix.as_bytes().unsafe_ptr(), prefix.byte_length())
-
-    @always_inline
-    def startswith(self, prefix: _StrView) -> Bool:
-        return self.startswith_lit(prefix._ptr, prefix._blen)
-
-    @always_inline
-    def endswith_lit(self, lptr: UnsafePointer[UInt8, _], slen: Int) -> Bool:
-        if slen > self._blen:
-            return False
-        var off = self._blen - slen
-        for k in range(slen):
-            if self._ptr[unsafe_offset=off + k] != lptr[unsafe_offset=k]:
-                return False
-        return True
-
-    @always_inline
-    def endswith(self, suffix: String) -> Bool:
-        return self.endswith_lit(suffix.as_bytes().unsafe_ptr(), suffix.byte_length())
-
-    @always_inline
-    def endswith(self, suffix: _StrView) -> Bool:
-        return self.endswith_lit(suffix._ptr, suffix._blen)
-
-@always_inline
-def _len(s: _StrView) -> Int:
-    return s._cplen
-
-@always_inline
-def _py_bool(x: _StrView) -> Bool:
-    return x._blen > 0
-
-struct _PyListStrView(Sized, Copyable, Movable):
-    var _items: UnsafePointer[PyObjectPtr, ImmUntrackedOrigin]
-    var _len: Int
-
-    @always_inline
-    def __init__(out self, items: UnsafePointer[PyObjectPtr, ImmUntrackedOrigin], length: Int):
-        self._items = items
-        self._len = length
-
-    @always_inline
-    def __len__(self) -> Int:
-        return self._len
-
-    @always_inline
-    def __getitem__(self, idx: Int) raises -> _StrView:
-        var item = self._items[unsafe_offset=idx]
-        if _raw_unicode_is_compact_ascii(item):
-            var alen = _raw_ascii_len(item)
-            return _StrView(_raw_ascii_bytes(item), alen, alen)
-        var sz: Int = 0
-        var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](item, Pointer(to=sz))
-        if not cptr:
-            external_call["PyErr_Clear", NoneType]()
-            raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
-        var py_len = external_call["PyUnicode_GetLength", Int](item)
-        return _StrView(cptr.unsafe_value(), sz, py_len)
-
-@always_inline
-def _len(v: _PyListStrView) -> Int:
-    return v._len
-
-@always_inline
-def _py_bool(x: _PyListStrView) -> Bool:
-    return x._len > 0
 
 struct _PyStr(Sized, Copyable, Movable):
     var _s: String
@@ -1048,10 +947,6 @@ struct _ByteBuf(Sized, Movable):
             return _raise_pyobj_err("MemoryError")
         return el
 
-@always_inline
-def _py_bool[K: KeyElement, V: Copyable](d: Dict[K, V]) -> Bool:
-    return len(d) > 0
-
 @no_inline
 def _capi_unbox_utf8_slow(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
     if _raw_ob_type_addr(p) != str_tp:
@@ -1125,14 +1020,15 @@ def _pywrap_scrub_pii(_hotloop_origin_context: PythonObject, arg0: PythonObject)
         return arg0
     return PythonObject(from_owned=_hotloop_origin_result[0])
 
-def _fc_scrub_pii(
+@no_inline
+def _fc_slow_scrub_pii(
     pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
     ctx_obj: PyObjectPtr,
     args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
     types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
     buf_mod: PyObjectPtr,
     err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
-) abi("C") -> PyObjectPtr:
+) -> PyObjectPtr:
     try:
         var _fc_tp_int_tp = types_ptr[unsafe_offset=0]
         var _fc_tp_float_tp = types_ptr[unsafe_offset=1]
@@ -1155,9 +1051,22 @@ def _fc_scrub_pii(
             return _ap
         return _hotloop_origin_result[0]
     except e:
-        var _err_s = String(e)
-        err_out[] = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](_err_s.as_bytes().unsafe_ptr(), _err_s.byte_length())
-        return PyObjectPtr()
+        return _capi_set_err_out(e, err_out)
+
+def _fc_scrub_pii(
+    pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    ctx_obj: PyObjectPtr,
+    args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
+    buf_mod: PyObjectPtr,
+    err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
+) abi("C") -> PyObjectPtr:
+    var _fc_tp_str_tp = types_ptr[unsafe_offset=3]
+    var _ep0 = args_ptr[unsafe_offset=0]
+    if _raw_ob_type_addr(_ep0) == _fc_tp_str_tp and _raw_unicode_is_compact_ascii(_ep0) and _raw_ascii_len(_ep0) == 0:
+        external_call["Py_IncRef", NoneType](_ep0)
+        return _ep0
+    return _fc_slow_scrub_pii(pool_ptr, ctx_obj, args_ptr, types_ptr, buf_mod, err_out)
 
 def _hotloop_context_spec_impl() raises -> PythonObject:
     return PythonObject(String('{"builtins":{"check_luhn":["len","range"],"check_pan":["len","range"],"check_phone":["len"],"check_verhoeff":["len","range"],"scrub_pii":["int","len"]},"calls":{"check_luhn":[],"check_pan":[],"check_phone":[],"check_verhoeff":[],"scrub_pii":["check_luhn","check_pan","check_phone","check_verhoeff"]},"canonical":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,43,44,45,48,49,53,56,57,59,61,63,65,66,67,68,70,72,74,77,81,82,84,86,87,89,91,93,95,97,101,103,106,107,109,111,121],"codes":{"check_luhn":"b7ddaff453a545c044096974b68576a01f56e957054cf51c61ced1d6b7883ecd","check_pan":"75bab45b808ef52c814a78ffb4de7ec10b0d44fbfe12c20ef1190d507523629f","check_phone":"c84a00dd49aced46f138e8fb0e10f3a373be1a25062c87545318959ed615092c","check_verhoeff":"47102f3abbbe9baac5e5879c8b36ef438deab35bba78e10a30c8c6d5535cab89","scrub_pii":"97aed1cdd5f59be96c6a469431e0ad1b1b06f303a91411d03220f0b459ca3b8b"},"constants":[["check_luhn",1],["check_luhn",2],["check_luhn",3],["check_luhn",4],["check_luhn",5],["check_luhn",5],["check_luhn",5],["check_luhn",6],["check_luhn",6],["check_luhn",7],["check_luhn",4],["check_verhoeff",1],["check_verhoeff",2],["check_verhoeff",3],["check_verhoeff",4],["check_verhoeff",2],["check_verhoeff",3],["check_verhoeff",7],["check_verhoeff",8],["check_verhoeff",9],["check_verhoeff",8],["check_verhoeff",3],["check_phone",1],["check_phone",2],["check_phone",3],["check_phone",4],["check_phone",2],["check_phone",2],["check_phone",5],["check_phone",3],["check_phone",6],["check_phone",2],["check_phone",7],["check_phone",5],["check_phone",5],["check_phone",8],["check_phone",3],["check_phone",9],["check_pan",1],["check_pan",2],["check_pan",3],["check_pan",4],["check_pan",5],["check_pan",2],["check_pan",3],["check_pan",6],["check_pan",7],["check_pan",8],["check_pan",2],["check_pan",6],["check_pan",4],["check_pan",5],["scrub_pii",1],["scrub_pii",2],["scrub_pii",3],["scrub_pii",4],["scrub_pii",2],["scrub_pii",5],["scrub_pii",3],["scrub_pii",5],["scrub_pii",4],["scrub_pii",5],["scrub_pii",6],["scrub_pii",5],["scrub_pii",7],["scrub_pii",8],["scrub_pii",8],["scrub_pii",8],["scrub_pii",8],["scrub_pii",3],["scrub_pii",8],["scrub_pii",4],["scrub_pii",8],["scrub_pii",6],["scrub_pii",8],["scrub_pii",7],["scrub_pii",9],["scrub_pii",8],["scrub_pii",6],["scrub_pii",7],["scrub_pii",10],["scrub_pii",5],["scrub_pii",5],["scrub_pii",6],["scrub_pii",5],["scrub_pii",7],["scrub_pii",2],["scrub_pii",5],["scrub_pii",3],["scrub_pii",5],["scrub_pii",4],["scrub_pii",5],["scrub_pii",11],["scrub_pii",5],["scrub_pii",12],["scrub_pii",5],["scrub_pii",6],["scrub_pii",5],["scrub_pii",7],["scrub_pii",6],["scrub_pii",7],["scrub_pii",5],["scrub_pii",10],["scrub_pii",5],["scrub_pii",13],["scrub_pii",14],["scrub_pii",5],["scrub_pii",5],["scrub_pii",6],["scrub_pii",5],["scrub_pii",7],["scrub_pii",5],["scrub_pii",3],["scrub_pii",4],["scrub_pii",11],["scrub_pii",12],["scrub_pii",6],["scrub_pii",7],["scrub_pii",15],["scrub_pii",16],["scrub_pii",17],["scrub_pii",5]],"math":{"check_luhn":[],"check_pan":[],"check_phone":[],"check_verhoeff":[],"scrub_pii":[]},"profile":"cpython-3.12.16-pylong30-linux-x86_64-gil","version":1}'))

@@ -1,7 +1,7 @@
 from std.python import Python, PythonObject
 from std.python._cpython import PyObjectPtr
 from std.python.bindings import PythonModuleBuilder
-from std.collections import Dict, List
+from std.collections import List
 from std.ffi import c_int, external_call
 from std.memory import Pointer, UnsafePointer, stack_allocation
 from std.os import abort
@@ -10,6 +10,12 @@ from std.os import abort
 @no_inline
 def _raise_int_err(msg: StringLiteral) raises -> Int:
     raise Error(msg)
+
+@no_inline
+def _capi_set_err_out(e: Error, err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin]) -> PyObjectPtr:
+    var _err_s = String(e)
+    err_out[] = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](_err_s.as_bytes().unsafe_ptr(), _err_s.byte_length())
+    return PyObjectPtr()
 
 @always_inline
 def _checked_add(a: Int, b: Int) raises -> Int:
@@ -138,10 +144,6 @@ def _len(l: List[_PyStr]) -> Int:
     return len(l)
 
 @always_inline
-def _len[K: KeyElement, V: Copyable](d: Dict[K, V]) -> Int:
-    return len(d)
-
-@always_inline
 def _bytes_is_ascii(ptr: UnsafePointer[UInt8, _], n: Int) -> Bool:
     var acc = SIMD[DType.uint8, 32](0)
     var k = 0
@@ -155,101 +157,6 @@ def _bytes_is_ascii(ptr: UnsafePointer[UInt8, _], n: Int) -> Bool:
             return False
         k += 1
     return True
-
-struct _StrView(Sized, ImplicitlyCopyable, Copyable, Movable):
-    var _ptr: UnsafePointer[UInt8, ImmUntrackedOrigin]
-    var _blen: Int
-    var _cplen: Int
-
-    @always_inline
-    def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], blen: Int, cplen: Int):
-        self._ptr = ptr
-        self._blen = blen
-        self._cplen = cplen
-
-    @always_inline
-    def __len__(self) -> Int:
-        return self._cplen
-
-    @always_inline
-    def to_string(self) -> String:
-        if self._blen <= 0:
-            return String()
-        return String(unsafe_from_utf8=Span(unsafe_ptr=self._ptr, length=self._blen))
-
-    @always_inline
-    def as_slice(self) -> StringSlice[ImmUntrackedOrigin]:
-        return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ptr, length=self._blen))
-
-    @always_inline
-    def startswith_lit(self, lptr: UnsafePointer[UInt8, _], plen: Int) -> Bool:
-        if plen > self._blen:
-            return False
-        for k in range(plen):
-            if self._ptr[unsafe_offset=k] != lptr[unsafe_offset=k]:
-                return False
-        return True
-
-    @always_inline
-    def startswith(self, prefix: String) -> Bool:
-        return self.startswith_lit(prefix.as_bytes().unsafe_ptr(), prefix.byte_length())
-
-    @always_inline
-    def startswith(self, prefix: _StrView) -> Bool:
-        return self.startswith_lit(prefix._ptr, prefix._blen)
-
-    @always_inline
-    def endswith_lit(self, lptr: UnsafePointer[UInt8, _], slen: Int) -> Bool:
-        if slen > self._blen:
-            return False
-        var off = self._blen - slen
-        for k in range(slen):
-            if self._ptr[unsafe_offset=off + k] != lptr[unsafe_offset=k]:
-                return False
-        return True
-
-    @always_inline
-    def endswith(self, suffix: String) -> Bool:
-        return self.endswith_lit(suffix.as_bytes().unsafe_ptr(), suffix.byte_length())
-
-    @always_inline
-    def endswith(self, suffix: _StrView) -> Bool:
-        return self.endswith_lit(suffix._ptr, suffix._blen)
-
-@always_inline
-def _len(s: _StrView) -> Int:
-    return s._cplen
-
-struct _PyListStrView(Sized, Copyable, Movable):
-    var _items: UnsafePointer[PyObjectPtr, ImmUntrackedOrigin]
-    var _len: Int
-
-    @always_inline
-    def __init__(out self, items: UnsafePointer[PyObjectPtr, ImmUntrackedOrigin], length: Int):
-        self._items = items
-        self._len = length
-
-    @always_inline
-    def __len__(self) -> Int:
-        return self._len
-
-    @always_inline
-    def __getitem__(self, idx: Int) raises -> _StrView:
-        var item = self._items[unsafe_offset=idx]
-        if _raw_unicode_is_compact_ascii(item):
-            var alen = _raw_ascii_len(item)
-            return _StrView(_raw_ascii_bytes(item), alen, alen)
-        var sz: Int = 0
-        var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](item, Pointer(to=sz))
-        if not cptr:
-            external_call["PyErr_Clear", NoneType]()
-            raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
-        var py_len = external_call["PyUnicode_GetLength", Int](item)
-        return _StrView(cptr.unsafe_value(), sz, py_len)
-
-@always_inline
-def _len(v: _PyListStrView) -> Int:
-    return v._len
 
 struct _PyStr(Sized, Copyable, Movable):
     var _s: String
@@ -969,9 +876,7 @@ def _fc_find_closest_match(
             raise Error("MemoryError")
         return _lp
     except e:
-        var _err_s = String(e)
-        err_out[] = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](_err_s.as_bytes().unsafe_ptr(), _err_s.byte_length())
-        return PyObjectPtr()
+        return _capi_set_err_out(e, err_out)
 
 def _hotloop_context_spec_impl() raises -> PythonObject:
     return PythonObject(String('{"builtins":{"find_closest_match":["len","range"],"levenshtein_distance":["len","range"]},"calls":{"find_closest_match":["levenshtein_distance"],"levenshtein_distance":[]},"canonical":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22],"codes":{"find_closest_match":"484a448759d5b01ca34bf4be9be965c7a590eba9c45f9662976b21d04520dd3f","levenshtein_distance":"eb864d0882ce683e0a155ac489ed17ecbbf81efec4525f5a4dddddc979d67afd"},"constants":[["levenshtein_distance",1],["levenshtein_distance",2],["levenshtein_distance",2],["levenshtein_distance",1],["levenshtein_distance",2],["levenshtein_distance",2],["levenshtein_distance",1],["levenshtein_distance",2],["levenshtein_distance",2],["levenshtein_distance",2],["levenshtein_distance",2],["levenshtein_distance",2],["levenshtein_distance",1],["levenshtein_distance",2],["levenshtein_distance",2],["levenshtein_distance",2],["levenshtein_distance",2],["levenshtein_distance",2],["levenshtein_distance",2],["find_closest_match",1],["find_closest_match",2],["find_closest_match",2],["find_closest_match",3]],"math":{"find_closest_match":[],"levenshtein_distance":[]},"profile":"cpython-3.12.16-pylong30-linux-x86_64-gil","version":1}'))

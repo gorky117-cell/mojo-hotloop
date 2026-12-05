@@ -15,6 +15,12 @@ def _raise_int_err(msg: StringLiteral) raises -> Int:
 def _raise_math_err(msg: StringLiteral) raises -> Float64:
     raise Error(msg)
 
+@no_inline
+def _capi_set_err_out(e: Error, err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin]) -> PyObjectPtr:
+    var _err_s = String(e)
+    err_out[] = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](_err_s.as_bytes().unsafe_ptr(), _err_s.byte_length())
+    return PyObjectPtr()
+
 @always_inline
 def _checked_add(a: Int, b: Int) raises -> Int:
     if (a ^ b) < 0:
@@ -338,9 +344,7 @@ def _fc_stateful_trailing_backtest(
             raise Error("MemoryError")
         return _fp
     except e:
-        var _err_s = String(e)
-        err_out[] = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](_err_s.as_bytes().unsafe_ptr(), _err_s.byte_length())
-        return PyObjectPtr()
+        return _capi_set_err_out(e, err_out)
 
 def _hotloop_context_spec_impl() raises -> PythonObject:
     return PythonObject(String('{"builtins":{"stateful_trailing_backtest":["range"]},"calls":{"stateful_trailing_backtest":[]},"canonical":[0,3,4,5,17,18,19,20,21,24],"codes":{"stateful_trailing_backtest":"c0a8b21cc63c4a1f8f542128f0d4872f02f52575ff64405b881fb8222c2396e5"},"constants":[["stateful_trailing_backtest",1],["stateful_trailing_backtest",2],["stateful_trailing_backtest",3],["stateful_trailing_backtest",4],["stateful_trailing_backtest",1],["stateful_trailing_backtest",5],["stateful_trailing_backtest",6],["stateful_trailing_backtest",7],["stateful_trailing_backtest",8],["stateful_trailing_backtest",9],["stateful_trailing_backtest",3],["stateful_trailing_backtest",10],["stateful_trailing_backtest",11],["stateful_trailing_backtest",2],["stateful_trailing_backtest",3],["stateful_trailing_backtest",3],["stateful_trailing_backtest",2],["stateful_trailing_backtest",12],["stateful_trailing_backtest",13],["stateful_trailing_backtest",1],["stateful_trailing_backtest",14],["stateful_trailing_backtest",1],["stateful_trailing_backtest",3],["stateful_trailing_backtest",2],["stateful_trailing_backtest",4]],"math":{"stateful_trailing_backtest":[]},"profile":"cpython-3.12.16-pylong30-linux-x86_64-gil","version":1}'))

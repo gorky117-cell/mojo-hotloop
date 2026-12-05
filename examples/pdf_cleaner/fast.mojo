@@ -2,7 +2,7 @@ from std.python import Python, PythonObject
 from std.python._cpython import PyObjectPtr
 from std.python.bindings import PythonModuleBuilder
 from std.bit import count_trailing_zeros
-from std.collections import Dict, List
+from std.collections import List
 from std.ffi import external_call
 from std.memory import Pointer, UnsafePointer, stack_allocation
 from std.os import abort
@@ -17,6 +17,12 @@ def _raise_int_err(msg: StringLiteral) raises -> Int:
 @no_inline
 def _raise_pyobj_err(msg: StringLiteral) raises -> PyObjectPtr:
     raise Error(msg)
+
+@no_inline
+def _capi_set_err_out(e: Error, err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin]) -> PyObjectPtr:
+    var _err_s = String(e)
+    err_out[] = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](_err_s.as_bytes().unsafe_ptr(), _err_s.byte_length())
+    return PyObjectPtr()
 
 @always_inline
 def _checked_add(a: Int, b: Int) raises -> Int:
@@ -99,10 +105,6 @@ def _len(l: List[_PyStr]) -> Int:
     return len(l)
 
 @always_inline
-def _len[K: KeyElement, V: Copyable](d: Dict[K, V]) -> Int:
-    return len(d)
-
-@always_inline
 def _bytes_is_ascii(ptr: UnsafePointer[UInt8, _], n: Int) -> Bool:
     var acc = SIMD[DType.uint8, 32](0)
     var k = 0
@@ -116,101 +118,6 @@ def _bytes_is_ascii(ptr: UnsafePointer[UInt8, _], n: Int) -> Bool:
             return False
         k += 1
     return True
-
-struct _StrView(Sized, ImplicitlyCopyable, Copyable, Movable):
-    var _ptr: UnsafePointer[UInt8, ImmUntrackedOrigin]
-    var _blen: Int
-    var _cplen: Int
-
-    @always_inline
-    def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], blen: Int, cplen: Int):
-        self._ptr = ptr
-        self._blen = blen
-        self._cplen = cplen
-
-    @always_inline
-    def __len__(self) -> Int:
-        return self._cplen
-
-    @always_inline
-    def to_string(self) -> String:
-        if self._blen <= 0:
-            return String()
-        return String(unsafe_from_utf8=Span(unsafe_ptr=self._ptr, length=self._blen))
-
-    @always_inline
-    def as_slice(self) -> StringSlice[ImmUntrackedOrigin]:
-        return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ptr, length=self._blen))
-
-    @always_inline
-    def startswith_lit(self, lptr: UnsafePointer[UInt8, _], plen: Int) -> Bool:
-        if plen > self._blen:
-            return False
-        for k in range(plen):
-            if self._ptr[unsafe_offset=k] != lptr[unsafe_offset=k]:
-                return False
-        return True
-
-    @always_inline
-    def startswith(self, prefix: String) -> Bool:
-        return self.startswith_lit(prefix.as_bytes().unsafe_ptr(), prefix.byte_length())
-
-    @always_inline
-    def startswith(self, prefix: _StrView) -> Bool:
-        return self.startswith_lit(prefix._ptr, prefix._blen)
-
-    @always_inline
-    def endswith_lit(self, lptr: UnsafePointer[UInt8, _], slen: Int) -> Bool:
-        if slen > self._blen:
-            return False
-        var off = self._blen - slen
-        for k in range(slen):
-            if self._ptr[unsafe_offset=off + k] != lptr[unsafe_offset=k]:
-                return False
-        return True
-
-    @always_inline
-    def endswith(self, suffix: String) -> Bool:
-        return self.endswith_lit(suffix.as_bytes().unsafe_ptr(), suffix.byte_length())
-
-    @always_inline
-    def endswith(self, suffix: _StrView) -> Bool:
-        return self.endswith_lit(suffix._ptr, suffix._blen)
-
-@always_inline
-def _len(s: _StrView) -> Int:
-    return s._cplen
-
-struct _PyListStrView(Sized, Copyable, Movable):
-    var _items: UnsafePointer[PyObjectPtr, ImmUntrackedOrigin]
-    var _len: Int
-
-    @always_inline
-    def __init__(out self, items: UnsafePointer[PyObjectPtr, ImmUntrackedOrigin], length: Int):
-        self._items = items
-        self._len = length
-
-    @always_inline
-    def __len__(self) -> Int:
-        return self._len
-
-    @always_inline
-    def __getitem__(self, idx: Int) raises -> _StrView:
-        var item = self._items[unsafe_offset=idx]
-        if _raw_unicode_is_compact_ascii(item):
-            var alen = _raw_ascii_len(item)
-            return _StrView(_raw_ascii_bytes(item), alen, alen)
-        var sz: Int = 0
-        var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](item, Pointer(to=sz))
-        if not cptr:
-            external_call["PyErr_Clear", NoneType]()
-            raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
-        var py_len = external_call["PyUnicode_GetLength", Int](item)
-        return _StrView(cptr.unsafe_value(), sz, py_len)
-
-@always_inline
-def _len(v: _PyListStrView) -> Int:
-    return v._len
 
 struct _PyStr(Sized, Copyable, Movable):
     var _s: String
@@ -995,9 +902,7 @@ def _fc_clean_pdf_text(
             return _ap
         return _hotloop_origin_result[0]
     except e:
-        var _err_s = String(e)
-        err_out[] = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](_err_s.as_bytes().unsafe_ptr(), _err_s.byte_length())
-        return PyObjectPtr()
+        return _capi_set_err_out(e, err_out)
 
 def _hotloop_context_spec_impl() raises -> PythonObject:
     return PythonObject(String('{"builtins":{"clean_pdf_text":["len"]},"calls":{"clean_pdf_text":[]},"canonical":[0,3,5,6,8,10,11,13,15,17,19,24,27,32,34,35,36,37,39,42,48,51,53,57,58,59,62],"codes":{"clean_pdf_text":"909245d156e6c84d1d99c1abb2bdf676402f0bc61b61fdd3767c350ec91583e5"},"constants":[["clean_pdf_text",1],["clean_pdf_text",2],["clean_pdf_text",2],["clean_pdf_text",1],["clean_pdf_text",3],["clean_pdf_text",4],["clean_pdf_text",4],["clean_pdf_text",5],["clean_pdf_text",4],["clean_pdf_text",6],["clean_pdf_text",1],["clean_pdf_text",4],["clean_pdf_text",7],["clean_pdf_text",4],["clean_pdf_text",8],["clean_pdf_text",4],["clean_pdf_text",9],["clean_pdf_text",4],["clean_pdf_text",10],["clean_pdf_text",4],["clean_pdf_text",5],["clean_pdf_text",6],["clean_pdf_text",11],["clean_pdf_text",12],["clean_pdf_text",4],["clean_pdf_text",13],["clean_pdf_text",14],["clean_pdf_text",4],["clean_pdf_text",11],["clean_pdf_text",12],["clean_pdf_text",5],["clean_pdf_text",6],["clean_pdf_text",4],["clean_pdf_text",5],["clean_pdf_text",4],["clean_pdf_text",15],["clean_pdf_text",4],["clean_pdf_text",15],["clean_pdf_text",16],["clean_pdf_text",15],["clean_pdf_text",17],["clean_pdf_text",18],["clean_pdf_text",4],["clean_pdf_text",5],["clean_pdf_text",6],["clean_pdf_text",11],["clean_pdf_text",12],["clean_pdf_text",11],["clean_pdf_text",4],["clean_pdf_text",11],["clean_pdf_text",12],["clean_pdf_text",4],["clean_pdf_text",5],["clean_pdf_text",1],["clean_pdf_text",5],["clean_pdf_text",6],["clean_pdf_text",5],["clean_pdf_text",4],["clean_pdf_text",4],["clean_pdf_text",19],["clean_pdf_text",14],["clean_pdf_text",5],["clean_pdf_text",4]],"math":{"clean_pdf_text":[]},"profile":"cpython-3.12.16-pylong30-linux-x86_64-gil","version":1}'))
