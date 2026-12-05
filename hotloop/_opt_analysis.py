@@ -3809,11 +3809,13 @@ def collect_strview_params(
     """
     _SAFE_STR_METHODS = frozenset({
         "startswith", "endswith", "find", "rfind", "index", "rindex", "count",
-        "strip", "lstrip", "rstrip", "replace", "split", "join", "lower", "upper", "isascii", "isdigit", "isalpha", "isalnum", "isspace", "splitlines",
+        "strip", "lstrip", "rstrip", "replace", "split", "rsplit", "partition", "rpartition",
+        "join", "lower", "upper", "isascii", "isdigit", "isalpha", "isalnum", "isspace", "splitlines",
     })
     _SAFE_STR_ARG_METHODS = frozenset({
         "find", "rfind", "index", "rindex", "count",
-        "strip", "lstrip", "rstrip", "replace", "split", "startswith", "endswith", "join",
+        "strip", "lstrip", "rstrip", "replace", "split", "rsplit", "partition", "rpartition",
+        "startswith", "endswith", "join",
     })
     func_map = {fn.name: fn for fn in all_nodes}
     strview_params: Dict[str, Set[int]] = {fn.name: set() for fn in all_nodes}
@@ -3901,5 +3903,79 @@ def collect_strview_params(
                     break
 
     return strview_params
+
+
+def collect_strview_list_params(
+    all_nodes: List[ast.FunctionDef],
+    parse_type_annotation,
+    func_pystr_list_params: Dict[str, Set[int]],
+    return_origins: Dict[str, object],
+    borrowed_list_is_read_only,
+) -> Dict[str, Set[int]]:
+    """
+    Identify read-only `list[str]` parameters safe to borrow via zero-copy `_PyListStrView`
+    instead of allocating a copied `List[String]`.
+    """
+    result: Dict[str, Set[int]] = {fn.name: set() for fn in all_nodes}
+    for fn in all_nodes:
+        body_mod = ast.Module(body=fn.body, type_ignores=[])
+        plan = return_origins.get(fn.name)
+        ret_set = getattr(plan, "returned", set()) if plan is not None else set()
+        ps_lists = func_pystr_list_params.get(fn.name, set())
+        parent_map: Dict[int, ast.AST] = {}
+        for p in ast.walk(body_mod):
+            for c in ast.iter_child_nodes(p):
+                parent_map[id(c)] = p
+
+        for idx, arg in enumerate(fn.args.args):
+            if not arg.annotation:
+                continue
+            py_t, _, elem_t = parse_type_annotation(arg.annotation)
+            if py_t != "list[str]" or elem_t != "str":
+                continue
+            if idx in ret_set or idx in ps_lists or not borrowed_list_is_read_only(fn, arg.arg):
+                continue
+
+            ok = True
+            for node in ast.walk(body_mod):
+                if isinstance(node, ast.Name) and node.id == arg.arg:
+                    if not isinstance(node.ctx, ast.Load):
+                        ok = False
+                        break
+                    p = parent_map.get(id(node))
+                    if isinstance(p, ast.UnaryOp) and isinstance(p.op, ast.Not):
+                        continue
+                    if isinstance(p, (ast.If, ast.While, ast.IfExp)) and p.test is node:
+                        continue
+                    if isinstance(p, ast.BoolOp):
+                        continue
+                    if isinstance(p, ast.For) and p.iter is node:
+                        continue
+                    if isinstance(p, ast.Subscript) and p.value is node and not isinstance(p.slice, ast.Slice):
+                        gp = parent_map.get(id(p))
+                        if isinstance(gp, ast.Return) and gp.value is p:
+                            ok = False
+                            break
+                        continue
+                    if (
+                        isinstance(p, ast.Compare)
+                        and p.left is not node
+                        and len(p.ops) == len(p.comparators)
+                        and all(c is not node or isinstance(op, (ast.In, ast.NotIn)) for op, c in zip(p.ops, p.comparators))
+                    ):
+                        continue
+                    if isinstance(p, ast.Call) and isinstance(p.func, ast.Name):
+                        cid = p.func.id
+                        if cid in ("len", "bool", "reversed") and len(p.args) == 1 and p.args[0] is node and not p.keywords:
+                            continue
+                        if cid == "sorted" and len(p.args) == 1 and p.args[0] is node and all(kw.arg == "reverse" for kw in p.keywords):
+                            continue
+                        if cid == "enumerate" and p.args and p.args[0] is node and all(kw.arg == "start" for kw in p.keywords):
+                            continue
+                    ok = False
+                    break
+            if ok:
+                result[fn.name].add(idx)
+    return result
 
 

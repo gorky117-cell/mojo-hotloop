@@ -197,6 +197,13 @@ def _capi_check_int_slow(p: PyObjectPtr, int_tp: Int) raises -> Int:
 def _capi_check_int_ptr(p: PyObjectPtr, int_tp: Int) raises -> Int:
     if _raw_ob_type_addr(p) != int_tp:
         return _capi_check_int_slow(p, int_tp)
+    var lv_tag = Pointer(to=p).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+    if lv_tag == 8:
+        return Int(Pointer(to=p).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+    if lv_tag == 10:
+        return -Int(Pointer(to=p).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+    if lv_tag == 1:
+        return 0
     var ovf = c_int(0)
     var val = external_call["PyLong_AsLongAndOverflow", Int](p, Pointer(to=ovf))
     if ovf != 0:
@@ -211,7 +218,7 @@ def _capi_check_int(arg: PythonObject, int_tp: Int) raises -> Int:
 def _capi_check_float_ptr(p: PyObjectPtr, float_tp: Int) raises -> Float64:
     if _raw_ob_type_addr(p) != float_tp:
         return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-    return external_call["PyFloat_AsDouble", Float64](p)
+    return Pointer(to=p).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
 
 @always_inline
 def _capi_check_float(arg: PythonObject, float_tp: Int) raises -> Float64:

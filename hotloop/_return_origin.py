@@ -751,15 +751,28 @@ class ReturnOrigin:
                 return self.expression_type(node.func.value)
             if node.func.attr in ("startswith", "endswith", "isascii", "isdigit", "isalpha", "isalnum", "isspace"):
                 return "bool"
-            if node.func.attr in ("join", "strip", "lstrip", "rstrip", "replace", "lower", "upper"):
+            if node.func.attr in ("join", "strip", "lstrip", "rstrip", "replace", "lower", "upper", "removeprefix", "removesuffix", "zfill"):
                 return "str"
-            if node.func.attr in ("split", "splitlines"):
+            if node.func.attr in ("split", "rsplit", "splitlines"):
                 return "list[str]"
+            if node.func.attr in ("partition", "rpartition"):
+                return "tuple[str, str, str]"
+        if isinstance(node, ast.JoinedStr):
+            return "str"
         return None
 
     def origins(self, node):
         if node is None:
             return set()
+        if isinstance(node, ast.JoinedStr):
+            if not node.values:
+                return set()
+            has_nonempty_lit = any(isinstance(v, ast.Constant) and isinstance(v.value, str) and len(v.value) > 0 for v in node.values)
+            if has_nonempty_lit:
+                return set()
+            if len(node.values) == 1 and isinstance(node.values[0], ast.FormattedValue):
+                return self.origins(node.values[0].value) | {UNKNOWN}
+            return {UNKNOWN}
         if isinstance(node, (ast.ListComp, ast.GeneratorExp)):
             return self._with_comp_generators(node.generators, lambda: self.origins(node.elt))
         constant=self.layout.constant(self.fn.name,node)
@@ -844,7 +857,7 @@ class ReturnOrigin:
                     dt = self.expression_type(node.func.value)
                     if dt and dt.startswith(("dict[", "Dict[")):
                         return self.origins(node.func.value) | (self.origins(node.args[1]) if len(node.args) >= 2 else set())
-                if node.func.attr in ("strip", "lstrip", "rstrip", "replace", "split", "lower", "upper", "splitlines"):
+                if node.func.attr in ("strip", "lstrip", "rstrip", "replace", "split", "partition", "rpartition", "lower", "upper", "splitlines"):
                     return self.origins(node.func.value)
                 if node.func.attr == "join" and len(node.args) == 1 and not node.keywords:
                     arg0 = node.args[0]

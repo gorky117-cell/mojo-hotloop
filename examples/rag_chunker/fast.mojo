@@ -200,6 +200,37 @@ struct _StrView(Sized, ImplicitlyCopyable, Copyable, Movable):
 def _len(s: _StrView) -> Int:
     return s._cplen
 
+struct _PyListStrView(Sized, Copyable, Movable):
+    var _items: UnsafePointer[PyObjectPtr, ImmUntrackedOrigin]
+    var _len: Int
+
+    @always_inline
+    def __init__(out self, items: UnsafePointer[PyObjectPtr, ImmUntrackedOrigin], length: Int):
+        self._items = items
+        self._len = length
+
+    @always_inline
+    def __len__(self) -> Int:
+        return self._len
+
+    @always_inline
+    def __getitem__(self, idx: Int) raises -> _StrView:
+        var item = self._items[unsafe_offset=idx]
+        if _raw_unicode_is_compact_ascii(item):
+            var alen = _raw_ascii_len(item)
+            return _StrView(_raw_ascii_bytes(item), alen, alen)
+        var sz: Int = 0
+        var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](item, Pointer(to=sz))
+        if not cptr:
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+        var py_len = external_call["PyUnicode_GetLength", Int](item)
+        return _StrView(cptr.unsafe_value(), sz, py_len)
+
+@always_inline
+def _len(v: _PyListStrView) -> Int:
+    return v._len
+
 struct _PyStr(Sized, Copyable, Movable):
     var _s: String
     var _ext_ptr: Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]
@@ -514,6 +545,18 @@ def _raw_unicode_is_compact_ascii(raw_ptr: PyObjectPtr) -> Bool:
     return (Int(p[unsafe_offset=32]) & 0x7C) == 0x64
 
 @always_inline
+def _raw_unicode_compact_nonascii_kind(raw_ptr: PyObjectPtr) -> Int:
+    var st = Int(Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[UInt8, ImmutAnyOrigin]]()[][unsafe_offset=32])
+    if (st & 0x60) == 0x20:
+        return (st >> 2) & 7
+    return 0
+
+@always_inline
+def _raw_compact_nonascii_bytes(raw_ptr: PyObjectPtr) -> UnsafePointer[UInt8, ImmUntrackedOrigin]:
+    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[UInt8, ImmUntrackedOrigin]]()[]
+    return p.unsafe_offset(56)
+
+@always_inline
 def _raw_ascii_len(raw_ptr: PyObjectPtr) -> Int:
     var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
     return p[unsafe_offset=2]
@@ -584,6 +627,13 @@ def _capi_check_int_slow(p: PyObjectPtr, int_tp: Int) raises -> Int:
 def _capi_check_int_ptr(p: PyObjectPtr, int_tp: Int) raises -> Int:
     if _raw_ob_type_addr(p) != int_tp:
         return _capi_check_int_slow(p, int_tp)
+    var lv_tag = Pointer(to=p).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+    if lv_tag == 8:
+        return Int(Pointer(to=p).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+    if lv_tag == 10:
+        return -Int(Pointer(to=p).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+    if lv_tag == 1:
+        return 0
     var ovf = c_int(0)
     var val = external_call["PyLong_AsLongAndOverflow", Int](p, Pointer(to=ovf))
     if ovf != 0:
@@ -652,6 +702,11 @@ def _capi_init_unicode_uptr(
     if _raw_unicode_is_compact_ascii(p):
         out_kind = 1
         out_ptr = _raw_ascii_bytes(p)
+        return _raw_ascii_len(p)
+    var ck = _raw_unicode_compact_nonascii_kind(p)
+    if ck == 1 or ck == 2 or ck == 4:
+        out_kind = ck
+        out_ptr = _raw_compact_nonascii_bytes(p)
         return _raw_ascii_len(p)
     if uraw_addr != 0:
         var fn_ptr = Pointer(to=uraw_addr).unsafe_bitcast[

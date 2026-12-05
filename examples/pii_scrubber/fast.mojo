@@ -304,6 +304,41 @@ def _len(s: _StrView) -> Int:
 def _py_bool(x: _StrView) -> Bool:
     return x._blen > 0
 
+struct _PyListStrView(Sized, Copyable, Movable):
+    var _items: UnsafePointer[PyObjectPtr, ImmUntrackedOrigin]
+    var _len: Int
+
+    @always_inline
+    def __init__(out self, items: UnsafePointer[PyObjectPtr, ImmUntrackedOrigin], length: Int):
+        self._items = items
+        self._len = length
+
+    @always_inline
+    def __len__(self) -> Int:
+        return self._len
+
+    @always_inline
+    def __getitem__(self, idx: Int) raises -> _StrView:
+        var item = self._items[unsafe_offset=idx]
+        if _raw_unicode_is_compact_ascii(item):
+            var alen = _raw_ascii_len(item)
+            return _StrView(_raw_ascii_bytes(item), alen, alen)
+        var sz: Int = 0
+        var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](item, Pointer(to=sz))
+        if not cptr:
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+        var py_len = external_call["PyUnicode_GetLength", Int](item)
+        return _StrView(cptr.unsafe_value(), sz, py_len)
+
+@always_inline
+def _len(v: _PyListStrView) -> Int:
+    return v._len
+
+@always_inline
+def _py_bool(x: _PyListStrView) -> Bool:
+    return x._len > 0
+
 struct _PyStr(Sized, Copyable, Movable):
     var _s: String
     var _ext_ptr: Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]
@@ -1314,6 +1349,7 @@ def _native_return_origin_check_pan(s: _PyStr) raises -> Tuple[Bool, Int, Int]:
     var ch_last: Codepoint = s.get_cp_unchecked(9)
     return (((Int(ch_last) >= 65) and (Int(ch_last) <= 90)), -1, -1)
 
+@always_inline
 def _bs_check_pan(s: _ByteSpan) raises -> Bool:
     if (s._len != 10):
         return False
