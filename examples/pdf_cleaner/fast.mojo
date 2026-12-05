@@ -119,6 +119,70 @@ def _bytes_is_ascii(ptr: UnsafePointer[UInt8, _], n: Int) -> Bool:
         k += 1
     return True
 
+struct _StrView(Sized, ImplicitlyCopyable, Copyable, Movable):
+    var _ptr: UnsafePointer[UInt8, ImmUntrackedOrigin]
+    var _blen: Int
+    var _cplen: Int
+
+    @always_inline
+    def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], blen: Int, cplen: Int):
+        self._ptr = ptr
+        self._blen = blen
+        self._cplen = cplen
+
+    @always_inline
+    def __len__(self) -> Int:
+        return self._cplen
+
+    @always_inline
+    def to_string(self) -> String:
+        if self._blen <= 0:
+            return String()
+        return String(unsafe_from_utf8=Span(unsafe_ptr=self._ptr, length=self._blen))
+
+    @always_inline
+    def as_slice(self) -> StringSlice[ImmUntrackedOrigin]:
+        return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ptr, length=self._blen))
+
+    @always_inline
+    def startswith_lit(self, lptr: UnsafePointer[UInt8, _], plen: Int) -> Bool:
+        if plen > self._blen:
+            return False
+        for k in range(plen):
+            if self._ptr[unsafe_offset=k] != lptr[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def startswith(self, prefix: String) -> Bool:
+        return self.startswith_lit(prefix.as_bytes().unsafe_ptr(), prefix.byte_length())
+
+    @always_inline
+    def startswith(self, prefix: _StrView) -> Bool:
+        return self.startswith_lit(prefix._ptr, prefix._blen)
+
+    @always_inline
+    def endswith_lit(self, lptr: UnsafePointer[UInt8, _], slen: Int) -> Bool:
+        if slen > self._blen:
+            return False
+        var off = self._blen - slen
+        for k in range(slen):
+            if self._ptr[unsafe_offset=off + k] != lptr[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def endswith(self, suffix: String) -> Bool:
+        return self.endswith_lit(suffix.as_bytes().unsafe_ptr(), suffix.byte_length())
+
+    @always_inline
+    def endswith(self, suffix: _StrView) -> Bool:
+        return self.endswith_lit(suffix._ptr, suffix._blen)
+
+@always_inline
+def _len(s: _StrView) -> Int:
+    return s._cplen
+
 struct _PyStr(Sized, Copyable, Movable):
     var _s: String
     var _ext_ptr: Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]
@@ -775,6 +839,40 @@ struct _ByteBuf(Sized, Movable):
             var cp_opt = Codepoint.from_u32(UInt32(code))
             if cp_opt:
                 self.write_str(String(cp_opt.unsafe_value()))
+
+    @always_inline
+    def write_slice(mut self, s: StringSlice):
+        self.write_bytes(s.unsafe_ptr(), s.byte_length())
+        _ = s
+
+    @always_inline
+    def write_strview(mut self, s: _StrView):
+        self.write_bytes(s._ptr, s._blen)
+
+    @always_inline
+    def write_bool(mut self, b: Bool):
+        if b:
+            self.write_bytes("True".as_bytes().unsafe_ptr(), 4)
+        else:
+            self.write_bytes("False".as_bytes().unsafe_ptr(), 5)
+
+    @always_inline
+    def write_int(mut self, v: Int):
+        if v == 0:
+            self.write_byte(48)
+            return
+        var d = stack_allocation[24, UInt8]()
+        var idx = 24
+        var neg = v < 0
+        var uv = (UInt64(-1 - v) + 1) if neg else UInt64(v)
+        while uv > 0:
+            idx -= 1
+            d[unsafe_offset=idx] = UInt8(48 + Int(uv % 10))
+            uv //= 10
+        if neg:
+            idx -= 1
+            d[unsafe_offset=idx] = 45
+        self.write_bytes(d.unsafe_offset(idx), 24 - idx)
 
     @always_inline
     def to_string(self) -> String:

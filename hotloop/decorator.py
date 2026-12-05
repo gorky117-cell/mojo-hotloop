@@ -258,15 +258,32 @@ def _is_valid_native_buffer(value: Any, nd_cls: Any) -> bool:
 _PERF_PROFILE_CACHE: Dict[Any, Tuple[bool, int, int]] = {}
 
 
-def _compute_perf_profile(fn: Callable) -> Tuple[bool, int, int]:
+_PERF_PROFILE_V2_CACHE: Dict[Any, Tuple[bool, int, int, int]] = {}
+
+
+def _is_str_ann(ann: Optional[ast.expr]) -> bool:
+    return (isinstance(ann, ast.Name) and ann.id == "str") or (
+        isinstance(ann, ast.Constant) and ann.value == "str"
+    )
+
+
+def _is_coll_ann(ann: Optional[ast.expr]) -> bool:
+    if isinstance(ann, ast.Name) and ann.id in ("list", "dict", "set"):
+        return True
+    if isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id in ("list", "dict", "set"):
+        return True
+    return False
+
+
+def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
     """
     Derive collection admission thresholds statically from the function AST:
-    (returns_list_str, min_buffer_len, min_list_len).
+    (returns_list_str, min_buffer_len, min_list_len, min_ret_str_len).
     Zero workload names; solely inspects loop nesting and per-element work.
     """
     code_key = getattr(fn, "__code__", None)
     if code_key is not None:
-        cached = _PERF_PROFILE_CACHE.get(code_key)
+        cached = _PERF_PROFILE_V2_CACHE.get(code_key)
         if cached is not None:
             return cached
     returns_list_str = False
@@ -283,15 +300,6 @@ def _compute_perf_profile(fn: Callable) -> Tuple[bool, int, int]:
         src = textwrap.dedent(inspect.getsource(fn))
         tree = ast.parse(src)
         fdef = next((n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)), None)
-        if returns_list_str:
-            from . import _return_origin
-            if fdef is None or _return_origin.is_slice_list_str_eligible(fdef) is None:
-                res = (True, 1_000_000_000, 1_000_000_000)
-                if code_key is not None:
-                    if len(_PERF_PROFILE_CACHE) > 512:
-                        _PERF_PROFILE_CACHE.clear()
-                    _PERF_PROFILE_CACHE[code_key] = res
-                return res
         if fdef is not None:
             def _walk_loop(stmts, depth):
                 nonlocal has_loop, heavy_loop
@@ -315,20 +323,45 @@ def _compute_perf_profile(fn: Callable) -> Tuple[bool, int, int]:
                             if isinstance(sub, list):
                                 _walk_loop(sub, depth)
             _walk_loop(fdef.body, 0)
+        if returns_list_str:
+            from . import _return_origin
+            if fdef is None or _return_origin.is_slice_list_str_eligible(fdef) is None:
+                min_s = -1
+                if fdef is not None and has_loop:
+                    all_args = list(getattr(fdef.args, "posonlyargs", ())) + list(fdef.args.args) + list(fdef.args.kwonlyargs)
+                    has_str_p = any(_is_str_ann(a.annotation) for a in all_args)
+                    has_coll_p = any(_is_coll_ann(a.annotation) for a in all_args)
+                    if has_str_p and not has_coll_p:
+                        min_s = 256
+                res = (True, 1_000_000_000, 1_000_000_000, min_s)
+                if code_key is not None:
+                    if len(_PERF_PROFILE_V2_CACHE) > 512:
+                        _PERF_PROFILE_V2_CACHE.clear()
+                    _PERF_PROFILE_V2_CACHE[code_key] = res
+                return res
     except Exception:
-        return False, 16, 1_000_000_000
+        return False, 16, 1_000_000_000, -1
 
     if heavy_loop:
-        res = (False, 4, 8)
+        res = (False, 4, 8, -1)
     elif has_loop:
-        res = (False, 16, 32)
+        res = (False, 16, 32, -1)
     else:
-        res = (False, 1_000_000_000, 1_000_000_000)
+        res = (False, 1_000_000_000, 1_000_000_000, -1)
     if code_key is not None:
-        if len(_PERF_PROFILE_CACHE) > 512:
-            _PERF_PROFILE_CACHE.clear()
-        _PERF_PROFILE_CACHE[code_key] = res
+        if len(_PERF_PROFILE_V2_CACHE) > 512:
+            _PERF_PROFILE_V2_CACHE.clear()
+        _PERF_PROFILE_V2_CACHE[code_key] = res
     return res
+
+
+def _compute_perf_profile(fn: Callable) -> Tuple[bool, int, int]:
+    """
+    Derive collection admission thresholds statically from the function AST:
+    (returns_list_str, min_buffer_len, min_list_len).
+    """
+    rls, mbl, mll, _ = _compute_perf_profile_v2(fn)
+    return (rls, mbl, mll)
 
 def _is_slower_workload(
     args: Tuple,
@@ -357,9 +390,24 @@ def _is_slower_workload(
                 return True
         return False
 
-    returns_list_str, min_buf_len, min_list_len = perf_profile
+    if len(perf_profile) >= 4:
+        returns_list_str, min_buf_len, min_list_len, min_ret_str_len = perf_profile  # type: ignore[misc]
+    else:
+        returns_list_str, min_buf_len, min_list_len = perf_profile
+        min_ret_str_len = -1
     if returns_list_str:
-        return True
+        if min_ret_str_len < 0:
+            return True
+        max_u = max(
+            (len(a) for a in args if type(a) is str),
+            default=-1,
+        )
+        max_kw = max(
+            (len(v) for v in kwargs.values() if type(v) is str),
+            default=-1,
+        )
+        if max(max_u, max_kw) < min_ret_str_len:
+            return True
 
     for a in args:
         t = type(a)
@@ -448,7 +496,7 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
         _param_count = -1
 
     last_check_time = 0.0
-    _returns_list_str, _min_buf_len, _min_list_len = _compute_perf_profile(fn)
+    _returns_list_str, _min_buf_len, _min_list_len, _min_ret_str_len = _compute_perf_profile_v2(fn)
     _warned_slower = False
     _scalar_exact = _SCALAR_EXACT_TYPES
     _strict_flag = strict
@@ -611,7 +659,18 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
             needs_slower = False
             if _returns_list_str:
                 is_forced = _compute_is_forced()
-                needs_slower = not is_forced
+                if not is_forced:
+                    if _min_ret_str_len < 0:
+                        needs_slower = True
+                    else:
+                        max_u = -1
+                        for _a in call_args:
+                            if type(_a) is str:
+                                _ul = len(_a)
+                                if _ul > max_u:
+                                    max_u = _ul
+                        if max_u < _min_ret_str_len:
+                            needs_slower = True
             nd_cls = _nd_cls_local
             if nd_cls is None:
                 nd_cls = _CACHED_ND_CLS
@@ -748,6 +807,7 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
             _nd_cls_local,
             (_slow_handler, _check_runtime_stale, _is_valid_native_buffer, _prep_helper),
             init_backend,
+            _min_ret_str_len,
         )
         target = disp
         return disp

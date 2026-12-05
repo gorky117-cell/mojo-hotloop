@@ -3811,11 +3811,12 @@ def collect_strview_params(
         "startswith", "endswith", "find", "rfind", "index", "rindex", "count",
         "strip", "lstrip", "rstrip", "replace", "split", "rsplit", "partition", "rpartition",
         "join", "lower", "upper", "isascii", "isdigit", "isalpha", "isalnum", "isspace", "splitlines",
+        "removeprefix", "removesuffix", "zfill",
     })
     _SAFE_STR_ARG_METHODS = frozenset({
         "find", "rfind", "index", "rindex", "count",
         "strip", "lstrip", "rstrip", "replace", "split", "rsplit", "partition", "rpartition",
-        "startswith", "endswith", "join",
+        "startswith", "endswith", "join", "removeprefix", "removesuffix",
     })
     func_map = {fn.name: fn for fn in all_nodes}
     strview_params: Dict[str, Set[int]] = {fn.name: set() for fn in all_nodes}
@@ -3883,6 +3884,8 @@ def collect_strview_params(
                     if isinstance(p, ast.Call) and isinstance(p.func, ast.Attribute) and p.func.attr in _SAFE_STR_ARG_METHODS and not p.keywords:
                         if p.args and node in p.args:
                             continue
+                    if isinstance(p, ast.FormattedValue) and p.value is node and p.format_spec is None and p.conversion in (-1, ord("s")):
+                        continue
                     ok = False
                     break
             if ok:

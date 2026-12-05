@@ -2154,6 +2154,40 @@ struct _ByteBuf(Sized, Movable):
                 self.write_str(String(cp_opt.unsafe_value()))
 
     @always_inline
+    def write_slice(mut self, s: StringSlice):
+        self.write_bytes(s.unsafe_ptr(), s.byte_length())
+        _ = s
+
+    @always_inline
+    def write_strview(mut self, s: _StrView):
+        self.write_bytes(s._ptr, s._blen)
+
+    @always_inline
+    def write_bool(mut self, b: Bool):
+        if b:
+            self.write_bytes("True".as_bytes().unsafe_ptr(), 4)
+        else:
+            self.write_bytes("False".as_bytes().unsafe_ptr(), 5)
+
+    @always_inline
+    def write_int(mut self, v: Int):
+        if v == 0:
+            self.write_byte(48)
+            return
+        var d = stack_allocation[24, UInt8]()
+        var idx = 24
+        var neg = v < 0
+        var uv = (UInt64(-1 - v) + 1) if neg else UInt64(v)
+        while uv > 0:
+            idx -= 1
+            d[unsafe_offset=idx] = UInt8(48 + Int(uv % 10))
+            uv //= 10
+        if neg:
+            idx -= 1
+            d[unsafe_offset=idx] = 45
+        self.write_bytes(d.unsafe_offset(idx), 24 - idx)
+
+    @always_inline
     def to_string(self) -> String:
         if self._len == 0:
             return String()
@@ -3443,18 +3477,15 @@ def _utf8_ascii_case(s: StringSlice, to_upper: Bool) raises -> String:
     return res^
 
 @always_inline
-def _utf8_strip_ascii_case(
-    s: StringSlice,
+def _utf8_strip_bounds(
+    s_ptr: UnsafePointer[UInt8, _],
+    s_blen: Int,
     do_left: Bool,
     do_right: Bool,
     has_chars: Bool,
-    chars: StringSlice,
-    to_upper: Bool,
-) raises -> String:
-    var s_ptr = s.unsafe_ptr()
-    var s_blen = s.byte_length()
-    var c_ptr = chars.unsafe_ptr()
-    var c_blen = chars.byte_length()
+    c_ptr: UnsafePointer[UInt8, _],
+    c_blen: Int,
+) -> Tuple[Int, Int]:
     var lo = 0
     var hi = s_blen
     if not has_chars:
@@ -3495,7 +3526,71 @@ def _utf8_strip_ascii_case(
                 if not _utf8_bytes_in_chars(s_ptr.unsafe_offset(hi - cw), cw, c_ptr, c_blen):
                     break
                 hi -= cw
-    var res = _utf8_ascii_case_span(s_ptr, lo, hi, to_upper)
+    return (lo, hi)
+
+@always_inline
+def _utf8_write_ascii_case_span(
+    mut buf: _ByteBuf,
+    s_ptr: UnsafePointer[UInt8, _],
+    lo: Int,
+    hi: Int,
+    to_upper: Bool,
+) raises:
+    var olen = hi - lo
+    if olen <= 0:
+        return
+    if buf._len + olen > buf._cap:
+        buf._grow(olen)
+    var dst = buf._ptr.unsafe_offset(buf._len)
+    if to_upper:
+        for k in range(olen):
+            var b = s_ptr[unsafe_offset=lo + k]
+            if b >= 128:
+                raise Error("HOTLOOP_PYTHON_SEMANTICS: non-ASCII case mapping requires Python")
+            dst[unsafe_offset=k] = (b - 32) if (b >= 97 and b <= 122) else b
+    else:
+        for k in range(olen):
+            var b = s_ptr[unsafe_offset=lo + k]
+            if b >= 128:
+                raise Error("HOTLOOP_PYTHON_SEMANTICS: non-ASCII case mapping requires Python")
+            dst[unsafe_offset=k] = (b + 32) if (b >= 65 and b <= 90) else b
+    buf._len += olen
+
+@always_inline
+def _utf8_write_ascii_case(mut buf: _ByteBuf, s: StringSlice, to_upper: Bool) raises:
+    _utf8_write_ascii_case_span(buf, s.unsafe_ptr(), 0, s.byte_length(), to_upper)
+    _ = s
+
+@always_inline
+def _utf8_write_strip_ascii_case(
+    mut buf: _ByteBuf,
+    s: StringSlice,
+    do_left: Bool,
+    do_right: Bool,
+    has_chars: Bool,
+    chars: StringSlice,
+    to_upper: Bool,
+) raises:
+    var bnd = _utf8_strip_bounds(
+        s.unsafe_ptr(), s.byte_length(), do_left, do_right, has_chars, chars.unsafe_ptr(), chars.byte_length()
+    )
+    _utf8_write_ascii_case_span(buf, s.unsafe_ptr(), bnd[0], bnd[1], to_upper)
+    _ = s
+    _ = chars
+
+@always_inline
+def _utf8_strip_ascii_case(
+    s: StringSlice,
+    do_left: Bool,
+    do_right: Bool,
+    has_chars: Bool,
+    chars: StringSlice,
+    to_upper: Bool,
+) raises -> String:
+    var bnd = _utf8_strip_bounds(
+        s.unsafe_ptr(), s.byte_length(), do_left, do_right, has_chars, chars.unsafe_ptr(), chars.byte_length()
+    )
+    var res = _utf8_ascii_case_span(s.unsafe_ptr(), bnd[0], bnd[1], to_upper)
     _ = s
     _ = chars
     return res^
@@ -3720,6 +3815,42 @@ def _utf8_removesuffix(s: StringSlice, sfx: StringSlice) -> String:
     _ = s
     _ = sfx
     return res0^
+
+@always_inline
+def _utf8_removeprefix_view(v: _StrView, pfx: StringSlice) -> _StrView:
+    var s_ptr = v._ptr
+    var s_blen = v._blen
+    var p_ptr = pfx.unsafe_ptr()
+    var p_blen = pfx.byte_length()
+    if p_blen == 0 or s_blen < p_blen:
+        _ = pfx
+        return v
+    for k in range(p_blen):
+        if s_ptr[unsafe_offset=k] != p_ptr[unsafe_offset=k]:
+            _ = pfx
+            return v
+    var rem = s_blen - p_blen
+    var cp = rem if (v._blen == v._cplen) else _utf8_cp_count(s_ptr.unsafe_offset(p_blen), rem)
+    _ = pfx
+    return _StrView(s_ptr.unsafe_offset(p_blen), rem, cp)
+
+@always_inline
+def _utf8_removesuffix_view(v: _StrView, sfx: StringSlice) -> _StrView:
+    var s_ptr = v._ptr
+    var s_blen = v._blen
+    var f_ptr = sfx.unsafe_ptr()
+    var f_blen = sfx.byte_length()
+    if f_blen == 0 or s_blen < f_blen:
+        _ = sfx
+        return v
+    var off = s_blen - f_blen
+    for k in range(f_blen):
+        if s_ptr[unsafe_offset=off + k] != f_ptr[unsafe_offset=k]:
+            _ = sfx
+            return v
+    var cp = off if (v._blen == v._cplen) else _utf8_cp_count(s_ptr, off)
+    _ = sfx
+    return _StrView(s_ptr, off, cp)
 
 @always_inline
 def _utf8_zfill(s: StringSlice, width: Int) raises -> String:
@@ -5460,6 +5591,8 @@ class MojoASTTranspiler:
         self.pinned_unicode_kinds: Dict[str, int] = {}
         self._tmp_counter: int = 0
         self._pre_stmt_lines: List[str] = []
+        self._no_pre_stmt_depth: int = 0
+        self._in_slow_clone: bool = False
         self._comp_var_map: Dict[str, str] = {}
         self._owned_tmps: Set[str] = set()
         self._loop_broke_vars: List[Optional[str]] = []
@@ -6988,7 +7121,11 @@ class MojoASTTranspiler:
         if bounded_info is not None:
             b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices = bounded_info
             slow_fn_name = f"_native_{func_def.name}_slow"
-            slow_args, slow_body = self._transpile_body(copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
+            self._in_slow_clone = True
+            try:
+                slow_args, slow_body = self._transpile_body(copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
+            finally:
+                self._in_slow_clone = False
             native_args, body_code = self._transpile_body(
                 copy.deepcopy(func_def),
                 args,
@@ -7857,9 +7994,11 @@ def _fc_{func_def.name}(
             if (
                 isinstance(ex, ast.Call)
                 and isinstance(ex.func, ast.Attribute)
-                and ex.func.attr in ("strip", "lstrip", "rstrip")
                 and not ex.keywords
-                and len(ex.args) <= 1
+                and (
+                    (ex.func.attr in ("strip", "lstrip", "rstrip") and len(ex.args) <= 1)
+                    or (ex.func.attr in ("removeprefix", "removesuffix") and len(ex.args) == 1)
+                )
             ):
                 return _is_str_chain_base(ex.func.value, cur_sv)
             return False
@@ -8064,9 +8203,11 @@ def _fc_{func_def.name}(
                             if (
                                 isinstance(val, ast.Call)
                                 and isinstance(val.func, ast.Attribute)
-                                and val.func.attr in ("strip", "lstrip", "rstrip")
                                 and not val.keywords
-                                and len(val.args) <= 1
+                                and (
+                                    (val.func.attr in ("strip", "lstrip", "rstrip") and len(val.args) <= 1)
+                                    or (val.func.attr in ("removeprefix", "removesuffix") and len(val.args) == 1)
+                                )
                                 and _is_str_chain_base(val.func.value, sv_vars)
                             ) or _is_safe_split_sub_sv(val, sv_vars):
                                 sv_vars.add(vn)
@@ -8079,6 +8220,7 @@ def _fc_{func_def.name}(
         iter_node: ast.expr,
         body_mutated: Set[str],
         use_comp_temps: bool = False,
+        allow_comp_strview: bool = False,
     ) -> Tuple[List[str], str, List[str], List[Tuple[str, str]], Set[str], Dict[str, str], Optional[Tuple[str, List[str]]]]:
         ind = self.indent()
         setup_lines: List[str] = []
@@ -8506,11 +8648,9 @@ def _fc_{func_def.name}(
                             setup_lines.extend(_kp)
                             _kt = self._infer_expr_mojo_type(_ke_n)
                             _ke_c = _kc if _kt == "Bool" else f"_py_bool({_kc})"
-                        if (
-                            not use_comp_temps
-                            and t_orig in self.safe_local_strview_vars
-                            and isinstance(_src_n, ast.Name)
-                            and _src_n.id in self.param_strview_vars
+                        if isinstance(_src_n, ast.Name) and (
+                            (not use_comp_temps and t_orig in self.safe_local_strview_vars and _src_n.id in self.param_strview_vars)
+                            or (use_comp_temps and allow_comp_strview and self.var_types.get(self._resolve_var_name(_src_n.id)) == "_StrView")
                         ):
                             _rn = self._resolve_var_name(_src_n.id)
                             _pos_v = self._next_tmp("_sl_pos")
@@ -8536,11 +8676,9 @@ def _fc_{func_def.name}(
                         return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
 
                 if _attr == "split" and len(iter_node.args) == 0 and not iter_node.keywords:
-                    if (
-                        not use_comp_temps
-                        and t_orig in self.safe_local_strview_vars
-                        and isinstance(_src_n, ast.Name)
-                        and _src_n.id in self.param_strview_vars
+                    if isinstance(_src_n, ast.Name) and (
+                        (not use_comp_temps and t_orig in self.safe_local_strview_vars and _src_n.id in self.param_strview_vars)
+                        or (use_comp_temps and allow_comp_strview and self.var_types.get(self._resolve_var_name(_src_n.id)) == "_StrView")
                     ):
                         _rn = self._resolve_var_name(_src_n.id)
                         _pos_v = self._next_tmp("_spw_pos")
@@ -8565,11 +8703,9 @@ def _fc_{func_def.name}(
                     _sep_n = iter_node.args[0]
                     _sep_t = self._infer_expr_mojo_type(_sep_n)
                     if _sep_t in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint") and not (isinstance(_sep_n, ast.Constant) and _sep_n.value is None):
-                        if (
-                            not use_comp_temps
-                            and t_orig in self.safe_local_strview_vars
-                            and isinstance(_src_n, ast.Name)
-                            and _src_n.id in self.param_strview_vars
+                        if isinstance(_src_n, ast.Name) and (
+                            (not use_comp_temps and t_orig in self.safe_local_strview_vars and _src_n.id in self.param_strview_vars)
+                            or (use_comp_temps and allow_comp_strview and self.var_types.get(self._resolve_var_name(_src_n.id)) == "_StrView")
                         ):
                             _rn = self._resolve_var_name(_src_n.id)
                             _sep_hold = self._next_tmp("_sp_seph")
@@ -8737,6 +8873,19 @@ def _fc_{func_def.name}(
             if self._infer_expr_mojo_type(expr_node.args[0]) in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
                 _c_sl = self._emit_utf8_slice_expr(expr_node.args[0])
                 return f"_utf8_strip_view({inner_sv}, {_do_l}, {_do_r}, True, {_c_sl})"
+        if (
+            isinstance(expr_node, ast.Call)
+            and isinstance(expr_node.func, ast.Attribute)
+            and expr_node.func.attr in ("removeprefix", "removesuffix")
+            and not expr_node.keywords
+            and len(expr_node.args) == 1
+            and self._infer_expr_mojo_type(expr_node.args[0]) in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint")
+        ):
+            inner_sv = self._emit_strview_chain(expr_node.func.value)
+            if inner_sv is not None:
+                _a_sl = self._emit_utf8_slice_expr(expr_node.args[0])
+                _hlp_v = "_utf8_removeprefix_view" if expr_node.func.attr == "removeprefix" else "_utf8_removesuffix_view"
+                return f"{_hlp_v}({inner_sv}, {_a_sl})"
         if isinstance(expr_node, ast.Subscript):
             _k_i = self._const_int_expr(expr_node.slice)
             if _k_i is not None:
@@ -8898,6 +9047,75 @@ def _fc_{func_def.name}(
             return f"_py_bool({base})"
         return base
 
+    def _emit_bytebuf_write_lit(self, buf_v: str, s_lit: str, ind: str) -> None:
+        bs = s_lit.encode("utf-8")
+        if not bs:
+            return
+        if len(bs) == 1:
+            self._pre_stmt_lines.append(f"{ind}{buf_v}.write_byte({bs[0]})")
+        elif len(bs) == 2:
+            self._pre_stmt_lines.append(f"{ind}{buf_v}.write_byte2({bs[0]}, {bs[1]})")
+        else:
+            self._pre_stmt_lines.append(f"{ind}{buf_v}.write_lit({repr(s_lit)}.as_bytes().unsafe_ptr(), {len(bs)})")
+
+    def _emit_bytebuf_write_expr(self, buf_v: str, vnode: ast.expr, vt: str, ind: str) -> None:
+        if (
+            isinstance(vnode, ast.Call)
+            and isinstance(vnode.func, ast.Attribute)
+            and vnode.func.attr in ("lower", "upper")
+            and not vnode.keywords
+            and not vnode.args
+        ):
+            to_up = "True" if vnode.func.attr == "upper" else "False"
+            rec = vnode.func.value
+            if (
+                isinstance(rec, ast.Call)
+                and isinstance(rec.func, ast.Attribute)
+                and rec.func.attr in ("strip", "lstrip", "rstrip")
+                and not rec.keywords
+                and len(rec.args) <= 1
+                and self._infer_expr_mojo_type(rec.func.value) in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint")
+                and (
+                    not rec.args
+                    or (isinstance(rec.args[0], ast.Constant) and rec.args[0].value is None)
+                    or self._infer_expr_mojo_type(rec.args[0]) in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint")
+                )
+            ):
+                sa = rec.func.attr
+                dl = "True" if sa in ("strip", "lstrip") else "False"
+                dr = "True" if sa in ("strip", "rstrip") else "False"
+                s_sl = self._emit_utf8_slice_expr(rec.func.value)
+                if not rec.args or (isinstance(rec.args[0], ast.Constant) and rec.args[0].value is None):
+                    self._pre_stmt_lines.append(f"{ind}_utf8_write_strip_ascii_case({buf_v}, {s_sl}, {dl}, {dr}, False, '', {to_up})")
+                else:
+                    c_sl = self._emit_utf8_slice_expr(rec.args[0])
+                    self._pre_stmt_lines.append(f"{ind}_utf8_write_strip_ascii_case({buf_v}, {s_sl}, {dl}, {dr}, True, {c_sl}, {to_up})")
+                return
+            if self._infer_expr_mojo_type(rec) in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                r_sl = self._emit_utf8_slice_expr(rec)
+                self._pre_stmt_lines.append(f"{ind}_utf8_write_ascii_case({buf_v}, {r_sl}, {to_up})")
+                return
+        if vt in ("String", "_PyStr", "_ByteSpan", "_StrView"):
+            sv_c = self._emit_strview_chain(vnode)
+            if sv_c is not None:
+                self._pre_stmt_lines.append(f"{ind}{buf_v}.write_strview({sv_c})")
+                return
+        vc = self.visit_expr(vnode)
+        if vt == "_StrView":
+            self._pre_stmt_lines.append(f"{ind}{buf_v}.write_strview({vc})")
+        elif vt == "_ByteSpan":
+            self._pre_stmt_lines.append(f"{ind}{buf_v}.write_span({vc})")
+        elif vt == "_PyStr":
+            self._pre_stmt_lines.append(f"{ind}{buf_v}.write_pystr({vc})")
+        elif vt == "String":
+            self._pre_stmt_lines.append(f"{ind}{buf_v}.write_str({vc})")
+        elif vt == "Codepoint":
+            self._pre_stmt_lines.append(f"{ind}{buf_v}.write_cp({vc})")
+        elif vt == "Int":
+            self._pre_stmt_lines.append(f"{ind}{buf_v}.write_int({vc})")
+        else:
+            self._pre_stmt_lines.append(f"{ind}{buf_v}.write_bool({vc})")
+
     def _emit_iter_lowered(
         self,
         kind: str,
@@ -8940,6 +9158,35 @@ def _fc_{func_def.name}(
                 s_code = "0.0" if sum_t == "Float64" else "0"
             self._pre_stmt_lines.append(f"{ind}var {res_v}: {sum_t} = {s_code}")
             self.var_types[res_v] = sum_t
+        elif kind == "join":
+            assert val_node is not None
+            sep_lit: Optional[str] = val_node.value if (isinstance(val_node, ast.Constant) and isinstance(val_node.value, str)) else None
+            sep_empty = (sep_lit == "")
+            sep_hold = ""
+            sep_kind = ""
+            if sep_lit is None:
+                sep_mt = self._infer_expr_mojo_type(val_node)
+                if sep_mt == "_StrView" and isinstance(val_node, ast.Name):
+                    sep_hold = self._resolve_var_name(val_node.id)
+                    sep_kind = "strview"
+                elif sep_mt == "_PyStr" and isinstance(val_node, ast.Name):
+                    sep_hold = self._resolve_var_name(val_node.id)
+                    sep_kind = "pystr"
+                else:
+                    sep_hold = self._next_tmp("_jsep")
+                    s_raw = self.visit_expr(val_node)
+                    if sep_mt in ("_PyStr", "_ByteSpan", "_StrView"):
+                        s_val = f"{s_raw}.to_string()"
+                    elif sep_mt == "Codepoint":
+                        s_val = f"String({s_raw})"
+                    else:
+                        s_val = f"{s_raw}^" if s_raw in self._owned_tmps else (f"{s_raw}.copy()" if isinstance(val_node, ast.Name) else s_raw)
+                    self._pre_stmt_lines.append(f"{ind}var {sep_hold}: String = {s_val}")
+                    sep_kind = "str"
+            self._pre_stmt_lines.append(f"{ind}var {res_v}: _ByteBuf = _ByteBuf(64)")
+            if not sep_empty:
+                has_v = self._next_tmp("_jfirst")
+                self._pre_stmt_lines.append(f"{ind}var {has_v}: Bool = True")
         elif is_mm:
             best_t = acc_type or "Int"
             if best_t not in ("Int", "Float64", "Bool", "String"):
@@ -8975,8 +9222,18 @@ def _fc_{func_def.name}(
             saved_vt = dict(self.var_types)
             saved_cvm = dict(self._comp_var_map)
             saved_pure = set(self.pure_int_vars)
+            _can_sv_comp = False
+            if kind in ("join", "any", "all", "sum") and isinstance(comp.target, ast.Name):
+                _ct_nm = comp.target.id
+                _rem_nodes: List[ast.AST] = [elt_node, *comp.ifs, *generators[gen_idx + 1:]]
+                _sub_hit = any(
+                    isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == _ct_nm
+                    for rn in _rem_nodes
+                    for n in ast.walk(rn)
+                )
+                _can_sv_comp = not _sub_hit
             setup_l, hdr_l, pfx_l, b_types, _, _, strict_info = self._prepare_for_iter(
-                comp.target, comp.iter, set(), use_comp_temps=True
+                comp.target, comp.iter, set(), use_comp_temps=True, allow_comp_strview=_can_sv_comp
             )
             self._pre_stmt_lines.extend(setup_l)
             self._pre_stmt_lines.append(hdr_l)
@@ -9007,6 +9264,24 @@ def _fc_{func_def.name}(
                         if broke_v is not None:
                             self._pre_stmt_lines.append(f"{cur_i}    {broke_v} = True")
                         self._pre_stmt_lines.append(f"{cur_i}    break")
+                elif kind == "join":
+                    cur_ind = self.indent()
+                    elt_mt = self._infer_expr_mojo_type(elt_node)
+                    if elt_mt not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                        raise ASTTranspileError("str.join() elements must be str")
+                    if not sep_empty:
+                        self._pre_stmt_lines.append(f"{cur_ind}if not {has_v}:")
+                        if sep_lit is not None:
+                            self._emit_bytebuf_write_lit(res_v, sep_lit, cur_ind + "    ")
+                        elif sep_kind == "strview":
+                            self._pre_stmt_lines.append(f"{cur_ind}    {res_v}.write_strview({sep_hold})")
+                        elif sep_kind == "pystr":
+                            self._pre_stmt_lines.append(f"{cur_ind}    {res_v}.write_pystr({sep_hold})")
+                        else:
+                            self._pre_stmt_lines.append(f"{cur_ind}    {res_v}.write_str({sep_hold})")
+                        self._pre_stmt_lines.append(f"{cur_ind}else:")
+                        self._pre_stmt_lines.append(f"{cur_ind}    {has_v} = False")
+                    self._emit_bytebuf_write_expr(res_v, elt_node, elt_mt, cur_ind)
                 else:
                     elt_pre, elt_code = self._capture_pre_stmt(lambda: self.visit_expr(elt_node))
                     self._pre_stmt_lines.extend(elt_pre)
@@ -9116,6 +9391,12 @@ def _fc_{func_def.name}(
                 self._pre_stmt_lines.extend(strict_info[1])
 
         _emit_gen(0)
+        if kind == "join":
+            join_s = self._next_tmp("_joins")
+            self._pre_stmt_lines.append(f"{ind}var {join_s}: String = {res_v}.to_string()")
+            self._owned_tmps.add(join_s)
+            self.var_types[join_s] = "String"
+            return join_s
         if is_mm:
             best_t = acc_type or "Int"
             mv_d = "^" if best_t == "String" else ""
@@ -10860,6 +11141,7 @@ def _fc_{func_def.name}(
             if (
                 self.unicode_ptr_vars
                 and bs_simd is None
+                and not self._in_slow_clone
                 and not self.pinned_unicode_kinds
                 and not any(isinstance(n, ast.For) for s in node.body for n in ast.walk(s))
                 and sum(1 for _ in ast.walk(node)) <= _unswitch_limit
@@ -10923,8 +11205,7 @@ def _fc_{func_def.name}(
                     self.indent_level += 1
                     self.scopes.append(set())
                     self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
-                    if k_val is not None:
-                        self.pinned_unicode_kinds[unswitch_uvar] = k_val
+                    self.pinned_unicode_kinds[unswitch_uvar] = k_val if k_val is not None else 0
                     self._loop_broke_vars.append(None)
                     try:
                         for s in node.body:
@@ -11714,8 +11995,15 @@ def _fc_{func_def.name}(
                 return self.visit_expr(n)
 
             parts = [_cmp_expr(node.left)]
-            for op, comparator in zip(node.ops, node.comparators):
-                parts.append(f"{self.visit_cmp_op(op)} {_cmp_expr(comparator)}")
+            if len(node.ops) <= 1:
+                parts.append(f"{self.visit_cmp_op(node.ops[0])} {_cmp_expr(node.comparators[0])}")
+            else:
+                self._no_pre_stmt_depth += 1
+                try:
+                    for op, comparator in zip(node.ops, node.comparators):
+                        parts.append(f"{self.visit_cmp_op(op)} {_cmp_expr(comparator)}")
+                finally:
+                    self._no_pre_stmt_depth -= 1
             return f"({' '.join(parts)})"
 
         elif isinstance(node, ast.BoolOp):
@@ -12141,6 +12429,8 @@ def _fc_{func_def.name}(
                     _reject_param_mutation("append")
                     obj = self.visit_expr(node.func.value)
                     arg = self.visit_expr(node.args[0])
+                    if arg in self._owned_tmps:
+                        arg = f"{arg}^"
                     return f"{obj}.append({arg})"
                 elif node.func.attr == "clear":
                     _reject_param_mutation("clear")
@@ -12293,13 +12583,72 @@ def _fc_{func_def.name}(
                     if len(node.args) != 1 or node.keywords:
                         raise ASTTranspileError("str.join() expects a single positional sequence argument")
                     sep_t = self._infer_expr_mojo_type(node.func.value)
+                    if sep_t not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                        raise ASTTranspileError(f"Unsupported receiver type '{sep_t}' for .join()")
+                    parts_node = node.args[0]
+                    if isinstance(parts_node, (ast.GeneratorExp, ast.ListComp)) and self._no_pre_stmt_depth == 0:
+                        return self._emit_iter_lowered("join", parts_node.generators, parts_node.elt, val_node=node.func.value)
+                    if isinstance(parts_node, (ast.List, ast.Tuple)) and self._no_pre_stmt_depth == 0:
+                        for e in parts_node.elts:
+                            if self._infer_expr_mojo_type(e) not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                                raise ASTTranspileError("str.join() elements must be str")
+                        if not parts_node.elts:
+                            _ = self.visit_expr(node.func.value)
+                            return 'String("")'
+                        if len(parts_node.elts) == 1:
+                            _ = self.visit_expr(node.func.value)
+                            e0 = parts_node.elts[0]
+                            e0_t = self._infer_expr_mojo_type(e0)
+                            e0_c = self.visit_expr(e0)
+                            return f"{e0_c}.to_string()" if e0_t in ("_PyStr", "_ByteSpan", "_StrView") else f"String({e0_c})"
+                        ind = self.indent()
+                        sep_lit_l: Optional[str] = node.func.value.value if (isinstance(node.func.value, ast.Constant) and isinstance(node.func.value.value, str)) else None
+                        sep_h_l = ""
+                        sep_k_l = ""
+                        if sep_lit_l is None:
+                            if sep_t == "_StrView" and isinstance(node.func.value, ast.Name):
+                                sep_h_l = self._resolve_var_name(node.func.value.id)
+                                sep_k_l = "strview"
+                            elif sep_t == "_PyStr" and isinstance(node.func.value, ast.Name):
+                                sep_h_l = self._resolve_var_name(node.func.value.id)
+                                sep_k_l = "pystr"
+                            else:
+                                sep_h_l = self._next_tmp("_jsep")
+                                s_raw = self.visit_expr(node.func.value)
+                                if sep_t in ("_PyStr", "_ByteSpan", "_StrView"):
+                                    s_val = f"{s_raw}.to_string()"
+                                elif sep_t == "Codepoint":
+                                    s_val = f"String({s_raw})"
+                                else:
+                                    s_val = f"{s_raw}^" if s_raw in self._owned_tmps else (f"{s_raw}.copy()" if isinstance(node.func.value, ast.Name) else s_raw)
+                                self._pre_stmt_lines.append(f"{ind}var {sep_h_l}: String = {s_val}")
+                                sep_k_l = "str"
+                        buf_j = self._next_tmp("_jb")
+                        self._pre_stmt_lines.append(f"{ind}var {buf_j}: _ByteBuf = _ByteBuf(64)")
+                        for idx_e, e in enumerate(parts_node.elts):
+                            if idx_e > 0:
+                                if sep_lit_l is not None:
+                                    self._emit_bytebuf_write_lit(buf_j, sep_lit_l, ind)
+                                elif sep_k_l == "strview":
+                                    self._pre_stmt_lines.append(f"{ind}{buf_j}.write_strview({sep_h_l})")
+                                elif sep_k_l == "pystr":
+                                    self._pre_stmt_lines.append(f"{ind}{buf_j}.write_pystr({sep_h_l})")
+                                else:
+                                    self._pre_stmt_lines.append(f"{ind}{buf_j}.write_str({sep_h_l})")
+                            et = self._infer_expr_mojo_type(e)
+                            assert et is not None
+                            self._emit_bytebuf_write_expr(buf_j, e, et, ind)
+                        js = self._next_tmp("_joins")
+                        self._pre_stmt_lines.append(f"{ind}var {js}: String = {buf_j}.to_string()")
+                        self._owned_tmps.add(js)
+                        self.var_types[js] = "String"
+                        return js
                     sep_expr = self.visit_expr(node.func.value)
                     if sep_t in ("_PyStr", "_ByteSpan", "_StrView"):
                         sep_expr = f"{sep_expr}.to_string()"
                     elif sep_t == "Codepoint":
                         sep_expr = f"String({sep_expr})"
-                    parts_node = node.args[0]
-                    if isinstance(parts_node, ast.List):
+                    if isinstance(parts_node, (ast.List, ast.Tuple)):
                         elts = [
                             (f"{self.visit_expr(e)}.to_string()" if self._infer_expr_mojo_type(e) in ("_PyStr", "_ByteSpan", "_StrView") else self.visit_expr(e))
                             for e in parts_node.elts
@@ -12629,32 +12978,67 @@ def _fc_{func_def.name}(
         elif isinstance(node, ast.JoinedStr):
             if not node.values:
                 return 'String("")'
-            pieces: List[str] = []
+            spec_parts = []
+            est_cap = 0
             for part in node.values:
                 if isinstance(part, ast.Constant) and isinstance(part.value, str):
                     if part.value != "":
-                        pieces.append(f"String({repr(part.value)})")
+                        spec_parts.append(("lit", part.value))
+                        est_cap += len(part.value.encode("utf-8"))
                 elif isinstance(part, ast.FormattedValue):
                     if part.format_spec is not None or part.conversion not in (-1, ord("s")):
                         raise ASTTranspileError("f-string format specs and !r/!a conversions require Python fallback")
                     vt = self._infer_expr_mojo_type(part.value)
-                    vc = self.visit_expr(part.value)
+                    if vt not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint", "Int", "Bool"):
+                        raise ASTTranspileError(f"Unsupported f-string value type '{vt}'")
+                    spec_parts.append(("val", part.value, vt))
+                    est_cap += 12 if vt == "Int" else (5 if vt == "Bool" else 16)
+                else:
+                    raise ASTTranspileError("Unsupported f-string component")
+            if not spec_parts:
+                return 'String("")'
+            if len(spec_parts) == 1:
+                sp0 = spec_parts[0]
+                if sp0[0] == "lit":
+                    return f"String({repr(sp0[1])})"
+                vt0 = sp0[2]
+                vc0 = self.visit_expr(sp0[1])
+                if vt0 in ("_PyStr", "_ByteSpan", "_StrView"):
+                    return f"String({vc0}.to_string())"
+                if vt0 == "Bool":
+                    return f"String(String('True') if {vc0} else String('False'))"
+                return f"String({vc0})"
+            if self._no_pre_stmt_depth == 0:
+                ind = self.indent()
+                buf_v = self._next_tmp("_fb")
+                init_c = max(64, est_cap) if est_cap > 256 else 64
+                self._pre_stmt_lines.append(f"{ind}var {buf_v}: _ByteBuf = _ByteBuf({init_c})")
+                for sp in spec_parts:
+                    if sp[0] == "lit":
+                        self._emit_bytebuf_write_lit(buf_v, sp[1], ind)
+                    else:
+                        self._emit_bytebuf_write_expr(buf_v, sp[1], sp[2], ind)
+                fs_v = self._next_tmp("_fs")
+                self._pre_stmt_lines.append(f"{ind}var {fs_v}: String = {buf_v}.to_string()")
+                self.var_types[fs_v] = "String"
+                self._owned_tmps.add(fs_v)
+                return fs_v
+
+            pieces: List[str] = []
+            for sp in spec_parts:
+                if sp[0] == "lit":
+                    pieces.append(f"String({repr(sp[1])})")
+                else:
+                    vc = self.visit_expr(sp[1])
+                    vt = sp[2]
                     if vt == "String":
                         pieces.append(vc)
                     elif vt in ("_PyStr", "_ByteSpan", "_StrView"):
                         pieces.append(f"{vc}.to_string()")
                     elif vt in ("Codepoint", "Int"):
                         pieces.append(f"String({vc})")
-                    elif vt == "Bool":
-                        pieces.append(f"(String('True') if {vc} else String('False'))")
                     else:
-                        raise ASTTranspileError(f"Unsupported f-string value type '{vt}'")
-                else:
-                    raise ASTTranspileError("Unsupported f-string component")
-            if not pieces:
-                return 'String("")'
-            if len(pieces) == 1:
-                return f"String({pieces[0]})"
+                        pieces.append(f"(String('True') if {vc} else String('False'))")
             if len(pieces) == 2:
                 return f"({pieces[0]} + {pieces[1]})"
             return f'_str_join(String(""), [{", ".join(pieces)}])'

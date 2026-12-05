@@ -861,12 +861,31 @@ class ReturnOrigin:
                     return self.origins(node.func.value)
                 if node.func.attr == "join" and len(node.args) == 1 and not node.keywords:
                     arg0 = node.args[0]
-                    if isinstance(arg0, ast.List):
+                    if isinstance(arg0, (ast.List, ast.Tuple)):
                         if len(arg0.elts) == 0:
                             return set()
                         if len(arg0.elts) == 1:
                             return self.origins(arg0.elts[0])
-                        # CPython "".join(parts) for len >= 2 creates a fresh string unless empty/1-char interned.
+                        # CPython sep.join(parts) with len >= 2 and total fixed constant bytes >= 2
+                        # (with constant non-empty separator or provably non-empty literal parts)
+                        # strictly exceeds every input length and cannot be 1-char interned.
+                        def _min_const_bytes(ex: ast.expr) -> int:
+                            if isinstance(ex, ast.Constant) and isinstance(ex.value, str):
+                                return len(ex.value.encode("utf-8"))
+                            if isinstance(ex, ast.JoinedStr):
+                                return sum(
+                                    len(v.value.encode("utf-8"))
+                                    for v in ex.values
+                                    if isinstance(v, ast.Constant) and isinstance(v.value, str)
+                                )
+                            return 0
+                        sep_node = node.func.value
+                        sep_const_b = _min_const_bytes(sep_node) if isinstance(sep_node, ast.Constant) else 0
+                        min_parts_b = sum(_min_const_bytes(e) for e in arg0.elts)
+                        if sep_const_b * (len(arg0.elts) - 1) + min_parts_b >= 2 and (
+                            sep_const_b >= 1 or sum(1 for e in arg0.elts if _min_const_bytes(e) >= 1) >= 2
+                        ):
+                            return set()
                         return {x for x in self.origins(arg0) if x >= 0}
                     raw_o = self.origins(arg0)
                     if not any(x >= 0 for x in raw_o) and isinstance(arg0, ast.Name):
