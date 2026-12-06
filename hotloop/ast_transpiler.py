@@ -5722,30 +5722,33 @@ class MojoASTTranspiler:
         return "\n".join(lines)
 
     @staticmethod
-    def _has_direct_bytebuf_return(func_def: ast.FunctionDef) -> bool:
+    def _is_direct_bytebuf_expr(expr: Optional[ast.AST]) -> bool:
+        """Return True if expr can build its output straight into a _ByteBuf (multi-part f-string or literal str.join)."""
+        if expr is None:
+            return False
+        if isinstance(expr, ast.JoinedStr):
+            nonempty = sum(
+                1 for p in expr.values
+                if isinstance(p, ast.FormattedValue) or (isinstance(p, ast.Constant) and isinstance(p.value, str) and p.value != "")
+            )
+            return nonempty >= 2
+        return (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Attribute)
+            and expr.func.attr == "join"
+            and not expr.keywords
+            and len(expr.args) == 1
+            and isinstance(expr.args[0], (ast.List, ast.Tuple))
+            and len(expr.args[0].elts) >= 2
+        )
+
+    @classmethod
+    def _has_direct_bytebuf_return(cls, func_def: ast.FunctionDef) -> bool:
         """Return True if a -> str function returns a _ByteBuf, multi-part f-string, or literal str.join."""
         if _opt_analysis.analyze_byte_builder_var(func_def, parse_type_annotation) is not None:
             return True
         for node in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
-            if not isinstance(node, ast.Return) or node.value is None:
-                continue
-            v = node.value
-            if isinstance(v, ast.JoinedStr):
-                nonempty = sum(
-                    1 for p in v.values
-                    if isinstance(p, ast.FormattedValue) or (isinstance(p, ast.Constant) and isinstance(p.value, str) and p.value != "")
-                )
-                if nonempty >= 2:
-                    return True
-            elif (
-                isinstance(v, ast.Call)
-                and isinstance(v.func, ast.Attribute)
-                and v.func.attr == "join"
-                and not v.keywords
-                and len(v.args) == 1
-                and isinstance(v.args[0], (ast.List, ast.Tuple))
-                and len(v.args[0].elts) >= 2
-            ):
+            if isinstance(node, ast.Return) and cls._is_direct_bytebuf_expr(node.value):
                 return True
         return False
 
@@ -9817,7 +9820,7 @@ def _fc_{func_def.name}(
             _pre_cnt = len(self._pre_stmt_lines)
             _old_want = self._want_direct_pystr
             if isinstance(node, ast.Return) and self.direct_pyobj_builder and self._no_pre_stmt_depth == 0:
-                self._want_direct_pystr = isinstance(value, (ast.JoinedStr, ast.Call))
+                self._want_direct_pystr = self._is_direct_bytebuf_expr(value)
             try:
                 lines,code,tag,slot=self._origin_expr(value)
             finally:
@@ -9853,29 +9856,43 @@ def _fc_{func_def.name}(
                     np_flag = self._emit_is_np(value)
                     result=prefix+f"({result[len(prefix):]}, {tag}, {slot}, {np_flag})"
                 elif self.direct_pyobj_builder:
+                    ind = self.indent()
                     if isinstance(value, ast.Name) and self.var_types.get(value.id) == "_ByteBuf":
-                        ind = self.indent()
-                        result = (
-                            f"{ind}if {tag} != -1:\n"
-                            f"{ind}    return (PyObjectPtr(), {tag}, {slot})\n"
-                            f"{ind}return ({value.id}.to_pyobject_ptr(), -1, -1)"
-                        )
+                        ptr_expr = f"{value.id}.to_pyobject_ptr()"
+                        if tag == "-1":
+                            result = f"{ind}return ({ptr_expr}, -1, -1)"
+                        else:
+                            result = (
+                                f"{ind}if {tag} != -1 and {tag} != -3:\n"
+                                f"{ind}    return (PyObjectPtr(), {tag}, {slot})\n"
+                                f"{ind}return ({ptr_expr}, -1, -1)"
+                            )
                     elif isinstance(replacement.value, ast.Name) and replacement.value.id in self._direct_pystr_tmps:
-                        ind = self.indent()
                         ret_p = result[len(prefix):]
-                        result = (
-                            f"{ind}if {tag} != -1:\n"
-                            f"{ind}    return (PyObjectPtr(), {tag}, {slot})\n"
-                            f"{ind}return ({ret_p}, -1, -1)"
-                        )
+                        if tag == "-1":
+                            result = f"{ind}return ({ret_p}, -1, -1)"
+                        else:
+                            result = (
+                                f"{ind}if {tag} != -1 and {tag} != -3:\n"
+                                f"{ind}    return (PyObjectPtr(), {tag}, {slot})\n"
+                                f"{ind}return ({ret_p}, -1, -1)"
+                            )
                     else:
-                        ind = self.indent()
                         ret_expr = result[len(prefix):]
-                        result = (
-                            f"{ind}if {tag} != -1:\n"
-                            f"{ind}    return (PyObjectPtr(), {tag}, {slot})\n"
-                            f"{ind}return (_capi_box_str_ptr({ret_expr}), -1, -1)"
-                        )
+                        if tag == "-1":
+                            result = f"{ind}return (_capi_box_str_ptr({ret_expr}), -1, -1)"
+                        elif tag == "-3":
+                            result = f"{ind}return (_capi_fresh_str_ptr({ret_expr}), -1, -1)"
+                        elif tag != "-1" and tag.lstrip("-").isdigit():
+                            result = f"{ind}return (PyObjectPtr(), {tag}, {slot})"
+                        else:
+                            result = (
+                                f"{ind}if {tag} == -3:\n"
+                                f"{ind}    return (_capi_fresh_str_ptr({ret_expr}), -1, -1)\n"
+                                f"{ind}if {tag} != -1:\n"
+                                f"{ind}    return (PyObjectPtr(), {tag}, {slot})\n"
+                                f"{ind}return (_capi_box_str_ptr({ret_expr}), -1, -1)"
+                            )
                 else:
                     result=prefix+f"({result[len(prefix):]}, {tag}, {slot})"
             else:
@@ -10147,7 +10164,7 @@ def _fc_{func_def.name}(
                 return f"{self.indent()}return {self.ret_mojo_type}()"
             _old_want = self._want_direct_pystr
             if self.direct_pystr_ret and self._no_pre_stmt_depth == 0:
-                self._want_direct_pystr = isinstance(node.value, (ast.JoinedStr, ast.Call))
+                self._want_direct_pystr = self._is_direct_bytebuf_expr(node.value)
             try:
                 val = self.visit_expr(node.value)
             finally:
@@ -12329,6 +12346,9 @@ def _fc_{func_def.name}(
             return self._emit_iter_lowered("dictcomp", node.generators, node.key, acc_type=dt, val_node=node.value)
 
         elif isinstance(node, ast.Call):
+            # Only literal str.join consumes _want_direct_pystr directly; never leak into call args or other receivers.
+            _call_want_direct_pystr = self._want_direct_pystr and self._is_direct_bytebuf_expr(node)
+            self._want_direct_pystr = False
             if isinstance(node.func, ast.Name):
                 fn_name = node.func.id
                 if fn_name in ("any", "all"):
@@ -12780,8 +12800,7 @@ def _fc_{func_def.name}(
                         for e in parts_node.elts:
                             if self._infer_expr_mojo_type(e) not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
                                 raise ASTTranspileError("str.join() elements must be str")
-                        want_ptr_j = self._want_direct_pystr
-                        self._want_direct_pystr = False
+                        want_ptr_j = _call_want_direct_pystr
                         if not parts_node.elts:
                             _ = self.visit_expr(node.func.value)
                             return 'String("")'
@@ -13449,8 +13468,16 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
     restricted = set()
     calls = {}
     for node in (*helper_nodes, *target_nodes):
-        calls[node.name] = {call.func.id for call in ast.walk(node)
-                            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)}
+        fn_calls = {
+            call.func.id for call in ast.walk(node)
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
+        }
+        for call in ast.walk(node):
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in ("min", "max"):
+                for kw in call.keywords:
+                    if kw.arg == "key" and isinstance(kw.value, ast.Name):
+                        fn_calls.add(kw.value.id)
+        calls[node.name] = fn_calls
         for arg in node.args.args:
             if arg.annotation and parse_type_annotation(arg.annotation)[2] is not None:
                 if not _borrowed_list_is_read_only(node, arg.arg):
