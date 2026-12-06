@@ -9623,7 +9623,7 @@ def _fc_{func_def.name}(
             sign_mode = 1 if s_ch == "+" else (2 if s_ch == " " else 0)
             if a_ch is not None:
                 al = align_map[a_ch]
-                fill_b = ord(f_ch) if f_ch is not None else 32
+                fill_b = ord(f_ch) if f_ch is not None else (48 if z_ch is not None else 32)
             elif z_ch is not None:
                 al = 3
                 fill_b = 48
@@ -9642,7 +9642,7 @@ def _fc_{func_def.name}(
             sign_mode = 1 if s_ch == "+" else (2 if s_ch == " " else 0)
             if a_ch is not None:
                 al = align_map[a_ch]
-                fill_b = ord(f_ch) if f_ch is not None else 32
+                fill_b = ord(f_ch) if f_ch is not None else (48 if z_ch is not None else 32)
             elif z_ch is not None:
                 al = 3
                 fill_b = 48
