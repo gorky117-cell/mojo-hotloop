@@ -964,30 +964,14 @@ HotloopDispatcher_vectorcall(
 
     int is_forced = -1;
     int needs_slower = 0;
-    if (HL_UNLIKELY(d->returns_list_str)) {
-        Py_ssize_t min_s = d->min_ret_str_len;
-        if (min_s < 0) {
-            is_forced = hl_compute_is_forced(d);
-            if (!is_forced) {
-                needs_slower = 1;
-            }
-        } else {
-            Py_ssize_t max_u = -1;
-            for (Py_ssize_t k = 0; k < nargs; k++) {
-                if (Py_TYPE(args[k]) == &PyUnicode_Type) {
-                    Py_ssize_t ulen = PyUnicode_GET_LENGTH(args[k]);
-                    if (ulen > max_u) {
-                        max_u = ulen;
-                    }
-                }
-            }
-            if (HL_UNLIKELY(max_u < min_s)) {
-                is_forced = hl_compute_is_forced(d);
-                if (!is_forced) {
-                    needs_slower = 1;
-                }
-            }
+    Py_ssize_t max_u = -1;
+    int check_ret_list = d->returns_list_str;
+    if (HL_UNLIKELY(check_ret_list && d->min_ret_str_len < 0)) {
+        is_forced = hl_compute_is_forced(d);
+        if (!is_forced) {
+            needs_slower = 1;
         }
+        check_ret_list = 0;
     }
 
     for (Py_ssize_t i = 0; i < nargs; i++) {
@@ -998,12 +982,25 @@ HotloopDispatcher_vectorcall(
             vt == &PyUnicode_Type ||
             vt == &PyBool_Type
         )) {
+            if (HL_UNLIKELY(check_ret_list && vt == &PyUnicode_Type)) {
+                Py_ssize_t ulen = PyUnicode_GET_LENGTH(args[i]);
+                if (ulen > max_u) {
+                    max_u = ulen;
+                }
+            }
             continue;
         }
         int handled = 0;
         PyObject *slow_ret = hl_check_nonscalar_slow(d, args, nargs, i, &is_forced, &needs_slower, &handled);
         if (!handled) {
             return slow_ret;
+        }
+    }
+
+    if (HL_UNLIKELY(check_ret_list && max_u < d->min_ret_str_len)) {
+        is_forced = hl_compute_is_forced(d);
+        if (!is_forced) {
+            needs_slower = 1;
         }
     }
 
