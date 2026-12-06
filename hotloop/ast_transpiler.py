@@ -1069,6 +1069,107 @@ def _checked_math_atan2(y: Float64, x: Float64) raises -> Float64:
     return external_call["atan2", c_double](c_double(y), c_double(x))
 
 @always_inline
+def _checked_math_fabs(x: Float64) -> Float64:
+    return abs(x)
+
+@always_inline
+def _checked_math_floor(x: Int) -> Int:
+    return x
+
+@always_inline
+def _checked_math_floor(x: Bool) -> Int:
+    return 1 if x else 0
+
+@always_inline
+def _checked_math_floor(x: Float64) raises -> Int:
+    if math.isnan(x):
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: cannot convert float NaN to integer")
+    if math.isinf(x):
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: cannot convert float infinity to integer")
+    var fl = Float64(external_call["floor", c_double](c_double(x)))
+    if fl < -9223372036854775808.0 or fl >= 9223372036854775808.0:
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: float outside int64 range")
+    return Int(fl)
+
+@always_inline
+def _checked_math_ceil(x: Int) -> Int:
+    return x
+
+@always_inline
+def _checked_math_ceil(x: Bool) -> Int:
+    return 1 if x else 0
+
+@always_inline
+def _checked_math_ceil(x: Float64) raises -> Int:
+    if math.isnan(x):
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: cannot convert float NaN to integer")
+    if math.isinf(x):
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: cannot convert float infinity to integer")
+    var cl = Float64(external_call["ceil", c_double](c_double(x)))
+    if cl < -9223372036854775808.0 or cl >= 9223372036854775808.0:
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: float outside int64 range")
+    return Int(cl)
+
+@always_inline
+def _checked_math_trunc(x: Int) -> Int:
+    return x
+
+@always_inline
+def _checked_math_trunc(x: Bool) -> Int:
+    return 1 if x else 0
+
+@always_inline
+def _checked_math_trunc(x: Float64) raises -> Int:
+    if math.isnan(x):
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: cannot convert float NaN to integer")
+    if math.isinf(x):
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: cannot convert float infinity to integer")
+    var tr = Float64(external_call["trunc", c_double](c_double(x)))
+    if tr < -9223372036854775808.0 or tr >= 9223372036854775808.0:
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: float outside int64 range")
+    return Int(tr)
+
+@always_inline
+def _capi_format_float(val: Float64, fmt_code: UInt8, prec: Int, flags: Int) raises -> String:
+    var cptr = external_call[
+        "PyOS_double_to_string",
+        Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]],
+    ](c_double(val), Int8(fmt_code), c_int(prec), c_int(flags), Int(0))
+    if not cptr:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var rp = cptr.unsafe_value()
+    var slen = external_call["strlen", Int](rp)
+    var out = String() if slen == 0 else String(unsafe_from_utf8=Span(unsafe_ptr=rp, length=slen))
+    external_call["PyMem_Free", NoneType](rp)
+    return out^
+
+@always_inline
+def _capi_format_int_zpad(v: Int, width: Int) -> String:
+    var d = stack_allocation[80, UInt8]()
+    var neg = v < 0
+    var uv = (UInt64(-1 - v) + 1) if neg else UInt64(v)
+    var idx = 80
+    if uv == 0:
+        idx -= 1
+        d[unsafe_offset=idx] = 48
+    else:
+        while uv > 0:
+            idx -= 1
+            d[unsafe_offset=idx] = UInt8(48 + Int(uv % 10))
+            uv //= 10
+    var dig_len = 80 - idx
+    var pad = width - dig_len - (1 if neg else 0)
+    if pad > 0:
+        for _ in range(pad):
+            idx -= 1
+            d[unsafe_offset=idx] = 48
+    if neg:
+        idx -= 1
+        d[unsafe_offset=idx] = 45
+    return String(unsafe_from_utf8=Span(unsafe_ptr=d.unsafe_offset(idx), length=80 - idx))
+
+@always_inline
 def _unqualified_math() raises -> Float64:
     # The entry and transitive callers are replaced by refusal stubs before
     # emission. Never produce a numeric sentinel or evaluate application args.
@@ -2185,6 +2286,46 @@ struct _ByteBuf(Sized, Movable):
             idx -= 1
             d[unsafe_offset=idx] = 45
         self.write_bytes(d.unsafe_offset(idx), 24 - idx)
+
+    @always_inline
+    def write_int_zpad(mut self, v: Int, width: Int):
+        var d = stack_allocation[80, UInt8]()
+        var neg = v < 0
+        var uv = (UInt64(-1 - v) + 1) if neg else UInt64(v)
+        var idx = 80
+        if uv == 0:
+            idx -= 1
+            d[unsafe_offset=idx] = 48
+        else:
+            while uv > 0:
+                idx -= 1
+                d[unsafe_offset=idx] = UInt8(48 + Int(uv % 10))
+                uv //= 10
+        var dig_len = 80 - idx
+        var pad = width - dig_len - (1 if neg else 0)
+        if pad > 0:
+            for _ in range(pad):
+                idx -= 1
+                d[unsafe_offset=idx] = 48
+        if neg:
+            idx -= 1
+            d[unsafe_offset=idx] = 45
+        self.write_bytes(d.unsafe_offset(idx), 80 - idx)
+
+    @always_inline
+    def write_float(mut self, val: Float64, fmt_code: UInt8 = 114, prec: Int = 0, flags: Int = 2) raises:
+        var cptr = external_call[
+            "PyOS_double_to_string",
+            Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]],
+        ](c_double(val), Int8(fmt_code), c_int(prec), c_int(flags), Int(0))
+        if not cptr:
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+        var rp = cptr.unsafe_value()
+        var slen = external_call["strlen", Int](rp)
+        if slen > 0:
+            self.write_bytes(rp, slen)
+        external_call["PyMem_Free", NoneType](rp)
 
     @always_inline
     def to_string(self) -> String:
@@ -3876,6 +4017,101 @@ def _utf8_zfill(s: StringSlice, width: Int) raises -> String:
     if start < s_blen:
         buf.write_bytes(s_ptr.unsafe_offset(start), s_blen - start)
     _ = s
+    return buf.to_string()
+
+@always_inline
+def _utf8_ascii_capitalize(s: StringSlice) raises -> String:
+    var s_ptr = s.unsafe_ptr()
+    var olen = s.byte_length()
+    if olen <= 0:
+        _ = s
+        return String()
+    var buf = _ByteBuf(max(64, olen))
+    var b0 = s_ptr[unsafe_offset=0]
+    if b0 >= 128:
+        _ = s
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: non-ASCII capitalize requires Python")
+    buf.write_byte((b0 - 32) if (b0 >= 97 and b0 <= 122) else b0)
+    for k in range(1, olen):
+        var bk = s_ptr[unsafe_offset=k]
+        if bk >= 128:
+            _ = s
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: non-ASCII capitalize requires Python")
+        buf.write_byte((bk + 32) if (bk >= 65 and bk <= 90) else bk)
+    _ = s
+    return buf.to_string()
+
+@always_inline
+def _utf8_ascii_swapcase(s: StringSlice) raises -> String:
+    var s_ptr = s.unsafe_ptr()
+    var olen = s.byte_length()
+    if olen <= 0:
+        _ = s
+        return String()
+    var buf = _ByteBuf(max(64, olen))
+    for k in range(olen):
+        var b = s_ptr[unsafe_offset=k]
+        if b >= 128:
+            _ = s
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: non-ASCII swapcase requires Python")
+        if b >= 97 and b <= 122:
+            buf.write_byte(b - 32)
+        elif b >= 65 and b <= 90:
+            buf.write_byte(b + 32)
+        else:
+            buf.write_byte(b)
+    _ = s
+    return buf.to_string()
+
+@always_inline
+def _utf8_pad(s: StringSlice, width: Int, fill: StringSlice, mode: Int) raises -> String:
+    var f_ptr = fill.unsafe_ptr()
+    var f_len = fill.byte_length()
+    if _utf8_cp_count(f_ptr, f_len) != 1:
+        _ = s
+        _ = fill
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: pad fill character must be 1 codepoint")
+    var s_ptr = s.unsafe_ptr()
+    var s_blen = s.byte_length()
+    var cp_len = _utf8_cp_count(s_ptr, s_blen)
+    var pad = width - cp_len
+    if pad <= 0:
+        var res0 = String() if s_blen == 0 else String(unsafe_from_utf8=Span(unsafe_ptr=s_ptr, length=s_blen))
+        _ = s
+        _ = fill
+        return res0^
+    if pad > (1073741824 - s_blen) // f_len:
+        _ = s
+        _ = fill
+        raise Error("HOTLOOP_INTEGER_OVERFLOW: pad width too large")
+    var left_pad = 0
+    var right_pad = 0
+    if mode == 0:
+        right_pad = pad
+    elif mode == 1:
+        left_pad = pad
+    else:
+        left_pad = (pad >> 1) + (pad & width & 1)
+        right_pad = pad - left_pad
+    var out_len = s_blen + pad * f_len
+    var buf = _ByteBuf(max(64, out_len))
+    if f_len == 1:
+        var fb = f_ptr[unsafe_offset=0]
+        for _ in range(left_pad):
+            buf.write_byte(fb)
+        if s_blen > 0:
+            buf.write_bytes(s_ptr, s_blen)
+        for _ in range(right_pad):
+            buf.write_byte(fb)
+    else:
+        for _ in range(left_pad):
+            buf.write_bytes(f_ptr, f_len)
+        if s_blen > 0:
+            buf.write_bytes(s_ptr, s_blen)
+        for _ in range(right_pad):
+            buf.write_bytes(f_ptr, f_len)
+    _ = s
+    _ = fill
     return buf.to_string()
 
 @always_inline
@@ -6639,12 +6875,16 @@ class MojoASTTranspiler:
                     return parse_type_annotation(self.return_origins[fn_id].fn.returns)[1]
             elif isinstance(node.func, ast.Attribute):
                 if isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
-                    return "Bool" if node.func.attr in ("isnan", "isinf") else "Float64"
+                    if node.func.attr in ("isnan", "isinf"):
+                        return "Bool"
+                    if node.func.attr in ("floor", "ceil", "trunc"):
+                        return "Int"
+                    return "Float64"
                 if node.func.attr in ("startswith", "endswith", "isdigit", "isalpha", "isalnum", "isascii", "isspace"):
                     return "Bool"
                 if node.func.attr in ("count", "index", "find", "rfind", "rindex"):
                     return "Int"
-                if node.func.attr in ("join", "strip", "lstrip", "rstrip", "replace", "lower", "upper", "removeprefix", "removesuffix", "zfill"):
+                if node.func.attr in ("join", "strip", "lstrip", "rstrip", "replace", "lower", "upper", "capitalize", "swapcase", "ljust", "rjust", "center", "removeprefix", "removesuffix", "zfill"):
                     return "String"
                 if node.func.attr in ("split", "rsplit", "splitlines"):
                     return "List[String]"
@@ -7867,6 +8107,40 @@ def _fc_{func_def.name}(
             return [],f"String({self.visit_expr(source)})","-3","-1"
         if kind=="string_identity":
             return self._origin_expr(source)
+        if kind=="str_pad":
+            recv_n=source.func.value
+            w_n=source.args[0]
+            lines,r_val,r_tag,r_slot=self._origin_expr(recv_n)
+            emit=lambda code: (self.indent()+code)
+            r_t=self._infer_expr_mojo_type(recv_n)
+            if isinstance(recv_n,ast.Name) and self.var_types.get(self._resolve_var_name(recv_n.id)) in ("String","_PyStr","_ByteSpan","_StrView","_PyUnicodePtr"):
+                r_ref=self._resolve_var_name(recv_n.id)
+                r_ast=ast.Name(id=r_ref,ctx=ast.Load())
+            else:
+                r_ref=plan.temporary()
+                lines.append(emit(f"var {r_ref} = {r_val}"))
+                self.var_types[r_ref]=r_t or "String"
+                r_ast=ast.Name(id=r_ref,ctx=ast.Load())
+            s_sl=self._emit_utf8_slice_expr(r_ast)
+            r_cp_len=f"_py_len_{r_ref}" if r_ref in self.unicode_ptr_vars else f"_len({r_ref})"
+            wt=self._infer_expr_mojo_type(w_n)
+            w_raw=self.visit_expr(w_n)
+            w_v=plan.temporary()
+            w_init=f"(1 if {w_raw} else 0)" if wt=="Bool" else w_raw
+            lines.append(emit(f"var {w_v}: Int = {w_init}"))
+            if len(source.args)==2:
+                fill_sl=self._emit_utf8_slice_expr(source.args[1])
+            else:
+                fill_sl="' '"
+            mode_id={"ljust":0,"rjust":1,"center":2}[source.func.attr]
+            res_v,tag_v,slot_v=(plan.temporary() for _ in range(3))
+            lines+=[
+                emit(f"var {res_v}: String = _utf8_pad({s_sl}, {w_v}, {fill_sl}, {mode_id})"),
+                emit(f"var {tag_v}: Int = {r_tag} if {w_v} <= {r_cp_len} else -1"),
+                emit(f"var {slot_v}: Int = {r_slot} if {w_v} <= {r_cp_len} else -1"),
+            ]
+            self.var_types[res_v]="String"
+            return lines,res_v,tag_v,slot_v
         if kind=="constant":
             return [],self.visit_expr(node),"-2",str(source)
         if kind=="name":
@@ -9168,7 +9442,33 @@ def _fc_{func_def.name}(
         else:
             self._pre_stmt_lines.append(f"{ind}{buf_v}.write_lit({repr(s_lit)}.as_bytes().unsafe_ptr(), {len(bs)})")
 
-    def _emit_bytebuf_write_expr(self, buf_v: str, vnode: ast.expr, vt: str, ind: str) -> None:
+    @staticmethod
+    def _parse_fstring_spec(part: ast.FormattedValue, vt: str) -> Optional[Tuple[str, int]]:
+        if part.format_spec is None:
+            return None
+        if not (isinstance(part.format_spec, ast.JoinedStr) and len(part.format_spec.values) == 1):
+            raise ASTTranspileError("Dynamic f-string format specs require Python fallback")
+        sp_node = part.format_spec.values[0]
+        if not (isinstance(sp_node, ast.Constant) and isinstance(sp_node.value, str)):
+            raise ASTTranspileError("Dynamic f-string format specs require Python fallback")
+        spec = sp_node.value
+        if vt == "Float64":
+            m_f = re.fullmatch(r"\.(\d{1,2})f", spec)
+            if m_f is not None:
+                prec = int(m_f.group(1))
+                if 0 <= prec <= 50:
+                    return ("f", prec)
+        elif vt == "Int":
+            m_d = re.fullmatch(r"0(\d{1,2})d", spec)
+            if m_d is not None:
+                w = int(m_d.group(1))
+                if 1 <= w <= 64:
+                    return ("zpad", w)
+        raise ASTTranspileError(f"Unsupported f-string format spec '{spec}' for type '{vt}'")
+
+    def _emit_bytebuf_write_expr(
+        self, buf_v: str, vnode: ast.expr, vt: str, ind: str, fmt_spec: Optional[Tuple[str, int]] = None
+    ) -> None:
         if (
             isinstance(vnode, ast.Call)
             and isinstance(vnode.func, ast.Attribute)
@@ -9222,7 +9522,15 @@ def _fc_{func_def.name}(
         elif vt == "Codepoint":
             self._pre_stmt_lines.append(f"{ind}{buf_v}.write_cp({vc})")
         elif vt == "Int":
-            self._pre_stmt_lines.append(f"{ind}{buf_v}.write_int({vc})")
+            if fmt_spec is not None and fmt_spec[0] == "zpad":
+                self._pre_stmt_lines.append(f"{ind}{buf_v}.write_int_zpad({vc}, {fmt_spec[1]})")
+            else:
+                self._pre_stmt_lines.append(f"{ind}{buf_v}.write_int({vc})")
+        elif vt == "Float64":
+            if fmt_spec is not None and fmt_spec[0] == "f":
+                self._pre_stmt_lines.append(f"{ind}{buf_v}.write_float({vc}, UInt8(102), {fmt_spec[1]}, 0)")
+            else:
+                self._pre_stmt_lines.append(f"{ind}{buf_v}.write_float({vc}, UInt8(114), 0, 2)")
         else:
             self._pre_stmt_lines.append(f"{ind}{buf_v}.write_bool({vc})")
 
@@ -12541,10 +12849,14 @@ def _fc_{func_def.name}(
                 elif fn_name == "bool":
                     return f"_py_bool({', '.join(args)})"
                 elif fn_name == "str":
-                    if len(node.args) == 1:
+                    if len(node.args) == 1 and not node.keywords:
                         a0t = self._infer_expr_mojo_type(node.args[0])
                         if a0t in ("_PyStr", "_ByteSpan", "_StrView"):
                             return f"{args[0]}.to_string()"
+                        if a0t == "Float64":
+                            return f"_capi_format_float({args[0]}, UInt8(114), 0, 2)"
+                        if a0t == "Bool":
+                            return f"(String('True') if {args[0]} else String('False'))"
                     return f"String({', '.join(args)})"
                 elif fn_name in ("int", "float"):
                     if fn_name == "int":
@@ -13032,6 +13344,36 @@ def _fc_{func_def.name}(
                     wc = self.visit_expr(node.args[0])
                     wi = f"(1 if {wc} else 0)" if wt == "Bool" else wc
                     return f"_utf8_zfill({s_sl}, {wi})"
+                elif node.func.attr in ("capitalize", "swapcase"):
+                    attr = node.func.attr
+                    if node.keywords or node.args:
+                        raise ASTTranspileError(f"str.{attr}() takes no arguments")
+                    recv_t = self._infer_expr_mojo_type(node.func.value)
+                    if recv_t not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                        raise ASTTranspileError(f"Unsupported receiver type '{recv_t}' for .{attr}()")
+                    s_sl = self._emit_utf8_slice_expr(node.func.value)
+                    hlp = "_utf8_ascii_capitalize" if attr == "capitalize" else "_utf8_ascii_swapcase"
+                    return f"{hlp}({s_sl})"
+                elif node.func.attr in ("ljust", "rjust", "center"):
+                    attr = node.func.attr
+                    if node.keywords or not (1 <= len(node.args) <= 2):
+                        raise ASTTranspileError(f"str.{attr}() expects 1 or 2 positional arguments")
+                    recv_t = self._infer_expr_mojo_type(node.func.value)
+                    wt = self._infer_expr_mojo_type(node.args[0])
+                    if recv_t not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint") or wt not in ("Int", "Bool"):
+                        raise ASTTranspileError(f"Unsupported argument types for str.{attr}()")
+                    if len(node.args) == 2:
+                        ft = self._infer_expr_mojo_type(node.args[1])
+                        if ft not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                            raise ASTTranspileError(f"Unsupported fillchar type '{ft}' for str.{attr}()")
+                        fill_sl = self._emit_utf8_slice_expr(node.args[1])
+                    else:
+                        fill_sl = "' '"
+                    s_sl = self._emit_utf8_slice_expr(node.func.value)
+                    wc = self.visit_expr(node.args[0])
+                    wi = f"(1 if {wc} else 0)" if wt == "Bool" else wc
+                    mode_id = {"ljust": 0, "rjust": 1, "center": 2}[attr]
+                    return f"_utf8_pad({s_sl}, {wi}, {fill_sl}, {mode_id})"
                 elif node.func.attr == "rsplit":
                     recv_t = self._infer_expr_mojo_type(node.func.value)
                     if recv_t not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
@@ -13181,7 +13523,10 @@ def _fc_{func_def.name}(
                     if not _return_origin.native_math_call(node):
                         return "_unqualified_math()"
                     fn_name = node.func.attr
-                    args = [f"_math_operand({self.visit_expr(a)})" for a in node.args]
+                    if fn_name in ("floor", "ceil", "trunc"):
+                        args = [self.visit_expr(a) for a in node.args]
+                    else:
+                        args = [f"_math_operand({self.visit_expr(a)})" for a in node.args]
                     helper = "_checked_sqrt" if fn_name == "sqrt" else f"_checked_math_{fn_name}"
                     return f"{helper}({', '.join(args)})"
                 else:
@@ -13202,13 +13547,16 @@ def _fc_{func_def.name}(
                         spec_parts.append(("lit", part.value))
                         est_cap += len(part.value.encode("utf-8"))
                 elif isinstance(part, ast.FormattedValue):
-                    if part.format_spec is not None or part.conversion not in (-1, ord("s")):
-                        raise ASTTranspileError("f-string format specs and !r/!a conversions require Python fallback")
+                    if part.conversion not in (-1, ord("s")):
+                        raise ASTTranspileError("f-string !r/!a conversions require Python fallback")
                     vt = self._infer_expr_mojo_type(part.value)
-                    if vt not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint", "Int", "Bool"):
+                    if vt not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint", "Int", "Float64", "Bool"):
                         raise ASTTranspileError(f"Unsupported f-string value type '{vt}'")
-                    spec_parts.append(("val", part.value, vt))
-                    est_cap += 12 if vt == "Int" else (5 if vt == "Bool" else 16)
+                    if part.conversion == ord("s") and part.format_spec is not None:
+                        raise ASTTranspileError("f-string !s with format spec requires Python fallback")
+                    fspec = self._parse_fstring_spec(part, vt)
+                    spec_parts.append(("val", part.value, vt, fspec))
+                    est_cap += 24 if vt == "Float64" else (12 if vt == "Int" else (5 if vt == "Bool" else 16))
                 else:
                     raise ASTTranspileError("Unsupported f-string component")
             if not spec_parts:
@@ -13217,10 +13565,18 @@ def _fc_{func_def.name}(
                 sp0 = spec_parts[0]
                 if sp0[0] == "lit":
                     return f"String({repr(sp0[1])})"
-                vt0 = sp0[2]
+                vt0, fspec0 = sp0[2], sp0[3]
                 vc0 = self.visit_expr(sp0[1])
                 if vt0 in ("_PyStr", "_ByteSpan", "_StrView"):
                     return f"String({vc0}.to_string())"
+                if vt0 == "Int":
+                    if fspec0 is not None and fspec0[0] == "zpad":
+                        return f"_capi_format_int_zpad({vc0}, {fspec0[1]})"
+                    return f"String({vc0})"
+                if vt0 == "Float64":
+                    if fspec0 is not None and fspec0[0] == "f":
+                        return f"_capi_format_float({vc0}, UInt8(102), {fspec0[1]}, 0)"
+                    return f"_capi_format_float({vc0}, UInt8(114), 0, 2)"
                 if vt0 == "Bool":
                     return f"String(String('True') if {vc0} else String('False'))"
                 return f"String({vc0})"
@@ -13233,7 +13589,7 @@ def _fc_{func_def.name}(
                     if sp[0] == "lit":
                         self._emit_bytebuf_write_lit(buf_v, sp[1], ind)
                     else:
-                        self._emit_bytebuf_write_expr(buf_v, sp[1], sp[2], ind)
+                        self._emit_bytebuf_write_expr(buf_v, sp[1], sp[2], ind, sp[3])
                 return self._finish_bytebuf_value(buf_v, ind, want_ptr_f, "_fs")
 
             pieces: List[str] = []
@@ -13242,13 +13598,23 @@ def _fc_{func_def.name}(
                     pieces.append(f"String({repr(sp[1])})")
                 else:
                     vc = self.visit_expr(sp[1])
-                    vt = sp[2]
+                    vt, fspec = sp[2], sp[3]
                     if vt == "String":
                         pieces.append(vc)
                     elif vt in ("_PyStr", "_ByteSpan", "_StrView"):
                         pieces.append(f"{vc}.to_string()")
-                    elif vt in ("Codepoint", "Int"):
+                    elif vt == "Codepoint":
                         pieces.append(f"String({vc})")
+                    elif vt == "Int":
+                        if fspec is not None and fspec[0] == "zpad":
+                            pieces.append(f"_capi_format_int_zpad({vc}, {fspec[1]})")
+                        else:
+                            pieces.append(f"String({vc})")
+                    elif vt == "Float64":
+                        if fspec is not None and fspec[0] == "f":
+                            pieces.append(f"_capi_format_float({vc}, UInt8(102), {fspec[1]}, 0)")
+                        else:
+                            pieces.append(f"_capi_format_float({vc}, UInt8(114), 0, 2)")
                     else:
                         pieces.append(f"(String('True') if {vc} else String('False'))")
             if len(pieces) == 2:
