@@ -5105,7 +5105,7 @@ def _py_list_repeat[T: Copyable](val: T, count: Int) raises -> List[T]:
     if count <= 0:
         return List[T]()
     if count > 67108864:
-        raise Error("MemoryError")
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: list repeat exceeds native cap")
     return List[T](length=count, fill=val)
 
 @always_inline
