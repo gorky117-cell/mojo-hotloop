@@ -345,7 +345,7 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
     if heavy_loop:
         res = (False, 4, 8, -1)
     elif has_loop:
-        res = (False, 16, 32, -1)
+        res = (False, 4, 32, -1)
     else:
         res = (False, 1_000_000_000, 1_000_000_000, -1)
     if code_key is not None:
