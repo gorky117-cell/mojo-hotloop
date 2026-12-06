@@ -965,22 +965,25 @@ HotloopDispatcher_vectorcall(
     int is_forced = -1;
     int needs_slower = 0;
     if (HL_UNLIKELY(d->returns_list_str)) {
-        is_forced = hl_compute_is_forced(d);
-        if (!is_forced) {
-            Py_ssize_t min_s = d->min_ret_str_len;
-            if (min_s < 0) {
+        Py_ssize_t min_s = d->min_ret_str_len;
+        if (min_s < 0) {
+            is_forced = hl_compute_is_forced(d);
+            if (!is_forced) {
                 needs_slower = 1;
-            } else {
-                Py_ssize_t max_u = -1;
-                for (Py_ssize_t k = 0; k < nargs; k++) {
-                    if (Py_TYPE(args[k]) == &PyUnicode_Type) {
-                        Py_ssize_t ulen = PyUnicode_GET_LENGTH(args[k]);
-                        if (ulen > max_u) {
-                            max_u = ulen;
-                        }
+            }
+        } else {
+            Py_ssize_t max_u = -1;
+            for (Py_ssize_t k = 0; k < nargs; k++) {
+                if (Py_TYPE(args[k]) == &PyUnicode_Type) {
+                    Py_ssize_t ulen = PyUnicode_GET_LENGTH(args[k]);
+                    if (ulen > max_u) {
+                        max_u = ulen;
                     }
                 }
-                if (max_u < min_s) {
+            }
+            if (HL_UNLIKELY(max_u < min_s)) {
+                is_forced = hl_compute_is_forced(d);
+                if (!is_forced) {
                     needs_slower = 1;
                 }
             }

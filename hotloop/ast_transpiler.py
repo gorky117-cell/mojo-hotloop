@@ -1464,15 +1464,14 @@ def _capi_init_unicode_uptr(
     mut out_kind: Int,
     mut out_ptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
 ) -> Int:
-    if _raw_unicode_is_compact_ascii(p):
-        out_kind = 1
-        out_ptr = _raw_ascii_bytes(p)
-        return _raw_ascii_len(p)
-    var ck = _raw_unicode_compact_nonascii_kind(p)
-    if ck == 1 or ck == 2 or ck == 4:
-        out_kind = ck
-        out_ptr = _raw_compact_nonascii_bytes(p)
-        return _raw_ascii_len(p)
+    var pb = Pointer(to=p).unsafe_bitcast[UnsafePointer[UInt8, ImmUntrackedOrigin]]()[]
+    var st = Int(pb[unsafe_offset=32])
+    if (st & 0x20) != 0:
+        var ck = (st >> 2) & 7
+        if ck != 0:
+            out_kind = ck
+            out_ptr = pb.unsafe_offset(40 if (st & 0x40) != 0 else 56)
+            return Pointer(to=p).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
     if uraw_addr != 0:
         var fn_ptr = Pointer(to=uraw_addr).unsafe_bitcast[
             def(
@@ -11337,7 +11336,7 @@ def _fc_{func_def.name}(
                 and bs_simd is None
                 and not self._in_slow_clone
                 and not self.pinned_unicode_kinds
-                and not any(isinstance(n, ast.For) for s in node.body for n in ast.walk(s))
+                and not any(isinstance(n, (ast.For, ast.While)) for s in node.body for n in ast.walk(s))
                 and sum(1 for _ in ast.walk(node)) <= _unswitch_limit
             ):
                 _u_subs = {
