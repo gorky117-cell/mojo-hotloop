@@ -1704,7 +1704,7 @@ def _fl_get[T: ImplicitlyCopyable & Deinitable](
     if idx < 0 or idx >= cnt:
         raise Error("HOTLOOP_INDEX_ERROR: list index out of range")
     if cnt <= 128:
-        return st[idx]
+        return st[unsafe_offset=idx]
     return hp[idx]
 
 
@@ -1722,7 +1722,7 @@ def _fl_set[T: ImplicitlyCopyable & Deinitable](
     if idx < 0 or idx >= cnt:
         raise Error("HOTLOOP_INDEX_ERROR: list index out of range")
     if cnt <= 128:
-        st[idx] = val
+        st[unsafe_offset=idx] = val
     else:
         hp[idx] = val
 
@@ -6498,7 +6498,7 @@ class MojoASTTranspiler:
             f"{ind}var _fl_hp_{var_name} = List[{et}]()\n"
             f"{ind}if _fl_len_{var_name} <= 128:\n"
             f"{ind}    for _fl_i in range(_fl_len_{var_name}):\n"
-            f"{ind}        _fl_st_{var_name}[_fl_i] = _fl_fill_{var_name}\n"
+            f"{ind}        _fl_st_{var_name}[unsafe_offset=_fl_i] = _fl_fill_{var_name}\n"
             f"{ind}else:\n"
             f"{ind}    _fl_hp_{var_name} = _py_list_repeat(_fl_fill_{var_name}, _fl_len_{var_name})"
         )
@@ -7177,7 +7177,8 @@ class MojoASTTranspiler:
         if isinstance(iter_node, ast.Tuple) and iter_node.elts:
             return self._normalize_list_elem_type(self._infer_expr_mojo_type(iter_node.elts[0]))
         if iter_t and iter_t.startswith("StaticTuple[") and "," in iter_t:
-            return iter_t[12:iter_t.index(",")].strip()
+            inner_st = iter_t[12:iter_t.index(",")].strip()
+            return "Int" if inner_st == "UInt8" else inner_st
         if iter_t and iter_t.startswith("UnsafePointer["):
             return iter_t[14:iter_t.index(",")].strip()
         if iter_t and iter_t.startswith("Pointer["):
