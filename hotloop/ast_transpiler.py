@@ -7872,7 +7872,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
             and ret_elem_type is None
             and ret_mojo_type in ("Float64", "Int", "Bool")
             and (plan is None or not plan.reason)
-            and not returns_coll
+            and (not returns_coll or bool(plan is not None and plan.scalar))
         )
         if can_use_ptr and len(args) == 1 and len(safe_coll_args) == 1:
             self.ptr_single_arg_funcs[func_def.name] = "Float64" if safe_coll_args[0][3] == "float" else "Int"
