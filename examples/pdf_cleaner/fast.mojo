@@ -3,7 +3,7 @@ from std.python._cpython import PyObjectPtr
 from std.python.bindings import PythonModuleBuilder
 from std.bit import count_trailing_zeros
 from std.collections import List
-from std.ffi import external_call
+from std.ffi import c_int, c_double, external_call
 from std.memory import Pointer, UnsafePointer, stack_allocation
 from std.os import abort
 from std.sys import llvm_intrinsic
@@ -875,6 +875,46 @@ struct _ByteBuf(Sized, Movable):
         self.write_bytes(d.unsafe_offset(idx), 24 - idx)
 
     @always_inline
+    def write_int_zpad(mut self, v: Int, width: Int):
+        var d = stack_allocation[80, UInt8]()
+        var neg = v < 0
+        var uv = (UInt64(-1 - v) + 1) if neg else UInt64(v)
+        var idx = 80
+        if uv == 0:
+            idx -= 1
+            d[unsafe_offset=idx] = 48
+        else:
+            while uv > 0:
+                idx -= 1
+                d[unsafe_offset=idx] = UInt8(48 + Int(uv % 10))
+                uv //= 10
+        var dig_len = 80 - idx
+        var pad = width - dig_len - (1 if neg else 0)
+        if pad > 0:
+            for _ in range(pad):
+                idx -= 1
+                d[unsafe_offset=idx] = 48
+        if neg:
+            idx -= 1
+            d[unsafe_offset=idx] = 45
+        self.write_bytes(d.unsafe_offset(idx), 80 - idx)
+
+    @always_inline
+    def write_float(mut self, val: Float64, fmt_code: UInt8 = 114, prec: Int = 0, flags: Int = 2) raises:
+        var cptr = external_call[
+            "PyOS_double_to_string",
+            Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]],
+        ](c_double(val), Int8(fmt_code), c_int(prec), c_int(flags), Int(0))
+        if not cptr:
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+        var rp = cptr.unsafe_value()
+        var slen = external_call["strlen", Int](rp)
+        if slen > 0:
+            self.write_bytes(rp, slen)
+        external_call["PyMem_Free", NoneType](rp)
+
+    @always_inline
     def to_string(self) -> String:
         if self._len == 0:
             return String()
@@ -914,15 +954,6 @@ def _capi_unbox_utf8_ptr(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
 @always_inline
 def _capi_unbox_utf8(arg: PythonObject, str_tp: Int) raises -> _ByteSpan:
     return _capi_unbox_utf8_ptr(arg._obj_ptr, str_tp)
-
-@always_inline
-def _capi_box_str_ptr(s: String) raises -> PyObjectPtr:
-    var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](s.as_bytes().unsafe_ptr(), s.byte_length())
-    _ = s
-    if not el:
-        external_call["PyErr_Clear", NoneType]()
-        return _raise_pyobj_err("MemoryError")
-    return el
 
 @always_inline
 def _capi_make_capsule(ptr: UnsafePointer[NoneType, MutAnyOrigin]) raises -> PythonObject:
@@ -1097,9 +1128,7 @@ def _native_return_origin_clean_pdf_text(text: _ByteSpan) raises -> Tuple[PyObje
     var _hotloop_origin_0_item: Int = -1
     var n: Int = text._len
     if (n == 0):
-        if -2 != -1:
-            return (PyObjectPtr(), -2, 1)
-        return (_capi_box_str_ptr(''), -1, -1)
+        return (PyObjectPtr(), -2, 1)
     var result: _ByteBuf = _ByteBuf(max(64, _len(text) + (_len(text) >> 2)))
     _hotloop_origin_0 = -2
     _hotloop_origin_0_item = 2
@@ -1206,6 +1235,6 @@ def _native_return_origin_clean_pdf_text(text: _ByteSpan) raises -> Tuple[PyObje
         var _hotloop_origin_index_1 = ch
         result.write_byte(UInt8(_hotloop_origin_index_1))
         i += 1
-    if _hotloop_origin_0 != -1:
+    if _hotloop_origin_0 != -1 and _hotloop_origin_0 != -3:
         return (PyObjectPtr(), _hotloop_origin_0, _hotloop_origin_0_item)
     return (result.to_pyobject_ptr(), -1, -1)

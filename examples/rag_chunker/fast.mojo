@@ -452,18 +452,6 @@ def _raw_unicode_is_compact_ascii(raw_ptr: PyObjectPtr) -> Bool:
     return (Int(p[unsafe_offset=32]) & 0x7C) == 0x64
 
 @always_inline
-def _raw_unicode_compact_nonascii_kind(raw_ptr: PyObjectPtr) -> Int:
-    var st = Int(Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[UInt8, ImmutAnyOrigin]]()[][unsafe_offset=32])
-    if (st & 0x60) == 0x20:
-        return (st >> 2) & 7
-    return 0
-
-@always_inline
-def _raw_compact_nonascii_bytes(raw_ptr: PyObjectPtr) -> UnsafePointer[UInt8, ImmUntrackedOrigin]:
-    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[UInt8, ImmUntrackedOrigin]]()[]
-    return p.unsafe_offset(56)
-
-@always_inline
 def _raw_ascii_len(raw_ptr: PyObjectPtr) -> Int:
     var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
     return p[unsafe_offset=2]
@@ -606,15 +594,14 @@ def _capi_init_unicode_uptr(
     mut out_kind: Int,
     mut out_ptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
 ) -> Int:
-    if _raw_unicode_is_compact_ascii(p):
-        out_kind = 1
-        out_ptr = _raw_ascii_bytes(p)
-        return _raw_ascii_len(p)
-    var ck = _raw_unicode_compact_nonascii_kind(p)
-    if ck == 1 or ck == 2 or ck == 4:
-        out_kind = ck
-        out_ptr = _raw_compact_nonascii_bytes(p)
-        return _raw_ascii_len(p)
+    var pb = Pointer(to=p).unsafe_bitcast[UnsafePointer[UInt8, ImmUntrackedOrigin]]()[]
+    var st = Int(pb[unsafe_offset=32])
+    if (st & 0x20) != 0:
+        var ck = (st >> 2) & 7
+        if ck != 0:
+            out_kind = ck
+            out_ptr = pb.unsafe_offset(40 if (st & 0x40) != 0 else 56)
+            return Pointer(to=p).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
     if uraw_addr != 0:
         var fn_ptr = Pointer(to=uraw_addr).unsafe_bitcast[
             def(
@@ -1113,211 +1100,85 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
     if (step <= 0):
         step = 1
     var start: Int = 0
-    if _ukind_text == 1:
-        while (start < n):
-            var ideal_end: Int = (start + chunk_size)
-            if (ideal_end >= n):
-                if _sl_cnt_chunks < 128:
-                    var _slpos_4 = _sl_cnt_chunks * 2
-                    _sl_st_chunks[unsafe_offset=_slpos_4] = start
-                    _sl_st_chunks[unsafe_offset=_slpos_4 + 1] = n
-                else:
-                    if _sl_cnt_chunks == 128:
-                        _sl_hp_chunks.reserve(320)
-                        for _slsp_5 in range(256):
-                            _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_5])
-                    _sl_hp_chunks.append(start)
-                    _sl_hp_chunks.append(n)
-                _sl_cnt_chunks += 1
-                break
-            var lookback_limit: Int = (ideal_end - chunk_overlap)
-            if (lookback_limit < start):
-                lookback_limit = start
-            var boundary: Int = -1
-            var idx: Int = ideal_end
+    while (start < n):
+        var ideal_end: Int = (start + chunk_size)
+        if (ideal_end >= n):
+            if _sl_cnt_chunks < 128:
+                var _slpos_4 = _sl_cnt_chunks * 2
+                _sl_st_chunks[unsafe_offset=_slpos_4] = start
+                _sl_st_chunks[unsafe_offset=_slpos_4 + 1] = n
+            else:
+                if _sl_cnt_chunks == 128:
+                    _sl_hp_chunks.reserve(320)
+                    for _slsp_5 in range(256):
+                        _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_5])
+                _sl_hp_chunks.append(start)
+                _sl_hp_chunks.append(n)
+            _sl_cnt_chunks += 1
+            break
+        var lookback_limit: Int = (ideal_end - chunk_overlap)
+        if (lookback_limit < start):
+            lookback_limit = start
+        var boundary: Int = -1
+        var idx: Int = ideal_end
+        if _ukind_text == 1:
             while (idx > lookback_limit):
                 var ch: Int = Int(_udata_text[unsafe_offset=idx])
                 if ((ch == 32) or (ch == 10) or (ch == 9)):
                     boundary = idx
                     break
                 idx -= 1
-            var end: Int = ideal_end
-            if (boundary > start):
-                end = boundary
-            if _sl_cnt_chunks < 128:
-                var _slpos_7 = _sl_cnt_chunks * 2
-                _sl_st_chunks[unsafe_offset=_slpos_7] = start
-                _sl_st_chunks[unsafe_offset=_slpos_7 + 1] = end
-            else:
-                if _sl_cnt_chunks == 128:
-                    _sl_hp_chunks.reserve(320)
-                    for _slsp_8 in range(256):
-                        _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_8])
-                _sl_hp_chunks.append(start)
-                _sl_hp_chunks.append(end)
-            _sl_cnt_chunks += 1
-            var next_start: Int = (end - chunk_overlap)
-            if (next_start <= start):
-                next_start = (start + step)
-                if (next_start <= start):
-                    next_start = (start + 1)
-            start = next_start
-    elif _ukind_text == 2:
-        while (start < n):
-            var ideal_end: Int = (start + chunk_size)
-            if (ideal_end >= n):
-                if _sl_cnt_chunks < 128:
-                    var _slpos_10 = _sl_cnt_chunks * 2
-                    _sl_st_chunks[unsafe_offset=_slpos_10] = start
-                    _sl_st_chunks[unsafe_offset=_slpos_10 + 1] = n
-                else:
-                    if _sl_cnt_chunks == 128:
-                        _sl_hp_chunks.reserve(320)
-                        for _slsp_11 in range(256):
-                            _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_11])
-                    _sl_hp_chunks.append(start)
-                    _sl_hp_chunks.append(n)
-                _sl_cnt_chunks += 1
-                break
-            var lookback_limit: Int = (ideal_end - chunk_overlap)
-            if (lookback_limit < start):
-                lookback_limit = start
-            var boundary: Int = -1
-            var idx: Int = ideal_end
+        elif _ukind_text == 2:
             while (idx > lookback_limit):
                 var ch: Int = Int(_udata_text.unsafe_bitcast[UInt16]()[unsafe_offset=idx])
                 if ((ch == 32) or (ch == 10) or (ch == 9)):
                     boundary = idx
                     break
                 idx -= 1
-            var end: Int = ideal_end
-            if (boundary > start):
-                end = boundary
-            if _sl_cnt_chunks < 128:
-                var _slpos_13 = _sl_cnt_chunks * 2
-                _sl_st_chunks[unsafe_offset=_slpos_13] = start
-                _sl_st_chunks[unsafe_offset=_slpos_13 + 1] = end
-            else:
-                if _sl_cnt_chunks == 128:
-                    _sl_hp_chunks.reserve(320)
-                    for _slsp_14 in range(256):
-                        _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_14])
-                _sl_hp_chunks.append(start)
-                _sl_hp_chunks.append(end)
-            _sl_cnt_chunks += 1
-            var next_start: Int = (end - chunk_overlap)
-            if (next_start <= start):
-                next_start = (start + step)
-                if (next_start <= start):
-                    next_start = (start + 1)
-            start = next_start
-    elif _ukind_text == 4:
-        while (start < n):
-            var ideal_end: Int = (start + chunk_size)
-            if (ideal_end >= n):
-                if _sl_cnt_chunks < 128:
-                    var _slpos_16 = _sl_cnt_chunks * 2
-                    _sl_st_chunks[unsafe_offset=_slpos_16] = start
-                    _sl_st_chunks[unsafe_offset=_slpos_16 + 1] = n
-                else:
-                    if _sl_cnt_chunks == 128:
-                        _sl_hp_chunks.reserve(320)
-                        for _slsp_17 in range(256):
-                            _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_17])
-                    _sl_hp_chunks.append(start)
-                    _sl_hp_chunks.append(n)
-                _sl_cnt_chunks += 1
-                break
-            var lookback_limit: Int = (ideal_end - chunk_overlap)
-            if (lookback_limit < start):
-                lookback_limit = start
-            var boundary: Int = -1
-            var idx: Int = ideal_end
+        elif _ukind_text == 4:
             while (idx > lookback_limit):
                 var ch: Int = Int(_udata_text.unsafe_bitcast[UInt32]()[unsafe_offset=idx])
                 if ((ch == 32) or (ch == 10) or (ch == 9)):
                     boundary = idx
                     break
                 idx -= 1
-            var end: Int = ideal_end
-            if (boundary > start):
-                end = boundary
-            if _sl_cnt_chunks < 128:
-                var _slpos_19 = _sl_cnt_chunks * 2
-                _sl_st_chunks[unsafe_offset=_slpos_19] = start
-                _sl_st_chunks[unsafe_offset=_slpos_19 + 1] = end
-            else:
-                if _sl_cnt_chunks == 128:
-                    _sl_hp_chunks.reserve(320)
-                    for _slsp_20 in range(256):
-                        _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_20])
-                _sl_hp_chunks.append(start)
-                _sl_hp_chunks.append(end)
-            _sl_cnt_chunks += 1
-            var next_start: Int = (end - chunk_overlap)
-            if (next_start <= start):
-                next_start = (start + step)
-                if (next_start <= start):
-                    next_start = (start + 1)
-            start = next_start
-    else:
-        while (start < n):
-            var ideal_end: Int = (start + chunk_size)
-            if (ideal_end >= n):
-                if _sl_cnt_chunks < 128:
-                    var _slpos_22 = _sl_cnt_chunks * 2
-                    _sl_st_chunks[unsafe_offset=_slpos_22] = start
-                    _sl_st_chunks[unsafe_offset=_slpos_22 + 1] = n
-                else:
-                    if _sl_cnt_chunks == 128:
-                        _sl_hp_chunks.reserve(320)
-                        for _slsp_23 in range(256):
-                            _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_23])
-                    _sl_hp_chunks.append(start)
-                    _sl_hp_chunks.append(n)
-                _sl_cnt_chunks += 1
-                break
-            var lookback_limit: Int = (ideal_end - chunk_overlap)
-            if (lookback_limit < start):
-                lookback_limit = start
-            var boundary: Int = -1
-            var idx: Int = ideal_end
+        else:
             while (idx > lookback_limit):
                 var ch: Int = _capi_read_char_uptr(text, idx, _ukind_text, _udata_text)
                 if ((ch == 32) or (ch == 10) or (ch == 9)):
                     boundary = idx
                     break
                 idx -= 1
-            var end: Int = ideal_end
-            if (boundary > start):
-                end = boundary
-            if _sl_cnt_chunks < 128:
-                var _slpos_25 = _sl_cnt_chunks * 2
-                _sl_st_chunks[unsafe_offset=_slpos_25] = start
-                _sl_st_chunks[unsafe_offset=_slpos_25 + 1] = end
-            else:
-                if _sl_cnt_chunks == 128:
-                    _sl_hp_chunks.reserve(320)
-                    for _slsp_26 in range(256):
-                        _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_26])
-                _sl_hp_chunks.append(start)
-                _sl_hp_chunks.append(end)
-            _sl_cnt_chunks += 1
-            var next_start: Int = (end - chunk_overlap)
+        var end: Int = ideal_end
+        if (boundary > start):
+            end = boundary
+        if _sl_cnt_chunks < 128:
+            var _slpos_7 = _sl_cnt_chunks * 2
+            _sl_st_chunks[unsafe_offset=_slpos_7] = start
+            _sl_st_chunks[unsafe_offset=_slpos_7 + 1] = end
+        else:
+            if _sl_cnt_chunks == 128:
+                _sl_hp_chunks.reserve(320)
+                for _slsp_8 in range(256):
+                    _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_8])
+            _sl_hp_chunks.append(start)
+            _sl_hp_chunks.append(end)
+        _sl_cnt_chunks += 1
+        var next_start: Int = (end - chunk_overlap)
+        if (next_start <= start):
+            next_start = (start + step)
             if (next_start <= start):
-                next_start = (start + step)
-                if (next_start <= start):
-                    next_start = (start + 1)
-            start = next_start
-    var _slout_27: PyObjectPtr
+                next_start = (start + 1)
+        start = next_start
+    var _slout_9: PyObjectPtr
     if _sl_cnt_chunks == 0:
-        _slout_27 = _capi_empty_list_ptr()
+        _slout_9 = _capi_empty_list_ptr()
     elif _sl_cnt_chunks <= 128:
-        _slout_27 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks, _hl_mat)
+        _slout_9 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks, _hl_mat)
     else:
-        _slout_27 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr(), _hl_mat)
+        _slout_9 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr(), _hl_mat)
         _ = _sl_hp_chunks
-    return _slout_27
+    return _slout_9
 
 @no_inline
 def _native_chunk_document_offsets_slow(text: _PyStr, chunk_size: Int, chunk_overlap: Int) raises -> List[Int]:
