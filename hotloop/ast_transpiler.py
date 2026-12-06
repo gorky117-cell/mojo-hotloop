@@ -5659,8 +5659,62 @@ def _collect_reassigned_vars(func_def: ast.FunctionDef) -> Set[str]:
     return reassigned
 
 
+def _is_ro_seq_iter_consumer(
+    iter_expr: ast.AST,
+    parent_map: Dict[int, ast.AST],
+    arg_name: str,
+    *,
+    allow_sorted_and_minmax: bool = True,
+) -> bool:
+    """Return True iff `iter_expr` is only consumed by a read-only iteration primitive."""
+    consumer = parent_map.get(id(iter_expr))
+    if isinstance(consumer, (ast.For, ast.comprehension)) and consumer.iter is iter_expr:
+        return True
+    if isinstance(consumer, ast.Call) and isinstance(consumer.func, ast.Name):
+        cid = consumer.func.id
+        if cid in ("any", "all") and len(consumer.args) == 1 and consumer.args[0] is iter_expr and not consumer.keywords:
+            return True
+        if cid == "sum" and 1 <= len(consumer.args) <= 2 and consumer.args[0] is iter_expr and not consumer.keywords:
+            return True
+        if allow_sorted_and_minmax and cid == "sorted" and len(consumer.args) == 1 and consumer.args[0] is iter_expr and all(kw.arg == "reverse" or (kw.arg == "key" and isinstance(kw.value, ast.Constant) and kw.value.value is None) for kw in consumer.keywords):
+            return True
+        if (
+            allow_sorted_and_minmax
+            and cid in ("min", "max")
+            and len(consumer.args) == 1
+            and consumer.args[0] is iter_expr
+            and all(
+                kw.arg == "default"
+                or (
+                    kw.arg == "key"
+                    and (
+                        isinstance(kw.value, ast.Name)
+                        or (
+                            isinstance(kw.value, ast.Lambda)
+                            and not any(isinstance(sub, ast.Name) and sub.id == arg_name for sub in ast.walk(kw.value.body))
+                        )
+                    )
+                )
+                for kw in consumer.keywords
+            )
+        ):
+            return True
+        if cid == "reversed" and len(consumer.args) == 1 and consumer.args[0] is iter_expr and not consumer.keywords:
+            return _is_ro_seq_iter_consumer(consumer, parent_map, arg_name, allow_sorted_and_minmax=allow_sorted_and_minmax)
+        if (
+            cid == "enumerate"
+            and consumer.args
+            and consumer.args[0] is iter_expr
+            and all(kw.arg == "start" for kw in consumer.keywords)
+        ):
+            return _is_ro_seq_iter_consumer(consumer, parent_map, arg_name, allow_sorted_and_minmax=allow_sorted_and_minmax)
+        if cid == "zip" and not consumer.keywords and any(a is iter_expr for a in consumer.args):
+            return _is_ro_seq_iter_consumer(consumer, parent_map, arg_name, allow_sorted_and_minmax=allow_sorted_and_minmax)
+    return False
+
+
 def _is_ptr_safe_arg(func_def: ast.FunctionDef, arg_name: str) -> bool:
-    """Returns True iff every occurrence of arg_name in func_def.body is len(arg) or read arg[idx]."""
+    """Returns True iff every occurrence of arg_name in func_def.body is read-only len/sub/in/iter."""
     parent_map: Dict[int, ast.AST] = {}
     for parent in ast.walk(func_def):
         for child in ast.iter_child_nodes(parent):
@@ -5675,6 +5729,7 @@ def _is_ptr_safe_arg(func_def: ast.FunctionDef, arg_name: str) -> bool:
                 and isinstance(parent.func, ast.Name)
                 and parent.func.id == "len"
                 and len(parent.args) == 1
+                and not parent.keywords
                 and parent.args[0] is node
             ):
                 continue
@@ -5692,6 +5747,8 @@ def _is_ptr_safe_arg(func_def: ast.FunctionDef, arg_name: str) -> bool:
                 and all(comp is not node or isinstance(op, (ast.In, ast.NotIn)) for op, comp in zip(parent.ops, parent.comparators))
             ):
                 continue
+            if _is_ro_seq_iter_consumer(node, parent_map, arg_name, allow_sorted_and_minmax=False):
+                continue
             return False
     return True
 
@@ -5705,9 +5762,14 @@ def _collect_ptr_scalar_targets(func_def: ast.FunctionDef, exclude: Set[str]) ->
             for name in _return_origin._targets(node):
                 if name not in exclude:
                     targets.add(name)
-        elif isinstance(node, ast.For) and isinstance(node.target, ast.Name):
-            if node.target.id not in exclude:
-                targets.add(node.target.id)
+        elif isinstance(node, ast.For):
+            for name in _return_origin._extract_target_names(node.target):
+                if name not in exclude:
+                    targets.add(name)
+        elif isinstance(node, ast.comprehension):
+            for name in _return_origin._extract_target_names(node.target):
+                if name not in exclude:
+                    targets.add(name)
     return targets
 
 
@@ -5719,6 +5781,30 @@ def _np_ptr_has_unsafe_ops(
 ) -> bool:
     """Return True if any collection-derived value hits an operator where NumPy scalars diverge."""
     tainted: Set[str] = set()
+
+    def _seed_iter_taint(tgt: ast.AST, it: ast.AST) -> None:
+        if isinstance(it, ast.Call) and isinstance(it.func, ast.Name):
+            if it.func.id == "reversed" and len(it.args) == 1:
+                _seed_iter_taint(tgt, it.args[0])
+                return
+            if it.func.id == "enumerate" and it.args:
+                if isinstance(tgt, (ast.Tuple, ast.List)) and len(tgt.elts) == 2:
+                    _seed_iter_taint(tgt.elts[1], it.args[0])
+                elif isinstance(tgt, ast.Name):
+                    pass
+                return
+            if it.func.id == "zip" and isinstance(tgt, (ast.Tuple, ast.List)) and len(tgt.elts) == len(it.args):
+                for sub_t, sub_it in zip(tgt.elts, it.args):
+                    _seed_iter_taint(sub_t, sub_it)
+                return
+        if isinstance(it, ast.Name) and it.id in safe_coll_names:
+            for nm in _return_origin._extract_target_names(tgt):
+                tainted.add(nm)
+
+    body_root = ast.Module(body=func_def.body, type_ignores=[])
+    for node in ast.walk(body_root):
+        if isinstance(node, (ast.For, ast.comprehension)):
+            _seed_iter_taint(node.target, node.iter)
 
     def expr_tainted(node: Optional[ast.AST]) -> bool:
         if node is None:
@@ -5797,49 +5883,7 @@ def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> boo
             parent_map[id(child)] = parent
 
     def _is_ro_iter_consumer(iter_expr: ast.AST) -> bool:
-        consumer = parent_map.get(id(iter_expr))
-        if isinstance(consumer, (ast.For, ast.comprehension)) and consumer.iter is iter_expr:
-            return True
-        if isinstance(consumer, ast.Call) and isinstance(consumer.func, ast.Name):
-            cid = consumer.func.id
-            if cid in ("any", "all") and len(consumer.args) == 1 and consumer.args[0] is iter_expr and not consumer.keywords:
-                return True
-            if cid == "sum" and 1 <= len(consumer.args) <= 2 and consumer.args[0] is iter_expr and not consumer.keywords:
-                return True
-            if cid == "sorted" and len(consumer.args) == 1 and consumer.args[0] is iter_expr and all(kw.arg == "reverse" or (kw.arg == "key" and isinstance(kw.value, ast.Constant) and kw.value.value is None) for kw in consumer.keywords):
-                return True
-            if (
-                cid in ("min", "max")
-                and len(consumer.args) == 1
-                and consumer.args[0] is iter_expr
-                and all(
-                    kw.arg == "default"
-                    or (
-                        kw.arg == "key"
-                        and (
-                            isinstance(kw.value, ast.Name)
-                            or (
-                                isinstance(kw.value, ast.Lambda)
-                                and not any(isinstance(sub, ast.Name) and sub.id == arg_name for sub in ast.walk(kw.value.body))
-                            )
-                        )
-                    )
-                    for kw in consumer.keywords
-                )
-            ):
-                return True
-            if cid == "reversed" and len(consumer.args) == 1 and consumer.args[0] is iter_expr and not consumer.keywords:
-                return _is_ro_iter_consumer(consumer)
-            if (
-                cid == "enumerate"
-                and consumer.args
-                and consumer.args[0] is iter_expr
-                and all(kw.arg == "start" for kw in consumer.keywords)
-            ):
-                return _is_ro_iter_consumer(consumer)
-            if cid == "zip" and any(a is iter_expr for a in consumer.args):
-                return _is_ro_iter_consumer(consumer)
-        return False
+        return _is_ro_seq_iter_consumer(iter_expr, parent_map, arg_name, allow_sorted_and_minmax=True)
 
     body_nodes = ast.Module(body=func_def.body, type_ignores=[])
     for node in ast.walk(body_nodes):
@@ -6541,6 +6585,23 @@ class MojoASTTranspiler:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id == "abs" and len(node.args) == 1:
                 return self._emit_is_np(node.args[0])
+            if (
+                node.func.id == "sum"
+                and 1 <= len(node.args) <= 2
+                and not node.keywords
+            ):
+                s_arg = node.args[0]
+                if isinstance(s_arg, ast.Name) and s_arg.id in self.active_ptr_lens:
+                    an = s_arg.id
+                    return f"(_np_{an} and ({self.active_ptr_lens[an]} > 0))"
+                if isinstance(s_arg, (ast.GeneratorExp, ast.ListComp)) and len(s_arg.generators) == 1 and not s_arg.generators[0].ifs:
+                    g0 = s_arg.generators[0]
+                    t_np_map = self._iter_target_np_map(g0.target, g0.iter)
+                    if t_np_map and isinstance(g0.iter, ast.Name) and g0.iter.id in self.active_ptr_lens:
+                        an = g0.iter.id
+                        elt_names = {n.id for n in ast.walk(s_arg.elt) if isinstance(n, ast.Name)}
+                        if elt_names & set(t_np_map.keys()):
+                            return f"(_np_{an} and ({self.active_ptr_lens[an]} > 0))"
             return "False"
         return "False"
 
@@ -7938,7 +7999,18 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
         plan = self.return_origins.get(func_def.name)
         coll_indices = {i for _, _, _, _, i in safe_coll_args}
         returns_coll = plan is not None and bool(plan.returned & coll_indices)
-        has_loop_for_ptr = any(isinstance(n, (ast.For, ast.While)) for n in ast.walk(func_def))
+        safe_coll_set = {nm for nm, _, _, _, _ in safe_coll_args}
+        has_loop_for_ptr = (
+            any(isinstance(n, (ast.For, ast.While, ast.comprehension)) for n in ast.walk(func_def))
+            or any(
+                isinstance(n, ast.Call)
+                and isinstance(n.func, ast.Name)
+                and n.func.id in ("sum", "any", "all")
+                and not n.keywords
+                and any(isinstance(a, ast.Name) and a.id in safe_coll_set for a in n.args)
+                for n in ast.walk(func_def)
+            )
+        )
         can_use_ptr = (
             bool(safe_coll_args)
             and ret_elem_type is None
@@ -8719,6 +8791,38 @@ def _fc_{func_def.name}(
             return lines,value,tag,slot
         raise ASTTranspileError("Unproven return expression")
 
+    def _iter_target_np_map(self, target: ast.AST, iter_node: ast.AST) -> Dict[str, str]:
+        out: Dict[str, str] = {}
+
+        def _bind(tgt: ast.AST, it: ast.AST) -> None:
+            if isinstance(it, ast.Call) and isinstance(it.func, ast.Name):
+                if it.func.id == "reversed" and len(it.args) == 1:
+                    _bind(tgt, it.args[0])
+                    return
+                if it.func.id == "enumerate" and it.args and isinstance(tgt, (ast.Tuple, ast.List)) and len(tgt.elts) == 2:
+                    _bind(tgt.elts[1], it.args[0])
+                    return
+                if it.func.id == "zip" and isinstance(tgt, (ast.Tuple, ast.List)) and len(tgt.elts) == len(it.args):
+                    for sub_t, sub_it in zip(tgt.elts, it.args):
+                        _bind(sub_t, sub_it)
+                    return
+            if isinstance(it, ast.Name) and it.id in self.active_ptr_lens:
+                for nm in _return_origin._extract_target_names(tgt):
+                    out[nm] = f"_np_{it.id}"
+
+        _bind(target, iter_node)
+        return out
+
+    @staticmethod
+    def _inject_for_np_upd(loop_code: str, ptr_np_upd: str) -> str:
+        lines_f = loop_code.splitlines()
+        if lines_f:
+            for_idx = next((k for k, ln in enumerate(lines_f) if ln.lstrip().startswith(("for ", "while "))), 0)
+            upd_ind = "\n".join("    " + ul for ul in ptr_np_upd.splitlines())
+            lines_f.insert(for_idx + 1, upd_ind)
+            return "\n".join(lines_f)
+        return loop_code
+
     def _emit_ptr_np_update(self, node: ast.stmt) -> Optional[str]:
         if not self.ptr_np_tracking:
             return None
@@ -8741,9 +8845,10 @@ def _fc_{func_def.name}(
                 rhs_np = self._emit_is_np(node.value)
                 upds.append(f"{self.indent()}{lhs_np} = {self._or_np_expr(lhs_np, rhs_np)}")
         elif isinstance(node, ast.For):
+            t_np_map = self._iter_target_np_map(node.target, node.iter)
             for tname in _return_origin._extract_target_names(node.target):
                 if tname in self.ptr_np_vars:
-                    upds.append(f"{self.indent()}{self.ptr_np_prefix}{tname} = False")
+                    upds.append(f"{self.indent()}{self.ptr_np_prefix}{tname} = {t_np_map.get(tname, 'False')}")
         return "\n".join(upds) if upds else None
 
     def _apply_range_bounds(self, var_name: str, rargs: List[ast.expr], unmutated: bool) -> None:
@@ -10841,10 +10946,7 @@ def _fc_{func_def.name}(
                     self._last_simd_emitted = False
                     return res
                 if isinstance(node, ast.For):
-                    lines_f = res.splitlines()
-                    if lines_f:
-                        lines_f.insert(1, "    " + ptr_np_upd)
-                        return "\n".join(lines_f)
+                    return self._inject_for_np_upd(res, ptr_np_upd)
                 return res + "\n" + ptr_np_upd
             return res
         targets=_return_origin._targets(node)
@@ -11029,11 +11131,7 @@ def _fc_{func_def.name}(
                 self._last_simd_emitted = False
                 return result
             if isinstance(node, ast.For):
-                lines_f = result.splitlines()
-                if lines_f:
-                    for_idx = next((k for k, ln in enumerate(lines_f) if ln.lstrip().startswith("for ")), 0)
-                    lines_f.insert(for_idx + 1, "    " + ptr_np_upd)
-                    return "\n".join(lines_f)
+                return self._inject_for_np_upd(result, ptr_np_upd)
             result += f"\n{ptr_np_upd}"
         return result
 

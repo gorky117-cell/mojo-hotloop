@@ -263,6 +263,8 @@ class ReturnOrigin:
                         if name in self.needed:
                             self.needed.update(n.id for n in self._alias_names(rhs_elt))
                 elif set(_targets(node)) & self.needed:
+                    if isinstance(node, ast.AugAssign) and self.types.get(_targets(node)[0]) in ("int", "float", "bool"):
+                        continue
                     self.needed.update(n.id for n in self._alias_names(node.value))
             changed = previous != self.needed
         self.needed = {name for name in self.needed if self.sources.get(name)}

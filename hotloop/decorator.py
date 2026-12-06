@@ -323,6 +323,15 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
                             if isinstance(sub, list):
                                 _walk_loop(sub, depth)
             _walk_loop(fdef.body, 0)
+            if not has_loop:
+                for node in ast.walk(fdef):
+                    if isinstance(node, ast.comprehension) or (
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Name)
+                        and node.func.id in ("sum", "any", "all")
+                    ):
+                        has_loop = True
+                        break
         if returns_list_str:
             from . import _return_origin
             if fdef is None or _return_origin.is_slice_list_str_eligible(fdef) is None:
