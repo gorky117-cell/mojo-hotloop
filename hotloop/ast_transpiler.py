@@ -5708,7 +5708,7 @@ def _is_ro_seq_iter_consumer(
             and all(kw.arg == "start" for kw in consumer.keywords)
         ):
             return _is_ro_seq_iter_consumer(consumer, parent_map, arg_name, allow_sorted_and_minmax=allow_sorted_and_minmax)
-        if cid == "zip" and not consumer.keywords and any(a is iter_expr for a in consumer.args):
+        if cid == "zip" and all(kw.arg == "strict" for kw in consumer.keywords) and any(a is iter_expr for a in consumer.args):
             return _is_ro_seq_iter_consumer(consumer, parent_map, arg_name, allow_sorted_and_minmax=allow_sorted_and_minmax)
     return False
 
