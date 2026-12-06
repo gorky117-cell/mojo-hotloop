@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mojo-hotloop"
-version = "0.3.0a16.dev0"
+version = "0.3.0a17.dev0"
 description = "Transparent AOT acceleration of Python hot loops using Mojo shared libraries"
 readme = "README.md"
 license = "Apache-2.0"
