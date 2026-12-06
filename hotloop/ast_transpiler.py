@@ -1690,6 +1690,42 @@ def _rl_ptr[T: Copyable & Deinitable](
         return st.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
     return hp.unsafe_ptr().unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
 
+
+@always_inline
+def _fl_get[T: ImplicitlyCopyable & Deinitable](
+    st: UnsafePointer[T, MutUntrackedOrigin],
+    ref hp: List[T],
+    cnt: Int,
+    raw_idx: Int,
+) raises -> T:
+    var idx = raw_idx
+    if idx < 0:
+        idx += cnt
+    if idx < 0 or idx >= cnt:
+        raise Error("HOTLOOP_INDEX_ERROR: list index out of range")
+    if cnt <= 128:
+        return st[idx]
+    return hp[idx]
+
+
+@always_inline
+def _fl_set[T: ImplicitlyCopyable & Deinitable](
+    st: UnsafePointer[T, MutUntrackedOrigin],
+    mut hp: List[T],
+    cnt: Int,
+    raw_idx: Int,
+    val: T,
+) raises:
+    var idx = raw_idx
+    if idx < 0:
+        idx += cnt
+    if idx < 0 or idx >= cnt:
+        raise Error("HOTLOOP_INDEX_ERROR: list index out of range")
+    if cnt <= 128:
+        st[idx] = val
+    else:
+        hp[idx] = val
+
 @no_inline
 def _capi_empty_list_ptr() raises -> PyObjectPtr:
     var out = external_call["PyList_New", PyObjectPtr](0)
@@ -6165,6 +6201,7 @@ class MojoASTTranspiler:
         self.static_tuple_lens: Dict[str, int] = {}
         self.ptr_single_arg_funcs: Dict[str, str] = {}
         self.stack_reused_lists: Dict[str, str] = {}
+        self.fixed_stack_lists: Dict[str, Tuple[str, ast.expr, ast.expr]] = {}
         self.ro_u8_tables: Dict[Tuple[int, Tuple[int, ...]], str] = {}
         self.ro_u8_table_order: List[Tuple[str, int, Tuple[int, ...]]] = []
         self.compact_u8_static_tuples: Dict[str, str] = {}
@@ -6396,6 +6433,31 @@ class MojoASTTranspiler:
             self.scopes[-1].add(var_name)
             return f"{self.indent()}var {var_name} = {st_type}({', '.join(elts)})"
         return f"{self.indent()}{var_name} = {st_type}({', '.join(elts)})"
+
+    def _emit_fixed_stack_list_decl(self, var_name: str, is_declared: bool) -> str:
+        et, elt_n, cnt_n = self.fixed_stack_lists[var_name]
+        cnt_c = self.visit_expr(cnt_n)
+        fill_c = self.visit_expr(elt_n)
+        vt = self._infer_expr_mojo_type(elt_n)
+        if et == "Float64" and vt == "Int":
+            fill_c = f"Float64({fill_c})"
+        if not is_declared:
+            self.scopes[-1].add(var_name)
+        self.var_types[var_name] = f"List[{et}]"
+        ind = self.indent()
+        return (
+            f"{ind}var _fl_len_{var_name}: Int = {cnt_c}\n"
+            f"{ind}if _fl_len_{var_name} < 0:\n"
+            f"{ind}    _fl_len_{var_name} = 0\n"
+            f"{ind}var _fl_fill_{var_name}: {et} = {fill_c}\n"
+            f"{ind}var _fl_st_{var_name} = stack_allocation[128, {et}]()\n"
+            f"{ind}var _fl_hp_{var_name} = List[{et}]()\n"
+            f"{ind}if _fl_len_{var_name} <= 128:\n"
+            f"{ind}    for _fl_i in range(_fl_len_{var_name}):\n"
+            f"{ind}        _fl_st_{var_name}[_fl_i] = _fl_fill_{var_name}\n"
+            f"{ind}else:\n"
+            f"{ind}    _fl_hp_{var_name} = _py_list_repeat(_fl_fill_{var_name}, _fl_len_{var_name})"
+        )
 
     @staticmethod
     def _stmts_always_exit(stmts: List[ast.stmt]) -> bool:
@@ -7332,7 +7394,7 @@ class MojoASTTranspiler:
         reassigned_vars: Set[str],
         ptr_coll_names: Optional[Dict[str, str]] = None,
         bytespan_param: Optional[str] = None,
-        bounded_guard: Optional[Tuple[str, List[str], List[str], Set[Tuple[int, int]], Set[Tuple[int, int]]]] = None,
+        bounded_guard: Optional[Tuple[str, List[str], List[str], Set[Tuple[int, int]], Set[Tuple[int, int]], int]] = None,
         bounded_inbounds: Optional[Set[Tuple[str, int, int]]] = None,
         bounded_exact_slices: Optional[Set[Tuple[int, int]]] = None,
     ) -> Tuple[List[str], str]:
@@ -7472,6 +7534,11 @@ class MojoASTTranspiler:
         self.compact_u8_static_tuples = {}
         self.guarded_ascii_digits = set()
         self.param_names = {name for name, _, _, _ in args}
+        raw_fixed_stacks = _opt_analysis.collect_fixed_stack_lists(func_def, self.param_names)
+        self.fixed_stack_lists = {
+            k: v for k, v in raw_fixed_stacks.items()
+            if k not in self.static_tuple_lists and k not in self.reused_list_vars and k not in self.stack_reused_lists
+        }
         self.pure_int_vars, self.int_intervals = _opt_analysis.analyze_int_intervals(
             func_def, args, self.static_tuple_lists
         )
@@ -7736,18 +7803,18 @@ class MojoASTTranspiler:
             self.indent_level -= 1
         else:
             if bounded_guard is not None:
-                slow_callee, b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices = bounded_guard
+                slow_callee, b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices, b_limit = bounded_guard
                 g_conds: List[str] = []
                 for bp in b_int_params:
                     bname = f"_arg_{bp}" if bp in reassigned_vars else bp
-                    g_conds.append(f"({bname} < -1099511627776) or ({bname} > 1099511627776)")
+                    g_conds.append(f"({bname} < -{b_limit}) or ({bname} > {b_limit})")
                 for bs_n in b_seq_params:
                     if bs_n in self.unicode_ptr_vars:
-                        g_conds.append(f"(_py_len_{bs_n} > 1099511627776)")
+                        g_conds.append(f"(_py_len_{bs_n} > {b_limit})")
                     elif bs_n in self.byte_stream_vars:
-                        g_conds.append(f"({bs_n}._len > 1099511627776)")
+                        g_conds.append(f"({bs_n}._len > {b_limit})")
                     else:
-                        g_conds.append(f"(_len({bs_n}) > 1099511627776)")
+                        g_conds.append(f"(_len({bs_n}) > {b_limit})")
                 fwd_names = [sa.split(":")[0].strip() for sa in sig_args]
                 if self.slice_list_ret_var is not None:
                     fwd_names.extend(["_hl_uraw", "_hl_mat"])
@@ -7811,7 +7878,11 @@ class MojoASTTranspiler:
         # 3. Transpile standard native implementation (with bounded-int fast path if proven)
         fn_st_lists = _opt_analysis.collect_static_tuple_lists(func_def)
         fn_exact_slices: Set[Tuple[int, int]] = set()
-        bounded_info = _opt_analysis.prove_bounded_int_ops(func_def, args, fn_st_lists, out_exact_slices=fn_exact_slices)
+        fn_param_limit: List[int] = []
+        bounded_info = _opt_analysis.prove_bounded_int_ops(
+            func_def, args, fn_st_lists, out_exact_slices=fn_exact_slices, out_param_limit=fn_param_limit
+        )
+        b_param_limit = fn_param_limit[0] if fn_param_limit else (1 << 40)
         plan_pre = self.return_origins.get(func_def.name)
         fn_slice_list_str_pre = plan_pre.slice_list_str if plan_pre is not None else None
         has_tagged_pre = plan_pre is not None and bool(plan_pre.scalar and plan_pre.returned)
@@ -7845,7 +7916,7 @@ class MojoASTTranspiler:
                     args,
                     subscripted_args,
                     reassigned_vars,
-                    bounded_guard=(slow_fn_name, b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices),
+                    bounded_guard=(slow_fn_name, b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices, b_param_limit),
                     bounded_exact_slices=fn_exact_slices,
                 )
                 _slow_ret_t = "PyObjectPtr" if ((plan_pre is not None and plan_pre.slice_list_str is not None) or use_direct_pystr_native) else ret_mojo_type
@@ -7897,7 +7968,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
             ptr_b_guard = None
             ptr_ib_arg: Optional[Set[Tuple[str, int, int]]] = None
             if ptr_b_info is not None and not ptr_b_info[0] and not ptr_b_info[1]:
-                ptr_b_guard = ("", [], [], ptr_b_info[2], ptr_b_info[3])
+                ptr_b_guard = ("", [], [], ptr_b_info[2], ptr_b_info[3], 1 << 40)
                 ptr_ib_arg = ptr_inbounds
             try:
                 ptr_args_def, ptr_body_code = self._transpile_body(
@@ -8072,7 +8143,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                         args,
                         subscripted_args,
                         reassigned_vars,
-                        bounded_guard=(tagged_slow_name, b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices),
+                        bounded_guard=(tagged_slow_name, b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices, b_param_limit),
                         bounded_exact_slices=fn_exact_slices,
                     )
                     _ts_ret_t = "PyObjectPtr" if use_direct_pyobj else ret_mojo_type
@@ -11327,6 +11398,8 @@ def _fc_{func_def.name}(
 
             if var_name in self.static_tuple_lists:
                 return self._emit_static_tuple_decl(var_name, any(var_name in s for s in self.scopes))
+            if var_name in self.fixed_stack_lists:
+                return self._emit_fixed_stack_list_decl(var_name, any(var_name in s for s in self.scopes))
 
             # Handle boolean OR-assign CSE (`boundary_after: bool = (cond0 or expr_with_repeated_sub)`)
             is_declared = any(var_name in s for s in self.scopes)
@@ -11710,6 +11783,20 @@ def _fc_{func_def.name}(
                         v_bind = f"{v_bind}.copy()"
                     self._invalidate_bounds(set())
                     return f"{self.indent()}{arr_expr}[{kc}] = {v_bind}"
+                if isinstance(target.value, ast.Name) and target.value.id in self.fixed_stack_lists:
+                    if isinstance(target.slice, ast.Slice):
+                        raise ASTTranspileError("List slicing is not supported in native AST compilation")
+                    arr_n = target.value.id
+                    idx_c = self.visit_expr(target.slice)
+                    val_c = self.visit_expr(node.value)
+                    vt = self._infer_expr_mojo_type(node.value)
+                    et = self.fixed_stack_lists[arr_n][0]
+                    v_bind = self._coerce_typed_val(val_c, vt, et)
+                    val_tmp = self._next_tmp("_fl_v")
+                    return (
+                        f"{self.indent()}var {val_tmp} = {v_bind}\n"
+                        f"{self.indent()}_fl_set(_fl_st_{arr_n}, _fl_hp_{arr_n}, _fl_len_{arr_n}, {idx_c}, {val_tmp})"
+                    )
                 target_code = self.visit_expr(target)
                 expr_code = self.visit_expr(node.value)
                 if self._is_python_list(target.value):
@@ -11724,6 +11811,8 @@ def _fc_{func_def.name}(
                 inferred_annot = ""
                 if var_name in self.static_tuple_lists:
                     return self._emit_static_tuple_decl(var_name, is_declared)
+                if var_name in self.fixed_stack_lists:
+                    return self._emit_fixed_stack_list_decl(var_name, is_declared)
                 if (
                     not is_declared
                     and isinstance(node.value, ast.BoolOp)
@@ -11959,6 +12048,31 @@ def _fc_{func_def.name}(
                 arr_type = self.var_types.get(arr_name)
                 idx_code = self.visit_expr(node.target.slice)
                 val_code = self.visit_expr(node.value)
+                if arr_name in self.fixed_stack_lists:
+                    tmp_idx = self._next_tmp("_hot_idx")
+                    cur_v = self._next_tmp("_fl_cur")
+                    op_loc = (getattr(node, "lineno", -1), getattr(node, "col_offset", -1))
+                    helper = next((h for cls, h in op_helper_map.items() if isinstance(node.op, cls)), None)
+                    if (
+                        helper
+                        and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult))
+                        and arr_type == "List[Int]"
+                        and op_loc in self.bounded_safe_binops
+                    ):
+                        helper = None
+                    lines = [
+                        f"{self.indent()}var {tmp_idx} = _checked_list_index({idx_code}, _fl_len_{arr_name})",
+                        f"{self.indent()}var {cur_v} = _fl_get(_fl_st_{arr_name}, _fl_hp_{arr_name}, _fl_len_{arr_name}, {tmp_idx})",
+                    ]
+                    if helper and arr_type in ("List[Int]", "List[Float64]"):
+                        upd_e = f"{helper}({cur_v}, {val_code})"
+                    else:
+                        op = self.visit_op(node.op)
+                        upd_e = f"({cur_v} {op} {val_code})"
+                    lines.append(
+                        f"{self.indent()}_fl_set(_fl_st_{arr_name}, _fl_hp_{arr_name}, _fl_len_{arr_name}, {tmp_idx}, {upd_e})"
+                    )
+                    return "\n".join(lines)
                 len_expr = self.active_ptr_lens.get(arr_name, f"len({arr_name})")
                 tmp_idx = self._next_tmp("_hot_idx")
                 index_helper = "_checked_list_index" if (self._is_python_list(node.target.value) or arr_name in self.active_ptr_lens) else "_checked_index"
@@ -12768,6 +12882,12 @@ def _fc_{func_def.name}(
                 if safety == "nonneg":
                     return f"{seq_n}[unsafe_offset=_checked_pos_list_index({idx}, {ptr_len})]"
                 return f"{seq_n}[unsafe_offset=_checked_list_index({idx}, {ptr_len})]"
+            if isinstance(node.value, ast.Name) and node.value.id in self.fixed_stack_lists:
+                if isinstance(node.slice, ast.Slice):
+                    raise ASTTranspileError("List slicing is not supported in native AST compilation")
+                seq_n = node.value.id
+                idx = self.visit_expr(node.slice)
+                return f"_fl_get(_fl_st_{seq_n}, _fl_hp_{seq_n}, _fl_len_{seq_n}, {idx})"
             if isinstance(node.value, ast.Name) and node.value.id in self.stack_reused_lists:
                 if isinstance(node.slice, ast.Slice):
                     raise ASTTranspileError("List slicing is not supported in native AST compilation")
@@ -13652,6 +13772,8 @@ def _fc_{func_def.name}(
                             return self.active_ptr_lens[aname]
                         if aname in self.stack_reused_lists:
                             return f"_rl_cnt_{aname}"
+                        if aname in self.fixed_stack_lists:
+                            return f"_fl_len_{aname}"
                         if aname in self.static_tuple_lens:
                             return str(self.static_tuple_lens[aname])
                     return f"_len({', '.join(args)})"
