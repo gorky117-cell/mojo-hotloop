@@ -179,9 +179,44 @@ struct _StrView(Sized, ImplicitlyCopyable, Copyable, Movable):
     def endswith(self, suffix: _StrView) -> Bool:
         return self.endswith_lit(suffix._ptr, suffix._blen)
 
+    @always_inline
+    def eq_lit(self, lptr: UnsafePointer[UInt8, _], llen: Int) -> Bool:
+        if self._blen != llen:
+            return False
+        for k in range(llen):
+            if self._ptr[unsafe_offset=k] != lptr[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def eq_slice(self, other: StringSlice) -> Bool:
+        var res = self.eq_lit(other.unsafe_ptr(), other.byte_length())
+        _ = other
+        return res
+
+    @always_inline
+    def __eq__(self, other: _StrView) -> Bool:
+        return self.eq_lit(other._ptr, other._blen)
+
+    @always_inline
+    def __ne__(self, other: _StrView) -> Bool:
+        return not self.eq_lit(other._ptr, other._blen)
+
+    @always_inline
+    def __eq__(self, other: String) -> Bool:
+        return self.eq_lit(other.as_bytes().unsafe_ptr(), other.byte_length())
+
+    @always_inline
+    def __ne__(self, other: String) -> Bool:
+        return not self.eq_lit(other.as_bytes().unsafe_ptr(), other.byte_length())
+
 @always_inline
 def _len(s: _StrView) -> Int:
     return s._cplen
+
+@always_inline
+def _len(l: List[_StrView]) -> Int:
+    return len(l)
 
 struct _PyStr(Sized, Copyable, Movable):
     var _s: String
