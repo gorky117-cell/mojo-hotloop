@@ -1092,44 +1092,72 @@ def _checked_math_trunc(x: Float64) raises -> Int:
     return Int(tr)
 
 @always_inline
+def _capi_format_float_spec(
+    val: Float64,
+    fmt_code: UInt8,
+    prec: Int,
+    flags: Int,
+    sign_mode: Int,
+    align: Int,
+    fill_byte: UInt8,
+    width: Int,
+) raises -> String:
+    var buf = _ByteBuf(max(32, width))
+    buf.write_float_fmt(val, fmt_code, prec, flags, sign_mode, align, fill_byte, width)
+    return buf.to_string()
+
+@always_inline
 def _capi_format_float(val: Float64, fmt_code: UInt8, prec: Int, flags: Int) raises -> String:
-    var cptr = external_call[
-        "PyOS_double_to_string",
-        Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]],
-    ](c_double(val), Int8(fmt_code), c_int(prec), c_int(flags), Int(0))
-    if not cptr:
-        external_call["PyErr_Clear", NoneType]()
-        raise Error("MemoryError")
-    var rp = cptr.unsafe_value()
-    var slen = external_call["strlen", Int](rp)
-    var out = String() if slen == 0 else String(unsafe_from_utf8=Span(unsafe_ptr=rp, length=slen))
-    external_call["PyMem_Free", NoneType](rp)
-    return out^
+    return _capi_format_float_spec(val, fmt_code, prec, flags, 0, 1, 32, 0)
+
+@always_inline
+def _capi_format_int_spec(
+    v: Int,
+    base: Int,
+    upper: Bool,
+    alt: Bool,
+    sign_mode: Int,
+    align: Int,
+    fill_byte: UInt8,
+    width: Int,
+) -> String:
+    var buf = _ByteBuf(max(32, width))
+    buf.write_int_fmt(v, base, upper, alt, sign_mode, align, fill_byte, width)
+    return buf.to_string()
 
 @always_inline
 def _capi_format_int_zpad(v: Int, width: Int) -> String:
-    var d = stack_allocation[80, UInt8]()
-    var neg = v < 0
-    var uv = (UInt64(-1 - v) + 1) if neg else UInt64(v)
-    var idx = 80
-    if uv == 0:
-        idx -= 1
-        d[unsafe_offset=idx] = 48
-    else:
-        while uv > 0:
-            idx -= 1
-            d[unsafe_offset=idx] = UInt8(48 + Int(uv % 10))
-            uv //= 10
-    var dig_len = 80 - idx
-    var pad = width - dig_len - (1 if neg else 0)
-    if pad > 0:
-        for _ in range(pad):
-            idx -= 1
-            d[unsafe_offset=idx] = 48
-    if neg:
-        idx -= 1
-        d[unsafe_offset=idx] = 45
-    return String(unsafe_from_utf8=Span(unsafe_ptr=d.unsafe_offset(idx), length=80 - idx))
+    return _capi_format_int_spec(v, 10, False, False, 0, 3, 48, width)
+
+@always_inline
+def _capi_format_str_spec(s: StringSlice, width: Int, align: Int, fill_byte: UInt8) -> String:
+    var buf = _ByteBuf(max(32, max(width, s.byte_length())))
+    buf.write_str_fmt(s, width, align, fill_byte)
+    _ = s
+    return buf.to_string()
+
+@always_inline
+def _checked_divmod(a: Int, b: Int) raises -> Tuple[Int, Int]:
+    return (_checked_floordiv(a, b), _checked_mod(a, b))
+
+@always_inline
+def _checked_round(x: Int) -> Int:
+    return x
+
+@always_inline
+def _checked_round(x: Bool) -> Int:
+    return 1 if x else 0
+
+@always_inline
+def _checked_round(x: Float64) raises -> Int:
+    if math.isnan(x):
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: cannot convert float NaN to integer")
+    if math.isinf(x):
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: cannot convert float infinity to integer")
+    var rv = Float64(llvm_intrinsic["llvm.roundeven.f64", Float64](x))
+    if rv < -9223372036854775808.0 or rv >= 9223372036854775808.0:
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: float outside int64 range")
+    return Int(rv)
 
 @always_inline
 def _unqualified_math() raises -> Float64:
@@ -2250,32 +2278,122 @@ struct _ByteBuf(Sized, Movable):
         self.write_bytes(d.unsafe_offset(idx), 24 - idx)
 
     @always_inline
-    def write_int_zpad(mut self, v: Int, width: Int):
-        var d = stack_allocation[80, UInt8]()
+    def _write_repeat_byte(mut self, b: UInt8, count: Int):
+        if count <= 0:
+            return
+        if self._len + count > self._cap:
+            self._grow(count)
+        var dst = self._ptr.unsafe_offset(self._len)
+        for k in range(count):
+            dst[unsafe_offset=k] = b
+        self._len += count
+
+    @always_inline
+    def _write_padded_token(
+        mut self,
+        body_p: UnsafePointer[UInt8, _],
+        body_n: Int,
+        pfx_p: UnsafePointer[UInt8, _],
+        pfx_n: Int,
+        align: Int,
+        fill_byte: UInt8,
+        width: Int,
+    ):
+        var marg = width - (pfx_n + body_n)
+        if marg <= 0:
+            if pfx_n > 0:
+                self.write_bytes(pfx_p, pfx_n)
+            self.write_bytes(body_p, body_n)
+            return
+        if align == 3:
+            if pfx_n > 0:
+                self.write_bytes(pfx_p, pfx_n)
+            self._write_repeat_byte(fill_byte, marg)
+            self.write_bytes(body_p, body_n)
+        elif align == 0:
+            if pfx_n > 0:
+                self.write_bytes(pfx_p, pfx_n)
+            self.write_bytes(body_p, body_n)
+            self._write_repeat_byte(fill_byte, marg)
+        elif align == 1:
+            self._write_repeat_byte(fill_byte, marg)
+            if pfx_n > 0:
+                self.write_bytes(pfx_p, pfx_n)
+            self.write_bytes(body_p, body_n)
+        else:
+            var lpad = marg >> 1
+            self._write_repeat_byte(fill_byte, lpad)
+            if pfx_n > 0:
+                self.write_bytes(pfx_p, pfx_n)
+            self.write_bytes(body_p, body_n)
+            self._write_repeat_byte(fill_byte, marg - lpad)
+
+    @always_inline
+    def write_int_fmt(
+        mut self,
+        v: Int,
+        base: Int,
+        upper: Bool,
+        alt: Bool,
+        sign_mode: Int,
+        align: Int,
+        fill_byte: UInt8,
+        width: Int,
+    ):
+        var pfx = stack_allocation[4, UInt8]()
+        var pfx_n = 0
         var neg = v < 0
+        if neg:
+            pfx[unsafe_offset=pfx_n] = 45
+            pfx_n += 1
+        elif sign_mode == 1:
+            pfx[unsafe_offset=pfx_n] = 43
+            pfx_n += 1
+        elif sign_mode == 2:
+            pfx[unsafe_offset=pfx_n] = 32
+            pfx_n += 1
+        if alt and base != 10:
+            pfx[unsafe_offset=pfx_n] = 48
+            pfx_n += 1
+            if base == 16:
+                pfx[unsafe_offset=pfx_n] = 88 if upper else 120
+            elif base == 8:
+                pfx[unsafe_offset=pfx_n] = 111
+            else:
+                pfx[unsafe_offset=pfx_n] = 98
+            pfx_n += 1
+        var d = stack_allocation[72, UInt8]()
         var uv = (UInt64(-1 - v) + 1) if neg else UInt64(v)
-        var idx = 80
+        var idx = 72
+        var ub = UInt64(base)
+        var alpha_base = 55 if upper else 87
         if uv == 0:
             idx -= 1
             d[unsafe_offset=idx] = 48
         else:
             while uv > 0:
                 idx -= 1
-                d[unsafe_offset=idx] = UInt8(48 + Int(uv % 10))
-                uv //= 10
-        var dig_len = 80 - idx
-        var pad = width - dig_len - (1 if neg else 0)
-        if pad > 0:
-            for _ in range(pad):
-                idx -= 1
-                d[unsafe_offset=idx] = 48
-        if neg:
-            idx -= 1
-            d[unsafe_offset=idx] = 45
-        self.write_bytes(d.unsafe_offset(idx), 80 - idx)
+                var rem = Int(uv % ub)
+                d[unsafe_offset=idx] = UInt8(48 + rem if rem < 10 else alpha_base + rem)
+                uv //= ub
+        self._write_padded_token(d.unsafe_offset(idx), 72 - idx, pfx, pfx_n, align, fill_byte, width)
 
     @always_inline
-    def write_float(mut self, val: Float64, fmt_code: UInt8 = 114, prec: Int = 0, flags: Int = 2) raises:
+    def write_int_zpad(mut self, v: Int, width: Int):
+        self.write_int_fmt(v, 10, False, False, 0, 3, 48, width)
+
+    @always_inline
+    def write_float_fmt(
+        mut self,
+        val: Float64,
+        fmt_code: UInt8,
+        prec: Int,
+        flags: Int,
+        sign_mode: Int,
+        align: Int,
+        fill_byte: UInt8,
+        width: Int,
+    ) raises:
         var cptr = external_call[
             "PyOS_double_to_string",
             Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]],
@@ -2285,9 +2403,50 @@ struct _ByteBuf(Sized, Movable):
             raise Error("MemoryError")
         var rp = cptr.unsafe_value()
         var slen = external_call["strlen", Int](rp)
-        if slen > 0:
-            self.write_bytes(rp, slen)
+        var pfx = stack_allocation[2, UInt8]()
+        var pfx_n = 0
+        var body_off = 0
+        if slen > 0 and rp[unsafe_offset=0] == 45:
+            pfx[unsafe_offset=0] = 45
+            pfx_n = 1
+            body_off = 1
+        elif sign_mode == 1:
+            pfx[unsafe_offset=0] = 43
+            pfx_n = 1
+        elif sign_mode == 2:
+            pfx[unsafe_offset=0] = 32
+            pfx_n = 1
+        self._write_padded_token(rp.unsafe_offset(body_off), slen - body_off, pfx, pfx_n, align, fill_byte, width)
         external_call["PyMem_Free", NoneType](rp)
+
+    @always_inline
+    def write_float(mut self, val: Float64, fmt_code: UInt8 = 114, prec: Int = 0, flags: Int = 2) raises:
+        self.write_float_fmt(val, fmt_code, prec, flags, 0, 1, 32, 0)
+
+    @always_inline
+    def write_str_fmt(mut self, s: StringSlice, width: Int, align: Int, fill_byte: UInt8):
+        var sp = s.unsafe_ptr()
+        var blen = s.byte_length()
+        if width <= 0:
+            self.write_bytes(sp, blen)
+            _ = s
+            return
+        var cp_len = _utf8_count_cps(sp, 0, blen)
+        var marg = width - cp_len
+        if marg <= 0:
+            self.write_bytes(sp, blen)
+        elif align == 0:
+            self.write_bytes(sp, blen)
+            self._write_repeat_byte(fill_byte, marg)
+        elif align == 1:
+            self._write_repeat_byte(fill_byte, marg)
+            self.write_bytes(sp, blen)
+        else:
+            var lpad = marg >> 1
+            self._write_repeat_byte(fill_byte, lpad)
+            self.write_bytes(sp, blen)
+            self._write_repeat_byte(fill_byte, marg - lpad)
+        _ = s
 
     @always_inline
     def to_string(self) -> String:
@@ -4682,6 +4841,17 @@ def _py_list_pop[T: Copyable & Movable](mut xs: List[T], has_idx: Bool, idx_in: 
     return xs.pop(idx)
 
 @always_inline
+def _py_list_repeat[T: Copyable](val: T, count: Int) raises -> List[T]:
+    if count <= 0:
+        return List[T]()
+    if count > 67108864:
+        raise Error("MemoryError")
+    var out = List[T](capacity=count)
+    for _ in range(count):
+        out.append(val.copy())
+    return out^
+
+@always_inline
 def _py_list_reverse[T: Copyable & Movable](mut xs: List[T]):
     xs.reverse()
 
@@ -6707,6 +6877,11 @@ class MojoASTTranspiler:
                 or (rt in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint") and lt in ("Int", "Bool"))
             ):
                 return "String"
+            if isinstance(node.op, ast.Mult):
+                if isinstance(node.left, ast.List) and len(node.left.elts) == 1 and rt in ("Int", "Bool") and lt and lt.startswith("List["):
+                    return lt
+                if isinstance(node.right, ast.List) and len(node.right.elts) == 1 and lt in ("Int", "Bool") and rt and rt.startswith("List["):
+                    return rt
             if lt in ("Int", "Bool", None) and rt in ("Int", "Bool", None):
                 return "Int"
             return lt or rt
@@ -6779,12 +6954,14 @@ class MojoASTTranspiler:
                 fn_id = node.func.id
                 if fn_id in ("bool", "any", "all"):
                     return "Bool"
-                if fn_id in ("int", "len", "ord"):
+                if fn_id in ("int", "len", "ord", "round"):
                     return "Int"
                 if fn_id == "float":
                     return "Float64"
-                if fn_id in ("str", "chr"):
+                if fn_id in ("str", "chr", "hex", "bin", "oct"):
                     return "String"
+                if fn_id == "divmod":
+                    return "Tuple[Int, Int]"
                 if fn_id == "pow" and len(node.args) == 2 and not node.keywords:
                     return self._infer_expr_mojo_type(ast.BinOp(left=node.args[0], op=ast.Pow(), right=node.args[1]))
                 if fn_id == "abs" and node.args:
@@ -9405,8 +9582,10 @@ def _fc_{func_def.name}(
             self._pre_stmt_lines.append(f"{ind}{buf_v}.write_lit({repr(s_lit)}.as_bytes().unsafe_ptr(), {len(bs)})")
 
     @staticmethod
-    def _parse_fstring_spec(part: ast.FormattedValue, vt: str) -> Optional[Tuple[str, int]]:
+    def _parse_fstring_spec(part: ast.FormattedValue, vt: str) -> Optional[Tuple]:
         if part.format_spec is None:
+            return None
+        if isinstance(part.format_spec, ast.JoinedStr) and not part.format_spec.values:
             return None
         if not (isinstance(part.format_spec, ast.JoinedStr) and len(part.format_spec.values) == 1):
             raise ASTTranspileError("Dynamic f-string format specs require Python fallback")
@@ -9414,24 +9593,82 @@ def _fc_{func_def.name}(
         if not (isinstance(sp_node, ast.Constant) and isinstance(sp_node.value, str)):
             raise ASTTranspileError("Dynamic f-string format specs require Python fallback")
         spec = sp_node.value
+        if spec == "":
+            return None
+        align_map = {"<": 0, ">": 1, "^": 2, "=": 3}
+        if vt in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+            m_s = re.fullmatch(r"(?:([\x20-\x7e])?([<>^]))?(\d{1,3})?s?", spec)
+            if m_s is None:
+                raise ASTTranspileError(f"Unsupported str format spec '{spec}'")
+            fill_b = ord(m_s.group(1)) if m_s.group(1) is not None else 32
+            al = align_map[m_s.group(2)] if m_s.group(2) is not None else 0
+            w = int(m_s.group(3)) if m_s.group(3) is not None else 0
+            if w > 512:
+                raise ASTTranspileError("Format width > 512 requires Python fallback")
+            return ("str", w, al, fill_b)
+        if vt in ("Int", "Bool"):
+            m_i = re.fullmatch(r"(?:([\x20-\x7e])?([<>^=]))?([+\- ])?(#)?(0)?(\d{1,3})?([dxXob])?", spec)
+            if m_i is None:
+                raise ASTTranspileError(f"Unsupported int/bool format spec '{spec}'")
+            f_ch, a_ch, s_ch, alt_ch, z_ch, w_str, tp_ch = m_i.groups()
+            w = int(w_str) if w_str is not None else 0
+            if w > 512:
+                raise ASTTranspileError("Format width > 512 requires Python fallback")
+            tp = tp_ch or "d"
+            base = {"d": 10, "x": 16, "X": 16, "o": 8, "b": 2}[tp]
+            upper = (tp == "X")
+            alt = (alt_ch is not None)
+            if alt and tp == "d":
+                raise ASTTranspileError("Alternate form (#) not allowed with integer format 'd'")
+            sign_mode = 1 if s_ch == "+" else (2 if s_ch == " " else 0)
+            if a_ch is not None:
+                al = align_map[a_ch]
+                fill_b = ord(f_ch) if f_ch is not None else 32
+            elif z_ch is not None:
+                al = 3
+                fill_b = 48
+            else:
+                al = 1
+                fill_b = 32
+            return ("int", base, upper, alt, sign_mode, al, fill_b, w)
         if vt == "Float64":
-            m_f = re.fullmatch(r"\.(\d{1,2})f", spec)
-            if m_f is not None:
-                prec = int(m_f.group(1))
-                if 0 <= prec <= 50:
-                    return ("f", prec)
-        elif vt == "Int":
-            m_d = re.fullmatch(r"0(\d{1,2})d", spec)
-            if m_d is not None:
-                w = int(m_d.group(1))
-                if 1 <= w <= 64:
-                    return ("zpad", w)
+            m_f = re.fullmatch(r"(?:([\x20-\x7e])?([<>^=]))?([+\- ])?(0)?(\d{1,3})?(?:\.(\d{1,2}))?([fFeEgG])?", spec)
+            if m_f is None:
+                raise ASTTranspileError(f"Unsupported float format spec '{spec}'")
+            f_ch, a_ch, s_ch, z_ch, w_str, p_str, tp_ch = m_f.groups()
+            w = int(w_str) if w_str is not None else 0
+            if w > 512:
+                raise ASTTranspileError("Format width > 512 requires Python fallback")
+            sign_mode = 1 if s_ch == "+" else (2 if s_ch == " " else 0)
+            if a_ch is not None:
+                al = align_map[a_ch]
+                fill_b = ord(f_ch) if f_ch is not None else 32
+            elif z_ch is not None:
+                al = 3
+                fill_b = 48
+            else:
+                al = 1
+                fill_b = 32
+            if tp_ch is None:
+                if p_str is not None:
+                    prec = max(1, int(p_str))
+                    fmt_c, flags = ord("g"), 2
+                else:
+                    prec, fmt_c, flags = 0, ord("r"), 2
+            else:
+                prec = int(p_str) if p_str is not None else 6
+                if tp_ch in ("g", "G"):
+                    prec = max(1, prec)
+                if prec > 50:
+                    raise ASTTranspileError("Float precision > 50 requires Python fallback")
+                fmt_c, flags = ord(tp_ch), 0
+            return ("float", fmt_c, prec, flags, sign_mode, al, fill_b, w)
         raise ASTTranspileError(f"Unsupported f-string format spec '{spec}' for type '{vt}'")
 
     def _emit_bytebuf_write_expr(
-        self, buf_v: str, vnode: ast.expr, vt: str, ind: str, fmt_spec: Optional[Tuple[str, int]] = None
+        self, buf_v: str, vnode: ast.expr, vt: str, ind: str, fmt_spec: Optional[Tuple] = None
     ) -> None:
-        if (
+        if fmt_spec is None and (
             isinstance(vnode, ast.Call)
             and isinstance(vnode.func, ast.Attribute)
             and vnode.func.attr in ("lower", "upper")
@@ -9467,11 +9704,15 @@ def _fc_{func_def.name}(
                 r_sl = self._emit_utf8_slice_expr(rec)
                 self._pre_stmt_lines.append(f"{ind}_utf8_write_ascii_case({buf_v}, {r_sl}, {to_up})")
                 return
-        if vt in ("String", "_PyStr", "_ByteSpan", "_StrView"):
+        if vt in ("String", "_PyStr", "_ByteSpan", "_StrView") and fmt_spec is None:
             sv_c = self._emit_strview_chain(vnode)
             if sv_c is not None:
                 self._pre_stmt_lines.append(f"{ind}{buf_v}.write_strview({sv_c})")
                 return
+        if fmt_spec is not None and fmt_spec[0] == "str" and fmt_spec[1] > 0:
+            s_sl = self._emit_utf8_slice_expr(vnode)
+            self._pre_stmt_lines.append(f"{ind}{buf_v}.write_str_fmt({s_sl}, {fmt_spec[1]}, {fmt_spec[2]}, UInt8({fmt_spec[3]}))")
+            return
         vc = self.visit_expr(vnode)
         if vt == "_StrView":
             self._pre_stmt_lines.append(f"{ind}{buf_v}.write_strview({vc})")
@@ -9484,17 +9725,29 @@ def _fc_{func_def.name}(
         elif vt == "Codepoint":
             self._pre_stmt_lines.append(f"{ind}{buf_v}.write_cp({vc})")
         elif vt == "Int":
-            if fmt_spec is not None and fmt_spec[0] == "zpad":
-                self._pre_stmt_lines.append(f"{ind}{buf_v}.write_int_zpad({vc}, {fmt_spec[1]})")
+            if fmt_spec is not None and fmt_spec[0] == "int":
+                _, b, up, alt, sm, al, fb, w = fmt_spec
+                self._pre_stmt_lines.append(
+                    f"{ind}{buf_v}.write_int_fmt({vc}, {b}, {up}, {alt}, {sm}, {al}, UInt8({fb}), {w})"
+                )
             else:
                 self._pre_stmt_lines.append(f"{ind}{buf_v}.write_int({vc})")
         elif vt == "Float64":
-            if fmt_spec is not None and fmt_spec[0] == "f":
-                self._pre_stmt_lines.append(f"{ind}{buf_v}.write_float({vc}, UInt8(102), {fmt_spec[1]}, 0)")
+            if fmt_spec is not None and fmt_spec[0] == "float":
+                _, fc, pr, flg, sm, al, fb, w = fmt_spec
+                self._pre_stmt_lines.append(
+                    f"{ind}{buf_v}.write_float_fmt({vc}, UInt8({fc}), {pr}, {flg}, {sm}, {al}, UInt8({fb}), {w})"
+                )
             else:
                 self._pre_stmt_lines.append(f"{ind}{buf_v}.write_float({vc}, UInt8(114), 0, 2)")
         else:
-            self._pre_stmt_lines.append(f"{ind}{buf_v}.write_bool({vc})")
+            if fmt_spec is not None and fmt_spec[0] == "int":
+                _, b, up, alt, sm, al, fb, w = fmt_spec
+                self._pre_stmt_lines.append(
+                    f"{ind}{buf_v}.write_int_fmt((1 if {vc} else 0), {b}, {up}, {alt}, {sm}, {al}, UInt8({fb}), {w})"
+                )
+            else:
+                self._pre_stmt_lines.append(f"{ind}{buf_v}.write_bool({vc})")
 
     def _emit_iter_lowered(
         self,
@@ -12078,6 +12331,24 @@ def _fc_{func_def.name}(
                     lc = self.visit_expr(node.left)
                     cnt_c = f"(1 if {lc} else 0)" if lt_bin == "Bool" else lc
                     return f"_py_str_mul({s_sl}, {cnt_c})"
+                list_rep_pair = None
+                if isinstance(node.left, ast.List) and len(node.left.elts) == 1 and rt_bin in ("Int", "Bool"):
+                    list_rep_pair = (node.left.elts[0], node.right, rt_bin)
+                elif isinstance(node.right, ast.List) and len(node.right.elts) == 1 and lt_bin in ("Int", "Bool"):
+                    list_rep_pair = (node.right.elts[0], node.left, lt_bin)
+                if list_rep_pair is not None:
+                    elt_n, cnt_n, cnt_t = list_rep_pair
+                    et_raw = self._infer_expr_mojo_type(elt_n)
+                    if et_raw not in ("Int", "Float64", "Bool", "String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                        raise ASTTranspileError(f"Unsupported element type '{et_raw}' for list repetition")
+                    ec = self.visit_expr(elt_n)
+                    if et_raw in ("_PyStr", "_ByteSpan", "_StrView"):
+                        ec = f"{ec}.to_string()"
+                    elif et_raw == "Codepoint":
+                        ec = f"String({ec})"
+                    cc = self.visit_expr(cnt_n)
+                    cnt_c = f"(1 if {cc} else 0)" if cnt_t == "Bool" else cc
+                    return f"_py_list_repeat({ec}, {cnt_c})"
             left = self.visit_expr(node.left)
             right = self.visit_expr(node.right)
             if isinstance(node.op, ast.Add) and (
@@ -12802,6 +13073,32 @@ def _fc_{func_def.name}(
                     return f"_py_ord({args[0]})"
                 elif fn_name == "chr":
                     return f"_py_chr({', '.join(args)})"
+                elif fn_name == "round":
+                    if node.keywords or len(node.args) != 1:
+                        raise ASTTranspileError("2-arg or keyword round() requires Python fallback")
+                    at = self._infer_expr_mojo_type(node.args[0])
+                    if at not in ("Int", "Bool", "Float64"):
+                        raise ASTTranspileError(f"Unsupported operand type '{at}' for round()")
+                    return f"_checked_round({args[0]})"
+                elif fn_name == "divmod":
+                    if node.keywords or len(node.args) != 2:
+                        raise ASTTranspileError("divmod() expects 2 positional arguments")
+                    at0 = self._infer_expr_mojo_type(node.args[0])
+                    at1 = self._infer_expr_mojo_type(node.args[1])
+                    if at0 not in ("Int", "Bool") or at1 not in ("Int", "Bool"):
+                        raise ASTTranspileError("Floating or unsupported divmod() requires Python fallback")
+                    c0 = f"(1 if {args[0]} else 0)" if at0 == "Bool" else args[0]
+                    c1 = f"(1 if {args[1]} else 0)" if at1 == "Bool" else args[1]
+                    return f"_checked_divmod({c0}, {c1})"
+                elif fn_name in ("hex", "bin", "oct"):
+                    if node.keywords or len(node.args) != 1:
+                        raise ASTTranspileError(f"{fn_name}() expects 1 positional argument")
+                    at = self._infer_expr_mojo_type(node.args[0])
+                    if at not in ("Int", "Bool"):
+                        raise ASTTranspileError(f"Unsupported operand type '{at}' for {fn_name}()")
+                    vi = f"(1 if {args[0]} else 0)" if at == "Bool" else args[0]
+                    base = {"hex": 16, "bin": 2, "oct": 8}[fn_name]
+                    return f"_capi_format_int_spec({vi}, {base}, False, True, 0, 1, UInt8(32), 0)"
                 elif fn_name == "pow":
                     if node.keywords or len(node.args) != 2:
                         raise ASTTranspileError("pow() expects 2 positional arguments")
@@ -13523,25 +13820,38 @@ def _fc_{func_def.name}(
                     raise ASTTranspileError("Unsupported f-string component")
             if not spec_parts:
                 return 'String("")'
+            def _fmt_single_part(vnode: ast.expr, vt: str, fspec: Optional[Tuple]) -> str:
+                if fspec is not None and fspec[0] == "str" and fspec[1] > 0:
+                    s_sl = self._emit_utf8_slice_expr(vnode)
+                    return f"_capi_format_str_spec({s_sl}, {fspec[1]}, {fspec[2]}, UInt8({fspec[3]}))"
+                vc = self.visit_expr(vnode)
+                if vt == "String":
+                    return vc
+                if vt in ("_PyStr", "_ByteSpan", "_StrView"):
+                    return f"{vc}.to_string()"
+                if vt == "Codepoint":
+                    return f"String({vc})"
+                if vt == "Int":
+                    if fspec is not None and fspec[0] == "int":
+                        _, b, up, alt, sm, al, fb, w = fspec
+                        return f"_capi_format_int_spec({vc}, {b}, {up}, {alt}, {sm}, {al}, UInt8({fb}), {w})"
+                    return f"String({vc})"
+                if vt == "Float64":
+                    if fspec is not None and fspec[0] == "float":
+                        _, fc, pr, flg, sm, al, fb, w = fspec
+                        return f"_capi_format_float_spec({vc}, UInt8({fc}), {pr}, {flg}, {sm}, {al}, UInt8({fb}), {w})"
+                    return f"_capi_format_float({vc}, UInt8(114), 0, 2)"
+                if fspec is not None and fspec[0] == "int":
+                    _, b, up, alt, sm, al, fb, w = fspec
+                    return f"_capi_format_int_spec((1 if {vc} else 0), {b}, {up}, {alt}, {sm}, {al}, UInt8({fb}), {w})"
+                return f"(String('True') if {vc} else String('False'))"
+
             if len(spec_parts) == 1:
                 sp0 = spec_parts[0]
                 if sp0[0] == "lit":
                     return f"String({repr(sp0[1])})"
-                vt0, fspec0 = sp0[2], sp0[3]
-                vc0 = self.visit_expr(sp0[1])
-                if vt0 in ("_PyStr", "_ByteSpan", "_StrView"):
-                    return f"String({vc0}.to_string())"
-                if vt0 == "Int":
-                    if fspec0 is not None and fspec0[0] == "zpad":
-                        return f"_capi_format_int_zpad({vc0}, {fspec0[1]})"
-                    return f"String({vc0})"
-                if vt0 == "Float64":
-                    if fspec0 is not None and fspec0[0] == "f":
-                        return f"_capi_format_float({vc0}, UInt8(102), {fspec0[1]}, 0)"
-                    return f"_capi_format_float({vc0}, UInt8(114), 0, 2)"
-                if vt0 == "Bool":
-                    return f"String(String('True') if {vc0} else String('False'))"
-                return f"String({vc0})"
+                res0 = _fmt_single_part(sp0[1], sp0[2], sp0[3])
+                return res0 if res0.startswith("String(") else f"String({res0})" if sp0[2] in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint") and sp0[3] is None else res0
             if self._no_pre_stmt_depth == 0:
                 ind = self.indent()
                 buf_v = self._next_tmp("_fb")
@@ -13559,26 +13869,7 @@ def _fc_{func_def.name}(
                 if sp[0] == "lit":
                     pieces.append(f"String({repr(sp[1])})")
                 else:
-                    vc = self.visit_expr(sp[1])
-                    vt, fspec = sp[2], sp[3]
-                    if vt == "String":
-                        pieces.append(vc)
-                    elif vt in ("_PyStr", "_ByteSpan", "_StrView"):
-                        pieces.append(f"{vc}.to_string()")
-                    elif vt == "Codepoint":
-                        pieces.append(f"String({vc})")
-                    elif vt == "Int":
-                        if fspec is not None and fspec[0] == "zpad":
-                            pieces.append(f"_capi_format_int_zpad({vc}, {fspec[1]})")
-                        else:
-                            pieces.append(f"String({vc})")
-                    elif vt == "Float64":
-                        if fspec is not None and fspec[0] == "f":
-                            pieces.append(f"_capi_format_float({vc}, UInt8(102), {fspec[1]}, 0)")
-                        else:
-                            pieces.append(f"_capi_format_float({vc}, UInt8(114), 0, 2)")
-                    else:
-                        pieces.append(f"(String('True') if {vc} else String('False'))")
+                    pieces.append(_fmt_single_part(sp[1], sp[2], sp[3]))
             if len(pieces) == 2:
                 return f"({pieces[0]} + {pieces[1]})"
             return f'_str_join(String(""), [{", ".join(pieces)}])'

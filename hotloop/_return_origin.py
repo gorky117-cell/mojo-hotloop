@@ -660,6 +660,11 @@ class ReturnOrigin:
             if left==right=="str" and isinstance(node.op, ast.Add): return "str"
             if isinstance(node.op, ast.Mult) and ((left == "str" and right in ("int", "bool")) or (right == "str" and left in ("int", "bool"))):
                 return "str"
+            if isinstance(node.op, ast.Mult):
+                if left and left.startswith("list[") and right in ("int", "bool"):
+                    return left
+                if right and right.startswith("list[") and left in ("int", "bool"):
+                    return right
             if left in ("int","float") and right in ("int","float"):
                 return "float" if "float" in (left,right) or isinstance(node.op,ast.Div) else "int"
         if isinstance(node,ast.Subscript):
@@ -741,7 +746,9 @@ class ReturnOrigin:
                         return "int"
             if node.func.id == "pow" and len(node.args) == 2 and not node.keywords:
                 return self.expression_type(ast.BinOp(left=node.args[0], op=ast.Pow(), right=node.args[1]))
-            if node.func.id=="chr": return "str"
+            if node.func.id in ("str", "chr", "hex", "bin", "oct"): return "str"
+            if node.func.id == "round": return "int"
+            if node.func.id == "divmod": return "tuple[int, int]"
             if node.func.id == "sorted" and node.args:
                 arg0 = node.args[0]
                 if isinstance(arg0, ast.GeneratorExp):
@@ -848,6 +855,10 @@ class ReturnOrigin:
                 if self.expression_type(node) != "str":
                     res.add(UNKNOWN)
                 return res
+            if left and left.startswith("list[") and isinstance(node.op, ast.Mult):
+                return self.origins(node.left)
+            if right and right.startswith("list[") and isinstance(node.op, ast.Mult):
+                return self.origins(node.right)
             return set()
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
@@ -858,7 +869,9 @@ class ReturnOrigin:
                     return set()
                 if name == "float" and node.args and self.expression_type(node.args[0]) in ("str", "int"):
                     return set()
-                if name in {"len", "range", "ord", "chr", "bool", "any", "all"}:
+                if name == "round" and len(node.args) == 1 and not node.keywords:
+                    return self.origins(node.args[0]) if self.expression_type(node.args[0]) == "int" else set()
+                if name in {"len", "range", "ord", "chr", "bool", "any", "all", "divmod", "hex", "bin", "oct"}:
                     return set()
                 if name == "sum":
                     if len(node.args) <= 1:
@@ -992,6 +1005,8 @@ class ReturnOrigin:
             return "container",node
         if isinstance(node,ast.IfExp):
             return "ifexp",node
+        if isinstance(node,ast.Call) and isinstance(node.func,ast.Name) and node.func.id=="round" and len(node.args)==1 and not node.keywords and self.expression_type(node.args[0])=="int":
+            return self.descriptor(node.args[0])
         if isinstance(node,ast.Call) and isinstance(node.func,ast.Name) and node.func.id in self.summaries:
             return "helper",node
         if (
