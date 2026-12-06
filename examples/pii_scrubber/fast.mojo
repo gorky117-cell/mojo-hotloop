@@ -1033,32 +1033,122 @@ struct _ByteBuf(Sized, Movable):
         self.write_bytes(d.unsafe_offset(idx), 24 - idx)
 
     @always_inline
-    def write_int_zpad(mut self, v: Int, width: Int):
-        var d = stack_allocation[80, UInt8]()
+    def _write_repeat_byte(mut self, b: UInt8, count: Int):
+        if count <= 0:
+            return
+        if self._len + count > self._cap:
+            self._grow(count)
+        var dst = self._ptr.unsafe_offset(self._len)
+        for k in range(count):
+            dst[unsafe_offset=k] = b
+        self._len += count
+
+    @always_inline
+    def _write_padded_token(
+        mut self,
+        body_p: UnsafePointer[UInt8, _],
+        body_n: Int,
+        pfx_p: UnsafePointer[UInt8, _],
+        pfx_n: Int,
+        align: Int,
+        fill_byte: UInt8,
+        width: Int,
+    ):
+        var marg = width - (pfx_n + body_n)
+        if marg <= 0:
+            if pfx_n > 0:
+                self.write_bytes(pfx_p, pfx_n)
+            self.write_bytes(body_p, body_n)
+            return
+        if align == 3:
+            if pfx_n > 0:
+                self.write_bytes(pfx_p, pfx_n)
+            self._write_repeat_byte(fill_byte, marg)
+            self.write_bytes(body_p, body_n)
+        elif align == 0:
+            if pfx_n > 0:
+                self.write_bytes(pfx_p, pfx_n)
+            self.write_bytes(body_p, body_n)
+            self._write_repeat_byte(fill_byte, marg)
+        elif align == 1:
+            self._write_repeat_byte(fill_byte, marg)
+            if pfx_n > 0:
+                self.write_bytes(pfx_p, pfx_n)
+            self.write_bytes(body_p, body_n)
+        else:
+            var lpad = marg >> 1
+            self._write_repeat_byte(fill_byte, lpad)
+            if pfx_n > 0:
+                self.write_bytes(pfx_p, pfx_n)
+            self.write_bytes(body_p, body_n)
+            self._write_repeat_byte(fill_byte, marg - lpad)
+
+    @always_inline
+    def write_int_fmt(
+        mut self,
+        v: Int,
+        base: Int,
+        upper: Bool,
+        alt: Bool,
+        sign_mode: Int,
+        align: Int,
+        fill_byte: UInt8,
+        width: Int,
+    ):
+        var pfx = stack_allocation[4, UInt8]()
+        var pfx_n = 0
         var neg = v < 0
+        if neg:
+            pfx[unsafe_offset=pfx_n] = 45
+            pfx_n += 1
+        elif sign_mode == 1:
+            pfx[unsafe_offset=pfx_n] = 43
+            pfx_n += 1
+        elif sign_mode == 2:
+            pfx[unsafe_offset=pfx_n] = 32
+            pfx_n += 1
+        if alt and base != 10:
+            pfx[unsafe_offset=pfx_n] = 48
+            pfx_n += 1
+            if base == 16:
+                pfx[unsafe_offset=pfx_n] = 88 if upper else 120
+            elif base == 8:
+                pfx[unsafe_offset=pfx_n] = 111
+            else:
+                pfx[unsafe_offset=pfx_n] = 98
+            pfx_n += 1
+        var d = stack_allocation[72, UInt8]()
         var uv = (UInt64(-1 - v) + 1) if neg else UInt64(v)
-        var idx = 80
+        var idx = 72
+        var ub = UInt64(base)
+        var alpha_base = 55 if upper else 87
         if uv == 0:
             idx -= 1
             d[unsafe_offset=idx] = 48
         else:
             while uv > 0:
                 idx -= 1
-                d[unsafe_offset=idx] = UInt8(48 + Int(uv % 10))
-                uv //= 10
-        var dig_len = 80 - idx
-        var pad = width - dig_len - (1 if neg else 0)
-        if pad > 0:
-            for _ in range(pad):
-                idx -= 1
-                d[unsafe_offset=idx] = 48
-        if neg:
-            idx -= 1
-            d[unsafe_offset=idx] = 45
-        self.write_bytes(d.unsafe_offset(idx), 80 - idx)
+                var rem = Int(uv % ub)
+                d[unsafe_offset=idx] = UInt8(48 + rem if rem < 10 else alpha_base + rem)
+                uv //= ub
+        self._write_padded_token(d.unsafe_offset(idx), 72 - idx, pfx, pfx_n, align, fill_byte, width)
 
     @always_inline
-    def write_float(mut self, val: Float64, fmt_code: UInt8 = 114, prec: Int = 0, flags: Int = 2) raises:
+    def write_int_zpad(mut self, v: Int, width: Int):
+        self.write_int_fmt(v, 10, False, False, 0, 3, 48, width)
+
+    @always_inline
+    def write_float_fmt(
+        mut self,
+        val: Float64,
+        fmt_code: UInt8,
+        prec: Int,
+        flags: Int,
+        sign_mode: Int,
+        align: Int,
+        fill_byte: UInt8,
+        width: Int,
+    ) raises:
         var cptr = external_call[
             "PyOS_double_to_string",
             Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]],
@@ -1068,9 +1158,50 @@ struct _ByteBuf(Sized, Movable):
             raise Error("MemoryError")
         var rp = cptr.unsafe_value()
         var slen = external_call["strlen", Int](rp)
-        if slen > 0:
-            self.write_bytes(rp, slen)
+        var pfx = stack_allocation[2, UInt8]()
+        var pfx_n = 0
+        var body_off = 0
+        if slen > 0 and rp[unsafe_offset=0] == 45:
+            pfx[unsafe_offset=0] = 45
+            pfx_n = 1
+            body_off = 1
+        elif sign_mode == 1:
+            pfx[unsafe_offset=0] = 43
+            pfx_n = 1
+        elif sign_mode == 2:
+            pfx[unsafe_offset=0] = 32
+            pfx_n = 1
+        self._write_padded_token(rp.unsafe_offset(body_off), slen - body_off, pfx, pfx_n, align, fill_byte, width)
         external_call["PyMem_Free", NoneType](rp)
+
+    @always_inline
+    def write_float(mut self, val: Float64, fmt_code: UInt8 = 114, prec: Int = 0, flags: Int = 2) raises:
+        self.write_float_fmt(val, fmt_code, prec, flags, 0, 1, 32, 0)
+
+    @always_inline
+    def write_str_fmt(mut self, s: StringSlice, width: Int, align: Int, fill_byte: UInt8):
+        var sp = s.unsafe_ptr()
+        var blen = s.byte_length()
+        if width <= 0:
+            self.write_bytes(sp, blen)
+            _ = s
+            return
+        var cp_len = _utf8_count_cps(sp, 0, blen)
+        var marg = width - cp_len
+        if marg <= 0:
+            self.write_bytes(sp, blen)
+        elif align == 0:
+            self.write_bytes(sp, blen)
+            self._write_repeat_byte(fill_byte, marg)
+        elif align == 1:
+            self._write_repeat_byte(fill_byte, marg)
+            self.write_bytes(sp, blen)
+        else:
+            var lpad = marg >> 1
+            self._write_repeat_byte(fill_byte, lpad)
+            self.write_bytes(sp, blen)
+            self._write_repeat_byte(fill_byte, marg - lpad)
+        _ = s
 
     @always_inline
     def to_string(self) -> String:
@@ -1088,6 +1219,33 @@ struct _ByteBuf(Sized, Movable):
             external_call["PyErr_Clear", NoneType]()
             return _raise_pyobj_err("MemoryError")
         return el
+
+@always_inline
+def _utf8_count_cps(ptr: UnsafePointer[UInt8, _], start_b: Int, end_b: Int) -> Int:
+    var n = end_b - start_b
+    if n <= 0:
+        return 0
+    var p = ptr.unsafe_offset(start_b)
+    var cnt: Int = 0
+    var i: Int = 0
+    while i + 224 <= n:
+        var acc = SIMD[DType.uint8, 32](0)
+        for _k in range(7):
+            var v = p.unsafe_load[width=32](i)
+            var lead = (v & 0xC0).ne(0x80)
+            acc += lead.select(SIMD[DType.uint8, 32](1), SIMD[DType.uint8, 32](0))
+            i += 32
+        cnt += Int(acc.reduce_add())
+    while i + 32 <= n:
+        var v = p.unsafe_load[width=32](i)
+        var lead = (v & 0xC0).ne(0x80)
+        cnt += Int(lead.select(SIMD[DType.uint8, 32](1), SIMD[DType.uint8, 32](0)).reduce_add())
+        i += 32
+    while i < n:
+        if (p[unsafe_offset=i] & 0xC0) != 0x80:
+            cnt += 1
+        i += 1
+    return cnt
 
 @no_inline
 def _capi_unbox_utf8_slow(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
