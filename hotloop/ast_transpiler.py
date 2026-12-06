@@ -7867,12 +7867,13 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
         plan = self.return_origins.get(func_def.name)
         coll_indices = {i for _, _, _, _, i in safe_coll_args}
         returns_coll = plan is not None and bool(plan.returned & coll_indices)
+        has_loop_for_ptr = any(isinstance(n, (ast.For, ast.While)) for n in ast.walk(func_def))
         can_use_ptr = (
             bool(safe_coll_args)
             and ret_elem_type is None
             and ret_mojo_type in ("Float64", "Int", "Bool")
             and (plan is None or not plan.reason)
-            and (not returns_coll or bool(plan is not None and plan.scalar))
+            and (not returns_coll or (bool(plan is not None and plan.scalar) and has_loop_for_ptr))
         )
         if can_use_ptr and len(args) == 1 and len(safe_coll_args) == 1:
             self.ptr_single_arg_funcs[func_def.name] = "Float64" if safe_coll_args[0][3] == "float" else "Int"
