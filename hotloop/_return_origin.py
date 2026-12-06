@@ -7,7 +7,7 @@ UNKNOWN = -(1 << 62)
 # This release qualifies only these Python math call shapes. The table is also
 # consumed by code generation; other operations keep Python semantics.
 NATIVE_MATH_ARITIES = {"sin": 1, "cos": 1, "sqrt": 1, "log": 1, "exp": 1, "atan2": 2,
-                       "isnan": 1, "isinf": 1, "floor": 1, "ceil": 1, "trunc": 1, "fabs": 1}
+                       "isnan": 1, "isinf": 1, "trunc": 1, "fabs": 1}
 
 def native_math_call(node):
     return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
@@ -757,7 +757,7 @@ class ReturnOrigin:
             return "bool"
         if isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute):
             if isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
-                if node.func.attr in ("floor", "ceil", "trunc"):
+                if node.func.attr == "trunc":
                     return "int"
                 if node.func.attr in ("isnan", "isinf"):
                     return "bool"
@@ -877,7 +877,7 @@ class ReturnOrigin:
                                          [*node.args, *(kw.value for kw in node.keywords)]))
             if isinstance(node.func, ast.Attribute):
                 if isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
-                    if node.func.attr in ("floor", "ceil", "trunc") and len(node.args) == 1 and self.expression_type(node.args[0]) == "int":
+                    if node.func.attr == "trunc" and len(node.args) == 1 and self.expression_type(node.args[0]) == "int":
                         return self.origins(node.args[0])
                     return set()
                 if node.func.attr in ("get", "pop"):
@@ -1002,7 +1002,7 @@ class ReturnOrigin:
             if (
                 isinstance(node.func.value, ast.Name)
                 and node.func.value.id == "math"
-                and node.func.attr in ("floor", "ceil", "trunc")
+                and node.func.attr == "trunc"
                 and len(node.args) == 1
                 and self.expression_type(node.args[0]) == "int"
             ):

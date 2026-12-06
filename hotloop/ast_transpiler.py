@@ -1073,44 +1073,6 @@ def _checked_math_fabs(x: Float64) -> Float64:
     return abs(x)
 
 @always_inline
-def _checked_math_floor(x: Int) -> Int:
-    return x
-
-@always_inline
-def _checked_math_floor(x: Bool) -> Int:
-    return 1 if x else 0
-
-@always_inline
-def _checked_math_floor(x: Float64) raises -> Int:
-    if math.isnan(x):
-        return _raise_int_err("HOTLOOP_VALUE_ERROR: cannot convert float NaN to integer")
-    if math.isinf(x):
-        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: cannot convert float infinity to integer")
-    var fl = Float64(external_call["floor", c_double](c_double(x)))
-    if fl < -9223372036854775808.0 or fl >= 9223372036854775808.0:
-        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: float outside int64 range")
-    return Int(fl)
-
-@always_inline
-def _checked_math_ceil(x: Int) -> Int:
-    return x
-
-@always_inline
-def _checked_math_ceil(x: Bool) -> Int:
-    return 1 if x else 0
-
-@always_inline
-def _checked_math_ceil(x: Float64) raises -> Int:
-    if math.isnan(x):
-        return _raise_int_err("HOTLOOP_VALUE_ERROR: cannot convert float NaN to integer")
-    if math.isinf(x):
-        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: cannot convert float infinity to integer")
-    var cl = Float64(external_call["ceil", c_double](c_double(x)))
-    if cl < -9223372036854775808.0 or cl >= 9223372036854775808.0:
-        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: float outside int64 range")
-    return Int(cl)
-
-@always_inline
 def _checked_math_trunc(x: Int) -> Int:
     return x
 
@@ -6877,7 +6839,7 @@ class MojoASTTranspiler:
                 if isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
                     if node.func.attr in ("isnan", "isinf"):
                         return "Bool"
-                    if node.func.attr in ("floor", "ceil", "trunc"):
+                    if node.func.attr == "trunc":
                         return "Int"
                     return "Float64"
                 if node.func.attr in ("startswith", "endswith", "isdigit", "isalpha", "isalnum", "isascii", "isspace"):
@@ -13523,7 +13485,7 @@ def _fc_{func_def.name}(
                     if not _return_origin.native_math_call(node):
                         return "_unqualified_math()"
                     fn_name = node.func.attr
-                    if fn_name in ("floor", "ceil", "trunc"):
+                    if fn_name == "trunc":
                         args = [self.visit_expr(a) for a in node.args]
                     else:
                         args = [f"_math_operand({self.visit_expr(a)})" for a in node.args]

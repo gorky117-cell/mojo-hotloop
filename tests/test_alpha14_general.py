@@ -25,17 +25,21 @@ def quantize_buckets(vals: list[float], scale: float) -> list[int]:
     out: list[int] = []
     for v in vals:
         mag: float = math.fabs(v) * scale
-        out.append(math.floor(mag) + math.ceil(mag) + math.trunc(v))
+        out.append(math.trunc(mag) + math.trunc(v))
     return out
 
 @hotloop
-def floor_int_identity(n: int, flag: bool) -> int:
+def trunc_int_identity(n: int, flag: bool) -> int:
     if flag:
-        return math.floor(n)
-    return math.ceil(float(n) + 0.25)
+        return math.trunc(n)
+    return math.trunc(float(n) + 0.25)
 
 @hotloop
-def floor_error_probe(x: float) -> int:
+def trunc_error_probe(x: float) -> int:
+    return math.trunc(x)
+
+@hotloop
+def floor_fallback_holdout(x: float) -> int:
     return math.floor(x)
 
 @hotloop
@@ -86,7 +90,7 @@ def test_alpha14_generalization_and_holdouts(tmp_path):
     mojo_src = next(tmp_path.rglob("*.mojo")).read_text(encoding="utf-8")
 
     # Tree-shaken helpers verified present only when used
-    assert "_checked_math_floor" in mojo_src
+    assert "_checked_math_trunc" in mojo_src
     assert "_checked_math_fabs" in mojo_src
     assert "_capi_format_float" in mojo_src or "write_float" in mojo_src
     assert "_utf8_pad" in mojo_src
@@ -104,21 +108,21 @@ def test_alpha14_generalization_and_holdouts(tmp_path):
 
     # Exact int identity & precision preservation on large int > 2**53
     big_n = (1 << 55) + 7
-    res_big = mod.floor_int_identity(big_n, True)
+    res_big = mod.trunc_int_identity(big_n, True)
     assert res_big == big_n and res_big is big_n
-    assert mod.floor_int_identity._last_backend == "native"
-    assert mod.floor_int_identity(10, False) == 11
-    assert mod.floor_int_identity._last_backend == "native"
+    assert mod.trunc_int_identity._last_backend == "native"
+    assert mod.trunc_int_identity(10, False) == 10
+    assert mod.trunc_int_identity._last_backend == "native"
 
     # Math error / overflow parity (NaN -> ValueError, inf -> OverflowError, huge float -> Python fallback int)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         with pytest.raises(ValueError):
-            mod.floor_error_probe(float("nan"))
+            mod.trunc_error_probe(float("nan"))
         with pytest.raises(OverflowError):
-            mod.floor_error_probe(float("inf"))
-        assert mod.floor_error_probe(1e30) == mod.floor_error_probe._original(1e30)
-        assert mod.floor_error_probe._last_backend == "python_fallback_overflow"
+            mod.trunc_error_probe(float("inf"))
+        assert mod.trunc_error_probe(1e30) == mod.trunc_error_probe._original(1e30)
+        assert mod.trunc_error_probe._last_backend == "python_fallback_overflow"
 
     # 2. Float & zero-padded int f-strings + str(float) + capitalize() + swapcase()
     for rid, lbl, ratio, ok in [
@@ -160,18 +164,22 @@ def test_alpha14_generalization_and_holdouts(tmp_path):
         with pytest.raises(TypeError):
             mod.pad_identity_holdout("a", 5, "xy")
 
-    # Monkeypatch guard for math.floor
-    orig_floor = math.floor
+    # Monkeypatch guard for math.trunc & unqualified math.floor fallback
+    orig_trunc = math.trunc
     try:
-        math.floor = lambda _v: 777  # type: ignore[assignment]
+        math.trunc = lambda _v: 777  # type: ignore[assignment]
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
-            assert mod.floor_error_probe(3.9) == 777
-            assert mod.floor_error_probe._last_backend == "python_fallback_semantics"
+            assert mod.trunc_error_probe(3.9) == 777
+            assert mod.trunc_error_probe._last_backend == "python_fallback_semantics"
     finally:
-        math.floor = orig_floor
-    assert mod.floor_error_probe(3.9) == 3
-    assert mod.floor_error_probe._last_backend == "native"
+        math.trunc = orig_trunc
+    assert mod.trunc_error_probe(3.9) == 3
+    assert mod.trunc_error_probe._last_backend == "native"
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert mod.floor_fallback_holdout(3.9) == 3
+        assert mod.floor_fallback_holdout._last_backend == "python_fallback_semantics"
 
     # 4. Unsupported syntax holdout (set comprehension) safely falls back to Python
     with warnings.catch_warnings():
