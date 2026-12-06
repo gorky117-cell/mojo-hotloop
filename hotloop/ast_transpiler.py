@@ -4846,10 +4846,7 @@ def _py_list_repeat[T: Copyable](val: T, count: Int) raises -> List[T]:
         return List[T]()
     if count > 67108864:
         raise Error("MemoryError")
-    var out = List[T](capacity=count)
-    for _ in range(count):
-        out.append(val.copy())
-    return out^
+    return List[T](length=count, fill=val)
 
 @always_inline
 def _py_list_reverse[T: Copyable & Movable](mut xs: List[T]):
@@ -8470,24 +8467,40 @@ def _fc_{func_def.name}(
                 for seq_n, flen in self.fixed_seq_lens.items():
                     if flen >= c_stop:
                         lst.append((seq_n, -start_min, flen - c_stop))
-            elif isinstance(stop_node, ast.Name) and stop_node.id in self.seq_len_vars:
-                for seq_n in self.seq_len_vars[stop_node.id]:
-                    lst.append((seq_n, -start_min, 0))
+            elif isinstance(stop_node, ast.Name):
+                if stop_node.id in self.seq_len_vars:
+                    for seq_n in self.seq_len_vars[stop_node.id]:
+                        lst.append((seq_n, -start_min, 0))
+                for pl_seq, (pl_v, pl_off) in self.plus_len_seqs.items():
+                    if pl_v == stop_node.id and pl_off >= 0:
+                        lst.append((pl_seq, -start_min, pl_off))
             elif isinstance(stop_node, ast.Call) and isinstance(stop_node.func, ast.Name) and stop_node.func.id == "len" and len(stop_node.args) == 1 and isinstance(stop_node.args[0], ast.Name):
                 sn0 = stop_node.args[0].id
                 if sn0 in self.ro_seqs:
                     for seq_n in self.eq_len_groups.get(sn0, {sn0}):
                         lst.append((seq_n, -start_min, 0))
+                if sn0 in self.plus_len_seqs:
+                    lst.append((sn0, -start_min, 0))
             elif isinstance(stop_node, ast.BinOp) and isinstance(stop_node.op, ast.Add):
                 c_add = _opt_analysis._is_exact_int_const(stop_node.right)
-                if isinstance(stop_node.left, ast.Name) and c_add is not None and c_add >= 0:
-                    bv = stop_node.left.id
+                bv = stop_node.left.id if isinstance(stop_node.left, ast.Name) else None
+                if bv is None:
+                    c_add = _opt_analysis._is_exact_int_const(stop_node.left)
+                    bv = stop_node.right.id if isinstance(stop_node.right, ast.Name) else None
+                if bv is not None and c_add is not None and c_add >= 0:
                     if bv in self.seq_len_vars:
                         for seq_n in self.seq_len_vars[bv]:
                             lst.append((seq_n, -start_min, -c_add))
                     for pl_seq, (pl_v, pl_off) in self.plus_len_seqs.items():
                         if pl_v == bv and pl_off >= c_add:
                             lst.append((pl_seq, -start_min, pl_off - c_add))
+            elif isinstance(stop_node, ast.BinOp) and isinstance(stop_node.op, ast.Sub):
+                c_sub = _opt_analysis._is_exact_int_const(stop_node.right)
+                if isinstance(stop_node.left, ast.Name) and c_sub is not None and c_sub >= 0:
+                    bv = stop_node.left.id
+                    for pl_seq, (pl_v, pl_off) in self.plus_len_seqs.items():
+                        if pl_v == bv and pl_off >= -c_sub:
+                            lst.append((pl_seq, -start_min, pl_off + c_sub))
 
     def _collect_safe_local_strviews(
         self,

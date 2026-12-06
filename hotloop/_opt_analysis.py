@@ -960,6 +960,8 @@ def prove_bounded_int_ops(
             if isinstance(st, ast.For):
                 if st.orelse:
                     return None, None, None
+                if record:
+                    _check_expr_ops(st.iter, cur, in_loop)
                 tname = st.target.id if isinstance(st.target, ast.Name) else None
                 t_all = [s.id for s in ast.walk(st.target) if isinstance(s, ast.Name)]
                 head = dict(cur)
@@ -1516,18 +1518,31 @@ def analyze_bounds_context(
     """
     ro_seqs: Set[str] = set(active_ptr_lens.keys()) | set(static_tuples.keys())
     mutated_vars: Set[str] = set()
+    size_mutated_vars: Set[str] = set()
+    arg_passed_vars: Set[str] = set()
     body_mod = ast.Module(body=func_def.body, type_ignores=[])
     for st in ast.walk(body_mod):
-        if isinstance(st, ast.Call) and isinstance(st.func, ast.Attribute):
-            if st.func.attr in ("append", "clear") and isinstance(st.func.value, ast.Name):
-                mutated_vars.add(st.func.value.id)
+        if isinstance(st, ast.Call):
+            if isinstance(st.func, ast.Attribute) and isinstance(st.func.value, ast.Name):
+                if st.func.attr in ("append", "clear"):
+                    mutated_vars.add(st.func.value.id)
+                if st.func.attr in ("append", "clear", "extend", "insert", "pop", "remove"):
+                    size_mutated_vars.add(st.func.value.id)
+            is_len_call = isinstance(st.func, ast.Name) and st.func.id == "len"
+            if not is_len_call:
+                for ca in st.args:
+                    if isinstance(ca, ast.Name):
+                        arg_passed_vars.add(ca.id)
+                for kw in st.keywords:
+                    if isinstance(kw.value, ast.Name):
+                        arg_passed_vars.add(kw.value.id)
         elif isinstance(st, ast.Subscript) and isinstance(st.ctx, ast.Store):
             if isinstance(st.value, ast.Name):
                 # Subscript assignment doesn't change list length, only content
                 pass
 
     for name, py_t, _, elem_t in args:
-        if (py_t == "str" or elem_t is not None) and name not in mutated_vars:
+        if (py_t == "str" or elem_t is not None) and name not in mutated_vars and name not in size_mutated_vars:
             ro_seqs.add(name)
 
     reassigned_vars: Set[str] = set()
@@ -1620,18 +1635,65 @@ def analyze_bounds_context(
             return next(iter(seq_len_vars[e.id]))
         return None
 
+    def _extract_repeat_len(e: ast.expr):
+        if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Mult):
+            cnt_n: Optional[ast.expr] = None
+            if isinstance(e.left, ast.List) and len(e.left.elts) == 1:
+                cnt_n = e.right
+            elif isinstance(e.right, ast.List) and len(e.right.elts) == 1:
+                cnt_n = e.left
+            if cnt_n is not None:
+                c_fix = _is_exact_int_const(cnt_n)
+                if c_fix is not None:
+                    return ("fixed", max(0, c_fix))
+                if isinstance(cnt_n, ast.Name) and cnt_n.id in pure_int_vars and cnt_n.id not in reassigned_vars:
+                    return ("plus", (cnt_n.id, 0))
+                if isinstance(cnt_n, ast.BinOp) and isinstance(cnt_n.op, ast.Add):
+                    c_r = _is_exact_int_const(cnt_n.right)
+                    c_l = _is_exact_int_const(cnt_n.left)
+                    if isinstance(cnt_n.left, ast.Name) and cnt_n.left.id in pure_int_vars and cnt_n.left.id not in reassigned_vars and c_r is not None and -1024 <= c_r <= 1024:
+                        return ("plus", (cnt_n.left.id, c_r))
+                    if isinstance(cnt_n.right, ast.Name) and cnt_n.right.id in pure_int_vars and cnt_n.right.id not in reassigned_vars and c_l is not None and -1024 <= c_l <= 1024:
+                        return ("plus", (cnt_n.right.id, c_l))
+                if isinstance(cnt_n, ast.BinOp) and isinstance(cnt_n.op, ast.Sub):
+                    c_r = _is_exact_int_const(cnt_n.right)
+                    if isinstance(cnt_n.left, ast.Name) and cnt_n.left.id in pure_int_vars and cnt_n.left.id not in reassigned_vars and c_r is not None and -1024 <= -c_r <= 1024:
+                        return ("plus", (cnt_n.left.id, -c_r))
+        elif isinstance(e, ast.List) and not any(isinstance(el, ast.Starred) for el in e.elts):
+            return ("fixed", len(e.elts))
+        return None
+
+    local_plus_seqs: Dict[str, Tuple[str, int]] = {}
     for st in func_def.body:
         if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
             v = st.targets[0].id
-            if v not in reassigned_vars and isinstance(st.value, ast.Call) and isinstance(st.value.func, ast.Name) and st.value.func.id == "len":
-                if len(st.value.args) == 1 and isinstance(st.value.args[0], ast.Name) and st.value.args[0].id in ro_seqs:
-                    seq_len_vars.setdefault(v, set()).add(st.value.args[0].id)
+            rhs_v: Optional[ast.expr] = st.value
         elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
             v = st.target.id
-            if v not in reassigned_vars and isinstance(st.value, ast.Call) and isinstance(st.value.func, ast.Name) and st.value.func.id == "len":
-                if len(st.value.args) == 1 and isinstance(st.value.args[0], ast.Name) and st.value.args[0].id in ro_seqs:
-                    seq_len_vars.setdefault(v, set()).add(st.value.args[0].id)
-        elif isinstance(st, ast.If) and _always_exits(st.body) and not st.orelse:
+            rhs_v = st.value
+        else:
+            v = ""
+            rhs_v = None
+        if v and rhs_v is not None:
+            if v not in reassigned_vars and isinstance(rhs_v, ast.Call) and isinstance(rhs_v.func, ast.Name) and rhs_v.func.id == "len":
+                if len(rhs_v.args) == 1 and isinstance(rhs_v.args[0], ast.Name) and rhs_v.args[0].id in ro_seqs:
+                    seq_len_vars.setdefault(v, set()).add(rhs_v.args[0].id)
+            elif (
+                assign_counts.get(v, 0) == 1
+                and v not in reassigned_vars
+                and v not in size_mutated_vars
+                and v not in arg_passed_vars
+            ):
+                rep_info = _extract_repeat_len(rhs_v)
+                if rep_info is not None:
+                    r_kind, r_val = rep_info
+                    ro_seqs.add(v)
+                    eq_len_groups.setdefault(v, {v})
+                    if r_kind == "fixed":
+                        fixed_seq_lens[v] = r_val
+                    else:
+                        local_plus_seqs[v] = r_val
+        if isinstance(st, ast.If) and _always_exits(st.body) and not st.orelse:
             # Top-level guard `if len(ys) != n or ...: return ...`
             clauses = st.test.values if (isinstance(st.test, ast.BoolOp) and isinstance(st.test.op, ast.Or)) else [st.test]
             for cl in clauses:
@@ -1657,7 +1719,7 @@ def analyze_bounds_context(
             expanded |= eq_len_groups.get(s, {s})
         seq_len_vars[lv] = expanded
 
-    plus_len_seqs: Dict[str, Tuple[str, int]] = {}
+    plus_len_seqs: Dict[str, Tuple[str, int]] = dict(local_plus_seqs)
     for lv, (bv, off_c, _) in init_loop_lists.items():
         plus_len_seqs[lv] = (bv, off_c)
 
