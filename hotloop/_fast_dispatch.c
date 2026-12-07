@@ -9,6 +9,9 @@
 #include <string.h>
 #include <stdlib.h>
 #include <time.h>
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <cpuid.h>
 #endif
@@ -106,7 +109,7 @@ typedef struct {
     PyObject **guard_bdicts;
     PyObject **guard_funcs;
     Py_ssize_t n_guard_bdicts;
-    int64_t type_ptrs[14];
+    int64_t type_ptrs[15];
 
     char strict_flag;
     char force_native;
@@ -254,6 +257,85 @@ static PyObject *g_np_i64_cls = NULL;
 static PyObject *g_np_bool_cls = NULL;
 
 static int g_tsc_guard_enabled = 0;
+static int g_hl_avx2_hw = 0;
+static int g_hl_vmath_init = 0;
+static void *g_hl_mvec_handle = NULL;
+static int64_t g_hl_vmath[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+
+static int
+hl_detect_avx2_osxsave(void)
+{
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid_max(0u, NULL) < 7u) {
+        return 0;
+    }
+    __cpuid(1u, eax, ebx, ecx, edx);
+    if ((ecx & ((1u << 27) | (1u << 28))) != ((1u << 27) | (1u << 28))) {
+        return 0;
+    }
+    uint32_t xcr0_lo = 0, xcr0_hi = 0;
+    __asm__ __volatile__("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+    if ((xcr0_lo & 0x6u) != 0x6u) {
+        return 0;
+    }
+    __cpuid_count(7u, 0u, eax, ebx, ecx, edx);
+    if ((ebx & (1u << 5)) == 0u) {
+        return 0;
+    }
+    return 1;
+#else
+    return 0;
+#endif
+}
+
+static void
+hl_init_vecmath_once(void)
+{
+    if (g_hl_vmath_init) {
+        return;
+    }
+    g_hl_vmath_init = 1;
+    if (!g_hl_avx2_hw) {
+        return;
+    }
+#if !defined(_WIN32) && defined(__x86_64__)
+    static const char *const sym_names[8] = {
+        "_ZGVdN4v_sin",
+        "_ZGVdN4v_cos",
+        "_ZGVdN4vv_atan2",
+        "_ZGVdN4v_exp",
+        "_ZGVdN4v_log",
+        "_ZGVdN4vv_pow",
+        "_ZGVdN4v_tan",
+        "_ZGVdN4vv_hypot",
+    };
+    void *h = dlopen("libmvec.so.1", RTLD_LAZY);
+    if (!h) {
+        return;
+    }
+    g_hl_mvec_handle = h;
+    for (int i = 0; i < 8; i++) {
+        void *sym = dlsym(h, sym_names[i]);
+        g_hl_vmath[i] = sym ? (int64_t)(uintptr_t)sym : 0;
+    }
+#endif
+}
+
+static int64_t
+hl_vecmath_table_ptr(void)
+{
+    if (!g_hl_avx2_hw) {
+        return 0;
+    }
+    const char *disable = getenv("HOTLOOP_NO_AVX2");
+    if (disable && (disable[0] == '1' || disable[0] == 't' || disable[0] == 'T' ||
+                    disable[0] == 'y' || disable[0] == 'Y')) {
+        return 0;
+    }
+    hl_init_vecmath_once();
+    return g_hl_mvec_handle ? (int64_t)(uintptr_t)g_hl_vmath : 0;
+}
 
 static int
 hl_detect_invariant_tsc(void)
@@ -1504,6 +1586,7 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     d->type_ptrs[11] = (int64_t)(uintptr_t)&hl_materialize_slice_list_1;
     d->type_ptrs[12] = (int64_t)(uintptr_t)&hl_materialize_slice_list_n;
     d->type_ptrs[13] = (int64_t)(uintptr_t)&hl_box_numpy_scalar;
+    d->type_ptrs[14] = hl_vecmath_table_ptr();
     d->has_ndarray_type = d->nd_cls != NULL;
     d->prepared = 0;
     d->watchers_armed = 0;
@@ -1516,8 +1599,29 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     return (PyObject *)d;
 }
 
+static PyObject *
+hl_avx2_status(PyObject *self, PyObject *args)
+{
+    (void)self;
+    (void)args;
+    const char *disable = getenv("HOTLOOP_NO_AVX2");
+    int env_off = (disable && (disable[0] == '1' || disable[0] == 't' || disable[0] == 'T' ||
+                               disable[0] == 'y' || disable[0] == 'Y')) ? 1 : 0;
+    int64_t tbl = hl_vecmath_table_ptr();
+    int active_slots = 0;
+    if (tbl != 0) {
+        for (int i = 0; i < 8; i++) {
+            if (g_hl_vmath[i] != 0) {
+                active_slots++;
+            }
+        }
+    }
+    return Py_BuildValue("(iii)", g_hl_avx2_hw, env_off, active_slots);
+}
+
 static PyMethodDef FastDispatchMethods[] = {
     {"create_dispatcher", (PyCFunction)(void (*)(void))create_dispatcher, METH_FASTCALL, NULL},
+    {"avx2_status", hl_avx2_status, METH_NOARGS, NULL},
     {NULL, NULL, 0, NULL}
 };
 
@@ -1562,6 +1666,14 @@ fastdispatch_free(void *m)
     Py_CLEAR(g_np_f64_cls);
     Py_CLEAR(g_np_i64_cls);
     Py_CLEAR(g_np_bool_cls);
+#if !defined(_WIN32)
+    if (g_hl_mvec_handle != NULL) {
+        dlclose(g_hl_mvec_handle);
+        g_hl_mvec_handle = NULL;
+    }
+#endif
+    memset(g_hl_vmath, 0, sizeof(g_hl_vmath));
+    g_hl_vmath_init = 0;
 }
 
 static struct PyModuleDef fastdispatchmodule = {
@@ -1603,6 +1715,7 @@ PyInit__fast_dispatch(void)
 
     g_tsc_guard_enabled = hl_detect_invariant_tsc();
     (void)g_tsc_guard_enabled;
+    g_hl_avx2_hw = hl_detect_avx2_osxsave();
     if (!g_str_native) g_str_native = PyUnicode_InternFromString("native");
     if (!g_str_environ) g_str_environ = PyUnicode_InternFromString("environ");
     if (!g_str_get) g_str_get = PyUnicode_InternFromString("get");

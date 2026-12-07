@@ -609,15 +609,11 @@ def _fc_find_closest_point_to_ray(
     err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
 ) abi("C") -> PyObjectPtr:
     try:
-        var _fc_tp_int_tp = types_ptr[unsafe_offset=0]
         var _fc_tp_float_tp = types_ptr[unsafe_offset=1]
-        var _fc_tp_bool_tp = types_ptr[unsafe_offset=2]
-        var _fc_tp_str_tp = types_ptr[unsafe_offset=3]
         var _fc_tp_list_tp = types_ptr[unsafe_offset=4]
         var _fc_tp_array_tp = types_ptr[unsafe_offset=5]
         var _fc_tp_mv_tp = types_ptr[unsafe_offset=6]
         var _fc_tp_ndarray_tp = types_ptr[unsafe_offset=7]
-        var _fc_tp_true_ptr = types_ptr[unsafe_offset=8]
         var _pb_xs = _PyCBuffer()
         var _plen_xs: Int = -1
         var _pnp_xs: Bool = False
@@ -871,11 +867,11 @@ def _ptr_find_closest_point_to_ray(xs: UnsafePointer[Float64, ImmUntrackedOrigin
             _hotloop_origin_0 = -1
             _hotloop_origin_0_item = -1
         while i < _s_stop_2:
-            var vx: Float64 = _checked_sub(xs[unsafe_offset=_checked_pos_list_index(i, _len_xs)], ray_ox)
+            var vx: Float64 = _checked_sub(xs[unsafe_offset=i], ray_ox)
             _hotloop_origin_np_vx = (_np_xs or _hotloop_origin_np_ray_ox)
-            var vy: Float64 = _checked_sub(ys[unsafe_offset=_checked_pos_list_index(i, _len_ys)], ray_oy)
+            var vy: Float64 = _checked_sub(ys[unsafe_offset=i], ray_oy)
             _hotloop_origin_np_vy = (_np_ys or _hotloop_origin_np_ray_oy)
-            var vz: Float64 = _checked_sub(zs[unsafe_offset=_checked_pos_list_index(i, _len_zs)], ray_oz)
+            var vz: Float64 = _checked_sub(zs[unsafe_offset=i], ray_oz)
             _hotloop_origin_np_vz = (_np_zs or _hotloop_origin_np_ray_oz)
             var t: Float64 = _checked_add(_checked_add(_checked_mul(vx, dx), _checked_mul(vy, dy)), _checked_mul(vz, dz))
             _hotloop_origin_np_t = (((_hotloop_origin_np_vx or _hotloop_origin_np_dx) or (_hotloop_origin_np_vy or _hotloop_origin_np_dy)) or (_hotloop_origin_np_vz or _hotloop_origin_np_dz))

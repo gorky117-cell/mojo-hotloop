@@ -1002,14 +1002,8 @@ def _fc_find_closest_match(
 ) abi("C") -> PyObjectPtr:
     try:
         var _fc_tp_int_tp = types_ptr[unsafe_offset=0]
-        var _fc_tp_float_tp = types_ptr[unsafe_offset=1]
-        var _fc_tp_bool_tp = types_ptr[unsafe_offset=2]
         var _fc_tp_str_tp = types_ptr[unsafe_offset=3]
         var _fc_tp_list_tp = types_ptr[unsafe_offset=4]
-        var _fc_tp_array_tp = types_ptr[unsafe_offset=5]
-        var _fc_tp_mv_tp = types_ptr[unsafe_offset=6]
-        var _fc_tp_ndarray_tp = types_ptr[unsafe_offset=7]
-        var _fc_tp_true_ptr = types_ptr[unsafe_offset=8]
         var query = _capi_unbox_strview_ptr(args_ptr[unsafe_offset=0], _fc_tp_str_tp)
         var candidates = _capi_unbox_strview_list_ptr(args_ptr[unsafe_offset=1], _fc_tp_list_tp, _fc_tp_str_tp)
         var max_distance = _capi_check_int_ptr(args_ptr[unsafe_offset=2], _fc_tp_int_tp)

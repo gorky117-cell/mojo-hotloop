@@ -915,14 +915,7 @@ def _fc_chunk_document(
 ) abi("C") -> PyObjectPtr:
     try:
         var _fc_tp_int_tp = types_ptr[unsafe_offset=0]
-        var _fc_tp_float_tp = types_ptr[unsafe_offset=1]
-        var _fc_tp_bool_tp = types_ptr[unsafe_offset=2]
         var _fc_tp_str_tp = types_ptr[unsafe_offset=3]
-        var _fc_tp_list_tp = types_ptr[unsafe_offset=4]
-        var _fc_tp_array_tp = types_ptr[unsafe_offset=5]
-        var _fc_tp_mv_tp = types_ptr[unsafe_offset=6]
-        var _fc_tp_ndarray_tp = types_ptr[unsafe_offset=7]
-        var _fc_tp_true_ptr = types_ptr[unsafe_offset=8]
         var text = _capi_check_str_ptr_raw(args_ptr[unsafe_offset=0], _fc_tp_str_tp)
         var chunk_size = _capi_check_int_ptr(args_ptr[unsafe_offset=1], _fc_tp_int_tp)
         var chunk_overlap = _capi_check_int_ptr(args_ptr[unsafe_offset=2], _fc_tp_int_tp)
@@ -958,14 +951,7 @@ def _fc_chunk_document_offsets(
 ) abi("C") -> PyObjectPtr:
     try:
         var _fc_tp_int_tp = types_ptr[unsafe_offset=0]
-        var _fc_tp_float_tp = types_ptr[unsafe_offset=1]
-        var _fc_tp_bool_tp = types_ptr[unsafe_offset=2]
         var _fc_tp_str_tp = types_ptr[unsafe_offset=3]
-        var _fc_tp_list_tp = types_ptr[unsafe_offset=4]
-        var _fc_tp_array_tp = types_ptr[unsafe_offset=5]
-        var _fc_tp_mv_tp = types_ptr[unsafe_offset=6]
-        var _fc_tp_ndarray_tp = types_ptr[unsafe_offset=7]
-        var _fc_tp_true_ptr = types_ptr[unsafe_offset=8]
         var text = _capi_unbox_pystr_ptr(args_ptr[unsafe_offset=0], _fc_tp_str_tp)
         var chunk_size = _capi_check_int_ptr(args_ptr[unsafe_offset=1], _fc_tp_int_tp)
         var chunk_overlap = _capi_check_int_ptr(args_ptr[unsafe_offset=2], _fc_tp_int_tp)

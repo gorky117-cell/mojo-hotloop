@@ -305,13 +305,6 @@ def _fc_stateful_trailing_backtest(
     try:
         var _fc_tp_int_tp = types_ptr[unsafe_offset=0]
         var _fc_tp_float_tp = types_ptr[unsafe_offset=1]
-        var _fc_tp_bool_tp = types_ptr[unsafe_offset=2]
-        var _fc_tp_str_tp = types_ptr[unsafe_offset=3]
-        var _fc_tp_list_tp = types_ptr[unsafe_offset=4]
-        var _fc_tp_array_tp = types_ptr[unsafe_offset=5]
-        var _fc_tp_mv_tp = types_ptr[unsafe_offset=6]
-        var _fc_tp_ndarray_tp = types_ptr[unsafe_offset=7]
-        var _fc_tp_true_ptr = types_ptr[unsafe_offset=8]
         var ticks = _capi_check_int_ptr(args_ptr[unsafe_offset=0], _fc_tp_int_tp)
         var start_price = _capi_check_float_ptr(args_ptr[unsafe_offset=1], _fc_tp_float_tp)
         var stop_pct = _capi_check_float_ptr(args_ptr[unsafe_offset=2], _fc_tp_float_tp)

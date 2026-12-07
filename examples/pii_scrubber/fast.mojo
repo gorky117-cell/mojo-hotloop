@@ -1369,15 +1369,7 @@ def _fc_slow_scrub_pii(
     err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
 ) -> PyObjectPtr:
     try:
-        var _fc_tp_int_tp = types_ptr[unsafe_offset=0]
-        var _fc_tp_float_tp = types_ptr[unsafe_offset=1]
-        var _fc_tp_bool_tp = types_ptr[unsafe_offset=2]
         var _fc_tp_str_tp = types_ptr[unsafe_offset=3]
-        var _fc_tp_list_tp = types_ptr[unsafe_offset=4]
-        var _fc_tp_array_tp = types_ptr[unsafe_offset=5]
-        var _fc_tp_mv_tp = types_ptr[unsafe_offset=6]
-        var _fc_tp_ndarray_tp = types_ptr[unsafe_offset=7]
-        var _fc_tp_true_ptr = types_ptr[unsafe_offset=8]
         var text = _capi_unbox_utf8_ptr(args_ptr[unsafe_offset=0], _fc_tp_str_tp)
         var _hotloop_origin_result = _native_return_origin_scrub_pii(text)
         if _hotloop_origin_result[1] == -2:

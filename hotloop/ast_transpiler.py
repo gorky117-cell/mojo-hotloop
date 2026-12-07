@@ -6329,6 +6329,7 @@ class MojoASTTranspiler:
         self._want_direct_pystr: bool = False
         self._direct_pystr_tmps: Set[str] = set()
         self.licm_expr_map: Dict[str, str] = {}
+        self._ptr_uses_vmath: bool = False
         self.dp_plan: Optional[Dict[str, Any]] = None
         self.dp_stack_mode: bool = False
         self.dp_stack_size: int = 128
@@ -8171,6 +8172,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
             if ptr_b_info is not None and not ptr_b_info[0] and not ptr_b_info[1]:
                 ptr_b_guard = ("", [], [], ptr_b_info[2], ptr_b_info[3], 1 << 40)
                 ptr_ib_arg = ptr_inbounds
+            self._ptr_uses_vmath = False
             try:
                 ptr_args_def, ptr_body_code = self._transpile_body(
                     copy.deepcopy(func_def),
@@ -8187,6 +8189,8 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                 self.ptr_np_tracking = False
                 self.ptr_np_prefix = ""
                 self.ptr_np_vars = set()
+            if self._ptr_uses_vmath:
+                ptr_args_def.append("_hl_vmath_ptr: Int = 0")
             _RAISE_MARKERS = (
                 "raise ", "_checked_", "_raise_", "_capi_", "_py_int", "_py_ord", "_py_chr",
                 "_str_", "String", "_PyStr", "_ByteBuf", ".get_cp(", ".get_ord(",
@@ -8459,6 +8463,11 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             "        var _fc_tp_true_ptr = types_ptr[unsafe_offset=8]",
         ]
 
+        def _prune_fc_tp(decls: List[str], *chunks: str) -> str:
+            joined = "\n".join(chunks)
+            kept = [d for d in decls if d.split("var ", 1)[1].split(" ", 1)[0] in joined]
+            return "\n".join(kept)
+
         if can_use_ptr:
             lease_decl = []
             lease_acq = []
@@ -8527,13 +8536,14 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     fc_ptr_prep.append(_build_capi_unbox_stmt(j, f"_p_{name}", py_type, mojo_type, elem_type, "                ", ptr_mode=True))
                     ptr_call_args.append(f"_p_{name}")
 
+            _fc_ptr_call_args = [*ptr_call_args, "types_ptr[unsafe_offset=14]"] if self._ptr_uses_vmath else ptr_call_args
             ptr_ret_lines = [
                 f"                var _ptr_res = _ptr_{func_def.name}({', '.join(ptr_call_args)})",
                 "                if _ptr_res[1] == -2:",
                 f"                    return {context_name}[_ptr_res[2]]",
             ]
             fc_ptr_ret_lines = [
-                f"                var _ptr_res = _ptr_{func_def.name}({', '.join(ptr_call_args)})",
+                f"                var _ptr_res = _ptr_{func_def.name}({', '.join(_fc_ptr_call_args)})",
                 "                if _ptr_res[1] == -2:",
                 "                    var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]",
                 '                    external_call["Py_IncRef", NoneType](_cp)',
@@ -8629,6 +8639,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 {chr(10).join(finally_rel)}
 {chr(10).join(legacy_convs)}
 {legacy_call_block}"""
+            _fc_body_str = "\n".join([
+                *lease_decl, *fc_lease_acq, ptr_cond, *fc_ptr_prep, *fc_ptr_ret_lines,
+                boxed_cond, *fc_capi_boxed_convs, fc_boxed_call, fc_incompat_cond, *finally_rel,
+            ])
             fc_code = f"""def _fc_{func_def.name}(
     pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
     ctx_obj: PyObjectPtr,
@@ -8638,7 +8652,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
     err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
 ) abi("C") -> PyObjectPtr:
     try:
-{chr(10).join(fc_tp_decl)}
+{_prune_fc_tp(fc_tp_decl, _fc_body_str)}
 {chr(10).join(lease_decl)}
         try:
 {chr(10).join(fc_lease_acq)}
@@ -8697,6 +8711,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     )
                 )
                 if has_empty_fast:
+                    _fc_tp_used = _prune_fc_tp(fc_tp_decl, *fc_capi_convs, fc_call_block)
                     fc_code = f"""@no_inline
 def _fc_slow_{func_def.name}(
     pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
@@ -8707,7 +8722,7 @@ def _fc_slow_{func_def.name}(
     err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
 ) -> PyObjectPtr:
     try:
-{chr(10).join(fc_tp_decl)}
+{_fc_tp_used}
 {chr(10).join(fc_capi_convs)}
 {fc_call_block}
     except e:
@@ -8728,6 +8743,7 @@ def _fc_{func_def.name}(
         return _ep0
     return _fc_slow_{func_def.name}(pool_ptr, ctx_obj, args_ptr, types_ptr, buf_mod, err_out)"""
                 else:
+                    _fc_tp_used = _prune_fc_tp(fc_tp_decl, *fc_capi_convs, fc_call_block)
                     fc_code = f"""def _fc_{func_def.name}(
     pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
     ctx_obj: PyObjectPtr,
@@ -8737,7 +8753,7 @@ def _fc_{func_def.name}(
     err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
 ) abi("C") -> PyObjectPtr:
     try:
-{chr(10).join(fc_tp_decl)}
+{_fc_tp_used}
 {chr(10).join(fc_capi_convs)}
 {fc_call_block}
     except e:
@@ -11355,35 +11371,82 @@ def _fc_{func_def.name}(
         b_ind = ind + "    "
         lines.append(f"{b_ind}var {ivar}: Int = {s_tmp}")
 
-        def _simd_expr(e: ast.expr) -> str:
-            if isinstance(e, ast.Constant):
-                return f"SIMD[DType.float64, 4]({repr(float(e.value))})"
-            if isinstance(e, ast.Name):
-                return e.id
-            if isinstance(e, ast.UnaryOp):
-                opv = _simd_expr(e.operand)
-                return f"(-{opv})" if isinstance(e.op, ast.USub) else opv
-            if isinstance(e, ast.Subscript):
-                bn = e.value.id  # type: ignore[attr-defined]
-                sl = e.slice
-                off = 0
-                if isinstance(sl, ast.BinOp):
-                    c = _opt_analysis._is_exact_int_const(sl.right) or 0
-                    off = c if isinstance(sl.op, ast.Add) else -c
-                idx_s = f"{ivar}" if off == 0 else f"({ivar} + ({off}))"
-                return f"{bn}.unsafe_load[width=4]({idx_s})"
-            if isinstance(e, ast.BinOp):
-                lv = _simd_expr(e.left)
-                rv = _simd_expr(e.right)
-                sym = self.visit_op(e.op)
-                return f"({lv} {sym} {rv})"
-            if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute):
-                fn = e.func.attr
-                if fn == "fabs":
-                    return f"abs({_simd_expr(e.args[0])})"
-                cargs = ", ".join(_simd_expr(a) for a in e.args)
-                return f"math.{fn}({cargs})"
-            raise ASTTranspileError(f"Unsupported SIMD expr: {ast.dump(e)}")
+        _MVEC_SLOTS = {
+            "sin": (0, 1),
+            "cos": (1, 1),
+            "atan2": (2, 2),
+            "exp": (3, 1),
+            "log": (4, 1),
+            "pow": (5, 2),
+            "tan": (6, 1),
+            "hypot": (7, 2),
+        }
+        _used_mvec: Dict[str, Tuple[int, int]] = {}
+        def _scan_mvec(e: ast.AST) -> None:
+            for nd in ast.walk(e):
+                if (
+                    isinstance(nd, ast.Call)
+                    and isinstance(nd.func, ast.Attribute)
+                    and isinstance(nd.func.value, ast.Name)
+                    and nd.func.value.id == "math"
+                    and nd.func.attr in _MVEC_SLOTS
+                ):
+                    _used_mvec[nd.func.attr] = _MVEC_SLOTS[nd.func.attr]
+        for st in node.body:
+            _scan_mvec(st)
+        for sq in plan["sqrt_checks"]:
+            _scan_mvec(sq)
+        if plan["kind"] not in ("argmin", "argmax") and "term_expr" in plan:
+            _scan_mvec(plan["term_expr"])
+
+        def _make_simd_expr(use_vmath: bool):
+            def _simd_expr(e: ast.expr) -> str:
+                if isinstance(e, ast.Constant):
+                    return f"SIMD[DType.float64, 4]({repr(float(e.value))})"
+                if isinstance(e, ast.Name):
+                    return e.id
+                if isinstance(e, ast.UnaryOp):
+                    opv = _simd_expr(e.operand)
+                    return f"(-{opv})" if isinstance(e.op, ast.USub) else opv
+                if isinstance(e, ast.Subscript):
+                    bn = e.value.id  # type: ignore[attr-defined]
+                    sl = e.slice
+                    off = 0
+                    if isinstance(sl, ast.BinOp):
+                        c = _opt_analysis._is_exact_int_const(sl.right) or 0
+                        off = c if isinstance(sl.op, ast.Add) else -c
+                    idx_s = f"{ivar}" if off == 0 else f"({ivar} + ({off}))"
+                    return f"{bn}.unsafe_load[width=4]({idx_s})"
+                if isinstance(e, ast.BinOp):
+                    lv = _simd_expr(e.left)
+                    rv = _simd_expr(e.right)
+                    sym = self.visit_op(e.op)
+                    return f"({lv} {sym} {rv})"
+                if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute):
+                    fn = e.func.attr
+                    if fn == "fabs":
+                        return f"abs({_simd_expr(e.args[0])})"
+                    cargs = ", ".join(_simd_expr(a) for a in e.args)
+                    if use_vmath and fn in _used_mvec:
+                        return f"_vfn_{fn}({cargs})"
+                    return f"math.{fn}({cargs})"
+                raise ASTTranspileError(f"Unsupported SIMD expr: {ast.dump(e)}")
+            return _simd_expr
+
+        _emit_vm_pre = bool(_used_mvec)
+        if _emit_vm_pre:
+            self._ptr_uses_vmath = True
+            _vm_names = sorted(_used_mvec.keys())
+            for _vn in _vm_names:
+                lines.append(f"{b_ind}var _vm_{_vn}: Int = 0")
+            lines.append(f"{b_ind}var _vm_ok: Bool = False")
+            lines.append(f"{b_ind}if _hl_vmath_ptr != 0:")
+            lines.append(f"{b_ind}    var _vm_tbl = Pointer(to=_hl_vmath_ptr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]")
+            for _vn in _vm_names:
+                _slot, _ = _used_mvec[_vn]
+                lines.append(f"{b_ind}    _vm_{_vn} = _vm_tbl[unsafe_offset={_slot}]")
+            _ok_expr = " and ".join(f"(_vm_{_vn} != 0)" for _vn in _vm_names)
+            lines.append(f"{b_ind}    _vm_ok = {_ok_expr}")
 
         if plan["kind"] in ("argmin", "argmax"):
             bv = plan["best_var"]
@@ -11395,34 +11458,47 @@ def _fc_{func_def.name}(
             lines.append(f"{b_ind}var {sv_tmp} = SIMD[DType.float64, 4]({bv})")
             lines.append(f"{b_ind}var {si_tmp} = SIMD[DType.int64, 4](-1)")
             lines.append(f"{b_ind}var {st_tmp} = SIMD[DType.int64, 4](0, 1, 2, 3)")
-            lines.append(f"{b_ind}while ({ivar} + 4) <= {e_tmp}:")
-            w_ind = b_ind + "    "
-            for st in node.body[:-1]:
-                if isinstance(st, (ast.AnnAssign, ast.Assign)):
-                    tn = st.target.id if isinstance(st, ast.AnnAssign) else st.targets[0].id  # type: ignore[attr-defined]
-                    lines.append(f"{w_ind}var {tn} = {_simd_expr(st.value)}")  # type: ignore[arg-type]
-                elif isinstance(st, ast.If):
-                    cur_if: Optional[ast.If] = st
-                    while cur_if is not None:
-                        lhs_v = cur_if.test.left.id  # type: ignore[attr-defined]
-                        op = cur_if.test.ops[0]  # type: ignore[attr-defined]
-                        cmp_m = {ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge"}[type(op)]
-                        rhs_c = _simd_expr(cur_if.test.comparators[0])  # type: ignore[attr-defined]
-                        val_c = _simd_expr(cur_if.body[0].value)  # type: ignore[attr-defined]
-                        lines.append(f"{w_ind}{lhs_v} = {lhs_v}.{cmp_m}({rhs_c}).select({val_c}, {lhs_v})")
-                        cur_if = cur_if.orelse[0] if cur_if.orelse else None  # type: ignore[assignment]
-            for sq in plan["sqrt_checks"]:
-                lines.append(f'{w_ind}if any(({_simd_expr(sq)}).lt(SIMD[DType.float64, 4](0.0))):')
-                lines.append(f'{w_ind}    raise Error("HOTLOOP_VALUE_ERROR: math domain error")')
-            cand_v = plan["cand_var"]
-            mk_tmp = self._next_tmp("_s_mask")
-            cmp_m = "lt" if plan["kind"] == "argmin" else "gt"
+            def _emit_arg_while(use_vmath: bool, w_ind: str) -> None:
+                _se = _make_simd_expr(use_vmath)
+                if use_vmath:
+                    for _vn in sorted(_used_mvec.keys()):
+                        _, _arity = _used_mvec[_vn]
+                        _sig_a = "SIMD[DType.float64, 4]" if _arity == 1 else "SIMD[DType.float64, 4], SIMD[DType.float64, 4]"
+                        lines.append(f'{w_ind[:-4]}var _vfn_{_vn} = Pointer(to=_vm_{_vn}).unsafe_bitcast[def({_sig_a}) thin abi("C") -> SIMD[DType.float64, 4]]()[]')
+                lines.append(f"{w_ind[:-4]}while ({ivar} + 4) <= {e_tmp}:")
+                for st in node.body[:-1]:
+                    if isinstance(st, (ast.AnnAssign, ast.Assign)):
+                        tn = st.target.id if isinstance(st, ast.AnnAssign) else st.targets[0].id  # type: ignore[attr-defined]
+                        lines.append(f"{w_ind}var {tn} = {_se(st.value)}")  # type: ignore[arg-type]
+                    elif isinstance(st, ast.If):
+                        cur_if: Optional[ast.If] = st
+                        while cur_if is not None:
+                            lhs_v = cur_if.test.left.id  # type: ignore[attr-defined]
+                            op = cur_if.test.ops[0]  # type: ignore[attr-defined]
+                            cmp_m = {ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge"}[type(op)]
+                            rhs_c = _se(cur_if.test.comparators[0])  # type: ignore[attr-defined]
+                            val_c = _se(cur_if.body[0].value)  # type: ignore[attr-defined]
+                            lines.append(f"{w_ind}{lhs_v} = {lhs_v}.{cmp_m}({rhs_c}).select({val_c}, {lhs_v})")
+                            cur_if = cur_if.orelse[0] if cur_if.orelse else None  # type: ignore[assignment]
+                for sq in plan["sqrt_checks"]:
+                    lines.append(f'{w_ind}if any(({_se(sq)}).lt(SIMD[DType.float64, 4](0.0))):')
+                    lines.append(f'{w_ind}    raise Error("HOTLOOP_VALUE_ERROR: math domain error")')
+                cand_v = plan["cand_var"]
+                mk_tmp = self._next_tmp("_s_mask")
+                cmp_m = "lt" if plan["kind"] == "argmin" else "gt"
+                lines.append(f"{w_ind}var {mk_tmp} = {cand_v}.{cmp_m}({sv_tmp})")
+                lines.append(f"{w_ind}if any({mk_tmp}):")
+                lines.append(f"{w_ind}    {sv_tmp} = {mk_tmp}.select({cand_v}, {sv_tmp})")
+                lines.append(f"{w_ind}    {si_tmp} = {mk_tmp}.select(SIMD[DType.int64, 4]({ivar}) + {st_tmp}, {si_tmp})")
+                lines.append(f"{w_ind}{ivar} += 4")
             cmp_sym = "<" if plan["kind"] == "argmin" else ">"
-            lines.append(f"{w_ind}var {mk_tmp} = {cand_v}.{cmp_m}({sv_tmp})")
-            lines.append(f"{w_ind}if any({mk_tmp}):")
-            lines.append(f"{w_ind}    {sv_tmp} = {mk_tmp}.select({cand_v}, {sv_tmp})")
-            lines.append(f"{w_ind}    {si_tmp} = {mk_tmp}.select(SIMD[DType.int64, 4]({ivar}) + {st_tmp}, {si_tmp})")
-            lines.append(f"{w_ind}{ivar} += 4")
+            if _emit_vm_pre:
+                lines.append(f"{b_ind}if _vm_ok:")
+                _emit_arg_while(True, b_ind + "        ")
+                lines.append(f"{b_ind}else:")
+                _emit_arg_while(False, b_ind + "        ")
+            else:
+                _emit_arg_while(False, b_ind + "    ")
 
             ln_v = self._next_tmp("_ln")
             dv_v = self._next_tmp("_dv")
@@ -11441,31 +11517,44 @@ def _fc_{func_def.name}(
                 lines.append(f"{b_ind}    {self.origin_plan.slots[bi]} = -1")
         else:
             acc = plan["acc_var"]
-            lines.append(f"{b_ind}while ({ivar} + 4) <= {e_tmp}:")
-            w_ind = b_ind + "    "
-            for st in node.body[:-1]:
-                if isinstance(st, (ast.AnnAssign, ast.Assign)):
-                    tn = st.target.id if isinstance(st, ast.AnnAssign) else st.targets[0].id  # type: ignore[attr-defined]
-                    lines.append(f"{w_ind}var {tn} = {_simd_expr(st.value)}")  # type: ignore[arg-type]
-                elif isinstance(st, ast.If):
-                    cur_if = st
-                    while cur_if is not None:
-                        lhs_v = cur_if.test.left.id  # type: ignore[attr-defined]
-                        op = cur_if.test.ops[0]  # type: ignore[attr-defined]
-                        cmp_m = {ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge"}[type(op)]
-                        rhs_c = _simd_expr(cur_if.test.comparators[0])  # type: ignore[attr-defined]
-                        val_c = _simd_expr(cur_if.body[0].value)  # type: ignore[attr-defined]
-                        lines.append(f"{w_ind}{lhs_v} = {lhs_v}.{cmp_m}({rhs_c}).select({val_c}, {lhs_v})")
-                        cur_if = cur_if.orelse[0] if cur_if.orelse else None  # type: ignore[assignment]
-            for sq in plan["sqrt_checks"]:
-                lines.append(f'{w_ind}if any(({_simd_expr(sq)}).lt(SIMD[DType.float64, 4](0.0))):')
-                lines.append(f'{w_ind}    raise Error("HOTLOOP_VALUE_ERROR: math domain error")')
-            tv = self._next_tmp("_term_v")
-            helper = "_checked_add" if plan["op"] == "+" else "_checked_sub"
-            lines.append(f"{w_ind}var {tv} = {_simd_expr(plan['term_expr'])}")
-            for ln_i in range(4):
-                lines.append(f"{w_ind}{acc} = {helper}({acc}, {tv}[{ln_i}])")
-            lines.append(f"{w_ind}{ivar} += 4")
+            def _emit_sum_while(use_vmath: bool, w_ind: str) -> None:
+                _se = _make_simd_expr(use_vmath)
+                if use_vmath:
+                    for _vn in sorted(_used_mvec.keys()):
+                        _, _arity = _used_mvec[_vn]
+                        _sig_a = "SIMD[DType.float64, 4]" if _arity == 1 else "SIMD[DType.float64, 4], SIMD[DType.float64, 4]"
+                        lines.append(f'{w_ind[:-4]}var _vfn_{_vn} = Pointer(to=_vm_{_vn}).unsafe_bitcast[def({_sig_a}) thin abi("C") -> SIMD[DType.float64, 4]]()[]')
+                lines.append(f"{w_ind[:-4]}while ({ivar} + 4) <= {e_tmp}:")
+                for st in node.body[:-1]:
+                    if isinstance(st, (ast.AnnAssign, ast.Assign)):
+                        tn = st.target.id if isinstance(st, ast.AnnAssign) else st.targets[0].id  # type: ignore[attr-defined]
+                        lines.append(f"{w_ind}var {tn} = {_se(st.value)}")  # type: ignore[arg-type]
+                    elif isinstance(st, ast.If):
+                        cur_if = st
+                        while cur_if is not None:
+                            lhs_v = cur_if.test.left.id  # type: ignore[attr-defined]
+                            op = cur_if.test.ops[0]  # type: ignore[attr-defined]
+                            cmp_m = {ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge"}[type(op)]
+                            rhs_c = _se(cur_if.test.comparators[0])  # type: ignore[attr-defined]
+                            val_c = _se(cur_if.body[0].value)  # type: ignore[attr-defined]
+                            lines.append(f"{w_ind}{lhs_v} = {lhs_v}.{cmp_m}({rhs_c}).select({val_c}, {lhs_v})")
+                            cur_if = cur_if.orelse[0] if cur_if.orelse else None  # type: ignore[assignment]
+                for sq in plan["sqrt_checks"]:
+                    lines.append(f'{w_ind}if any(({_se(sq)}).lt(SIMD[DType.float64, 4](0.0))):')
+                    lines.append(f'{w_ind}    raise Error("HOTLOOP_VALUE_ERROR: math domain error")')
+                tv = self._next_tmp("_term_v")
+                helper = "_checked_add" if plan["op"] == "+" else "_checked_sub"
+                lines.append(f"{w_ind}var {tv} = {_se(plan['term_expr'])}")
+                for ln_i in range(4):
+                    lines.append(f"{w_ind}{acc} = {helper}({acc}, {tv}[{ln_i}])")
+                lines.append(f"{w_ind}{ivar} += 4")
+            if _emit_vm_pre:
+                lines.append(f"{b_ind}if _vm_ok:")
+                _emit_sum_while(True, b_ind + "        ")
+                lines.append(f"{b_ind}else:")
+                _emit_sum_while(False, b_ind + "        ")
+            else:
+                _emit_sum_while(False, b_ind + "    ")
             if self.origin_plan is not None and acc in self.origin_plan.tags:
                 lines.append(f"{b_ind}{self.origin_plan.tags[acc]} = -1")
                 lines.append(f"{b_ind}{self.origin_plan.slots[acc]} = -1")
@@ -11510,6 +11599,10 @@ def _fc_{func_def.name}(
         prev_it = self.var_types.get(ivar)
         self.var_types[ivar] = "Int"
         snap_tail = self._snapshot_bounds()
+        _min_neg = min([0] + [mo for mo, _ in plan["buf_offsets"].values()])
+        self.var_min_val[ivar] = max(self.var_min_val.get(ivar, 0), -_min_neg)
+        for _bn, (_mo, _mx) in plan["buf_offsets"].items():
+            self.bound_facts.setdefault(ivar, []).append((_bn, _mo, _mx))
         for s in node.body:
             lines.append(self.visit_stmt(s))
         lines.append(f"{b_ind}    {ivar} += 1")
