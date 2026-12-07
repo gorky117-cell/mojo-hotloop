@@ -473,9 +473,6 @@ def _pywrap_find_closest_point_to_ray(_hotloop_origin_context: PythonObject, arg
                 var _ptr_res = _ptr_find_closest_point_to_ray(_ptr_xs, _plen_xs, _pnp_xs, _ptr_ys, _plen_ys, _pnp_ys, _ptr_zs, _plen_zs, _pnp_zs, _p_ray_ox, _p_ray_oy, _p_ray_oz, _p_ray_dx, _p_ray_dy, _p_ray_dz)
                 if _ptr_res[1] == -2:
                     return _hotloop_origin_context[_ptr_res[2]]
-                if _ptr_res[3]:
-                    var _buf_mod = Python.import_module("hotloop._buffer")
-                    return _buf_mod.box_numpy_scalar("Int", PythonObject(_ptr_res[0]))
                 return PythonObject(_ptr_res[0])
             elif _plen_xs == -1 and _plen_ys == -1 and _plen_zs == -1:
                 var xs = _capi_unbox_float_list(arg0, _htp.list_tp, _htp.float_tp)
@@ -579,23 +576,6 @@ def _fc_find_closest_point_to_ray(
                     var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]
                     external_call["Py_IncRef", NoneType](_cp)
                     return _cp
-                if _ptr_res[3]:
-                    var _box_addr = types_ptr[unsafe_offset=13]
-                    if _box_addr != 0:
-                        var _bx_v = _ptr_res[0]
-                        var _bx_bits = _bx_v
-                        var _box_fn = Pointer(to=_box_addr).unsafe_bitcast[def(Int, Int) thin abi("C") -> PyObjectPtr]()[]
-                        var _bxp = _box_fn(1, _bx_bits)
-                        if not _bxp:
-                            external_call["PyErr_Clear", NoneType]()
-                            raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar boxing failed")
-                        return _bxp
-                    var _buf_mod = Python.import_module("hotloop._buffer")
-                    var _bx = _buf_mod.box_numpy_scalar("Int", PythonObject(_ptr_res[0]))
-                    var _bxp = _bx._obj_ptr
-                    external_call["Py_IncRef", NoneType](_bxp)
-                    _ = _bx^
-                    return _bxp
                 var _res = _ptr_res[0]
                 var _lp = external_call["PyLong_FromLong", PyObjectPtr](_res)
                 if not _lp:
@@ -700,8 +680,8 @@ def _ptr_find_closest_point_to_ray(xs: UnsafePointer[Float64, ImmUntrackedOrigin
     if _s_safe_3 and ((_s_stop_2 - _s_start_1) >= 8):
         var i: Int = _s_start_1
         var _s_best_v_4 = SIMD[DType.float64, 4](min_dist_sq)
-        var _s_best_i_5 = SIMD[DType.int64, 4](-1)
-        var _s_step_6 = SIMD[DType.int64, 4](0, 1, 2, 3)
+        var _s_best_i_6 = SIMD[DType.int64, 4](-1)
+        var _s_step_7 = SIMD[DType.int64, 4](0, 1, 2, 3)
         while (i + 4) <= _s_stop_2:
             var vx = (xs.unsafe_load[width=4](i) - ray_ox)
             var vy = (ys.unsafe_load[width=4](i) - ray_oy)
@@ -715,17 +695,17 @@ def _ptr_find_closest_point_to_ray(xs: UnsafePointer[Float64, ImmUntrackedOrigin
             var _s_mask_8 = dist_sq.lt(_s_best_v_4)
             if any(_s_mask_8):
                 _s_best_v_4 = _s_mask_8.select(dist_sq, _s_best_v_4)
-                _s_best_i_5 = _s_mask_8.select(SIMD[DType.int64, 4](i) + _s_step_6, _s_best_i_5)
+                _s_best_i_6 = _s_mask_8.select(SIMD[DType.int64, 4](i) + _s_step_7, _s_best_i_6)
             i += 4
-        var _s_chg_7: Bool = False
+        var _s_chg_5: Bool = False
         for _ln_9 in range(4):
             var _dv_10 = _s_best_v_4[_ln_9]
-            var _iv_11 = Int(_s_best_i_5[_ln_9])
+            var _iv_11 = Int(_s_best_i_6[_ln_9])
             if (_dv_10 < min_dist_sq) or ((_dv_10 == min_dist_sq) and (_iv_11 >= 0) and ((best_idx < 0) or (_iv_11 < best_idx))):
                 min_dist_sq = _dv_10
                 best_idx = _iv_11
-                _s_chg_7 = True
-        if _s_chg_7:
+                _s_chg_5 = True
+        if _s_chg_5:
             _hotloop_origin_0 = -1
             _hotloop_origin_0_item = -1
         while i < _s_stop_2:

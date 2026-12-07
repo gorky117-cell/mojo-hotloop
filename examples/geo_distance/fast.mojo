@@ -448,9 +448,6 @@ def _pywrap_accumulate_haversine_distance(_hotloop_origin_context: PythonObject,
                 var _ptr_res = _ptr_accumulate_haversine_distance(_ptr_lats, _plen_lats, _pnp_lats, _ptr_lons, _plen_lons, _pnp_lons)
                 if _ptr_res[1] == -2:
                     return _hotloop_origin_context[_ptr_res[2]]
-                if _ptr_res[3]:
-                    var _buf_mod = Python.import_module("hotloop._buffer")
-                    return _buf_mod.box_numpy_scalar("Float64", PythonObject(_ptr_res[0]))
                 return PythonObject(_ptr_res[0])
             elif _plen_lats == -1 and _plen_lons == -1:
                 var lats = _capi_unbox_float_list(arg0, _htp.list_tp, _htp.float_tp)
@@ -517,23 +514,6 @@ def _fc_accumulate_haversine_distance(
                     var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]
                     external_call["Py_IncRef", NoneType](_cp)
                     return _cp
-                if _ptr_res[3]:
-                    var _box_addr = types_ptr[unsafe_offset=13]
-                    if _box_addr != 0:
-                        var _bx_v = _ptr_res[0]
-                        var _bx_bits = Pointer(to=_bx_v).unsafe_bitcast[Int]()[]
-                        var _box_fn = Pointer(to=_box_addr).unsafe_bitcast[def(Int, Int) thin abi("C") -> PyObjectPtr]()[]
-                        var _bxp = _box_fn(0, _bx_bits)
-                        if not _bxp:
-                            external_call["PyErr_Clear", NoneType]()
-                            raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar boxing failed")
-                        return _bxp
-                    var _buf_mod = Python.import_module("hotloop._buffer")
-                    var _bx = _buf_mod.box_numpy_scalar("Float64", PythonObject(_ptr_res[0]))
-                    var _bxp = _bx._obj_ptr
-                    external_call["Py_IncRef", NoneType](_bxp)
-                    _ = _bx^
-                    return _bxp
                 var _res = _ptr_res[0]
                 var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)
                 if not _fp:

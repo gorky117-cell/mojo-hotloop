@@ -1229,11 +1229,14 @@ class ReturnOrigin:
                     if (self.types.get(target) and self.types.get(node.value.id)
                             and self.types[target] != self.types[node.value.id]):
                         return "alias annotation changes the native representation"
+        loop_target_names = set()
         for node in ast.walk(self.fn):
             if isinstance(node, ast.For):
                 for tname in _extract_target_names(node.target):
                     if tname in self.needed:
-                        return "loop target return provenance is unproven"
+                        loop_target_names.add(tname)
+        if loop_target_names and first_prov_err is None:
+            first_prov_err = "loop target return provenance is unproven"
         if first_prov_err is not None:
             ret_t = ast.unparse(self.fn.returns)
             buf_ids = {
@@ -1251,6 +1254,13 @@ class ReturnOrigin:
                         ok = False
                         break
                     req |= (origs & buf_ids)
+                if ok:
+                    for tn in loop_target_names:
+                        origs = self.sources.get(tn, set())
+                        if not (origs <= allowed):
+                            ok = False
+                            break
+                        req |= (origs & buf_ids)
                 if ok and req:
                     self.ptr_buffer_only = True
                     self.ptr_buf_req_ids = req
