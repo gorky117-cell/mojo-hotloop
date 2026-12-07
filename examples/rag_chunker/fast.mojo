@@ -587,6 +587,29 @@ def _capi_init_unicode_uptr_fb(
     out_kind = 0
     return ulen
 
+@no_inline
+def _capi_init_unicode_uptr_raw_fb(
+    p: PyObjectPtr,
+    uraw_addr: Int,
+    mut out_kind: Int,
+    mut out_ptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
+) -> Int:
+    var fn_ptr = Pointer(to=uraw_addr).unsafe_bitcast[
+        def(
+            PyObjectPtr,
+            Pointer[Int, MutAnyOrigin],
+            Pointer[UnsafePointer[UInt8, ImmUntrackedOrigin], MutAnyOrigin],
+        ) thin abi("C") -> Int
+    ]()[]
+    var meta = stack_allocation[1, Int]().unsafe_origin_cast[MutAnyOrigin]()
+    var dslot = stack_allocation[1, UnsafePointer[UInt8, ImmUntrackedOrigin]]().unsafe_origin_cast[MutAnyOrigin]()
+    var ulen = fn_ptr(p, meta, dslot)
+    if ulen >= 0:
+        out_kind = meta[unsafe_offset=0]
+        out_ptr = dslot[unsafe_offset=0]
+        return ulen
+    return _capi_init_unicode_uptr_fb(p, out_kind, out_ptr)
+
 @always_inline
 def _capi_init_unicode_uptr(
     p: PyObjectPtr,
@@ -603,20 +626,7 @@ def _capi_init_unicode_uptr(
             out_ptr = pb.unsafe_offset(40 if (st & 0x40) != 0 else 56)
             return Pointer(to=p).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
     if uraw_addr != 0:
-        var fn_ptr = Pointer(to=uraw_addr).unsafe_bitcast[
-            def(
-                PyObjectPtr,
-                Pointer[Int, MutAnyOrigin],
-                Pointer[UnsafePointer[UInt8, ImmUntrackedOrigin], MutAnyOrigin],
-            ) thin abi("C") -> Int
-        ]()[]
-        var meta = stack_allocation[1, Int]().unsafe_origin_cast[MutAnyOrigin]()
-        var dslot = stack_allocation[1, UnsafePointer[UInt8, ImmUntrackedOrigin]]().unsafe_origin_cast[MutAnyOrigin]()
-        var ulen = fn_ptr(p, meta, dslot)
-        if ulen >= 0:
-            out_kind = meta[unsafe_offset=0]
-            out_ptr = dslot[unsafe_offset=0]
-            return ulen
+        return _capi_init_unicode_uptr_raw_fb(p, uraw_addr, out_kind, out_ptr)
     return _capi_init_unicode_uptr_fb(p, out_kind, out_ptr)
 
 @always_inline

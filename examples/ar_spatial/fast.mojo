@@ -473,18 +473,6 @@ def _pywrap_find_closest_point_to_ray(_hotloop_origin_context: PythonObject, arg
                 var _ptr_res = _ptr_find_closest_point_to_ray(_ptr_xs, _plen_xs, _pnp_xs, _ptr_ys, _plen_ys, _pnp_ys, _ptr_zs, _plen_zs, _pnp_zs, _p_ray_ox, _p_ray_oy, _p_ray_oz, _p_ray_dx, _p_ray_dy, _p_ray_dz)
                 if _ptr_res[1] == -2:
                     return _hotloop_origin_context[_ptr_res[2]]
-                if _ptr_res[1] == 3:
-                    return arg3
-                if _ptr_res[1] == 4:
-                    return arg4
-                if _ptr_res[1] == 5:
-                    return arg5
-                if _ptr_res[1] == 6:
-                    return arg6
-                if _ptr_res[1] == 7:
-                    return arg7
-                if _ptr_res[1] == 8:
-                    return arg8
                 if _ptr_res[3]:
                     var _buf_mod = Python.import_module("hotloop._buffer")
                     return _buf_mod.box_numpy_scalar("Int", PythonObject(_ptr_res[0]))
@@ -502,36 +490,6 @@ def _pywrap_find_closest_point_to_ray(_hotloop_origin_context: PythonObject, arg
                 var _hotloop_origin_result = _native_return_origin_find_closest_point_to_ray(xs, ys, zs, ray_ox, ray_oy, ray_oz, ray_dx, ray_dy, ray_dz)
                 if _hotloop_origin_result[1] == -2:
                     return _hotloop_origin_context[_hotloop_origin_result[2]]
-                if _hotloop_origin_result[1] == 0:
-                    if _hotloop_origin_result[2] >= 0:
-                        var _el_p = external_call["PyList_GetItem", PyObjectPtr](arg0._obj_ptr, _hotloop_origin_result[2])
-                        external_call["Py_IncRef", NoneType](_el_p)
-                        return PythonObject(from_owned=_el_p)
-                    return arg0
-                if _hotloop_origin_result[1] == 1:
-                    if _hotloop_origin_result[2] >= 0:
-                        var _el_p = external_call["PyList_GetItem", PyObjectPtr](arg1._obj_ptr, _hotloop_origin_result[2])
-                        external_call["Py_IncRef", NoneType](_el_p)
-                        return PythonObject(from_owned=_el_p)
-                    return arg1
-                if _hotloop_origin_result[1] == 2:
-                    if _hotloop_origin_result[2] >= 0:
-                        var _el_p = external_call["PyList_GetItem", PyObjectPtr](arg2._obj_ptr, _hotloop_origin_result[2])
-                        external_call["Py_IncRef", NoneType](_el_p)
-                        return PythonObject(from_owned=_el_p)
-                    return arg2
-                if _hotloop_origin_result[1] == 3:
-                    return arg3
-                if _hotloop_origin_result[1] == 4:
-                    return arg4
-                if _hotloop_origin_result[1] == 5:
-                    return arg5
-                if _hotloop_origin_result[1] == 6:
-                    return arg6
-                if _hotloop_origin_result[1] == 7:
-                    return arg7
-                if _hotloop_origin_result[1] == 8:
-                    return arg8
                 var _res = _hotloop_origin_result[0]
                 return PythonObject(_res)
             elif (_plen_xs == -2 and (_py_ob_type_addr(arg0) == _htp.array_tp or _py_ob_type_addr(arg0) == _htp.mv_tp or (_htp.ndarray_tp != 0 and _py_ob_type_addr(arg0) == _htp.ndarray_tp))) or (_plen_ys == -2 and (_py_ob_type_addr(arg1) == _htp.array_tp or _py_ob_type_addr(arg1) == _htp.mv_tp or (_htp.ndarray_tp != 0 and _py_ob_type_addr(arg1) == _htp.ndarray_tp))) or (_plen_zs == -2 and (_py_ob_type_addr(arg2) == _htp.array_tp or _py_ob_type_addr(arg2) == _htp.mv_tp or (_htp.ndarray_tp != 0 and _py_ob_type_addr(arg2) == _htp.ndarray_tp))):
@@ -573,30 +531,6 @@ def _pywrap_find_closest_point_to_ray(_hotloop_origin_context: PythonObject, arg
     var _hotloop_origin_result = _native_return_origin_find_closest_point_to_ray(xs, ys, zs, ray_ox, ray_oy, ray_oz, ray_dx, ray_dy, ray_dz)
     if _hotloop_origin_result[1] == -2:
         return _hotloop_origin_context[_hotloop_origin_result[2]]
-    if _hotloop_origin_result[1] == 0:
-        if _hotloop_origin_result[2] >= 0:
-            return _input0[_hotloop_origin_result[2]]
-        return arg0
-    if _hotloop_origin_result[1] == 1:
-        if _hotloop_origin_result[2] >= 0:
-            return _input1[_hotloop_origin_result[2]]
-        return arg1
-    if _hotloop_origin_result[1] == 2:
-        if _hotloop_origin_result[2] >= 0:
-            return _input2[_hotloop_origin_result[2]]
-        return arg2
-    if _hotloop_origin_result[1] == 3:
-        return arg3
-    if _hotloop_origin_result[1] == 4:
-        return arg4
-    if _hotloop_origin_result[1] == 5:
-        return arg5
-    if _hotloop_origin_result[1] == 6:
-        return arg6
-    if _hotloop_origin_result[1] == 7:
-        return arg7
-    if _hotloop_origin_result[1] == 8:
-        return arg8
     var _res = _hotloop_origin_result[0]
     return PythonObject(_res)
 
@@ -645,30 +579,6 @@ def _fc_find_closest_point_to_ray(
                     var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]
                     external_call["Py_IncRef", NoneType](_cp)
                     return _cp
-                if _ptr_res[1] == 3:
-                    var _ap = args_ptr[unsafe_offset=3]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
-                if _ptr_res[1] == 4:
-                    var _ap = args_ptr[unsafe_offset=4]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
-                if _ptr_res[1] == 5:
-                    var _ap = args_ptr[unsafe_offset=5]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
-                if _ptr_res[1] == 6:
-                    var _ap = args_ptr[unsafe_offset=6]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
-                if _ptr_res[1] == 7:
-                    var _ap = args_ptr[unsafe_offset=7]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
-                if _ptr_res[1] == 8:
-                    var _ap = args_ptr[unsafe_offset=8]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
                 if _ptr_res[3]:
                     var _box_addr = types_ptr[unsafe_offset=13]
                     if _box_addr != 0:
@@ -707,54 +617,6 @@ def _fc_find_closest_point_to_ray(
                     var _cp = pool_ptr[unsafe_offset=_hotloop_origin_result[2]]
                     external_call["Py_IncRef", NoneType](_cp)
                     return _cp
-                if _hotloop_origin_result[1] == 0:
-                    if _hotloop_origin_result[2] >= 0:
-                        var _el_p = external_call["PyList_GetItem", PyObjectPtr](args_ptr[unsafe_offset=0], _hotloop_origin_result[2])
-                        external_call["Py_IncRef", NoneType](_el_p)
-                        return _el_p
-                    var _ap = args_ptr[unsafe_offset=0]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
-                if _hotloop_origin_result[1] == 1:
-                    if _hotloop_origin_result[2] >= 0:
-                        var _el_p = external_call["PyList_GetItem", PyObjectPtr](args_ptr[unsafe_offset=1], _hotloop_origin_result[2])
-                        external_call["Py_IncRef", NoneType](_el_p)
-                        return _el_p
-                    var _ap = args_ptr[unsafe_offset=1]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
-                if _hotloop_origin_result[1] == 2:
-                    if _hotloop_origin_result[2] >= 0:
-                        var _el_p = external_call["PyList_GetItem", PyObjectPtr](args_ptr[unsafe_offset=2], _hotloop_origin_result[2])
-                        external_call["Py_IncRef", NoneType](_el_p)
-                        return _el_p
-                    var _ap = args_ptr[unsafe_offset=2]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
-                if _hotloop_origin_result[1] == 3:
-                    var _ap = args_ptr[unsafe_offset=3]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
-                if _hotloop_origin_result[1] == 4:
-                    var _ap = args_ptr[unsafe_offset=4]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
-                if _hotloop_origin_result[1] == 5:
-                    var _ap = args_ptr[unsafe_offset=5]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
-                if _hotloop_origin_result[1] == 6:
-                    var _ap = args_ptr[unsafe_offset=6]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
-                if _hotloop_origin_result[1] == 7:
-                    var _ap = args_ptr[unsafe_offset=7]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
-                if _hotloop_origin_result[1] == 8:
-                    var _ap = args_ptr[unsafe_offset=8]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
                 var _res = _hotloop_origin_result[0]
                 var _lp = external_call["PyLong_FromLong", PyObjectPtr](_res)
                 if not _lp:

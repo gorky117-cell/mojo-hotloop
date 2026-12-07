@@ -961,14 +961,14 @@ struct _ByteBuf(Sized, Movable):
 
     @always_inline
     def write_byte(mut self, b: UInt8):
-        if self._len >= self._cap:
+        if llvm_intrinsic["llvm.expect.i1", Bool](self._len >= self._cap, False):
             self._grow(1)
         self._ptr[unsafe_offset=self._len] = b
         self._len += 1
 
     @always_inline
     def write_byte2(mut self, b0: UInt8, b1: UInt8):
-        if self._len + 2 > self._cap:
+        if llvm_intrinsic["llvm.expect.i1", Bool](self._len + 2 > self._cap, False):
             self._grow(2)
         self._ptr[unsafe_offset=self._len] = b0
         self._ptr[unsafe_offset=self._len + 1] = b1
@@ -976,7 +976,7 @@ struct _ByteBuf(Sized, Movable):
 
     @always_inline
     def write_simd32_prefix(mut self, v: SIMD[DType.uint8, 32], k: Int):
-        if self._len + 32 > self._cap:
+        if llvm_intrinsic["llvm.expect.i1", Bool](self._len + 32 > self._cap, False):
             self._grow(32)
         self._ptr.unsafe_store[width=32](self._len, v)
         self._len += k
@@ -985,7 +985,7 @@ struct _ByteBuf(Sized, Movable):
     def write_bytes(mut self, p: UnsafePointer[UInt8, _], n: Int):
         if n <= 0:
             return
-        if self._len + n > self._cap:
+        if llvm_intrinsic["llvm.expect.i1", Bool](self._len + n > self._cap, False):
             self._grow(n)
         var dst = self._ptr.unsafe_offset(self._len)
         if n <= 8:

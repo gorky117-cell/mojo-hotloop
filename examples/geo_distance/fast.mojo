@@ -458,18 +458,6 @@ def _pywrap_accumulate_haversine_distance(_hotloop_origin_context: PythonObject,
                 var _hotloop_origin_result = _native_return_origin_accumulate_haversine_distance(lats, lons)
                 if _hotloop_origin_result[1] == -2:
                     return _hotloop_origin_context[_hotloop_origin_result[2]]
-                if _hotloop_origin_result[1] == 0:
-                    if _hotloop_origin_result[2] >= 0:
-                        var _el_p = external_call["PyList_GetItem", PyObjectPtr](arg0._obj_ptr, _hotloop_origin_result[2])
-                        external_call["Py_IncRef", NoneType](_el_p)
-                        return PythonObject(from_owned=_el_p)
-                    return arg0
-                if _hotloop_origin_result[1] == 1:
-                    if _hotloop_origin_result[2] >= 0:
-                        var _el_p = external_call["PyList_GetItem", PyObjectPtr](arg1._obj_ptr, _hotloop_origin_result[2])
-                        external_call["Py_IncRef", NoneType](_el_p)
-                        return PythonObject(from_owned=_el_p)
-                    return arg1
                 var _res = _hotloop_origin_result[0]
                 return PythonObject(_res)
             elif (_plen_lats == -2 and (_py_ob_type_addr(arg0) == _htp.array_tp or _py_ob_type_addr(arg0) == _htp.mv_tp or (_htp.ndarray_tp != 0 and _py_ob_type_addr(arg0) == _htp.ndarray_tp))) or (_plen_lons == -2 and (_py_ob_type_addr(arg1) == _htp.array_tp or _py_ob_type_addr(arg1) == _htp.mv_tp or (_htp.ndarray_tp != 0 and _py_ob_type_addr(arg1) == _htp.ndarray_tp))):
@@ -493,14 +481,6 @@ def _pywrap_accumulate_haversine_distance(_hotloop_origin_context: PythonObject,
     var _hotloop_origin_result = _native_return_origin_accumulate_haversine_distance(lats, lons)
     if _hotloop_origin_result[1] == -2:
         return _hotloop_origin_context[_hotloop_origin_result[2]]
-    if _hotloop_origin_result[1] == 0:
-        if _hotloop_origin_result[2] >= 0:
-            return _input0[_hotloop_origin_result[2]]
-        return arg0
-    if _hotloop_origin_result[1] == 1:
-        if _hotloop_origin_result[2] >= 0:
-            return _input1[_hotloop_origin_result[2]]
-        return arg1
     var _res = _hotloop_origin_result[0]
     return PythonObject(_res)
 
@@ -568,22 +548,6 @@ def _fc_accumulate_haversine_distance(
                     var _cp = pool_ptr[unsafe_offset=_hotloop_origin_result[2]]
                     external_call["Py_IncRef", NoneType](_cp)
                     return _cp
-                if _hotloop_origin_result[1] == 0:
-                    if _hotloop_origin_result[2] >= 0:
-                        var _el_p = external_call["PyList_GetItem", PyObjectPtr](args_ptr[unsafe_offset=0], _hotloop_origin_result[2])
-                        external_call["Py_IncRef", NoneType](_el_p)
-                        return _el_p
-                    var _ap = args_ptr[unsafe_offset=0]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
-                if _hotloop_origin_result[1] == 1:
-                    if _hotloop_origin_result[2] >= 0:
-                        var _el_p = external_call["PyList_GetItem", PyObjectPtr](args_ptr[unsafe_offset=1], _hotloop_origin_result[2])
-                        external_call["Py_IncRef", NoneType](_el_p)
-                        return _el_p
-                    var _ap = args_ptr[unsafe_offset=1]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
                 var _res = _hotloop_origin_result[0]
                 var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)
                 if not _fp:

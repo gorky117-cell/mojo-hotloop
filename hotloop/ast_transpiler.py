@@ -1640,6 +1640,30 @@ def _capi_init_unicode_uptr_fb(
     out_kind = 0
     return ulen
 
+@no_inline
+def _capi_init_unicode_uptr_raw_fb(
+    p: PyObjectPtr,
+    uraw_addr: Int,
+    mut out_kind: Int,
+    mut out_ptr: UnsafePointer[UInt8, ImmUntrackedOrigin],
+) -> Int:
+    var fn_ptr = Pointer(to=uraw_addr).unsafe_bitcast[
+        def(
+            PyObjectPtr,
+            Pointer[Int, MutAnyOrigin],
+            Pointer[UnsafePointer[UInt8, ImmUntrackedOrigin], MutAnyOrigin],
+        ) thin abi("C") -> Int
+    ]()[]
+    var meta = stack_allocation[1, Int]().unsafe_origin_cast[MutAnyOrigin]()
+    var dslot = stack_allocation[1, UnsafePointer[UInt8, ImmUntrackedOrigin]]().unsafe_origin_cast[MutAnyOrigin]()
+    var ulen = fn_ptr(p, meta, dslot)
+    if ulen >= 0:
+        out_kind = meta[unsafe_offset=0]
+        out_ptr = dslot[unsafe_offset=0]
+        return ulen
+    return _capi_init_unicode_uptr_fb(p, out_kind, out_ptr)
+
+
 @always_inline
 def _capi_init_unicode_uptr(
     p: PyObjectPtr,
@@ -1656,20 +1680,7 @@ def _capi_init_unicode_uptr(
             out_ptr = pb.unsafe_offset(40 if (st & 0x40) != 0 else 56)
             return Pointer(to=p).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
     if uraw_addr != 0:
-        var fn_ptr = Pointer(to=uraw_addr).unsafe_bitcast[
-            def(
-                PyObjectPtr,
-                Pointer[Int, MutAnyOrigin],
-                Pointer[UnsafePointer[UInt8, ImmUntrackedOrigin], MutAnyOrigin],
-            ) thin abi("C") -> Int
-        ]()[]
-        var meta = stack_allocation[1, Int]().unsafe_origin_cast[MutAnyOrigin]()
-        var dslot = stack_allocation[1, UnsafePointer[UInt8, ImmUntrackedOrigin]]().unsafe_origin_cast[MutAnyOrigin]()
-        var ulen = fn_ptr(p, meta, dslot)
-        if ulen >= 0:
-            out_kind = meta[unsafe_offset=0]
-            out_ptr = dslot[unsafe_offset=0]
-            return ulen
+        return _capi_init_unicode_uptr_raw_fb(p, uraw_addr, out_kind, out_ptr)
     return _capi_init_unicode_uptr_fb(p, out_kind, out_ptr)
 
 @always_inline
@@ -2306,14 +2317,14 @@ struct _ByteBuf(Sized, Movable):
 
     @always_inline
     def write_byte(mut self, b: UInt8):
-        if self._len >= self._cap:
+        if llvm_intrinsic["llvm.expect.i1", Bool](self._len >= self._cap, False):
             self._grow(1)
         self._ptr[unsafe_offset=self._len] = b
         self._len += 1
 
     @always_inline
     def write_byte2(mut self, b0: UInt8, b1: UInt8):
-        if self._len + 2 > self._cap:
+        if llvm_intrinsic["llvm.expect.i1", Bool](self._len + 2 > self._cap, False):
             self._grow(2)
         self._ptr[unsafe_offset=self._len] = b0
         self._ptr[unsafe_offset=self._len + 1] = b1
@@ -2321,7 +2332,7 @@ struct _ByteBuf(Sized, Movable):
 
     @always_inline
     def write_simd32_prefix(mut self, v: SIMD[DType.uint8, 32], k: Int):
-        if self._len + 32 > self._cap:
+        if llvm_intrinsic["llvm.expect.i1", Bool](self._len + 32 > self._cap, False):
             self._grow(32)
         self._ptr.unsafe_store[width=32](self._len, v)
         self._len += k
@@ -2330,7 +2341,7 @@ struct _ByteBuf(Sized, Movable):
     def write_bytes(mut self, p: UnsafePointer[UInt8, _], n: Int):
         if n <= 0:
             return
-        if self._len + n > self._cap:
+        if llvm_intrinsic["llvm.expect.i1", Bool](self._len + n > self._cap, False):
             self._grow(n)
         var dst = self._ptr.unsafe_offset(self._len)
         if n <= 8:
@@ -6360,6 +6371,7 @@ class MojoASTTranspiler:
         self._direct_pystr_tmps: Set[str] = set()
         self.licm_expr_map: Dict[str, str] = {}
         self._ptr_uses_vmath: bool = False
+        self._ptr_may_return_np: bool = False
         self.dp_plan: Optional[Dict[str, Any]] = None
         self.dp_stack_mode: bool = False
         self.dp_stack_size: int = 128
@@ -8203,6 +8215,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                 ptr_b_guard = ("", [], [], ptr_b_info[2], ptr_b_info[3], 1 << 40)
                 ptr_ib_arg = ptr_inbounds
             self._ptr_uses_vmath = False
+            self._ptr_may_return_np = False
             try:
                 ptr_args_def, ptr_body_code = self._transpile_body(
                     copy.deepcopy(func_def),
@@ -8410,16 +8423,23 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 
             def _make_tagged_call_block(indent: str, use_capi_list_idx: bool, ptr_mode: bool = False) -> str:
                 lines = [f"{indent}var {result} = {tagged_name}({', '.join(call_args)})"]
+                _has_canonical_ret = (
+                    plan is None
+                    or any(t <= -2 and t != _return_origin.UNKNOWN for t in plan.returned)
+                )
                 if ptr_mode:
-                    lines += [
-                        f"{indent}if {result}[1] == -2:",
-                        f"{indent}    var _cp = pool_ptr[unsafe_offset={result}[2]]",
-                        f'{indent}    external_call["Py_IncRef", NoneType](_cp)',
-                        f"{indent}    return _cp",
-                    ]
+                    if _has_canonical_ret:
+                        lines += [
+                            f"{indent}if {result}[1] == -2:",
+                            f"{indent}    var _cp = pool_ptr[unsafe_offset={result}[2]]",
+                            f'{indent}    external_call["Py_IncRef", NoneType](_cp)',
+                            f"{indent}    return _cp",
+                        ]
                     if ret_mojo_type == "String" and not use_direct_pyobj:
                         lines += [f"{indent}if {result}[1] == -3:", f"{indent}    return _capi_fresh_str_ptr({result}[0])"]
                     for i, (_, _, _, element) in enumerate(args):
+                        if plan is not None and i not in plan.returned and _return_origin.UNKNOWN not in plan.returned:
+                            continue
                         lines.append(f"{indent}if {result}[1] == {i}:")
                         if element is not None:
                             lines += [
@@ -8438,12 +8458,15 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     else:
                         lines.append(self._box_return_ptr_block(f"{result}[0]", indent))
                     return "\n".join(lines)
-                lines += [f"{indent}if {result}[1] == -2:", f"{indent}    return {context_name}[{result}[2]]"]
+                if _has_canonical_ret:
+                    lines += [f"{indent}if {result}[1] == -2:", f"{indent}    return {context_name}[{result}[2]]"]
                 if ret_mojo_type == "String" and not use_direct_pyobj:
                     lines += [f"{indent}if {result}[1] == -3:",
                               f'{indent}    var _owners = Python.import_module("hotloop._provenance")',
                               f"{indent}    return _owners.fresh_string(PythonObject({result}[0]))"]
                 for i, (_, _, _, element) in enumerate(args):
+                    if plan is not None and i not in plan.returned and _return_origin.UNKNOWN not in plan.returned:
+                        continue
                     lines.append(f"{indent}if {result}[1] == {i}:")
                     if element is not None:
                         if use_capi_list_idx:
@@ -8567,20 +8590,30 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     ptr_call_args.append(f"_p_{name}")
 
             _fc_ptr_call_args = [*ptr_call_args, "types_ptr[unsafe_offset=14]"] if self._ptr_uses_vmath else ptr_call_args
+            _ptr_has_canonical = (
+                use_origin_on_ptr
+                and plan is not None
+                and any(t <= -2 and t != _return_origin.UNKNOWN for t in plan.returned)
+            )
             ptr_ret_lines = [
                 f"                var _ptr_res = _ptr_{func_def.name}({', '.join(ptr_call_args)})",
-                "                if _ptr_res[1] == -2:",
-                f"                    return {context_name}[_ptr_res[2]]",
             ]
             fc_ptr_ret_lines = [
                 f"                var _ptr_res = _ptr_{func_def.name}({', '.join(_fc_ptr_call_args)})",
-                "                if _ptr_res[1] == -2:",
-                "                    var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]",
-                '                    external_call["Py_IncRef", NoneType](_cp)',
-                "                    return _cp",
             ]
+            if _ptr_has_canonical:
+                ptr_ret_lines.extend([
+                    "                if _ptr_res[1] == -2:",
+                    f"                    return {context_name}[_ptr_res[2]]",
+                ])
+                fc_ptr_ret_lines.extend([
+                    "                if _ptr_res[1] == -2:",
+                    "                    var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]",
+                    '                    external_call["Py_IncRef", NoneType](_cp)',
+                    "                    return _cp",
+                ])
             for j, (_, _, _, element) in enumerate(args):
-                if element is None:
+                if element is None and use_origin_on_ptr and plan is not None and (j in plan.returned or _return_origin.UNKNOWN in plan.returned):
                     ptr_ret_lines.extend([
                         f"                if _ptr_res[1] == {j}:",
                         f"                    return arg{j}",
@@ -8591,13 +8624,18 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         '                    external_call["Py_IncRef", NoneType](_ap)',
                         "                    return _ap",
                     ])
-            ptr_ret_lines.extend([
-                "                if _ptr_res[3]:",
-                '                    var _buf_mod = Python.import_module("hotloop._buffer")',
-                f'                    return _buf_mod.box_numpy_scalar("{ret_mojo_type}", PythonObject(_ptr_res[0]))',
-                "                return PythonObject(_ptr_res[0])",
-            ])
-            if ret_mojo_type in ("Float64", "Int", "Bool"):
+            if self._ptr_may_return_np:
+                ptr_ret_lines.extend([
+                    "                if _ptr_res[3]:",
+                    '                    var _buf_mod = Python.import_module("hotloop._buffer")',
+                    f'                    return _buf_mod.box_numpy_scalar("{ret_mojo_type}", PythonObject(_ptr_res[0]))',
+                    "                return PythonObject(_ptr_res[0])",
+                ])
+            else:
+                ptr_ret_lines.append("                return PythonObject(_ptr_res[0])")
+            if not self._ptr_may_return_np:
+                fc_ptr_ret_lines.append(self._box_return_ptr_block("_ptr_res[0]", "                "))
+            elif ret_mojo_type in ("Float64", "Int", "Bool"):
                 if ret_mojo_type == "Float64":
                     np_kind_lit = 0
                     bits_line = "                        var _bx_bits = Pointer(to=_bx_v).unsafe_bitcast[Int]()[]"
@@ -11155,6 +11193,8 @@ def _fc_{func_def.name}(
             if isinstance(node, ast.Return):
                 val_stmt = self._visit_stmt(node)
                 np_flag = self._emit_is_np(node.value) if node.value is not None else "False"
+                if np_flag != "False":
+                    self._ptr_may_return_np = True
                 prefix = self.indent() + "return "
                 if val_stmt.startswith(prefix):
                     return prefix + f"({val_stmt[len(prefix):]}, -1, -1, {np_flag})"
@@ -11297,6 +11337,8 @@ def _fc_{func_def.name}(
                 prefix=self.indent()+"return "
                 if self.ptr_np_tracking:
                     np_flag = self._emit_is_np(value)
+                    if np_flag != "False":
+                        self._ptr_may_return_np = True
                     result=prefix+f"({result[len(prefix):]}, {tag}, {slot}, {np_flag})"
                 elif self.direct_pyobj_builder:
                     ind = self.indent()

@@ -799,14 +799,14 @@ struct _ByteBuf(Sized, Movable):
 
     @always_inline
     def write_byte(mut self, b: UInt8):
-        if self._len >= self._cap:
+        if llvm_intrinsic["llvm.expect.i1", Bool](self._len >= self._cap, False):
             self._grow(1)
         self._ptr[unsafe_offset=self._len] = b
         self._len += 1
 
     @always_inline
     def write_byte2(mut self, b0: UInt8, b1: UInt8):
-        if self._len + 2 > self._cap:
+        if llvm_intrinsic["llvm.expect.i1", Bool](self._len + 2 > self._cap, False):
             self._grow(2)
         self._ptr[unsafe_offset=self._len] = b0
         self._ptr[unsafe_offset=self._len + 1] = b1
@@ -814,7 +814,7 @@ struct _ByteBuf(Sized, Movable):
 
     @always_inline
     def write_simd32_prefix(mut self, v: SIMD[DType.uint8, 32], k: Int):
-        if self._len + 32 > self._cap:
+        if llvm_intrinsic["llvm.expect.i1", Bool](self._len + 32 > self._cap, False):
             self._grow(32)
         self._ptr.unsafe_store[width=32](self._len, v)
         self._len += k
@@ -823,7 +823,7 @@ struct _ByteBuf(Sized, Movable):
     def write_bytes(mut self, p: UnsafePointer[UInt8, _], n: Int):
         if n <= 0:
             return
-        if self._len + n > self._cap:
+        if llvm_intrinsic["llvm.expect.i1", Bool](self._len + n > self._cap, False):
             self._grow(n)
         var dst = self._ptr.unsafe_offset(self._len)
         if n <= 8:
@@ -1176,8 +1176,6 @@ def _pywrap_clean_pdf_text(_hotloop_origin_context: PythonObject, arg0: PythonOb
         var _hotloop_origin_result = _native_return_origin_clean_pdf_text(text)
         if _hotloop_origin_result[1] == -2:
             return _hotloop_origin_context[_hotloop_origin_result[2]]
-        if _hotloop_origin_result[1] == 0:
-            return arg0
         return PythonObject(from_owned=_hotloop_origin_result[0])
     var _guard = Python.import_module("hotloop._arguments")
     var _input0 = _guard.checked_argument(arg0, "str")
@@ -1190,8 +1188,6 @@ def _pywrap_clean_pdf_text(_hotloop_origin_context: PythonObject, arg0: PythonOb
     var _hotloop_origin_result = _native_return_origin_clean_pdf_text(text)
     if _hotloop_origin_result[1] == -2:
         return _hotloop_origin_context[_hotloop_origin_result[2]]
-    if _hotloop_origin_result[1] == 0:
-        return arg0
     return PythonObject(from_owned=_hotloop_origin_result[0])
 
 def _fc_clean_pdf_text(
@@ -1210,10 +1206,6 @@ def _fc_clean_pdf_text(
             var _cp = pool_ptr[unsafe_offset=_hotloop_origin_result[2]]
             external_call["Py_IncRef", NoneType](_cp)
             return _cp
-        if _hotloop_origin_result[1] == 0:
-            var _ap = args_ptr[unsafe_offset=0]
-            external_call["Py_IncRef", NoneType](_ap)
-            return _ap
         return _hotloop_origin_result[0]
     except e:
         return _capi_set_err_out(e, err_out)

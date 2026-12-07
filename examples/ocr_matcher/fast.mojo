@@ -953,16 +953,6 @@ def _pywrap_find_closest_match(_hotloop_origin_context: PythonObject, arg0: Pyth
         var _hotloop_origin_result = _native_return_origin_find_closest_match(query, candidates, max_distance)
         if _hotloop_origin_result[1] == -2:
             return _hotloop_origin_context[_hotloop_origin_result[2]]
-        if _hotloop_origin_result[1] == 0:
-            return arg0
-        if _hotloop_origin_result[1] == 1:
-            if _hotloop_origin_result[2] >= 0:
-                var _el_p = external_call["PyList_GetItem", PyObjectPtr](arg1._obj_ptr, _hotloop_origin_result[2])
-                external_call["Py_IncRef", NoneType](_el_p)
-                return PythonObject(from_owned=_el_p)
-            return arg1
-        if _hotloop_origin_result[1] == 2:
-            return arg2
         var _res = _hotloop_origin_result[0]
         return PythonObject(_res)
     var _guard = Python.import_module("hotloop._arguments")
@@ -981,14 +971,6 @@ def _pywrap_find_closest_match(_hotloop_origin_context: PythonObject, arg0: Pyth
     var _hotloop_origin_result = _native_return_origin_find_closest_match(query, candidates, max_distance)
     if _hotloop_origin_result[1] == -2:
         return _hotloop_origin_context[_hotloop_origin_result[2]]
-    if _hotloop_origin_result[1] == 0:
-        return arg0
-    if _hotloop_origin_result[1] == 1:
-        if _hotloop_origin_result[2] >= 0:
-            return _input1[_hotloop_origin_result[2]]
-        return arg1
-    if _hotloop_origin_result[1] == 2:
-        return arg2
     var _res = _hotloop_origin_result[0]
     return PythonObject(_res)
 
@@ -1012,22 +994,6 @@ def _fc_find_closest_match(
             var _cp = pool_ptr[unsafe_offset=_hotloop_origin_result[2]]
             external_call["Py_IncRef", NoneType](_cp)
             return _cp
-        if _hotloop_origin_result[1] == 0:
-            var _ap = args_ptr[unsafe_offset=0]
-            external_call["Py_IncRef", NoneType](_ap)
-            return _ap
-        if _hotloop_origin_result[1] == 1:
-            if _hotloop_origin_result[2] >= 0:
-                var _el_p = external_call["PyList_GetItem", PyObjectPtr](args_ptr[unsafe_offset=1], _hotloop_origin_result[2])
-                external_call["Py_IncRef", NoneType](_el_p)
-                return _el_p
-            var _ap = args_ptr[unsafe_offset=1]
-            external_call["Py_IncRef", NoneType](_ap)
-            return _ap
-        if _hotloop_origin_result[1] == 2:
-            var _ap = args_ptr[unsafe_offset=2]
-            external_call["Py_IncRef", NoneType](_ap)
-            return _ap
         var _res = _hotloop_origin_result[0]
         var _lp = external_call["PyLong_FromLong", PyObjectPtr](_res)
         if not _lp:

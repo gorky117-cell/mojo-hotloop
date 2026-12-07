@@ -410,8 +410,6 @@ def _pywrap_exponential_decay_filter(_hotloop_origin_context: PythonObject, arg0
                 var _ptr_res = _ptr_exponential_decay_filter(_ptr_signal, _plen_signal, _pnp_signal, _p_decay)
                 if _ptr_res[1] == -2:
                     return _hotloop_origin_context[_ptr_res[2]]
-                if _ptr_res[1] == 1:
-                    return arg1
                 if _ptr_res[3]:
                     var _buf_mod = Python.import_module("hotloop._buffer")
                     return _buf_mod.box_numpy_scalar("Float64", PythonObject(_ptr_res[0]))
@@ -428,8 +426,6 @@ def _pywrap_exponential_decay_filter(_hotloop_origin_context: PythonObject, arg0
                         external_call["Py_IncRef", NoneType](_el_p)
                         return PythonObject(from_owned=_el_p)
                     return arg0
-                if _hotloop_origin_result[1] == 1:
-                    return arg1
                 var _res = _hotloop_origin_result[0]
                 return PythonObject(_res)
             elif (_plen_signal == -2 and (_py_ob_type_addr(arg0) == _htp.array_tp or _py_ob_type_addr(arg0) == _htp.mv_tp or (_htp.ndarray_tp != 0 and _py_ob_type_addr(arg0) == _htp.ndarray_tp))):
@@ -453,8 +449,6 @@ def _pywrap_exponential_decay_filter(_hotloop_origin_context: PythonObject, arg0
         if _hotloop_origin_result[2] >= 0:
             return _input0[_hotloop_origin_result[2]]
         return arg0
-    if _hotloop_origin_result[1] == 1:
-        return arg1
     var _res = _hotloop_origin_result[0]
     return PythonObject(_res)
 
@@ -486,10 +480,6 @@ def _fc_exponential_decay_filter(
                     var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]
                     external_call["Py_IncRef", NoneType](_cp)
                     return _cp
-                if _ptr_res[1] == 1:
-                    var _ap = args_ptr[unsafe_offset=1]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
                 if _ptr_res[3]:
                     var _box_addr = types_ptr[unsafe_offset=13]
                     if _box_addr != 0:
@@ -527,10 +517,6 @@ def _fc_exponential_decay_filter(
                         external_call["Py_IncRef", NoneType](_el_p)
                         return _el_p
                     var _ap = args_ptr[unsafe_offset=0]
-                    external_call["Py_IncRef", NoneType](_ap)
-                    return _ap
-                if _hotloop_origin_result[1] == 1:
-                    var _ap = args_ptr[unsafe_offset=1]
                     external_call["Py_IncRef", NoneType](_ap)
                     return _ap
                 var _res = _hotloop_origin_result[0]

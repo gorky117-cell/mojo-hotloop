@@ -3,15 +3,15 @@
   "context": {
     "abi": "4ec8604f24ecbf151ced44ed6dd05a1822fc0e81dcb955d55781f70815d2ccb7",
     "compiler_version": "Mojo 1.2.0 (2016d0cd)",
-    "implementation": "ce60cd32204b116c859b1426e8027701ce5f2d41b65562fa7004e7b28f40b476",
+    "implementation": "2aaa20b9d5b3588cbaf53425fa6be3555e07a9aa7e9e1d130fac2c0ed1e6a75a",
     "launcher": "/home/gaurav/mojo-hotloop/.venv/bin/mojo",
     "settings": "5c23e166b1f1cd395d037e5b668c60f3e48c181dbe7fbc5a2b9700dc7482c5ab",
     "toolchain": "3a59b45400ee1726e18507644e1429bc246b47625a179f86e44a29f398b074e2"
   },
-  "generated_sha256": "fac85e0d721100b76775b5bc89ca80c4f8e90bd4c286f2617c5ace54a4590b0a",
+  "generated_sha256": "520fe54a83dad2fd4e715d9dc44aafcac14209146e2b7ef91785a389f24e6a60",
   "module": "fast",
   "schema": 4,
-  "so_sha256": "be18ed25c81e7c3752a31ec17ce15c40b401a82531cd0ac7aa3de96950520747",
+  "so_sha256": "c06357b088a9ee32292b10c309d4828fadcde2c3d5c5529b526a3ab885c07c21",
   "source_file": "original.py",
   "source_sha256": "a7f6ea07b4b74ff699c2b0463f59135ca84231d45ac06027650ec5ad26dba767",
   "transpiler_version": "0.3.0-ast"
