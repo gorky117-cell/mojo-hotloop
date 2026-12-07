@@ -75,8 +75,13 @@ def sum_int_list(xs: list[int]) -> int:
 
 
 def test_c_ext_compile_rejects_gil_disabled():
+    import hotloop
+
     inc = sysconfig.get_path("include")
-    c_file = ROOT / "hotloop" / "_fast_dispatch.c"
+    c_file = Path(hotloop.__file__).resolve().parent / "_fast_dispatch.c"
+    if not c_file.is_file():
+        c_file = ROOT / "hotloop" / "_fast_dispatch.c"
+    assert c_file.is_file(), f"Missing _fast_dispatch.c at {c_file}"
     proc = subprocess.run(
         ["cc", "-fsyntax-only", "-DPy_GIL_DISABLED", f"-I{inc}", str(c_file)],
         capture_output=True,
