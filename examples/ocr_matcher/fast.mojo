@@ -158,6 +158,155 @@ def _bytes_is_ascii(ptr: UnsafePointer[UInt8, _], n: Int) -> Bool:
         k += 1
     return True
 
+struct _StrView(Sized, ImplicitlyCopyable, Copyable, Movable):
+    var _ptr: UnsafePointer[UInt8, ImmUntrackedOrigin]
+    var _blen: Int
+    var _cplen: Int
+
+    @always_inline
+    def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], blen: Int, cplen: Int):
+        self._ptr = ptr
+        self._blen = blen
+        self._cplen = cplen
+
+    @always_inline
+    def __len__(self) -> Int:
+        return self._cplen
+
+    @always_inline
+    def to_string(self) -> String:
+        if self._blen <= 0:
+            return String()
+        return String(unsafe_from_utf8=Span(unsafe_ptr=self._ptr, length=self._blen))
+
+    @always_inline
+    def as_slice(self) -> StringSlice[ImmUntrackedOrigin]:
+        return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ptr, length=self._blen))
+
+    @always_inline
+    def startswith_lit(self, lptr: UnsafePointer[UInt8, _], plen: Int) -> Bool:
+        if plen > self._blen:
+            return False
+        for k in range(plen):
+            if self._ptr[unsafe_offset=k] != lptr[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def startswith(self, prefix: String) -> Bool:
+        return self.startswith_lit(prefix.as_bytes().unsafe_ptr(), prefix.byte_length())
+
+    @always_inline
+    def startswith(self, prefix: _StrView) -> Bool:
+        return self.startswith_lit(prefix._ptr, prefix._blen)
+
+    @always_inline
+    def endswith_lit(self, lptr: UnsafePointer[UInt8, _], slen: Int) -> Bool:
+        if slen > self._blen:
+            return False
+        var off = self._blen - slen
+        for k in range(slen):
+            if self._ptr[unsafe_offset=off + k] != lptr[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def endswith(self, suffix: String) -> Bool:
+        return self.endswith_lit(suffix.as_bytes().unsafe_ptr(), suffix.byte_length())
+
+    @always_inline
+    def endswith(self, suffix: _StrView) -> Bool:
+        return self.endswith_lit(suffix._ptr, suffix._blen)
+
+    @always_inline
+    def eq_lit(self, lptr: UnsafePointer[UInt8, _], llen: Int) -> Bool:
+        if self._blen != llen:
+            return False
+        for k in range(llen):
+            if self._ptr[unsafe_offset=k] != lptr[unsafe_offset=k]:
+                return False
+        return True
+
+    @always_inline
+    def eq_slice(self, other: StringSlice) -> Bool:
+        var res = self.eq_lit(other.unsafe_ptr(), other.byte_length())
+        _ = other
+        return res
+
+    @always_inline
+    def __eq__(self, other: _StrView) -> Bool:
+        return self.eq_lit(other._ptr, other._blen)
+
+    @always_inline
+    def __ne__(self, other: _StrView) -> Bool:
+        return not self.eq_lit(other._ptr, other._blen)
+
+    @always_inline
+    def __eq__(self, other: String) -> Bool:
+        return self.eq_lit(other.as_bytes().unsafe_ptr(), other.byte_length())
+
+    @always_inline
+    def __ne__(self, other: String) -> Bool:
+        return not self.eq_lit(other.as_bytes().unsafe_ptr(), other.byte_length())
+
+@always_inline
+def _len(s: _StrView) -> Int:
+    return s._cplen
+
+struct _PyListStrView(Sized, Copyable, Movable):
+    var _items: UnsafePointer[PyObjectPtr, ImmUntrackedOrigin]
+    var _len: Int
+
+    @always_inline
+    def __init__(out self, items: UnsafePointer[PyObjectPtr, ImmUntrackedOrigin], length: Int):
+        self._items = items
+        self._len = length
+
+    @always_inline
+    def __len__(self) -> Int:
+        return self._len
+
+    @no_inline
+    @staticmethod
+    def _nonascii_sv(item: PyObjectPtr) raises -> _StrView:
+        var sz: Int = 0
+        var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](item, Pointer(to=sz))
+        if not cptr:
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+        var py_len = external_call["PyUnicode_GetLength", Int](item)
+        return _StrView(cptr.unsafe_value(), sz, py_len)
+
+    @always_inline
+    def __getitem__(self, idx: Int) raises -> _StrView:
+        var item = self._items[unsafe_offset=idx]
+        if _raw_unicode_is_compact_ascii(item):
+            var alen = _raw_ascii_len(item)
+            return _StrView(_raw_ascii_bytes(item), alen, alen)
+        return Self._nonascii_sv(item)
+
+    @always_inline
+    def get_pystr(self, idx: Int) raises -> _PyStr:
+        var item = self._items[unsafe_offset=idx]
+        if _raw_unicode_is_compact_ascii(item):
+            var alen = _raw_ascii_len(item)
+            return _PyStr(_raw_ascii_bytes(item), alen, alen)
+        var sz: Int = 0
+        var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](item, Pointer(to=sz))
+        if not cptr:
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+        var py_len = external_call["PyUnicode_GetLength", Int](item)
+        return _PyStr(cptr.unsafe_value(), sz, py_len)
+
+@always_inline
+def _len(v: _PyListStrView) -> Int:
+    return v._len
+
+@always_inline
+def _len(l: List[_StrView]) -> Int:
+    return len(l)
+
 struct _PyStr(Sized, Copyable, Movable):
     var _s: String
     var _ext_ptr: Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]
@@ -569,52 +718,65 @@ def _capi_check_int_ptr(p: PyObjectPtr, int_tp: Int) raises -> Int:
 def _capi_check_int(arg: PythonObject, int_tp: Int) raises -> Int:
     return _capi_check_int_ptr(arg._obj_ptr, int_tp)
 
-@always_inline
-def _capi_unbox_pystr_ptr(p: PyObjectPtr, str_tp: Int) raises -> _PyStr:
-    if _raw_ob_type_addr(p) != str_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-    if _raw_unicode_is_compact_ascii(p):
-        var alen = _raw_ascii_len(p)
-        return _PyStr(_raw_ascii_bytes(p), alen, alen)
+@no_inline
+def _capi_sv_nonascii_ptr(p: PyObjectPtr) raises -> _StrView:
     var sz: Int = 0
     var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=sz))
     if not cptr:
         external_call["PyErr_Clear", NoneType]()
         raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
     var py_len = external_call["PyUnicode_GetLength", Int](p)
-    return _PyStr(cptr.unsafe_value(), sz, py_len)
+    return _StrView(cptr.unsafe_value(), sz, py_len)
 
 @always_inline
-def _capi_unbox_pystr(arg: PythonObject, str_tp: Int) raises -> _PyStr:
-    return _capi_unbox_pystr_ptr(arg._obj_ptr, str_tp)
+def _capi_unbox_strview_ptr(p: PyObjectPtr, str_tp: Int) raises -> _StrView:
+    if _raw_ob_type_addr(p) != str_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    if _raw_unicode_is_compact_ascii(p):
+        var alen = _raw_ascii_len(p)
+        return _StrView(_raw_ascii_bytes(p), alen, alen)
+    return _capi_sv_nonascii_ptr(p)
 
 @always_inline
-def _capi_unbox_pystr_list_ptr(p: PyObjectPtr, list_tp: Int, str_tp: Int) raises -> List[_PyStr]:
+def _capi_unbox_strview(arg: PythonObject, str_tp: Int) raises -> _StrView:
+    return _capi_unbox_strview_ptr(arg._obj_ptr, str_tp)
+
+@always_inline
+def _capi_unbox_strview_list_ptr(p: PyObjectPtr, list_tp: Int, str_tp: Int) raises -> _PyListStrView:
     if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
     var n = _raw_list_size(p)
     var items = _raw_list_items(p)
-    var out = List[_PyStr](capacity=n)
     for i in range(n):
         var item = items[unsafe_offset=i]
         if _raw_ob_type_addr(item) != str_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-        if _raw_unicode_is_compact_ascii(item):
-            var alen = _raw_ascii_len(item)
-            out.append(_PyStr(_raw_ascii_bytes(item), alen, alen))
-        else:
+        if not _raw_unicode_is_compact_ascii(item):
             var sz: Int = 0
             var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](item, Pointer(to=sz))
             if not cptr:
                 external_call["PyErr_Clear", NoneType]()
                 raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
-            var py_len = external_call["PyUnicode_GetLength", Int](item)
-            out.append(_PyStr(cptr.unsafe_value(), sz, py_len))
-    return out^
+    return _PyListStrView(items.unsafe_origin_cast[ImmUntrackedOrigin](), n)
 
 @always_inline
-def _capi_unbox_pystr_list(arg: PythonObject, list_tp: Int, str_tp: Int) raises -> List[_PyStr]:
-    return _capi_unbox_pystr_list_ptr(arg._obj_ptr, list_tp, str_tp)
+def _capi_unbox_strview_list(arg: PythonObject, list_tp: Int, str_tp: Int) raises -> _PyListStrView:
+    return _capi_unbox_strview_list_ptr(arg._obj_ptr, list_tp, str_tp)
+
+@always_inline
+def _capi_unbox_strview_list_fb(arg: PythonObject) raises -> _PyListStrView:
+    var p = arg._obj_ptr
+    var n = _raw_list_size(p)
+    var items = _raw_list_items(p)
+    for i in range(n):
+        var item = items[unsafe_offset=i]
+        if not _raw_unicode_is_compact_ascii(item):
+            var sz: Int = 0
+            var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](item, Pointer(to=sz))
+            if not cptr:
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+    return _PyListStrView(items.unsafe_origin_cast[ImmUntrackedOrigin](), n)
 
 struct _ByteSpan(Sized, ImplicitlyCopyable, Copyable, Movable):
     var _ptr: UnsafePointer[UInt8, ImmUntrackedOrigin]
@@ -785,8 +947,8 @@ def PyInit_fast() abi("C") -> PythonObject:
 def _pywrap_find_closest_match(_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject, arg2: PythonObject) raises -> PythonObject:
     var _htp = _extract_hotloop_types(_hotloop_origin_context, 23)
     if _htp.valid:
-        var query = _capi_unbox_pystr(arg0, _htp.str_tp)
-        var candidates = _capi_unbox_pystr_list(arg1, _htp.list_tp, _htp.str_tp)
+        var query = _capi_unbox_strview(arg0, _htp.str_tp)
+        var candidates = _capi_unbox_strview_list(arg1, _htp.list_tp, _htp.str_tp)
         var max_distance = _capi_check_int(arg2, _htp.int_tp)
         var _hotloop_origin_result = _native_return_origin_find_closest_match(query, candidates, max_distance)
         if _hotloop_origin_result[1] == -2:
@@ -805,12 +967,15 @@ def _pywrap_find_closest_match(_hotloop_origin_context: PythonObject, arg0: Pyth
         return PythonObject(_res)
     var _guard = Python.import_module("hotloop._arguments")
     var _input0 = _guard.checked_argument(arg0, "str")
-    var query = _PyStr(String(py=_input0))
+    var _leg_svsz_query: Int = 0
+    var _leg_svcptr_query = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](_input0._obj_ptr, Pointer(to=_leg_svsz_query))
+    if not _leg_svcptr_query:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+    var _leg_svcp_query = external_call["PyUnicode_GetLength", Int](_input0._obj_ptr)
+    var query = _StrView(_leg_svcptr_query.unsafe_value(), _leg_svsz_query, _leg_svcp_query)
     var _input1 = _guard.checked_argument(arg1, "list[str]")
-    var _n_candidates = Int(py=_input1.__len__())
-    var candidates = List[_PyStr](capacity=_n_candidates)
-    for _i in range(_n_candidates):
-        candidates.append(_PyStr(String(py=_input1[_i])))
+    var candidates = _capi_unbox_strview_list_fb(_input1)
     var _input2 = _guard.checked_argument(arg2, "int")
     var max_distance = Int(py=_input2)
     var _hotloop_origin_result = _native_return_origin_find_closest_match(query, candidates, max_distance)
@@ -845,8 +1010,8 @@ def _fc_find_closest_match(
         var _fc_tp_mv_tp = types_ptr[unsafe_offset=6]
         var _fc_tp_ndarray_tp = types_ptr[unsafe_offset=7]
         var _fc_tp_true_ptr = types_ptr[unsafe_offset=8]
-        var query = _capi_unbox_pystr_ptr(args_ptr[unsafe_offset=0], _fc_tp_str_tp)
-        var candidates = _capi_unbox_pystr_list_ptr(args_ptr[unsafe_offset=1], _fc_tp_list_tp, _fc_tp_str_tp)
+        var query = _capi_unbox_strview_ptr(args_ptr[unsafe_offset=0], _fc_tp_str_tp)
+        var candidates = _capi_unbox_strview_list_ptr(args_ptr[unsafe_offset=1], _fc_tp_list_tp, _fc_tp_str_tp)
         var max_distance = _capi_check_int_ptr(args_ptr[unsafe_offset=2], _fc_tp_int_tp)
         var _hotloop_origin_result = _native_return_origin_find_closest_match(query, candidates, max_distance)
         if _hotloop_origin_result[1] == -2:
@@ -888,7 +1053,7 @@ def _hotloop_capsules_v1_impl() raises -> PythonObject:
     return caps^
 
 @no_inline
-def _native_levenshtein_distance_slow(s1: _PyStr, s2: _PyStr, max_dist: Int) raises -> Int:
+def _native_levenshtein_distance_slow(s1: _StrView, s2: _StrView, max_dist: Int) raises -> Int:
     var m: Int = _len(s1)
     var n: Int = _len(s2)
     var diff: Int = (m - n)
@@ -899,12 +1064,10 @@ def _native_levenshtein_distance_slow(s1: _PyStr, s2: _PyStr, max_dist: Int) rai
     var _dp_bnd_1: Int = (n + 1)
     var _dp_m_2: Int = (m + 1)
     if (_dp_bnd_1 > 0) and (_dp_bnd_1 <= 32) and (_dp_m_2 < 1000000000):
-        if s1._is_ascii and Bool(s1._ext_ptr) and s2._is_ascii and Bool(s2._ext_ptr):
+        if (s1._blen == s1._cplen) and (s2._blen == s2._cplen):
             var _dp_base_32_a = stack_allocation[64, Int]()
-            for _dp_zi_32_a in range(64):
-                _dp_base_32_a[unsafe_offset=_dp_zi_32_a] = 0
-            var _dp_aptr_s1_32 = s1._ext_ptr.unsafe_value()
-            var _dp_aptr_s2_32 = s2._ext_ptr.unsafe_value()
+            var _dp_aptr_s1_32 = s1._ptr
+            var _dp_aptr_s2_32 = s2._ptr
             var prev = _dp_base_32_a.unsafe_offset(32)
             var curr = _dp_base_32_a
             for j in range((n + 1)):
@@ -937,8 +1100,8 @@ def _native_levenshtein_distance_slow(s1: _PyStr, s2: _PyStr, max_dist: Int) rai
             return prev[unsafe_offset=_checked_pos_list_index(n, _dp_bnd_1)]
         else:
             var _dp_base_32_u = stack_allocation[64, Int]()
-            for _dp_zi_32_u in range(64):
-                _dp_base_32_u[unsafe_offset=_dp_zi_32_u] = 0
+            var _dp_ps_s1_32 = _PyStr(s1._ptr, s1._blen, s1._cplen)
+            var _dp_ps_s2_32 = _PyStr(s2._ptr, s2._blen, s2._cplen)
             var prev = _dp_base_32_u.unsafe_offset(32)
             var curr = _dp_base_32_u
             for j in range((n + 1)):
@@ -947,10 +1110,10 @@ def _native_levenshtein_distance_slow(s1: _PyStr, s2: _PyStr, max_dist: Int) rai
             for i in range(1, (m + 1)):
                 curr[unsafe_offset=0] = i
                 var min_row: Int = i
-                var ch1: Codepoint = s1.get_cp_unchecked((i - 1))
+                var ch1: Codepoint = _dp_ps_s1_32.get_cp_unchecked((i - 1))
                 for j in range(1, (n + 1)):
                     var cost: Int = 1
-                    if (Int(ch1) == s2.get_ord_unchecked((j - 1))):
+                    if (Int(ch1) == _dp_ps_s2_32.get_ord_unchecked((j - 1))):
                         cost = 0
                     var del_cost: Int = (prev[unsafe_offset=j] + 1)
                     var ins_cost: Int = (curr[unsafe_offset=(j - 1)] + 1)
@@ -970,12 +1133,10 @@ def _native_levenshtein_distance_slow(s1: _PyStr, s2: _PyStr, max_dist: Int) rai
                 curr = _dpsw_4
             return prev[unsafe_offset=_checked_pos_list_index(n, _dp_bnd_1)]
     elif (_dp_bnd_1 > 0) and (_dp_bnd_1 <= 128) and (_dp_m_2 < 1000000000):
-        if s1._is_ascii and Bool(s1._ext_ptr) and s2._is_ascii and Bool(s2._ext_ptr):
+        if (s1._blen == s1._cplen) and (s2._blen == s2._cplen):
             var _dp_base_128_a = stack_allocation[256, Int]()
-            for _dp_zi_128_a in range(256):
-                _dp_base_128_a[unsafe_offset=_dp_zi_128_a] = 0
-            var _dp_aptr_s1_128 = s1._ext_ptr.unsafe_value()
-            var _dp_aptr_s2_128 = s2._ext_ptr.unsafe_value()
+            var _dp_aptr_s1_128 = s1._ptr
+            var _dp_aptr_s2_128 = s2._ptr
             var prev = _dp_base_128_a.unsafe_offset(128)
             var curr = _dp_base_128_a
             for j in range((n + 1)):
@@ -1008,8 +1169,8 @@ def _native_levenshtein_distance_slow(s1: _PyStr, s2: _PyStr, max_dist: Int) rai
             return prev[unsafe_offset=_checked_pos_list_index(n, _dp_bnd_1)]
         else:
             var _dp_base_128_u = stack_allocation[256, Int]()
-            for _dp_zi_128_u in range(256):
-                _dp_base_128_u[unsafe_offset=_dp_zi_128_u] = 0
+            var _dp_ps_s1_128 = _PyStr(s1._ptr, s1._blen, s1._cplen)
+            var _dp_ps_s2_128 = _PyStr(s2._ptr, s2._blen, s2._cplen)
             var prev = _dp_base_128_u.unsafe_offset(128)
             var curr = _dp_base_128_u
             for j in range((n + 1)):
@@ -1018,10 +1179,10 @@ def _native_levenshtein_distance_slow(s1: _PyStr, s2: _PyStr, max_dist: Int) rai
             for i in range(1, (m + 1)):
                 curr[unsafe_offset=0] = i
                 var min_row: Int = i
-                var ch1: Codepoint = s1.get_cp_unchecked((i - 1))
+                var ch1: Codepoint = _dp_ps_s1_128.get_cp_unchecked((i - 1))
                 for j in range(1, (n + 1)):
                     var cost: Int = 1
-                    if (Int(ch1) == s2.get_ord_unchecked((j - 1))):
+                    if (Int(ch1) == _dp_ps_s2_128.get_ord_unchecked((j - 1))):
                         cost = 0
                     var del_cost: Int = (prev[unsafe_offset=j] + 1)
                     var ins_cost: Int = (curr[unsafe_offset=(j - 1)] + 1)
@@ -1041,6 +1202,8 @@ def _native_levenshtein_distance_slow(s1: _PyStr, s2: _PyStr, max_dist: Int) rai
                 curr = _dpsw_6
             return prev[unsafe_offset=_checked_pos_list_index(n, _dp_bnd_1)]
     else:
+        var _dp_ps_s1_fb = _PyStr(s1._ptr, s1._blen, s1._cplen)
+        var _dp_ps_s2_fb = _PyStr(s2._ptr, s2._blen, s2._cplen)
         var prev: List[Int] = List[Int](capacity=max(0, _dp_bnd_1))
         var curr: List[Int] = List[Int](capacity=max(0, _dp_bnd_1))
         for j in range((n + 1)):
@@ -1050,10 +1213,10 @@ def _native_levenshtein_distance_slow(s1: _PyStr, s2: _PyStr, max_dist: Int) rai
             var _hotloop_origin_list_rhs_7 = i
             curr[_checked_list_assignment_index(0, len(curr))] = _hotloop_origin_list_rhs_7
             var min_row: Int = i
-            var ch1: Codepoint = s1.get_cp_unchecked((i - 1))
+            var ch1: Codepoint = _dp_ps_s1_fb.get_cp_unchecked((i - 1))
             for j in range(1, (n + 1)):
                 var cost: Int = 1
-                if (Int(ch1) == s2.get_ord_unchecked((j - 1))):
+                if (Int(ch1) == _dp_ps_s2_fb.get_ord_unchecked((j - 1))):
                     cost = 0
                 var del_cost: Int = _checked_add(prev[j], 1)
                 var ins_cost: Int = _checked_add(curr[(j - 1)], 1)
@@ -1072,7 +1235,7 @@ def _native_levenshtein_distance_slow(s1: _PyStr, s2: _PyStr, max_dist: Int) rai
             swap(prev, curr)
         return prev[_checked_pos_list_index(n, len(prev))]
 
-def _native_levenshtein_distance(s1: _PyStr, s2: _PyStr, max_dist: Int) raises -> Int:
+def _native_levenshtein_distance(s1: _StrView, s2: _StrView, max_dist: Int) raises -> Int:
     var m: Int = _len(s1)
     var n: Int = _len(s2)
     var diff: Int = (m - n)
@@ -1083,12 +1246,10 @@ def _native_levenshtein_distance(s1: _PyStr, s2: _PyStr, max_dist: Int) raises -
     var _dp_bnd_1: Int = (n + 1)
     var _dp_m_2: Int = (m + 1)
     if (_dp_bnd_1 > 0) and (_dp_bnd_1 <= 32) and (_dp_m_2 < 1000000000):
-        if s1._is_ascii and Bool(s1._ext_ptr) and s2._is_ascii and Bool(s2._ext_ptr):
+        if (s1._blen == s1._cplen) and (s2._blen == s2._cplen):
             var _dp_base_32_a = stack_allocation[64, Int]()
-            for _dp_zi_32_a in range(64):
-                _dp_base_32_a[unsafe_offset=_dp_zi_32_a] = 0
-            var _dp_aptr_s1_32 = s1._ext_ptr.unsafe_value()
-            var _dp_aptr_s2_32 = s2._ext_ptr.unsafe_value()
+            var _dp_aptr_s1_32 = s1._ptr
+            var _dp_aptr_s2_32 = s2._ptr
             var prev = _dp_base_32_a.unsafe_offset(32)
             var curr = _dp_base_32_a
             for j in range((n + 1)):
@@ -1121,8 +1282,8 @@ def _native_levenshtein_distance(s1: _PyStr, s2: _PyStr, max_dist: Int) raises -
             return prev[unsafe_offset=_checked_pos_list_index(n, _dp_bnd_1)]
         else:
             var _dp_base_32_u = stack_allocation[64, Int]()
-            for _dp_zi_32_u in range(64):
-                _dp_base_32_u[unsafe_offset=_dp_zi_32_u] = 0
+            var _dp_ps_s1_32 = _PyStr(s1._ptr, s1._blen, s1._cplen)
+            var _dp_ps_s2_32 = _PyStr(s2._ptr, s2._blen, s2._cplen)
             var prev = _dp_base_32_u.unsafe_offset(32)
             var curr = _dp_base_32_u
             for j in range((n + 1)):
@@ -1131,10 +1292,10 @@ def _native_levenshtein_distance(s1: _PyStr, s2: _PyStr, max_dist: Int) raises -
             for i in range(1, (m + 1)):
                 curr[unsafe_offset=0] = i
                 var min_row: Int = i
-                var ch1: Codepoint = s1.get_cp_unchecked((i - 1))
+                var ch1: Codepoint = _dp_ps_s1_32.get_cp_unchecked((i - 1))
                 for j in range(1, (n + 1)):
                     var cost: Int = 1
-                    if (Int(ch1) == s2.get_ord_unchecked((j - 1))):
+                    if (Int(ch1) == _dp_ps_s2_32.get_ord_unchecked((j - 1))):
                         cost = 0
                     var del_cost: Int = (prev[unsafe_offset=j] + 1)
                     var ins_cost: Int = (curr[unsafe_offset=(j - 1)] + 1)
@@ -1154,12 +1315,10 @@ def _native_levenshtein_distance(s1: _PyStr, s2: _PyStr, max_dist: Int) raises -
                 curr = _dpsw_4
             return prev[unsafe_offset=_checked_pos_list_index(n, _dp_bnd_1)]
     elif (_dp_bnd_1 > 0) and (_dp_bnd_1 <= 128) and (_dp_m_2 < 1000000000):
-        if s1._is_ascii and Bool(s1._ext_ptr) and s2._is_ascii and Bool(s2._ext_ptr):
+        if (s1._blen == s1._cplen) and (s2._blen == s2._cplen):
             var _dp_base_128_a = stack_allocation[256, Int]()
-            for _dp_zi_128_a in range(256):
-                _dp_base_128_a[unsafe_offset=_dp_zi_128_a] = 0
-            var _dp_aptr_s1_128 = s1._ext_ptr.unsafe_value()
-            var _dp_aptr_s2_128 = s2._ext_ptr.unsafe_value()
+            var _dp_aptr_s1_128 = s1._ptr
+            var _dp_aptr_s2_128 = s2._ptr
             var prev = _dp_base_128_a.unsafe_offset(128)
             var curr = _dp_base_128_a
             for j in range((n + 1)):
@@ -1192,8 +1351,8 @@ def _native_levenshtein_distance(s1: _PyStr, s2: _PyStr, max_dist: Int) raises -
             return prev[unsafe_offset=_checked_pos_list_index(n, _dp_bnd_1)]
         else:
             var _dp_base_128_u = stack_allocation[256, Int]()
-            for _dp_zi_128_u in range(256):
-                _dp_base_128_u[unsafe_offset=_dp_zi_128_u] = 0
+            var _dp_ps_s1_128 = _PyStr(s1._ptr, s1._blen, s1._cplen)
+            var _dp_ps_s2_128 = _PyStr(s2._ptr, s2._blen, s2._cplen)
             var prev = _dp_base_128_u.unsafe_offset(128)
             var curr = _dp_base_128_u
             for j in range((n + 1)):
@@ -1202,10 +1361,10 @@ def _native_levenshtein_distance(s1: _PyStr, s2: _PyStr, max_dist: Int) raises -
             for i in range(1, (m + 1)):
                 curr[unsafe_offset=0] = i
                 var min_row: Int = i
-                var ch1: Codepoint = s1.get_cp_unchecked((i - 1))
+                var ch1: Codepoint = _dp_ps_s1_128.get_cp_unchecked((i - 1))
                 for j in range(1, (n + 1)):
                     var cost: Int = 1
-                    if (Int(ch1) == s2.get_ord_unchecked((j - 1))):
+                    if (Int(ch1) == _dp_ps_s2_128.get_ord_unchecked((j - 1))):
                         cost = 0
                     var del_cost: Int = (prev[unsafe_offset=j] + 1)
                     var ins_cost: Int = (curr[unsafe_offset=(j - 1)] + 1)
@@ -1225,6 +1384,8 @@ def _native_levenshtein_distance(s1: _PyStr, s2: _PyStr, max_dist: Int) raises -
                 curr = _dpsw_6
             return prev[unsafe_offset=_checked_pos_list_index(n, _dp_bnd_1)]
     else:
+        var _dp_ps_s1_fb = _PyStr(s1._ptr, s1._blen, s1._cplen)
+        var _dp_ps_s2_fb = _PyStr(s2._ptr, s2._blen, s2._cplen)
         var prev: List[Int] = List[Int](capacity=max(0, _dp_bnd_1))
         var curr: List[Int] = List[Int](capacity=max(0, _dp_bnd_1))
         for j in range((n + 1)):
@@ -1234,10 +1395,10 @@ def _native_levenshtein_distance(s1: _PyStr, s2: _PyStr, max_dist: Int) raises -
             var _hotloop_origin_list_rhs_7 = i
             curr[_checked_list_assignment_index(0, len(curr))] = _hotloop_origin_list_rhs_7
             var min_row: Int = i
-            var ch1: Codepoint = s1.get_cp_unchecked((i - 1))
+            var ch1: Codepoint = _dp_ps_s1_fb.get_cp_unchecked((i - 1))
             for j in range(1, (n + 1)):
                 var cost: Int = 1
-                if (Int(ch1) == s2.get_ord_unchecked((j - 1))):
+                if (Int(ch1) == _dp_ps_s2_fb.get_ord_unchecked((j - 1))):
                     cost = 0
                 var del_cost: Int = _checked_add(prev[j], 1)
                 var ins_cost: Int = _checked_add(curr[(j - 1)], 1)
@@ -1257,12 +1418,12 @@ def _native_levenshtein_distance(s1: _PyStr, s2: _PyStr, max_dist: Int) raises -
         return prev[_checked_pos_list_index(n, len(prev))]
 
 @no_inline
-def _native_find_closest_match_slow(query: _PyStr, candidates: List[_PyStr], max_distance: Int) raises -> Int:
+def _native_find_closest_match_slow(query: _StrView, candidates: _PyListStrView, max_distance: Int) raises -> Int:
     var best_idx: Int = -1
     var best_dist: Int = _checked_add(max_distance, 1)
     var num_candidates: Int = _len(candidates)
     for i in range(num_candidates):
-        ref cand = candidates[i]
+        var cand: _StrView = candidates[i]
         var dist: Int = _native_levenshtein_distance(query, cand, _checked_sub(best_dist, 1))
         if (dist < best_dist):
             best_dist = dist
@@ -1271,14 +1432,14 @@ def _native_find_closest_match_slow(query: _PyStr, candidates: List[_PyStr], max
                 break
     return best_idx
 
-def _native_find_closest_match(query: _PyStr, candidates: List[_PyStr], max_distance: Int) raises -> Int:
+def _native_find_closest_match(query: _StrView, candidates: _PyListStrView, max_distance: Int) raises -> Int:
     if ((max_distance < -1099511627776) or (max_distance > 1099511627776) or (_len(query) > 1099511627776) or (_len(candidates) > 1099511627776)):
         return _native_find_closest_match_slow(query, candidates, max_distance)
     var best_idx: Int = -1
     var best_dist: Int = (max_distance + 1)
     var num_candidates: Int = _len(candidates)
     for i in range(num_candidates):
-        ref cand = candidates[i]
+        var cand: _StrView = candidates[i]
         var dist: Int = _native_levenshtein_distance(query, cand, _checked_sub(best_dist, 1))
         if (dist < best_dist):
             best_dist = dist
@@ -1288,7 +1449,7 @@ def _native_find_closest_match(query: _PyStr, candidates: List[_PyStr], max_dist
     return best_idx
 
 @no_inline
-def _native_return_origin_find_closest_match_slow(query: _PyStr, candidates: List[_PyStr], max_distance: Int) raises -> Tuple[Int, Int, Int]:
+def _native_return_origin_find_closest_match_slow(query: _StrView, candidates: _PyListStrView, max_distance: Int) raises -> Tuple[Int, Int, Int]:
     var _hotloop_origin_0: Int = -1
     var _hotloop_origin_0_item: Int = -1
     var best_idx: Int = -1
@@ -1297,7 +1458,7 @@ def _native_return_origin_find_closest_match_slow(query: _PyStr, candidates: Lis
     var best_dist: Int = _checked_add(max_distance, 1)
     var num_candidates: Int = _len(candidates)
     for i in range(num_candidates):
-        ref cand = candidates[i]
+        var cand: _StrView = candidates[i]
         var dist: Int = _native_levenshtein_distance(query, cand, _checked_sub(best_dist, 1))
         if (dist < best_dist):
             best_dist = dist
@@ -1308,7 +1469,7 @@ def _native_return_origin_find_closest_match_slow(query: _PyStr, candidates: Lis
                 break
     return (best_idx, _hotloop_origin_0, _hotloop_origin_0_item)
 
-def _native_return_origin_find_closest_match(query: _PyStr, candidates: List[_PyStr], max_distance: Int) raises -> Tuple[Int, Int, Int]:
+def _native_return_origin_find_closest_match(query: _StrView, candidates: _PyListStrView, max_distance: Int) raises -> Tuple[Int, Int, Int]:
     var _hotloop_origin_0: Int = -1
     var _hotloop_origin_0_item: Int = -1
     if ((max_distance < -1099511627776) or (max_distance > 1099511627776) or (_len(query) > 1099511627776) or (_len(candidates) > 1099511627776)):
@@ -1319,7 +1480,7 @@ def _native_return_origin_find_closest_match(query: _PyStr, candidates: List[_Py
     var best_dist: Int = (max_distance + 1)
     var num_candidates: Int = _len(candidates)
     for i in range(num_candidates):
-        ref cand = candidates[i]
+        var cand: _StrView = candidates[i]
         var dist: Int = _native_levenshtein_distance(query, cand, _checked_sub(best_dist, 1))
         if (dist < best_dist):
             best_dist = dist

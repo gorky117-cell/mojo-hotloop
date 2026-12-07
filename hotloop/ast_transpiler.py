@@ -683,12 +683,9 @@ struct _PyListStrView(Sized, Copyable, Movable):
     def __len__(self) -> Int:
         return self._len
 
-    @always_inline
-    def __getitem__(self, idx: Int) raises -> _StrView:
-        var item = self._items[unsafe_offset=idx]
-        if _raw_unicode_is_compact_ascii(item):
-            var alen = _raw_ascii_len(item)
-            return _StrView(_raw_ascii_bytes(item), alen, alen)
+    @no_inline
+    @staticmethod
+    def _nonascii_sv(item: PyObjectPtr) raises -> _StrView:
         var sz: Int = 0
         var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](item, Pointer(to=sz))
         if not cptr:
@@ -696,6 +693,28 @@ struct _PyListStrView(Sized, Copyable, Movable):
             raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
         var py_len = external_call["PyUnicode_GetLength", Int](item)
         return _StrView(cptr.unsafe_value(), sz, py_len)
+
+    @always_inline
+    def __getitem__(self, idx: Int) raises -> _StrView:
+        var item = self._items[unsafe_offset=idx]
+        if _raw_unicode_is_compact_ascii(item):
+            var alen = _raw_ascii_len(item)
+            return _StrView(_raw_ascii_bytes(item), alen, alen)
+        return Self._nonascii_sv(item)
+
+    @always_inline
+    def get_pystr(self, idx: Int) raises -> _PyStr:
+        var item = self._items[unsafe_offset=idx]
+        if _raw_unicode_is_compact_ascii(item):
+            var alen = _raw_ascii_len(item)
+            return _PyStr(_raw_ascii_bytes(item), alen, alen)
+        var sz: Int = 0
+        var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](item, Pointer(to=sz))
+        if not cptr:
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
+        var py_len = external_call["PyUnicode_GetLength", Int](item)
+        return _PyStr(cptr.unsafe_value(), sz, py_len)
 
 @always_inline
 def _len(v: _PyListStrView) -> Int:
@@ -1539,13 +1558,8 @@ def _capi_unbox_pystr_ptr(p: PyObjectPtr, str_tp: Int) raises -> _PyStr:
 def _capi_unbox_pystr(arg: PythonObject, str_tp: Int) raises -> _PyStr:
     return _capi_unbox_pystr_ptr(arg._obj_ptr, str_tp)
 
-@always_inline
-def _capi_unbox_strview_ptr(p: PyObjectPtr, str_tp: Int) raises -> _StrView:
-    if _raw_ob_type_addr(p) != str_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-    if _raw_unicode_is_compact_ascii(p):
-        var alen = _raw_ascii_len(p)
-        return _StrView(_raw_ascii_bytes(p), alen, alen)
+@no_inline
+def _capi_sv_nonascii_ptr(p: PyObjectPtr) raises -> _StrView:
     var sz: Int = 0
     var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=sz))
     if not cptr:
@@ -1553,6 +1567,15 @@ def _capi_unbox_strview_ptr(p: PyObjectPtr, str_tp: Int) raises -> _StrView:
         raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
     var py_len = external_call["PyUnicode_GetLength", Int](p)
     return _StrView(cptr.unsafe_value(), sz, py_len)
+
+@always_inline
+def _capi_unbox_strview_ptr(p: PyObjectPtr, str_tp: Int) raises -> _StrView:
+    if _raw_ob_type_addr(p) != str_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+    if _raw_unicode_is_compact_ascii(p):
+        var alen = _raw_ascii_len(p)
+        return _StrView(_raw_ascii_bytes(p), alen, alen)
+    return _capi_sv_nonascii_ptr(p)
 
 @always_inline
 def _capi_unbox_strview(arg: PythonObject, str_tp: Int) raises -> _StrView:
@@ -7515,7 +7538,8 @@ class MojoASTTranspiler:
         fn_strview_params = self.func_strview_params.get(func_def.name, set())
         fn_strview_list_params = self.func_strview_list_params.get(func_def.name, set())
         self.pystr_list_arg_names = {
-            name for idx, (name, _, _, _) in enumerate(args) if idx in fn_pystr_list_params
+            name for idx, (name, _, _, _) in enumerate(args)
+            if idx in fn_pystr_list_params or idx in fn_strview_list_params
         }
         plan_fn = self.return_origins.get(func_def.name)
         slice_list_spec = None if ptr_coll_names else (plan_fn.slice_list_str if plan_fn is not None else None)
@@ -7573,7 +7597,7 @@ class MojoASTTranspiler:
 
         pystr_arg_names = {
             name for idx, (name, _, mojo_type, _) in enumerate(args)
-            if (idx in fn_pystr_params or name in subscripted_args)
+            if (idx in fn_pystr_params or name in subscripted_args or idx in fn_strview_params)
             and mojo_type == "String"
             and name not in self.unicode_ptr_vars
             and name not in self.byte_stream_vars
@@ -7673,6 +7697,7 @@ class MojoASTTranspiler:
         self.dp_stack_mode = False
         self.dp_stack_size = 128
         self.dp_ascii_ptrs = {}
+        self.dp_sv_pystr_map = {}
         self.dp_swap_loops = {}
         self.dp_bound_code = ""
         self.dp_ptr_pool = None
@@ -7720,6 +7745,11 @@ class MojoASTTranspiler:
                 sig_args.append(f"{name}: _PyListStrView")
                 self.borrowed_names.add(name)
                 self.var_types[name] = "_PyListStrView"
+            elif idx in fn_strview_params and mojo_type == "String":
+                self.param_strview_vars.add(name)
+                sig_args.append(f"{name}: _StrView")
+                self.borrowed_names.add(name)
+                self.var_types[name] = "_StrView"
             elif (idx in fn_pystr_params or name in subscripted_args) and mojo_type == "String":
                 if name in reassigned_vars:
                     sig_args.append(f"_arg_{name}: _PyStr")
@@ -7728,11 +7758,6 @@ class MojoASTTranspiler:
                     sig_args.append(f"{name}: _PyStr")
                     self.borrowed_names.add(name)
                 self.var_types[name] = "_PyStr"
-            elif idx in fn_strview_params and mojo_type == "String":
-                self.param_strview_vars.add(name)
-                sig_args.append(f"{name}: _StrView")
-                self.borrowed_names.add(name)
-                self.var_types[name] = "_StrView"
             elif name in reassigned_vars:
                 sig_args.append(f"_arg_{name}: {mojo_type}")
                 if elem_type is not None:
@@ -7782,7 +7807,7 @@ class MojoASTTranspiler:
                 mutated_tail |= _opt_analysis.collect_assigned_names(_st)
             dp_ascii_params: List[str] = []
             for _pname, _, _, _ in args:
-                if self.var_types.get(_pname) != "_PyStr" or _pname in mutated_tail:
+                if self.var_types.get(_pname) not in ("_PyStr", "_StrView") or _pname in mutated_tail:
                     continue
                 _p_ok = True
                 _has_sub = False
@@ -7844,8 +7869,52 @@ class MojoASTTranspiler:
                     base_name = f"_dp_base_{stack_sz}_{sfx}"
                     total_slots = len(dp_lvs) * stack_sz
                     body_lines.append(f"{self.indent()}var {base_name} = stack_allocation[{total_slots}, Int]()")
-                    body_lines.append(f"{self.indent()}for _dp_zi_{stack_sz}_{sfx} in range({total_slots}):")
-                    body_lines.append(f"{self.indent()}    {base_name}[unsafe_offset=_dp_zi_{stack_sz}_{sfx}] = 0")
+                    dp_init_idx = self.dp_plan.get("init_loop_idx", -1) if self.dp_plan is not None else -1
+                    dp_init_full = False
+                    if dp_init_idx >= min_decl and dp_init_idx < len(func_def.body):
+                        init_st = func_def.body[dp_init_idx]
+                        dp_lv_set = set(dp_lvs)
+                        pre_clean = all(
+                            isinstance(pst, (ast.Assign, ast.AnnAssign))
+                            and not any(
+                                isinstance(n, ast.Name) and n.id in dp_lv_set and isinstance(n.ctx, ast.Load)
+                                for n in ast.walk(pst)
+                            )
+                            for pst in func_def.body[min_decl:dp_init_idx]
+                        )
+                        if (
+                            pre_clean
+                            and isinstance(init_st, ast.For)
+                            and not init_st.orelse
+                            and isinstance(init_st.target, ast.Name)
+                            and len(init_st.body) >= len(dp_lvs)
+                        ):
+                            app_lvs: Set[str] = set()
+                            init_body_ok = True
+                            for b_st in init_st.body:
+                                if (
+                                    isinstance(b_st, ast.Expr)
+                                    and isinstance(b_st.value, ast.Call)
+                                    and isinstance(b_st.value.func, ast.Attribute)
+                                    and b_st.value.func.attr == "append"
+                                    and not b_st.value.keywords
+                                    and len(b_st.value.args) == 1
+                                    and isinstance(b_st.value.func.value, ast.Name)
+                                    and b_st.value.func.value.id in dp_lv_set
+                                    and not any(
+                                        isinstance(n, ast.Name) and n.id in dp_lv_set
+                                        for n in ast.walk(b_st.value.args[0])
+                                    )
+                                ):
+                                    app_lvs.add(b_st.value.func.value.id)
+                                else:
+                                    init_body_ok = False
+                                    break
+                            if init_body_ok and app_lvs == dp_lv_set:
+                                dp_init_full = True
+                    if not dp_init_full:
+                        body_lines.append(f"{self.indent()}for _dp_zi_{stack_sz}_{sfx} in range({total_slots}):")
+                        body_lines.append(f"{self.indent()}    {base_name}[unsafe_offset=_dp_zi_{stack_sz}_{sfx}] = 0")
                     self.dp_ptr_pool = None
                     self.dp_ptr_base = base_name
                     self.dp_ptr_slots = {lv: i for i, lv in enumerate(dp_lvs)}
@@ -7855,7 +7924,13 @@ class MojoASTTranspiler:
                     self.dp_ptr_slots = {}
                 if use_ascii:
                     for p in dp_ascii_params:
-                        body_lines.append(f"{self.indent()}var _dp_aptr_{p}_{stack_sz} = {p}._ext_ptr.unsafe_value()")
+                        _aptr_e = f"{p}._ptr" if self.var_types.get(p) == "_StrView" else f"{p}._ext_ptr.unsafe_value()"
+                        body_lines.append(f"{self.indent()}var _dp_aptr_{p}_{stack_sz} = {_aptr_e}")
+                else:
+                    for p in dp_ascii_params:
+                        if self.var_types.get(p) == "_StrView":
+                            body_lines.append(f"{self.indent()}var _dp_ps_{p}_{stack_sz} = _PyStr({p}._ptr, {p}._blen, {p}._cplen)")
+                            self.dp_sv_pystr_map[p] = f"_dp_ps_{p}_{stack_sz}"
                 self._proven_safe_int_depth += 1
                 try:
                     for s_idx in range(min_decl, len(func_def.body)):
@@ -7863,6 +7938,7 @@ class MojoASTTranspiler:
                 finally:
                     self._proven_safe_int_depth -= 1
                     self.dp_ascii_ptrs = {}
+                    self.dp_sv_pystr_map = {}
                     self.dp_stack_mode = False
                     self.dp_stack_size = 128
                     self.dp_ptr_pool = None
@@ -7874,7 +7950,10 @@ class MojoASTTranspiler:
                 body_lines.append(f"    {_kw} ({bnd_tmp} > 0) and ({bnd_tmp} <= {_stack_sz}) and ({m_tmp} < 1000000000):")
                 self.indent_level += 1
                 if dp_ascii_params:
-                    _cond_parts = [f"{p}._is_ascii and Bool({p}._ext_ptr)" for p in dp_ascii_params]
+                    _cond_parts = [
+                        f"({p}._blen == {p}._cplen)" if self.var_types.get(p) == "_StrView" else f"{p}._is_ascii and Bool({p}._ext_ptr)"
+                        for p in dp_ascii_params
+                    ]
                     body_lines.append(f"{self.indent()}if {' and '.join(_cond_parts)}:")
                     self.indent_level += 1
                     _emit_dp_body(_stack_sz, True)
@@ -7895,8 +7974,15 @@ class MojoASTTranspiler:
 
             body_lines.append("    else:")
             self.indent_level += 1
-            for s_idx in range(min_decl, len(func_def.body)):
-                body_lines.append(self.visit_stmt(func_def.body[s_idx]))
+            for p in dp_ascii_params:
+                if self.var_types.get(p) == "_StrView":
+                    body_lines.append(f"{self.indent()}var _dp_ps_{p}_fb = _PyStr({p}._ptr, {p}._blen, {p}._cplen)")
+                    self.dp_sv_pystr_map[p] = f"_dp_ps_{p}_fb"
+            try:
+                for s_idx in range(min_decl, len(func_def.body)):
+                    body_lines.append(self.visit_stmt(func_def.body[s_idx]))
+            finally:
+                self.dp_sv_pystr_map = {}
             self.indent_level -= 1
         else:
             if bounded_guard is not None:
@@ -8169,10 +8255,10 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                         return f"{indent}var {name} = {fn_n}({arg_ref}, {tp_pfx}str_tp)"
                     if name in fn_byte_stream_names:
                         return f"{indent}var {name} = _capi_unbox_utf8{sfx}({arg_ref}, {tp_pfx}str_tp)"
-                    if i in fn_pystr_params or name in subscripted_args:
-                        return f"{indent}var {name} = _capi_unbox_pystr{sfx}({arg_ref}, {tp_pfx}str_tp)"
                     if i in fn_strview_params:
                         return f"{indent}var {name} = _capi_unbox_strview{sfx}({arg_ref}, {tp_pfx}str_tp)"
+                    if i in fn_pystr_params or name in subscripted_args:
+                        return f"{indent}var {name} = _capi_unbox_pystr{sfx}({arg_ref}, {tp_pfx}str_tp)"
                     fn_n = "_capi_check_str_val_ptr" if ptr_mode else "_capi_check_str"
                     return f"{indent}var {name} = {fn_n}({arg_ref}, {tp_pfx}str_tp)"
             else:
@@ -8207,8 +8293,6 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                 legacy_convs.append('        external_call["PyErr_Clear", NoneType]()')
                 legacy_convs.append('        raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")')
                 legacy_convs.append(f"    var {name} = _ByteSpan(_leg_cptr_{name}.unsafe_value(), 0, _leg_sz_{name}, _leg_sz_{name})")
-            elif py_type == "str" and (i in fn_pystr_params or name in subscripted_args):
-                legacy_convs.append(f"    var {name} = _PyStr(String(py=_input{i}))")
             elif py_type == "str" and i in fn_strview_params:
                 legacy_convs.append(f"    var _leg_svsz_{name}: Int = 0")
                 legacy_convs.append(f'    var _leg_svcptr_{name} = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](_input{i}._obj_ptr, Pointer(to=_leg_svsz_{name}))')
@@ -8217,6 +8301,8 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                 legacy_convs.append('        raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")')
                 legacy_convs.append(f'    var _leg_svcp_{name} = external_call["PyUnicode_GetLength", Int](_input{i}._obj_ptr)')
                 legacy_convs.append(f"    var {name} = _StrView(_leg_svcptr_{name}.unsafe_value(), _leg_svsz_{name}, _leg_svcp_{name})")
+            elif py_type == "str" and (i in fn_pystr_params or name in subscripted_args):
+                legacy_convs.append(f"    var {name} = _PyStr(String(py=_input{i}))")
             else:
                 legacy_convs.append(f"    var {name} = {mojo_type}(py=_input{i})")
             capi_convs.append(_build_capi_unbox_stmt(i, name, py_type, mojo_type, elem_type, "        "))
@@ -9271,7 +9357,7 @@ def _fc_{func_def.name}(
                                     or (val.func.attr in ("removeprefix", "removesuffix") and len(val.args) == 1)
                                 )
                                 and _is_str_chain_base(val.func.value, sv_vars, self.strview_split_lists)
-                            ) or _is_safe_split_sub_sv(val, sv_vars, self.strview_split_lists) or _is_str_chain_base(val, sv_vars, self.strview_split_lists):
+                            ) or _is_safe_split_sub_sv(val, sv_vars, self.strview_split_lists) or _is_str_chain_base(val, sv_vars, self.strview_split_lists | sv_list_names):
                                 sv_vars.add(vn)
                                 changed = True
             # Discover List[_StrView] split lists (top-level and inside loops)
@@ -10113,7 +10199,7 @@ def _fc_{func_def.name}(
             isinstance(expr_node, ast.Subscript)
             and not isinstance(expr_node.slice, ast.Slice)
             and isinstance(expr_node.value, ast.Name)
-            and self.var_types.get(self._resolve_var_name(expr_node.value.id)) == "List[_StrView]"
+            and self.var_types.get(self._resolve_var_name(expr_node.value.id)) in ("List[_StrView]", "_PyListStrView")
         ):
             return self.visit_expr(expr_node)
         if (
@@ -11679,11 +11765,15 @@ def _fc_{func_def.name}(
                 mojo_type = "_PyStr"
                 self.var_types[var_name] = "_PyStr"
                 hlp = "_checked_pos_list_index" if safety == "nonneg" else "_checked_list_index"
-                elem_ref = f"{src_name}[{idx_code}]" if safety == "inbounds" else f"{src_name}[{hlp}({idx_code}, len({src_name}))]"
-                if not is_declared and var_name in self.pystr_unmutated_locals:
-                    self.scopes[-1].add(var_name)
-                    return f"{self.indent()}ref {var_name} = {elem_ref}"
-                expr_code = f"{elem_ref}.copy()"
+                if self.var_types.get(src_name) == "_PyListStrView":
+                    c_idx = idx_code if safety == "inbounds" else f"{hlp}({idx_code}, len({src_name}))"
+                    expr_code = f"{src_name}.get_pystr({c_idx})"
+                else:
+                    elem_ref = f"{src_name}[{idx_code}]" if safety == "inbounds" else f"{src_name}[{hlp}({idx_code}, len({src_name}))]"
+                    if not is_declared and var_name in self.pystr_unmutated_locals:
+                        self.scopes[-1].add(var_name)
+                        return f"{self.indent()}ref {var_name} = {elem_ref}"
+                    expr_code = f"{elem_ref}.copy()"
             elif var_name in self.codepoint_vars and isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Name):
                 src_name = node.value.value.id
                 safety = self._check_subscript_safety(src_name, node.value.slice)
@@ -11701,7 +11791,8 @@ def _fc_{func_def.name}(
                     mojo_type = "Codepoint"
                     self.var_types[var_name] = "Codepoint"
                     get_fn = "get_cp_unchecked" if safety == "inbounds" else "get_cp"
-                    expr_code = f"{src_name}.{get_fn}({idx_code})"
+                    _ps_src = self.dp_sv_pystr_map.get(src_name, src_name)
+                    expr_code = f"{_ps_src}.{get_fn}({idx_code})"
             elif isinstance(node.value, ast.List) and len(node.value.elts) == 0:
                 if self.dp_plan is not None and var_name in self.dp_plan["list_vars"]:
                     if self.dp_stack_mode:
@@ -12075,18 +12166,22 @@ def _fc_{func_def.name}(
                     self.var_types[var_name] = "_UnicodeOrd"
                     inferred_annot = ": Int"
                     expr_code = self._unicode_read(src_name, safety, idx_code)
-                elif var_name in self.pystr_local_vars and isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Name):
+                elif var_name in self.pystr_local_vars and var_name not in self.safe_local_strview_vars and isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Name):
                     src_name = node.value.value.id
                     safety = self._check_subscript_safety(src_name, node.value.slice)
                     idx_code = self._emit_index_for_safety(node.value.slice, safety)
                     self.var_types[var_name] = "_PyStr"
                     inferred_annot = ": _PyStr"
                     hlp = "_checked_pos_list_index" if safety == "nonneg" else "_checked_list_index"
-                    elem_ref = f"{src_name}[{idx_code}]" if safety == "inbounds" else f"{src_name}[{hlp}({idx_code}, len({src_name}))]"
-                    if not is_declared and var_name in self.pystr_unmutated_locals:
-                        self.scopes[-1].add(var_name)
-                        return f"{self.indent()}ref {var_name} = {elem_ref}"
-                    expr_code = f"{elem_ref}.copy()"
+                    if self.var_types.get(src_name) == "_PyListStrView":
+                        c_idx = idx_code if safety == "inbounds" else f"{hlp}({idx_code}, len({src_name}))"
+                        expr_code = f"{src_name}.get_pystr({c_idx})"
+                    else:
+                        elem_ref = f"{src_name}[{idx_code}]" if safety == "inbounds" else f"{src_name}[{hlp}({idx_code}, len({src_name}))]"
+                        if not is_declared and var_name in self.pystr_unmutated_locals:
+                            self.scopes[-1].add(var_name)
+                            return f"{self.indent()}ref {var_name} = {elem_ref}"
+                        expr_code = f"{elem_ref}.copy()"
                 elif var_name in self.codepoint_vars and isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Name):
                     src_name = node.value.value.id
                     safety = self._check_subscript_safety(src_name, node.value.slice)
@@ -12104,7 +12199,8 @@ def _fc_{func_def.name}(
                         self.var_types[var_name] = "Codepoint"
                         inferred_annot = ": Codepoint"
                         get_fn = "get_cp_unchecked" if safety == "inbounds" else "get_cp"
-                        expr_code = f"{src_name}.{get_fn}({idx_code})"
+                        _ps_src = self.dp_sv_pystr_map.get(src_name, src_name)
+                        expr_code = f"{_ps_src}.{get_fn}({idx_code})"
                 elif isinstance(node.value, ast.List) and len(node.value.elts) == 0:
                     inferred_type = self.var_types.get(var_name, self.ret_mojo_type)
                     self.var_types.setdefault(var_name, inferred_type)
@@ -13394,7 +13490,13 @@ def _fc_{func_def.name}(
                 return (
                     isinstance(n, ast.Subscript)
                     and isinstance(n.value, ast.Name)
-                    and self.var_types.get(n.value.id) == "_PyStr"
+                    and (
+                        self.var_types.get(n.value.id) == "_PyStr"
+                        or (
+                            self.var_types.get(n.value.id) == "_StrView"
+                            and (n.value.id in self.dp_ascii_ptrs or n.value.id in self.dp_sv_pystr_map)
+                        )
+                    )
                     and not isinstance(n.slice, ast.Slice)
                 )
 
@@ -13454,7 +13556,8 @@ def _fc_{func_def.name}(
                             hlp = "_checked_pos_list_index" if safety == "nonneg" else "_checked_list_index"
                             return f"Int({aptr}[unsafe_offset={hlp}({idx_c}, _len({vname}))])"
                         ord_fn = "get_ord_unchecked" if safety == "inbounds" else "get_ord"
-                        return f"{vname}.{ord_fn}({idx_c})"
+                        _ps_src = self.dp_sv_pystr_map.get(vname, vname)
+                        return f"{_ps_src}.{ord_fn}({idx_c})"
                     if _is_cp_var(n):
                         return f"Int({self.visit_expr(n)})"
                     return str(ord(n.value))  # type: ignore[attr-defined]
@@ -14030,7 +14133,13 @@ def _fc_{func_def.name}(
                     if (
                         isinstance(a0, ast.Subscript)
                         and isinstance(a0.value, ast.Name)
-                        and self.var_types.get(a0.value.id) == "_PyStr"
+                        and (
+                            self.var_types.get(a0.value.id) == "_PyStr"
+                            or (
+                                self.var_types.get(a0.value.id) == "_StrView"
+                                and (a0.value.id in self.dp_ascii_ptrs or a0.value.id in self.dp_sv_pystr_map)
+                            )
+                        )
                         and not isinstance(a0.slice, ast.Slice)
                     ):
                         safety = self._check_subscript_safety(a0.value.id, a0.slice)
@@ -14042,7 +14151,8 @@ def _fc_{func_def.name}(
                             hlp = "_checked_pos_list_index" if safety == "nonneg" else "_checked_list_index"
                             return f"Int({aptr}[unsafe_offset={hlp}({idx_c}, _len({a0.value.id}))])"
                         ord_fn = "get_ord_unchecked" if safety == "inbounds" else "get_ord"
-                        return f"{a0.value.id}.{ord_fn}({idx_c})"
+                        _ps_src = self.dp_sv_pystr_map.get(a0.value.id, a0.value.id)
+                        return f"{_ps_src}.{ord_fn}({idx_c})"
                     if isinstance(a0, ast.Constant) and isinstance(a0.value, str) and len(a0.value) == 1:
                         return str(ord(a0.value))
                     if isinstance(a0, ast.Name) and self.var_types.get(a0.id) in ("_UnicodeOrd", "_ByteOrd"):
@@ -14157,20 +14267,48 @@ def _fc_{func_def.name}(
                     callee_strview = self.func_strview_params.get(fn_name, set())
                     conv_args = []
                     for idx_a, (a_node, a_str) in enumerate(zip(node.args, args)):
-                        amt = self.var_types.get(a_node.id) if isinstance(a_node, ast.Name) else None
+                        amt = self.var_types.get(a_node.id) if isinstance(a_node, ast.Name) else self._infer_expr_mojo_type(a_node)
                         is_ps = amt == "_PyStr"
                         is_sv = amt == "_StrView"
                         if idx_a in callee_pystr:
-                            conv_args.append(a_str if is_ps else (f"_PyStr({a_str}.to_string())" if is_sv else f"_PyStr({a_str})"))
+                            if is_ps:
+                                conv_args.append(a_str)
+                            elif (
+                                isinstance(a_node, ast.Subscript)
+                                and not isinstance(a_node.slice, ast.Slice)
+                                and isinstance(a_node.value, ast.Name)
+                                and self.var_types.get(a_node.value.id) == "_PyListStrView"
+                            ):
+                                _psv_nm = a_node.value.id
+                                _psv_saf = self._check_subscript_safety(_psv_nm, a_node.slice)
+                                _psv_idx = self._emit_index_for_safety(a_node.slice, _psv_saf)
+                                _psv_hlp = "_checked_pos_list_index" if _psv_saf == "nonneg" else "_checked_list_index"
+                                _psv_c = _psv_idx if _psv_saf == "inbounds" else f"{_psv_hlp}({_psv_idx}, len({_psv_nm}))"
+                                conv_args.append(f"{_psv_nm}.get_pystr({_psv_c})")
+                            elif is_sv:
+                                _sv_t = self._next_tmp("_svps")
+                                self._pre_stmt_lines.append(f"{self.indent()}var {_sv_t} = {a_str}")
+                                conv_args.append(f"_PyStr({_sv_t}._ptr, {_sv_t}._blen, {_sv_t}._cplen)")
+                            else:
+                                conv_args.append(f"_PyStr({a_str})")
                         elif idx_a in callee_strview:
                             if is_sv:
                                 conv_args.append(a_str)
+                            elif is_ps:
+                                conv_args.append(f"_StrView({a_str}._byte_ptr(), {a_str}._byte_len(), {a_str}._py_len)")
                             elif isinstance(a_node, ast.Constant) and isinstance(a_node.value, str):
                                 sv_lit = a_node.value
                                 conv_args.append(
                                     f"_StrView({repr(sv_lit)}.as_bytes().unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](), "
                                     f"{len(sv_lit.encode('utf-8'))}, {len(sv_lit)})"
                                 )
+                            elif isinstance(a_node, ast.Name) and amt == "String":
+                                conv_args.append(f"_StrView({a_str}.as_bytes().unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](), {a_str}.byte_length(), _len({a_str}))")
+                            elif amt == "String":
+                                _sv_own = self._next_tmp("_sv_own")
+                                _sv_mv = f"{a_str}^" if a_str in self._owned_tmps else a_str
+                                self._pre_stmt_lines.append(f"{self.indent()}var {_sv_own}: String = {_sv_mv}")
+                                conv_args.append(f"_StrView({_sv_own}.as_bytes().unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](), {_sv_own}.byte_length(), _len({_sv_own}))")
                             else:
                                 raise ASTTranspileError("Helper _StrView parameter requires borrowed _StrView or constant string")
                         else:
@@ -14191,7 +14329,11 @@ def _fc_{func_def.name}(
                     _reject_param_mutation("append")
                     obj = self.visit_expr(node.func.value)
                     arg = self.visit_expr(node.args[0])
-                    if arg in self._owned_tmps:
+                    recv_t = self._infer_expr_mojo_type(node.func.value)
+                    arg_t = self._infer_expr_mojo_type(node.args[0])
+                    if recv_t == "List[String]" and arg_t in ("_PyStr", "_ByteSpan", "_StrView"):
+                        arg = f"{arg}.to_string()"
+                    elif arg in self._owned_tmps:
                         arg = f"{arg}^"
                     return f"{obj}.append({arg})"
                 elif node.func.attr == "clear":
@@ -15167,9 +15309,155 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
                             sv_demoted = True
         if not sv_demoted:
             break
+    # Promote immutable `str` params in stack-safe DP functions used solely for len() + char compare/ord to _StrView.
+    _dp_sv_promoted: Dict[str, Set[int]] = {}
+    for _fn in all_nodes_list:
+        _ps_p = func_pystr_params.get(_fn.name)
+        if not _ps_p or _fn.name in restricted:
+            continue
+        _dp_p = _opt_analysis.analyze_fixed_dp_lists(_fn)
+        if _dp_p is None or not _dp_p["stack_safe"]:
+            continue
+        _min_decl = min(_dp_p["decl_indices"])
+        _fmod = ast.Module(body=_fn.body, type_ignores=[])
+        _fpm: Dict[int, ast.AST] = {}
+        for _pp in ast.walk(_fmod):
+            for _cc in ast.iter_child_nodes(_pp):
+                _fpm[id(_cc)] = _pp
+        _mut_all = _collect_reassigned_vars(_fn)
+        _cp_cands = _collect_codepoint_vars(_fn, {arg.arg for arg in _fn.args.args})
+        for _pi in list(_ps_p):
+            if _pi >= len(_fn.args.args):
+                continue
+            _pnm = _fn.args.args[_pi].arg
+            if _pnm in _mut_all:
+                continue
+            _ok_dp_sv = True
+            _has_sub_dp = False
+            for _nd in ast.walk(_fmod):
+                if not (isinstance(_nd, ast.Name) and _nd.id == _pnm and isinstance(_nd.ctx, ast.Load)):
+                    continue
+                _par = _fpm.get(id(_nd))
+                if isinstance(_par, ast.Call) and isinstance(_par.func, ast.Name) and _par.func.id == "len" and _par.args == [_nd] and not _par.keywords:
+                    continue
+                if isinstance(_par, ast.Subscript) and _par.value is _nd and not isinstance(_par.slice, ast.Slice):
+                    _has_sub_dp = True
+                    _spar = _fpm.get(id(_par))
+                    if isinstance(_spar, ast.Compare):
+                        continue
+                    if isinstance(_spar, ast.Call) and isinstance(_spar.func, ast.Name) and _spar.func.id in ("ord", "int") and _spar.args == [_par]:
+                        continue
+                    _tgnm = None
+                    if isinstance(_spar, ast.AnnAssign) and isinstance(_spar.target, ast.Name) and _spar.target.id in _cp_cands:
+                        _tgnm = _spar.target.id
+                    elif isinstance(_spar, ast.Assign) and len(_spar.targets) == 1 and isinstance(_spar.targets[0], ast.Name) and _spar.targets[0].id in _cp_cands:
+                        _tgnm = _spar.targets[0].id
+                    if _tgnm is not None:
+                        _ch_ok = all(
+                            isinstance(_fpm.get(id(_cn)), ast.Compare)
+                            or (isinstance(_fpm.get(id(_cn)), ast.Call) and isinstance(_fpm.get(id(_cn)).func, ast.Name) and _fpm.get(id(_cn)).func.id in ("ord", "int"))
+                            for _cn in ast.walk(_fmod)
+                            if isinstance(_cn, ast.Name) and _cn.id == _tgnm and isinstance(_cn.ctx, ast.Load)
+                        )
+                        if _ch_ok:
+                            continue
+                _ok_dp_sv = False
+                break
+            if _ok_dp_sv and _has_sub_dp:
+                _ps_p.discard(_pi)
+                func_strview_params.setdefault(_fn.name, set()).add(_pi)
+                _dp_sv_promoted.setdefault(_fn.name, set()).add(_pi)
+    # Propagate _StrView to caller str params passed strictly into promoted DP _StrView callees (and safe str ops).
+    if _dp_sv_promoted:
+        for _fn in all_nodes_list:
+            if _fn.name in byte_stream_plans or _fn.name in restricted:
+                continue
+            _ro_c = return_origins.get(_fn.name)
+            _sl_c = getattr(_ro_c, "slice_list_str", None) if _ro_c is not None else None
+            _sl_names = set(_sl_c[1]) if _sl_c is not None else set()
+            _mut_c = _collect_reassigned_vars(_fn)
+            _ps_c = func_pystr_params.get(_fn.name, set())
+            _sv_c = func_strview_params.setdefault(_fn.name, set())
+            _cmod = ast.Module(body=_fn.body, type_ignores=[])
+            _cpm: Dict[int, ast.AST] = {}
+            for _pp in ast.walk(_cmod):
+                for _cc in ast.iter_child_nodes(_pp):
+                    _cpm[id(_cc)] = _pp
+            for _ci, _carg in enumerate(_fn.args.args):
+                if not _carg.annotation or _ci in _sv_c or _carg.arg in _sl_names or _carg.arg in _mut_c:
+                    continue
+                _cpy, _cm, _ce = parse_type_annotation(_carg.annotation)
+                if _ce is not None or _cpy != "str" or _cm != "String":
+                    continue
+                _uses_ok = True
+                _calls_promo = False
+                for _nd in ast.walk(_cmod):
+                    if not (isinstance(_nd, ast.Name) and _nd.id == _carg.arg):
+                        continue
+                    if not isinstance(_nd.ctx, ast.Load):
+                        _uses_ok = False
+                        break
+                    _par = _cpm.get(id(_nd))
+                    if isinstance(_par, ast.Call) and isinstance(_par.func, ast.Name):
+                        if _par.func.id in ("len", "bool") and _par.args == [_nd] and not _par.keywords:
+                            continue
+                        if _par.func.id in _dp_sv_promoted and not _par.keywords:
+                            _m_i = [ii for ii, aa in enumerate(_par.args) if aa is _nd]
+                            if len(_m_i) == 1 and _m_i[0] in _dp_sv_promoted[_par.func.id]:
+                                _calls_promo = True
+                                continue
+                    if isinstance(_par, ast.Compare) or (isinstance(_par, ast.Return) and _par.value is _nd):
+                        continue
+                    _uses_ok = False
+                    break
+                if _uses_ok and _calls_promo:
+                    _ps_c.discard(_ci)
+                    _sv_c.add(_ci)
     func_strview_list_params = _opt_analysis.collect_strview_list_params(
         all_nodes_list, parse_type_annotation, func_pystr_list_params, return_origins, _borrowed_list_is_read_only
     )
+    # Promote non-escaping read-only list[str] params from eager List[_PyStr] to zero-copy _PyListStrView.
+    for _fn in all_nodes_list:
+        _ps_idxs = func_pystr_list_params.get(_fn.name)
+        if not _ps_idxs:
+            continue
+        _ro_plan_sv = return_origins.get(_fn.name)
+        _has_slice_list_sv = getattr(_ro_plan_sv, "slice_list_str", None) is not None if _ro_plan_sv is not None else False
+        if _has_slice_list_sv:
+            continue
+        _pmod = ast.Module(body=_fn.body, type_ignores=[])
+        _pmap: Dict[int, ast.AST] = {}
+        for _pp in ast.walk(_pmod):
+            for _cc in ast.iter_child_nodes(_pp):
+                _pmap[id(_cc)] = _pp
+        for _a_idx in list(_ps_idxs):
+            if _a_idx >= len(_fn.args.args):
+                continue
+            _pnm = _fn.args.args[_a_idx].arg
+            _ok_sv = True
+            for _nd in ast.walk(_pmod):
+                if not (isinstance(_nd, ast.Name) and _nd.id == _pnm and isinstance(_nd.ctx, ast.Load)):
+                    continue
+                _par = _pmap.get(id(_nd))
+                if isinstance(_par, ast.Subscript) and _par.value is _nd and not isinstance(_par.slice, ast.Slice) and isinstance(_par.ctx, ast.Load):
+                    continue
+                if isinstance(_par, ast.Call) and isinstance(_par.func, ast.Name) and _par.func.id in ("len", "sorted", "reversed", "enumerate") and _par.args and _par.args[0] is _nd:
+                    continue
+                if isinstance(_par, ast.For) and _par.iter is _nd:
+                    continue
+                if isinstance(_par, ast.comprehension) and _par.iter is _nd:
+                    continue
+                if isinstance(_par, ast.Compare) and len(_par.ops) == 1 and isinstance(_par.ops[0], (ast.In, ast.NotIn)) and _par.comparators == [_nd]:
+                    continue
+                if isinstance(_par, ast.Attribute) and _par.value is _nd and _par.attr in ("count", "index"):
+                    continue
+                if isinstance(_par, ast.Assign) and _par.value is _nd and len(_par.targets) == 1 and isinstance(_par.targets[0], (ast.Tuple, ast.List)):
+                    continue
+                _ok_sv = False
+                break
+            if _ok_sv:
+                _ps_idxs.discard(_a_idx)
+                func_strview_list_params.setdefault(_fn.name, set()).add(_a_idx)
     helper_list_bounds = _opt_analysis.collect_caller_list_elem_bounds(
         all_nodes_list, helper_names_set, parse_type_annotation, _borrowed_list_is_read_only
     )
