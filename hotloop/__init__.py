@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-__version__ = "0.3.0a18.dev0"
+__version__ = "0.3.0a19.dev0"
 
 from .decorator import (
     hotloop,
