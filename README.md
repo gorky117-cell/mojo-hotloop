@@ -1,24 +1,24 @@
 # mojo-hotloop
 
-> **Published Baseline: `Mojo Hotloop v0.3.0-alpha.4` (`v0.3.0a4`, immutable). Candidate Next Prerelease: `v0.3.0-alpha.20` (`0.3.0a20.dev0` on `v0.3.0/alpha.20-engineering`, local release readiness evaluated — publication pending founder authorization).**
+> **Published Baseline: `Mojo Hotloop v0.3.0-alpha.4` (`v0.3.0a4`, immutable). Public Release Candidate: `v0.3.0-alpha.20` (`mojo-hotloop==0.3.0a20` on `v0.3.0/alpha.20-public-rc` from immutable checkpoint `checkpoint/v0.3.0-alpha.20` `5a904842`, frozen implementation `33a784b`) — Experimental Developer Preview; publication pending founder authorization and hosted CI.**
 >
-> **Summary of `v0.3.0a4` → `Alpha.20`:** Consolidates 16 engineering cycles (`Alpha.5`–`Alpha.20`, `85+` DCO-signed commits) atop `v0.3.0a4`: runtime CPUID/OSXSAVE/XCR0-gated AVX2 `libmvec` math (`hypot`/`exp`/`log`), 4-wide float SIMD reductions (`abs`/`min`/`max`/`argmin`/`argmax`/`minval`/`maxval` & loop-local `for x in arr:`), C fast-path `hl_box_numpy_scalar` NumPy scalar returns (`examples/numpy_vector/verify.py` upgraded from `30/34` fallback mismatches in `v0.3.0a4` to `34/34` `0 mismatches`), zero-copy `_StrView` & lazy `_PyListStrView` lowering, `str` methods (`strip`/`split`/`replace`/`partition`/`zfill`/`just`/`center`), `IfExp`, local `dict`, `sorted()`, `round()`, `divmod()`, `pow()`, `[val] * n` stack-buffer DP lists, and `-fno-omit-frame-pointer` ASan/UBSan/LSan + `PYTHONMALLOC=debug` verification. Beats `v0.3.0a4` on **20/20** canonical benchmark cases (up to **2.75x** faster on `geo_distance`).
+> **Summary of `v0.3.0a4` → `v0.3.0a20`:** Consolidates 16 engineering cycles (`Alpha.5`–`Alpha.20`, `86+` DCO-signed commits) atop `v0.3.0a4`: runtime CPUID/OSXSAVE/XCR0-gated AVX2 `libmvec` math (`hypot`/`exp`/`log`), 4-wide float SIMD reductions (`abs`/`min`/`max`/`argmin`/`argmax`/`minval`/`maxval` & loop-local `for x in arr:`), C fast-path `hl_box_numpy_scalar` NumPy scalar returns (`examples/numpy_vector/verify.py` upgraded from `30/34` fallback mismatches in `v0.3.0a4` to `34/34` `0 mismatches`), zero-copy `_StrView` & lazy `_PyListStrView` lowering, `str` methods (`strip`/`split`/`replace`/`partition`/`zfill`/`just`/`center`), `IfExp`, local `dict`, `sorted()`, `round()`, `divmod()`, `pow()`, `[val] * n` stack-buffer DP lists, and `-fno-omit-frame-pointer` ASan/UBSan/LSan + `PYTHONMALLOC=debug` verification. Beats `v0.3.0a4` on **20/20** canonical benchmark cases (up to **2.75x** faster on `geo_distance`) with zero confirmed regressions against `Alpha.18` in Latin-square evaluation.
 
 An offline, deterministic Python-to-Mojo transpiler for a documented typed Python subset via `@hotloop`, with observable native execution and automatic safe Python fallback.
 
-The published releases on GitHub are `v0.1.0`, [v0.2.0 Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.0), [v0.2.1 Corrective Release](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.1) (`reference/m0-v1`), and [v0.3.0-alpha.4 Experimental Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a4). Current cumulative engineering on `v0.3.0/alpha.20-engineering` (`0.3.0a20.dev0`, `reference/m0-v3`) is evaluated in [`docs/V0_3_0_ALPHA_20_RELEASE_READINESS_AUDIT.md`](docs/V0_3_0_ALPHA_20_RELEASE_READINESS_AUDIT.md).
+The published releases on GitHub are `v0.1.0`, [v0.2.0 Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.0), [v0.2.1 Corrective Release](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.1) (`reference/m0-v1`), and [v0.3.0-alpha.4 Experimental Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a4). The `v0.3.0a20` public RC (`v0.3.0/alpha.20-public-rc`, `reference/m0-v3`) is evaluated in [`docs/V0_3_0_ALPHA_20_RELEASE_READINESS_AUDIT.md`](docs/V0_3_0_ALPHA_20_RELEASE_READINESS_AUDIT.md). Experimental developer preview only; no independent production validation is claimed.
 
 ## Supported environment and semantics
 
-Native execution is qualified on **Linux x86-64, little-endian, 64-bit GIL-enabled CPython 3.12.16 with 30-bit `PyLong` digits and Mojo 1.2.0 (`2016d0cd`)**. Ubuntu 24.04 LTS (including WSL2) is the verified local environment; AVX2 `libmvec` math dispatch is dynamically gated on CPUID + OSXSAVE + XCR0 `0x6` + AVX2 (with `HOTLOOP_NO_AVX2=1` scalar override). Other CPython patch versions, architectures, free-threaded builds, and native Windows/macOS are unqualified for native execution and fall back to Python safely (or raise `HotloopNativeExecutionError` under `strict=True`).
+Native execution is qualified strictly on **Linux x86-64, little-endian, 64-bit GIL-enabled CPython 3.12.16 with 30-bit `PyLong` digits and independently installed Mojo 1.2.0 (`2016d0cd`)**. Ubuntu 24.04 LTS (including WSL2) is the verified local environment; AVX2 `libmvec` math dispatch is dynamically gated on CPUID + OSXSAVE + XCR0 `0x6` + AVX2, falling back transparently to verified scalar `libm` loops when unavailable or when `HOTLOOP_NO_AVX2=1` is set. Other CPython patch versions, architectures, free-threaded builds, and native Windows/macOS are unqualified for native execution and fall back to Python safely (or raise `HotloopNativeExecutionError` under `strict=True`).
 
-Supported native inputs and constructs include exact built-in Python scalars (`int`, `float`, `bool`, `str`), append-only slice-list `list[str]` returns, qualified contiguous 1D PEP-3118 numeric buffers (`numpy.ndarray`, `array.array`, `memoryview` with 8-byte native `float64`/`int64` elements, `has_loop` threshold `len >= 4`, NumPy scalar return parity), validated/zero-copy read-only `list[int|float|bool|str]`, local typed `dict` literals/comprehensions, tuple unpacking with constant-tuple provenance, `IfExp`, `sorted()`, `reversed()`, `enumerate()`, `zip(..., strict=...)`, `sum`/`any`/`all`/`min`/`max`, `round`/`divmod`/`pow`/`hex`/`bin`/`oct`, stack-allocated homogeneous `[val] * n` DP lists, and typed list comprehensions. Bounded/keyword `startswith`/`endswith` calls, variadic signatures, replaced stdlib bindings, unproven mutable/aliased containers, `math.floor`/`math.ceil`, and unsupported syntax fall back safely to Python (or raise `HotloopNativeExecutionError` in `strict=True`).
+Supported native inputs and constructs include exact built-in Python scalars (`int`, `float`, `bool`, `str`), append-only slice-list `list[str]` returns, qualified contiguous 1D PEP-3118 `float64`/`int64` buffers (`numpy.ndarray`, `array.array`, `memoryview` with `has_loop` threshold `len >= 4`, NumPy scalar return parity; multi-dimensional, strided, unaligned, non-native-endian, `len <= 3`, or mutating containers fall back safely), validated/zero-copy read-only `list[int|float|bool|str]`, local typed `dict` literals/comprehensions, tuple unpacking with constant-tuple provenance, `IfExp`, `sorted()`, `reversed()`, `enumerate()`, `zip(..., strict=...)`, `sum`/`any`/`all`/`min`/`max`, `round`/`divmod`/`pow`/`hex`/`bin`/`oct`, stack-allocated homogeneous `[val] * n` DP lists, and typed list comprehensions. Bounded/keyword `startswith`/`endswith` calls, variadic signatures, replaced stdlib bindings, unproven mutable/aliased containers, `math.floor`/`math.ceil`, and unsupported syntax fall back safely to Python (or raise `HotloopNativeExecutionError` in `strict=True`).
 
-See [syntax and qualification](docs/SUPPORTED_SYNTAX.md), [Alpha.20 release readiness audit](docs/V0_3_0_ALPHA_20_RELEASE_READINESS_AUDIT.md), [Alpha.20 checkpoint ledger](docs/history/V0_3_0_ALPHA_20_CHECKPOINT.md), [candidate release notes (DRAFT)](RELEASE_NOTES_v0.3.0-alpha.20.md), and the [Alpha.4 consolidated engineering report](docs/V0_3_0_ALPHA_4_RELEASE_REPORT.md). Language lowering support does not guarantee native admission for every value or a speedup.
+See [syntax and qualification](docs/SUPPORTED_SYNTAX.md), [Alpha.20 release readiness audit](docs/V0_3_0_ALPHA_20_RELEASE_READINESS_AUDIT.md), [Alpha.20 checkpoint ledger](docs/history/V0_3_0_ALPHA_20_CHECKPOINT.md), [Alpha.20 RC release notes](RELEASE_NOTES_v0.3.0-alpha.20.md), and the [Alpha.4 consolidated engineering report](docs/V0_3_0_ALPHA_4_RELEASE_REPORT.md). Language lowering support does not guarantee native admission for every value or a speedup.
 
 ## Install a reviewed candidate
 
-Obtain an owner-approved wheel and its SHA-256. No public release is implied. Dependency installation may use the network; installed transpilation and execution are offline.
+Obtain an owner-approved wheel and its SHA-256 checksum. No public release is implied prior to founder authorization. Dependency installation may use the network; installed transpilation, compilation, and execution run 100% offline.
 
 ~~~bash
 python3.12 --version  # Must report 3.12.16 for native qualification
@@ -26,10 +26,11 @@ python3.12 -m venv .venv
 . .venv/bin/activate
 python -m pip install mojo==1.2.0
 mojo --version       # Mojo 1.2.0 (2016d0cd)
-python -m pip install --no-index --no-deps /path/to/approved/mojo_hotloop-0.3.0a4-cp312-cp312-linux_x86_64.whl
+python -m pip install --no-index --no-deps /path/to/approved/mojo_hotloop-0.3.0a20-cp312-cp312-linux_x86_64.whl
+# Optional NumPy support: python -m pip install "numpy>=1.24"
 ~~~
 
-The SDK is an external prerequisite, not part of the Hotloop wheel. Review its own applicable terms; the project's Apache-2.0 license does not relicense external SDK components.
+The SDK is an external prerequisite, not part of the Hotloop wheel (`dependencies = []`, zero Modular binaries inside wheel/sdist). Review Modular's applicable terms and do **not** redistribute locally compiled `.so` artifacts; see [third-party notices](docs/THIRD_PARTY_NOTICES.md).
 
 ## Build and observe the public call
 
@@ -102,12 +103,16 @@ All transpilation, `mojo build` native compilation, SHA-256 manifest/cache verif
 Existing hosted CI on public `main` predates the `v0.3.0` branch. Its [recorded run](https://github.com/gorky117-cell/mojo-hotloop/actions/runs/44120208039) includes a successful native smoke step. The updated CI workflow and 25-function `M0-v3` corpus are defined in `.github/workflows/ci.yml` and [M0 CI specification](docs/M0_NATIVE_CI_AND_REFERENCE.md); no new hosted badge is claimed without an authorized hosted run.
 
 ~~~bash
-pytest -q
+pytest -q tests
+python audit/run_all_verifications.py
+python examples/numpy_vector/verify.py --mode both
+python tools/run_m0_reference.py --output /tmp/m0-ref
 python tools/check_math_semantics.py --output /tmp/math-parity
 python benchmarks/generate_benchmark_reports.py --check
+python benchmarks/run_hotloop_suite.py  # Requires optional numpy/numba/rapidfuzz & built examples
 ~~~
 
-On `v0.3.0/alpha.20-engineering` (`33a784b`, `0.3.0a20.dev0`), local validation passed **`502` pytest tests** (`0` failed, `0` skipped), **`7,220/7,220`** canonical checks, **`34/34`** `numpy_vector` checks (`0` mismatches), **`15/15`** math/exception parity checks, **`M0-v3`** positive (`25/25` built, `15` default native, `20` forced native, `0` failures) and `--no-build` negative controls, **`PYTHONMALLOC=debug -X dev`** `80,000`-call leak plateau (`+384 KB` mid-to-end RSS), **`-fsanitize=address,undefined`** (`46/46`) + LSan (`rc=0`), and offline wheel/sdist installation (`0` bundled SDK files, clean fallback). Local passes do not substitute for a GitHub-hosted CI run once candidate publication is authorized.
+On the `v0.3.0/alpha.20-public-rc` release candidate (`0.3.0a20`), local validation covers **`502` pytest tests** (`0` failed, `0` skipped), **`7,220/7,220`** canonical application checks, **`34/34`** `numpy_vector` checks (`0` mismatches), **`15/15`** math/exception parity checks, **`M0-v3`** positive (`25/25` built, `15` default native, `20` forced native, `0` failures) and `--no-build` negative controls, **`6/6`** cache invalidation tests, **`PYTHONMALLOC=debug -X dev`** leak plateau, **`-fsanitize=address,undefined` (`46/46`) + LSan (`rc=0`)**, and offline wheel/sdist installation (`0` bundled SDK files, clean fallback). Hosted GitHub Actions CI has not yet been run on `v0.3.0/alpha.20-public-rc`.
 
 ## Contributing and reporting
 

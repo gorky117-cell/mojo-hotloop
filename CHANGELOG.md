@@ -7,9 +7,9 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [0.3.0a20] / Mojo Hotloop v0.3.0-alpha.20 — Candidate (Unreleased on `v0.3.0/alpha.20-engineering`, `0.3.0a20.dev0`)
+## [0.3.0a20] / Mojo Hotloop v0.3.0-alpha.20 — Experimental Developer Preview (Public Release Candidate on `v0.3.0/alpha.20-public-rc`)
 
-> Consolidated candidate summary covering **Alpha.5 → Alpha.20** (`85+` DCO-signed commits atop published `v0.3.0a4` `e5e21319`; frozen code/test commit `33a784b`). Preserves immutable `v0.3.0a4`, `main` (`v0.2.1`), and local checkpoints `checkpoint/v0.3.0-alpha.1`..`alpha.19`. Candidate for founder-authorized prerelease `v0.3.0a20`; **not yet published**.
+> Consolidated candidate summary covering **Alpha.5 → Alpha.20** (`86+` DCO-signed commits atop published `v0.3.0a4` `e5e21319`; branched from immutable checkpoint `checkpoint/v0.3.0-alpha.20` `5a904842`, frozen implementation commit `33a784b`). Preserves immutable `v0.3.0a4`, `main` (`v0.2.1`), local checkpoints `checkpoint/v0.3.0-alpha.1`..`alpha.20`, and continuation branch `v0.3.0/alpha.21-engineering`. Prepared locally as `mojo-hotloop==0.3.0a20`; public tag `v0.3.0a20` and remote publication remain **subject to founder authorization**.
 
 ### Added (`v0.3.0a4` → `v0.3.0-alpha.20`)
 - **AVX2 SIMD & Contiguous PEP-3118 Buffer Computing (`Alpha.17`–`Alpha.20`):**
