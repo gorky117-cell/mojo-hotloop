@@ -1216,25 +1216,6 @@ def _checked_math_trunc(x: Float64) raises -> Int:
     return Int(tr)
 
 @always_inline
-def _checked_math_ceil(x: Int) -> Int:
-    return x
-
-@always_inline
-def _checked_math_ceil(x: Bool) -> Int:
-    return 1 if x else 0
-
-@always_inline
-def _checked_math_ceil(x: Float64) raises -> Int:
-    if math.isnan(x):
-        return _raise_int_err("HOTLOOP_VALUE_ERROR: cannot convert float NaN to integer")
-    if math.isinf(x):
-        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: cannot convert float infinity to integer")
-    var cl = Float64(external_call["ceil", c_double](c_double(x)))
-    if cl < -9223372036854775808.0 or cl >= 9223372036854775808.0:
-        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: float outside int64 range")
-    return Int(cl)
-
-@always_inline
 def _capi_format_float_spec(
     val: Float64,
     fmt_code: UInt8,
@@ -7638,7 +7619,7 @@ class MojoASTTranspiler:
                 if isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
                     if node.func.attr in ("isnan", "isinf"):
                         return "Bool"
-                    if node.func.attr in ("trunc", "ceil"):
+                    if node.func.attr == "trunc":
                         return "Int"
                     return "Float64"
                 if node.func.attr in ("startswith", "endswith", "isdigit", "isalpha", "isalnum", "isascii", "isspace"):
@@ -8921,6 +8902,17 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             if ptr_buf_only:
                 capi_boxed_convs = []
                 fc_capi_boxed_convs = []
+                capi_boxed_call = "\n".join("        " + line for line in capi_call_block.splitlines())
+                fc_boxed_call = "\n".join("        " + line for line in fc_call_block.splitlines())
+            elif returns_coll:
+                capi_boxed_convs = [
+                    _build_capi_unbox_stmt(j, name, py_type, mojo_type, elem_type, "                ")
+                    for j, (name, py_type, mojo_type, elem_type) in enumerate(args)
+                ]
+                fc_capi_boxed_convs = [
+                    _build_capi_unbox_stmt(j, name, py_type, mojo_type, elem_type, "                ", ptr_mode=True)
+                    for j, (name, py_type, mojo_type, elem_type) in enumerate(args)
+                ]
                 capi_boxed_call = "\n".join("        " + line for line in capi_call_block.splitlines())
                 fc_boxed_call = "\n".join("        " + line for line in fc_call_block.splitlines())
             else:
@@ -15461,7 +15453,7 @@ def _fc_{func_def.name}(
                     if not _return_origin.native_math_call(node):
                         return "_unqualified_math()"
                     fn_name = node.func.attr
-                    if fn_name in ("trunc", "ceil"):
+                    if fn_name == "trunc":
                         args = [self.visit_expr(a) for a in node.args]
                     else:
                         args = [f"_math_operand({self.visit_expr(a)})" for a in node.args]

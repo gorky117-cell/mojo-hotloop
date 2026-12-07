@@ -3,7 +3,7 @@ from std.python._cpython import PyObjectPtr
 from std.python.bindings import PythonModuleBuilder
 from std.collections import List
 from std.ffi import c_int, external_call
-from std.memory import Pointer, UnsafePointer, stack_allocation
+from std.memory import Pointer, UnsafePointer
 from std.os import abort
 
 # Checked Arithmetic and Error Signaling Helpers (Mojo 1.2.0)
@@ -357,35 +357,26 @@ def _capi_check_float(arg: PythonObject, float_tp: Int) raises -> Float64:
     return _capi_check_float_ptr(arg._obj_ptr, float_tp)
 
 @always_inline
-def _capi_unbox_float_buf_ptr(
-    p: PyObjectPtr,
-    list_tp: Int,
-    float_tp: Int,
-    st_ptr: UnsafePointer[Float64, MutAnyOrigin],
-    st_cap: Int,
-    mut hp: List[Float64],
-    mut out_len: Int,
-) raises -> UnsafePointer[Float64, ImmUntrackedOrigin]:
+def _capi_unbox_float_list_ptr(p: PyObjectPtr, list_tp: Int, float_tp: Int) raises -> List[Float64]:
     if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
     var n = _raw_list_size(p)
-    out_len = n
     if n <= 0:
-        return st_ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
+        return List[Float64]()
     var items = _raw_list_items(p)
-    var dst: UnsafePointer[Float64, MutAnyOrigin]
-    if n <= st_cap:
-        dst = st_ptr
-    else:
-        hp = List[Float64](capacity=n)
-        hp.resize(unsafe_uninit_length=n)
-        dst = hp.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]()
+    var out = List[Float64](capacity=n)
+    out.resize(unsafe_uninit_length=n)
+    var dst = out.unsafe_ptr()
     for i in range(n):
         var item = items[unsafe_offset=i]
         if _raw_ob_type_addr(item) != float_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
         dst[unsafe_offset=i] = Pointer(to=item).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
-    return dst.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
+    return out^
+
+@always_inline
+def _capi_unbox_float_list(arg: PythonObject, list_tp: Int, float_tp: Int) raises -> List[Float64]:
+    return _capi_unbox_float_list_ptr(arg._obj_ptr, list_tp, float_tp)
 
 @always_inline
 def _capi_make_capsule(ptr: UnsafePointer[NoneType, MutAnyOrigin]) raises -> PythonObject:
@@ -438,16 +429,19 @@ def _pywrap_exponential_decay_filter(_hotloop_origin_context: PythonObject, arg0
                     return _buf_mod.box_numpy_scalar("Float64", PythonObject(_ptr_res[0]))
                 return PythonObject(_ptr_res[0])
             elif _plen_signal == -1:
-                var _bx_st_signal = stack_allocation[128, Float64]()
-                var _bx_hp_signal = List[Float64]()
-                var _bx_len_signal: Int = 0
-                var _bx_ptr_signal = _capi_unbox_float_buf_ptr(arg0._obj_ptr, _htp.list_tp, _htp.float_tp, _bx_st_signal.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_signal, _bx_len_signal)
-                var _bx_s_decay = _capi_check_float(arg1, _htp.float_tp)
-                var _bx_res = _ptr_exponential_decay_filter(_bx_ptr_signal, _bx_len_signal, False, _bx_s_decay)
-                _ = _bx_hp_signal
-                if _bx_res[1] == -2:
-                    return _hotloop_origin_context[_bx_res[2]]
-                return PythonObject(_bx_res[0])
+                var signal = _capi_unbox_float_list(arg0, _htp.list_tp, _htp.float_tp)
+                var decay = _capi_check_float(arg1, _htp.float_tp)
+                var _hotloop_origin_result = _native_return_origin_exponential_decay_filter(signal, decay)
+                if _hotloop_origin_result[1] == -2:
+                    return _hotloop_origin_context[_hotloop_origin_result[2]]
+                if _hotloop_origin_result[1] == 0:
+                    if _hotloop_origin_result[2] >= 0:
+                        var _el_p = external_call["PyList_GetItem", PyObjectPtr](arg0._obj_ptr, _hotloop_origin_result[2])
+                        _capi_incref(_el_p)
+                        return PythonObject(from_owned=_el_p)
+                    return arg0
+                var _res = _hotloop_origin_result[0]
+                return PythonObject(_res)
             elif (_plen_signal == -2 and (_py_ob_type_addr(arg0) == _htp.array_tp or _py_ob_type_addr(arg0) == _htp.mv_tp or (_htp.ndarray_tp != 0 and _py_ob_type_addr(arg0) == _htp.ndarray_tp))):
                 raise Error("HOTLOOP_INCOMPATIBLE_LAYOUT: incompatible buffer or mixed layout")
             else:
@@ -524,18 +518,22 @@ def _fc_exponential_decay_filter(
                     raise Error("MemoryError")
                 return _fp
             elif _plen_signal == -1:
-                var _bx_st_signal = stack_allocation[128, Float64]()
-                var _bx_hp_signal = List[Float64]()
-                var _bx_len_signal: Int = 0
-                var _bx_ptr_signal = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=0], _fc_tp_list_tp, _fc_tp_float_tp, _bx_st_signal.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_signal, _bx_len_signal)
-                var _bx_s_decay = _capi_check_float_ptr(args_ptr[unsafe_offset=1], _fc_tp_float_tp)
-                var _bx_res = _ptr_exponential_decay_filter(_bx_ptr_signal, _bx_len_signal, False, _bx_s_decay)
-                _ = _bx_hp_signal
-                if _bx_res[1] == -2:
-                    var _cp = pool_ptr[unsafe_offset=_bx_res[2]]
+                var signal = _capi_unbox_float_list_ptr(args_ptr[unsafe_offset=0], _fc_tp_list_tp, _fc_tp_float_tp)
+                var decay = _capi_check_float_ptr(args_ptr[unsafe_offset=1], _fc_tp_float_tp)
+                var _hotloop_origin_result = _native_return_origin_exponential_decay_filter(signal, decay)
+                if _hotloop_origin_result[1] == -2:
+                    var _cp = pool_ptr[unsafe_offset=_hotloop_origin_result[2]]
                     _capi_incref(_cp)
                     return _cp
-                var _res = _bx_res[0]
+                if _hotloop_origin_result[1] == 0:
+                    if _hotloop_origin_result[2] >= 0:
+                        var _el_p = external_call["PyList_GetItem", PyObjectPtr](args_ptr[unsafe_offset=0], _hotloop_origin_result[2])
+                        _capi_incref(_el_p)
+                        return _el_p
+                    var _ap = args_ptr[unsafe_offset=0]
+                    _capi_incref(_ap)
+                    return _ap
+                var _res = _hotloop_origin_result[0]
                 var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)
                 if not _fp:
                     external_call["PyErr_Clear", NoneType]()
