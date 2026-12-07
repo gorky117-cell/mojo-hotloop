@@ -2849,6 +2849,7 @@ def analyze_ptr_simd_loop(
     ptr_float_vars: Set[str],
     scalar_float_vars: Set[str],
     safe_elem_loops: Optional[Set[int]] = None,
+    scalar_int_vars: Optional[Set[str]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Recognize pure elementwise Float64 reduction (`acc += expr`), value extrema
@@ -2910,6 +2911,7 @@ def analyze_ptr_simd_loop(
     has_raising_math: List[bool] = [False]
     clamped_nonneg: Set[str] = set()
     clamped_unit: Set[str] = set()
+    inv_int_vars: Set[str] = (set(scalar_int_vars) - loop_mutated - {ivar}) if scalar_int_vars else set()
 
     def _parse_ptr_sub(n: ast.Subscript) -> Optional[Tuple[str, int]]:
         if not isinstance(n.value, ast.Name) or n.value.id not in ptr_float_vars or isinstance(n.slice, ast.Slice):
@@ -2933,16 +2935,16 @@ def analyze_ptr_simd_loop(
         buf_offsets[bname] = (min(lo, off), max(hi, off))
         return bname, off
 
-    def _is_safe_float_expr(e: ast.expr) -> bool:
+    def _is_safe_float_expr(e: ast.expr, allow_raising: bool = True) -> bool:
         if isinstance(e, ast.Constant) and isinstance(e.value, (int, float)) and not isinstance(e.value, bool):
             return True
         if isinstance(e, ast.Name):
             return e.id in loop_floats
         if isinstance(e, ast.UnaryOp) and isinstance(e.op, (ast.USub, ast.UAdd)):
-            return _is_safe_float_expr(e.operand)
+            return _is_safe_float_expr(e.operand, allow_raising=allow_raising)
         if isinstance(e, ast.BinOp):
             if isinstance(e.op, (ast.Add, ast.Sub, ast.Mult)):
-                return _is_safe_float_expr(e.left) and _is_safe_float_expr(e.right)
+                return _is_safe_float_expr(e.left, allow_raising=allow_raising) and _is_safe_float_expr(e.right, allow_raising=allow_raising)
             if isinstance(e.op, ast.Div):
                 # Allow division by non-zero finite constant OR invariant non-mutated scalar float
                 if (
@@ -2951,45 +2953,64 @@ def analyze_ptr_simd_loop(
                     and not isinstance(e.right.value, bool)
                     and float(e.right.value) != 0.0
                 ):
-                    return _is_safe_float_expr(e.left)
+                    return _is_safe_float_expr(e.left, allow_raising=allow_raising)
                 if (
                     isinstance(e.right, ast.Name)
                     and e.right.id in scalar_float_vars
                     and e.right.id not in loop_mutated
                     and e.right.id != elem_var
                 ):
+                    if not allow_raising:
+                        return False
                     if e.right.id not in inv_div_vars:
                         inv_div_vars.append(e.right.id)
-                    return _is_safe_float_expr(e.left)
+                    return _is_safe_float_expr(e.left, allow_raising=allow_raising)
                 return False
             return False
         if isinstance(e, ast.Subscript):
             return _parse_ptr_sub(e) is not None
+        if isinstance(e, ast.IfExp):
+            if (
+                isinstance(e.test, ast.Compare)
+                and len(e.test.ops) == 1
+                and isinstance(e.test.ops[0], (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq))
+                and _is_safe_float_expr(e.test.left, allow_raising=False)
+                and _is_safe_float_expr(e.test.comparators[0], allow_raising=False)
+            ):
+                return _is_safe_float_expr(e.body, allow_raising=False) and _is_safe_float_expr(e.orelse, allow_raising=False)
+            return False
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and not e.keywords:
             if e.func.id == "abs" and len(e.args) == 1:
-                return _is_safe_float_expr(e.args[0])
+                return _is_safe_float_expr(e.args[0], allow_raising=allow_raising)
+            if e.func.id == "float" and len(e.args) == 1:
+                a0 = e.args[0]
+                if isinstance(a0, ast.Name) and a0.id in inv_int_vars:
+                    return True
+                return _is_safe_float_expr(a0, allow_raising=allow_raising)
             if e.func.id in ("min", "max") and len(e.args) == 2:
-                return _is_safe_float_expr(e.args[0]) and _is_safe_float_expr(e.args[1])
+                return _is_safe_float_expr(e.args[0], allow_raising=allow_raising) and _is_safe_float_expr(e.args[1], allow_raising=allow_raising)
             return False
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and not e.keywords and isinstance(e.func.value, ast.Name) and e.func.value.id == "math":
             if e.func.attr in ("sin", "cos", "fabs") and len(e.args) == 1:
-                return _is_safe_float_expr(e.args[0])
+                return _is_safe_float_expr(e.args[0], allow_raising=allow_raising)
             if e.func.attr == "exp" and len(e.args) == 1:
+                if not allow_raising:
+                    return False
                 has_raising_math[0] = True
-                return _is_safe_float_expr(e.args[0])
+                return _is_safe_float_expr(e.args[0], allow_raising=True)
             if e.func.attr == "log" and len(e.args) == 1:
-                if not _is_safe_float_expr(e.args[0]):
+                if not allow_raising or not _is_safe_float_expr(e.args[0], allow_raising=True):
                     return False
                 has_raising_math[0] = True
                 log_checks.append(e.args[0])
                 return True
             if e.func.attr in ("atan2", "hypot") and len(e.args) == 2:
                 if e.func.attr == "hypot":
+                    if not allow_raising:
+                        return False
                     has_raising_math[0] = True
-                return _is_safe_float_expr(e.args[0]) and _is_safe_float_expr(e.args[1])
+                return _is_safe_float_expr(e.args[0], allow_raising=allow_raising) and _is_safe_float_expr(e.args[1], allow_raising=allow_raising)
             if e.func.attr == "sqrt" and len(e.args) == 1:
-                if not _is_safe_float_expr(e.args[0]):
-                    return False
                 arg0 = e.args[0]
                 is_clamped = (
                     isinstance(arg0, ast.Name) and arg0.id in clamped_nonneg
@@ -3001,6 +3022,10 @@ def analyze_ptr_simd_loop(
                     and isinstance(arg0.right, ast.Name)
                     and arg0.right.id in clamped_unit
                 )
+                if not is_clamped and not allow_raising:
+                    return False
+                if not _is_safe_float_expr(arg0, allow_raising=allow_raising):
+                    return False
                 if not is_clamped:
                     has_raising_math[0] = True
                     sqrt_checks.append(arg0)
@@ -3052,11 +3077,47 @@ def analyze_ptr_simd_loop(
             return None
         return target_v, branches
 
-    # Validate body[:-1]
+    def _match_sum_shape(st: ast.stmt) -> Optional[Tuple[str, str, ast.expr]]:
+        if (
+            isinstance(st, ast.AugAssign)
+            and isinstance(st.target, ast.Name)
+            and isinstance(st.op, (ast.Add, ast.Sub))
+            and st.target.id in scalar_float_vars
+        ):
+            return (st.target.id, "+" if isinstance(st.op, ast.Add) else "-", st.value)
+        if (
+            isinstance(st, ast.Assign)
+            and len(st.targets) == 1
+            and isinstance(st.targets[0], ast.Name)
+            and st.targets[0].id in scalar_float_vars
+            and isinstance(st.value, ast.BinOp)
+            and isinstance(st.value.op, (ast.Add, ast.Sub))
+        ):
+            acc_cand = st.targets[0].id
+            if isinstance(st.value.left, ast.Name) and st.value.left.id == acc_cand:
+                return (acc_cand, "+" if isinstance(st.value.op, ast.Add) else "-", st.value.right)
+            if isinstance(st.value.op, ast.Add) and isinstance(st.value.right, ast.Name) and st.value.right.id == acc_cand:
+                return (acc_cand, "+", st.value.left)
+        return None
+
     body = for_node.body
     if len(body) < 1:
         return None
-    for st in body[:-1]:
+
+    # Determine prefix boundary: either 1..4 trailing independent sum reductions, or body[:-1] + trailing If
+    sum_shapes_rev: List[Tuple[str, str, ast.expr]] = []
+    seen_acc_names: Set[str] = set()
+    idx_tail = len(body) - 1
+    while idx_tail >= 0 and len(sum_shapes_rev) < 4:
+        ms = _match_sum_shape(body[idx_tail])
+        if ms is None or ms[0] in seen_acc_names or ms[0] == elem_var:
+            break
+        seen_acc_names.add(ms[0])
+        sum_shapes_rev.append(ms)
+        idx_tail -= 1
+
+    prefix_end = (len(body) - len(sum_shapes_rev)) if sum_shapes_rev else (len(body) - 1)
+    for st in body[:prefix_end]:
         if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
             if ast.unparse(st.annotation) != "float" or st.target.id == ivar or not _is_safe_float_expr(st.value):
                 return None
@@ -3081,48 +3142,22 @@ def analyze_ptr_simd_loop(
         else:
             return None
 
-    last = body[-1]
-    # Check Pattern 1: `acc += term` OR `acc = acc + term` / `acc = acc - term` / `acc = term + acc`
-    sum_match = None
-    if (
-        isinstance(last, ast.AugAssign)
-        and isinstance(last.target, ast.Name)
-        and isinstance(last.op, (ast.Add, ast.Sub))
-        and last.target.id in scalar_float_vars
-        and _is_safe_float_expr(last.value)
-    ):
-        sum_match = (last.target.id, "+" if isinstance(last.op, ast.Add) else "-", last.value)
-    elif (
-        isinstance(last, ast.Assign)
-        and len(last.targets) == 1
-        and isinstance(last.targets[0], ast.Name)
-        and last.targets[0].id in scalar_float_vars
-        and isinstance(last.value, ast.BinOp)
-        and isinstance(last.value.op, (ast.Add, ast.Sub))
-    ):
-        acc_cand = last.targets[0].id
-        if isinstance(last.value.left, ast.Name) and last.value.left.id == acc_cand and _is_safe_float_expr(last.value.right):
-            sum_match = (acc_cand, "+" if isinstance(last.value.op, ast.Add) else "-", last.value.right)
-        elif (
-            isinstance(last.value.op, ast.Add)
-            and isinstance(last.value.right, ast.Name)
-            and last.value.right.id == acc_cand
-            and _is_safe_float_expr(last.value.left)
-        ):
-            sum_match = (acc_cand, "+", last.value.left)
-
-    if sum_match is not None:
-        acc_var, op_str, term_node = sum_match
-        # Ensure acc_var was not referenced anywhere in body[:-1] or inside term_node
-        for st in body[:-1]:
-            if any(isinstance(n, ast.Name) and n.id == acc_var for n in ast.walk(st)):
+    if sum_shapes_rev:
+        sums = list(reversed(sum_shapes_rev))
+        acc_set = {acc_v for acc_v, _, _ in sums}
+        for _, _, term_node in sums:
+            if not _is_safe_float_expr(term_node):
                 return None
-        if any(isinstance(n, ast.Name) and n.id == acc_var for n in ast.walk(term_node)):
-            return None
+            if any(isinstance(n, ast.Name) and n.id in acc_set for n in ast.walk(term_node)):
+                return None
+        for st in body[:prefix_end]:
+            if any(isinstance(n, ast.Name) and n.id in acc_set for n in ast.walk(st)):
+                return None
         if not buf_offsets:
             return None
         if inv_div_vars and has_raising_math[0]:
             return None
+        acc_var, op_str, term_node = sums[0]
         return {
             "kind": "sum",
             "ivar": ivar,
@@ -3134,11 +3169,15 @@ def analyze_ptr_simd_loop(
             "acc_var": acc_var,
             "op": op_str,
             "term_expr": term_node,
+            "sums": sums,
+            "tail_count": len(sums),
             "sqrt_checks": sqrt_checks,
             "log_checks": log_checks,
             "inv_div_vars": inv_div_vars,
             "loop_floats": loop_floats,
         }
+
+    last = body[-1]
 
     # Check Pattern 2: `if cand < best_v: best_v = cand; best_idx = ivar` (or `>`)
     # and Pattern 3: `if cand < best_v: best_v = cand` (or `>`)

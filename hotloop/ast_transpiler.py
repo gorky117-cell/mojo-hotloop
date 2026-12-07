@@ -1216,6 +1216,25 @@ def _checked_math_trunc(x: Float64) raises -> Int:
     return Int(tr)
 
 @always_inline
+def _checked_math_ceil(x: Int) -> Int:
+    return x
+
+@always_inline
+def _checked_math_ceil(x: Bool) -> Int:
+    return 1 if x else 0
+
+@always_inline
+def _checked_math_ceil(x: Float64) raises -> Int:
+    if math.isnan(x):
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: cannot convert float NaN to integer")
+    if math.isinf(x):
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: cannot convert float infinity to integer")
+    var cl = Float64(external_call["ceil", c_double](c_double(x)))
+    if cl < -9223372036854775808.0 or cl >= 9223372036854775808.0:
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: float outside int64 range")
+    return Int(cl)
+
+@always_inline
 def _capi_format_float_spec(
     val: Float64,
     fmt_code: UInt8,
@@ -7619,7 +7638,7 @@ class MojoASTTranspiler:
                 if isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
                     if node.func.attr in ("isnan", "isinf"):
                         return "Bool"
-                    if node.func.attr == "trunc":
+                    if node.func.attr in ("trunc", "ceil"):
                         return "Int"
                     return "Float64"
                 if node.func.attr in ("startswith", "endswith", "isdigit", "isalpha", "isalnum", "isascii", "isspace"):
@@ -11757,10 +11776,26 @@ def _fc_{func_def.name}(
             _scan_mvec(sq)
         for lc in log_checks:
             _scan_mvec(lc)
-        if plan["kind"] == "sum" and "term_expr" in plan:
-            _scan_mvec(plan["term_expr"])
+        if plan["kind"] == "sum":
+            for _, _, _te in plan.get("sums", ()):
+                _scan_mvec(_te)
+
+        _vec_loop_vars: Set[str] = set()
+        if elem_var is not None:
+            _vec_loop_vars.add(elem_var)
+        _tail_n = plan.get("tail_count", 1)
+        for _pst in node.body[:-_tail_n]:
+            if isinstance(_pst, ast.AnnAssign) and isinstance(_pst.target, ast.Name):
+                _vec_loop_vars.add(_pst.target.id)
+            elif isinstance(_pst, ast.Assign) and len(_pst.targets) == 1 and isinstance(_pst.targets[0], ast.Name):
+                _vec_loop_vars.add(_pst.targets[0].id)
 
         def _make_simd_expr(use_vmath: bool):
+            def _simd_vec(e: ast.expr) -> str:
+                if isinstance(e, ast.Name) and e.id not in _vec_loop_vars:
+                    return f"SIMD[DType.float64, 4]({e.id})"
+                return _simd_expr(e)
+
             def _simd_expr(e: ast.expr) -> str:
                 if isinstance(e, ast.Constant):
                     return f"SIMD[DType.float64, 4]({repr(float(e.value))})"
@@ -11783,16 +11818,28 @@ def _fc_{func_def.name}(
                     rv = _simd_expr(e.right)
                     sym = self.visit_op(e.op)
                     return f"({lv} {sym} {rv})"
+                if isinstance(e, ast.IfExp):
+                    cmp_m = {ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge", ast.Eq: "eq", ast.NotEq: "ne"}[type(e.test.ops[0])]  # type: ignore[attr-defined]
+                    cl = _simd_vec(e.test.left)  # type: ignore[attr-defined]
+                    cr = _simd_vec(e.test.comparators[0])  # type: ignore[attr-defined]
+                    bt = _simd_vec(e.body)
+                    bf = _simd_vec(e.orelse)
+                    return f"(({cl}).{cmp_m}({cr})).select({bt}, {bf})"
                 if isinstance(e, ast.Call) and isinstance(e.func, ast.Name):
                     if e.func.id == "abs" and len(e.args) == 1:
-                        return f"abs({_simd_expr(e.args[0])})"
+                        return f"abs({_simd_vec(e.args[0])})"
+                    if e.func.id == "float" and len(e.args) == 1:
+                        a0 = e.args[0]
+                        if isinstance(a0, ast.Name) and self.var_types.get(a0.id) == "Int":
+                            return f"SIMD[DType.float64, 4](Float64({a0.id}))"
+                        return _simd_vec(a0)
                     if e.func.id in ("min", "max") and len(e.args) == 2:
-                        return f"_simd_{e.func.id}_f64({_simd_expr(e.args[0])}, {_simd_expr(e.args[1])})"
+                        return f"_simd_{e.func.id}_f64({_simd_vec(e.args[0])}, {_simd_vec(e.args[1])})"
                 if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute):
                     fn = e.func.attr
                     if fn == "fabs":
-                        return f"abs({_simd_expr(e.args[0])})"
-                    cargs = ", ".join(_simd_expr(a) for a in e.args)
+                        return f"abs({_simd_vec(e.args[0])})"
+                    cargs = ", ".join(_simd_vec(a) for a in e.args)
                     if fn in ("hypot", "exp"):
                         return f"_simd_{fn}({cargs}, {'_vm_' + fn if use_vmath else '0'})"
                     if use_vmath and fn in _used_mvec:
@@ -11825,7 +11872,7 @@ def _fc_{func_def.name}(
             lines.append(f"{w_ind[:-4]}while ({ivar} + 4) <= {e_tmp}:")
             if iter_arr is not None and elem_var is not None:
                 lines.append(f"{w_ind}var {elem_var} = {iter_arr}.unsafe_load[width=4]({ivar})")
-            for st in node.body[:-1]:
+            for st in node.body[:-_tail_n]:
                 if isinstance(st, (ast.AnnAssign, ast.Assign)):
                     tn = st.target.id if isinstance(st, ast.AnnAssign) else st.targets[0].id  # type: ignore[attr-defined]
                     lines.append(f"{w_ind}var {tn} = {_se(st.value)}")  # type: ignore[arg-type]
@@ -11908,15 +11955,18 @@ def _fc_{func_def.name}(
                     lines.append(f"{b_ind}if {ch_tmp}:")
                     lines.append(f"{b_ind}    {self.ptr_np_prefix}{bv} = {self.ptr_np_prefix}{bv} or ({' or '.join(buf_np_exprs)})")
         else:
-            acc = plan["acc_var"]
+            sums = plan.get("sums") or [(plan["acc_var"], plan["op"], plan["term_expr"])]
             def _emit_sum_while(use_vmath: bool, w_ind: str) -> None:
                 _se = _make_simd_expr(use_vmath)
                 _emit_simd_prelude(use_vmath, w_ind, _se)
-                tv = self._next_tmp("_term_v")
-                helper = "_checked_add" if plan["op"] == "+" else "_checked_sub"
-                lines.append(f"{w_ind}var {tv} = {_se(plan['term_expr'])}")
-                for ln_i in range(4):
-                    lines.append(f"{w_ind}{acc} = {helper}({acc}, {tv}[{ln_i}])")
+                tvs: List[Tuple[str, str, str]] = []
+                for _acc, _op_s, _term_e in sums:
+                    _tv = self._next_tmp("_term_v")
+                    lines.append(f"{w_ind}var {_tv} = {_se(_term_e)}")
+                    tvs.append((_acc, "_checked_add" if _op_s == "+" else "_checked_sub", _tv))
+                for _acc, _helper, _tv in tvs:
+                    for ln_i in range(4):
+                        lines.append(f"{w_ind}{_acc} = {_helper}({_acc}, {_tv}[{ln_i}])")
                 lines.append(f"{w_ind}{ivar} += 4")
             if _emit_vm_pre:
                 lines.append(f"{b_ind}if _vm_ok:")
@@ -11925,10 +11975,11 @@ def _fc_{func_def.name}(
                 _emit_sum_while(False, b_ind + "        ")
             else:
                 _emit_sum_while(False, b_ind + "    ")
-            if self.origin_plan is not None and acc in self.origin_plan.tags:
-                lines.append(f"{b_ind}{self.origin_plan.tags[acc]} = -1")
-                lines.append(f"{b_ind}{self.origin_plan.slots[acc]} = -1")
-            if self.ptr_np_tracking and acc in self.ptr_np_vars:
+            for _acc, _, _ in sums:
+                if self.origin_plan is not None and _acc in self.origin_plan.tags:
+                    lines.append(f"{b_ind}{self.origin_plan.tags[_acc]} = -1")
+                    lines.append(f"{b_ind}{self.origin_plan.slots[_acc]} = -1")
+            if self.ptr_np_tracking and any(_acc in self.ptr_np_vars for _acc, _, _ in sums):
                 _np_env: Dict[str, bool] = {}
                 if elem_var is not None:
                     _np_env[elem_var] = True
@@ -11941,8 +11992,10 @@ def _fc_{func_def.name}(
                         return False
                     if isinstance(ex, ast.Subscript):
                         return True
+                    if isinstance(ex, ast.IfExp):
+                        return _expr_has_np(ex.body) or _expr_has_np(ex.orelse)
                     if isinstance(ex, ast.Call):
-                        if isinstance(ex.func, ast.Name) and ex.func.id in ("abs", "min", "max"):
+                        if isinstance(ex.func, ast.Name) and ex.func.id in ("abs", "min", "max", "float"):
                             return any(_expr_has_np(a) for a in ex.args)
                         return False
                     if isinstance(ex, ast.UnaryOp):
@@ -11950,7 +12003,7 @@ def _fc_{func_def.name}(
                     if isinstance(ex, ast.BinOp):
                         return _expr_has_np(ex.left) or _expr_has_np(ex.right)
                     return False
-                for _bst in node.body[:-1]:
+                for _bst in node.body[:-_tail_n]:
                     if isinstance(_bst, (ast.AnnAssign, ast.Assign)) and _bst.value is not None:
                         _tn = _bst.target.id if isinstance(_bst, ast.AnnAssign) else _bst.targets[0].id  # type: ignore[attr-defined]
                         _np_env[_tn] = _expr_has_np(_bst.value)
@@ -11962,8 +12015,9 @@ def _fc_{func_def.name}(
                             _cur_np = _cur_np or _expr_has_np(_if_ptr.body[0].value)  # type: ignore[attr-defined]
                             _if_ptr = _if_ptr.orelse[0] if _if_ptr.orelse else None  # type: ignore[assignment]
                         _np_env[_cv] = _cur_np
-                if _expr_has_np(plan["term_expr"]) and buf_np_exprs:
-                    lines.append(f"{b_ind}{self.ptr_np_prefix}{acc} = {self.ptr_np_prefix}{acc} or ({' or '.join(buf_np_exprs)})")
+                for _acc, _, _term_e in sums:
+                    if _acc in self.ptr_np_vars and _expr_has_np(_term_e) and buf_np_exprs:
+                        lines.append(f"{b_ind}{self.ptr_np_prefix}{_acc} = {self.ptr_np_prefix}{_acc} or ({' or '.join(buf_np_exprs)})")
 
         def _emit_scalar_simd_body(in_while: bool) -> None:
             self.scopes.append({ivar})
@@ -13113,7 +13167,8 @@ def _fc_{func_def.name}(
             if self.active_ptr_lens and not self.dp_stack_mode:
                 _p_floats = {k for k, t in self.var_types.items() if t == "UnsafePointer[Float64, ImmUntrackedOrigin]"}
                 _s_floats = {k for k, t in self.var_types.items() if t == "Float64"}
-                _simd_plan = _opt_analysis.analyze_ptr_simd_loop(node, _p_floats, _s_floats, self.safe_elem_for_ids)
+                _s_ints = {k for k, t in self.var_types.items() if t == "Int"}
+                _simd_plan = _opt_analysis.analyze_ptr_simd_loop(node, _p_floats, _s_floats, self.safe_elem_for_ids, _s_ints)
                 if _simd_plan is not None:
                     return self._emit_ptr_simd_for(node, _simd_plan)
             hoist_decls: List[str] = []
@@ -15406,7 +15461,7 @@ def _fc_{func_def.name}(
                     if not _return_origin.native_math_call(node):
                         return "_unqualified_math()"
                     fn_name = node.func.attr
-                    if fn_name == "trunc":
+                    if fn_name in ("trunc", "ceil"):
                         args = [self.visit_expr(a) for a in node.args]
                     else:
                         args = [f"_math_operand({self.visit_expr(a)})" for a in node.args]
