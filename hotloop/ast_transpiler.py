@@ -1692,6 +1692,17 @@ def _rl_ptr[T: Copyable & Deinitable](
 
 
 @always_inline
+def _fl_ptr[T: ImplicitlyCopyable & Deinitable](
+    st: UnsafePointer[T, MutUntrackedOrigin],
+    ref hp: List[T],
+    cnt: Int,
+) -> UnsafePointer[T, MutUntrackedOrigin]:
+    if cnt <= 128:
+        return st
+    return hp.unsafe_ptr().unsafe_mut_cast[True]().unsafe_origin_cast[MutUntrackedOrigin]()
+
+
+@always_inline
 def _fl_get[T: ImplicitlyCopyable & Deinitable](
     st: UnsafePointer[T, MutUntrackedOrigin],
     ref hp: List[T],
@@ -5708,7 +5719,14 @@ def _is_ro_seq_iter_consumer(
             and all(kw.arg == "start" for kw in consumer.keywords)
         ):
             return _is_ro_seq_iter_consumer(consumer, parent_map, arg_name, allow_sorted_and_minmax=allow_sorted_and_minmax)
-        if cid == "zip" and all(kw.arg == "strict" for kw in consumer.keywords) and any(a is iter_expr for a in consumer.args):
+        if (
+            cid == "zip"
+            and all(
+                kw.arg == "strict" and isinstance(kw.value, ast.Constant) and type(kw.value.value) is bool
+                for kw in consumer.keywords
+            )
+            and any(a is iter_expr for a in consumer.args)
+        ):
             return _is_ro_seq_iter_consumer(consumer, parent_map, arg_name, allow_sorted_and_minmax=allow_sorted_and_minmax)
     return False
 
@@ -6480,7 +6498,12 @@ class MojoASTTranspiler:
 
     def _emit_fixed_stack_list_decl(self, var_name: str, is_declared: bool) -> str:
         et, elt_n, cnt_n = self.fixed_stack_lists[var_name]
+        cnt_mt = self._infer_expr_mojo_type(cnt_n)
+        if cnt_mt not in ("Int", "Bool"):
+            raise ASTTranspileError("list repeat count must be an integer")
         cnt_c = self.visit_expr(cnt_n)
+        if cnt_mt == "Bool":
+            cnt_c = f"(1 if {cnt_c} else 0)"
         fill_c = self.visit_expr(elt_n)
         vt = self._infer_expr_mojo_type(elt_n)
         if et == "Float64" and vt == "Int":
@@ -11886,12 +11909,18 @@ def _fc_{func_def.name}(
                     if isinstance(target.slice, ast.Slice):
                         raise ASTTranspileError("List slicing is not supported in native AST compilation")
                     arr_n = target.value.id
-                    idx_c = self.visit_expr(target.slice)
+                    safety = self._check_subscript_safety(arr_n, target.slice)
                     val_c = self.visit_expr(node.value)
                     vt = self._infer_expr_mojo_type(node.value)
                     et = self.fixed_stack_lists[arr_n][0]
                     v_bind = self._coerce_typed_val(val_c, vt, et)
                     val_tmp = self._next_tmp("_fl_v")
+                    idx_c = self._emit_index_for_safety(target.slice, safety)
+                    if safety == "inbounds":
+                        return (
+                            f"{self.indent()}var {val_tmp} = {v_bind}\n"
+                            f"{self.indent()}_fl_ptr(_fl_st_{arr_n}, _fl_hp_{arr_n}, _fl_len_{arr_n})[unsafe_offset={idx_c}] = {val_tmp}"
+                        )
                     return (
                         f"{self.indent()}var {val_tmp} = {v_bind}\n"
                         f"{self.indent()}_fl_set(_fl_st_{arr_n}, _fl_hp_{arr_n}, _fl_len_{arr_n}, {idx_c}, {val_tmp})"
@@ -12148,6 +12177,8 @@ def _fc_{func_def.name}(
                 idx_code = self.visit_expr(node.target.slice)
                 val_code = self.visit_expr(node.value)
                 if arr_name in self.fixed_stack_lists:
+                    safety = self._check_subscript_safety(arr_name, node.target.slice)
+                    idx_code = self._emit_index_for_safety(node.target.slice, safety)
                     tmp_idx = self._next_tmp("_hot_idx")
                     cur_v = self._next_tmp("_fl_cur")
                     op_loc = (getattr(node, "lineno", -1), getattr(node, "col_offset", -1))
@@ -12159,6 +12190,19 @@ def _fc_{func_def.name}(
                         and op_loc in self.bounded_safe_binops
                     ):
                         helper = None
+                    if safety == "inbounds":
+                        ptr_e = f"_fl_ptr(_fl_st_{arr_name}, _fl_hp_{arr_name}, _fl_len_{arr_name})"
+                        lines = [
+                            f"{self.indent()}var {tmp_idx} = {idx_code}",
+                            f"{self.indent()}var {cur_v} = {ptr_e}[unsafe_offset={tmp_idx}]",
+                        ]
+                        if helper and arr_type in ("List[Int]", "List[Float64]"):
+                            upd_e = f"{helper}({cur_v}, {val_code})"
+                        else:
+                            op = self.visit_op(node.op)
+                            upd_e = f"({cur_v} {op} {val_code})"
+                        lines.append(f"{self.indent()}{ptr_e}[unsafe_offset={tmp_idx}] = {upd_e}")
+                        return "\n".join(lines)
                     lines = [
                         f"{self.indent()}var {tmp_idx} = _checked_list_index({idx_code}, _fl_len_{arr_name})",
                         f"{self.indent()}var {cur_v} = _fl_get(_fl_st_{arr_name}, _fl_hp_{arr_name}, _fl_len_{arr_name}, {tmp_idx})",
@@ -12985,7 +13029,10 @@ def _fc_{func_def.name}(
                 if isinstance(node.slice, ast.Slice):
                     raise ASTTranspileError("List slicing is not supported in native AST compilation")
                 seq_n = node.value.id
-                idx = self.visit_expr(node.slice)
+                safety = self._check_subscript_safety(seq_n, node.slice)
+                idx = self._emit_index_for_safety(node.slice, safety)
+                if safety == "inbounds":
+                    return f"_fl_ptr(_fl_st_{seq_n}, _fl_hp_{seq_n}, _fl_len_{seq_n})[unsafe_offset={idx}]"
                 return f"_fl_get(_fl_st_{seq_n}, _fl_hp_{seq_n}, _fl_len_{seq_n}, {idx})"
             if isinstance(node.value, ast.Name) and node.value.id in self.stack_reused_lists:
                 if isinstance(node.slice, ast.Slice):

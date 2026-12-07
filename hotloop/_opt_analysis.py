@@ -1288,6 +1288,8 @@ def prove_bounded_int_ops(
                                     cn[tn.id] = _TOP
                         else:
                             for tn_s in _target_names(s_st):
+                                if tn_s == vn:
+                                    return None
                                 cw[tn_s] = None
                                 if tn_s in pure_int_vars:
                                     cn[tn_s] = _TOP
@@ -1311,6 +1313,8 @@ def prove_bounded_int_ops(
                                 cn[s_st.target.id] = _TOP
                         else:
                             for tn_s in _target_names(s_st):
+                                if tn_s == vn:
+                                    return None
                                 cw[tn_s] = None
                                 if tn_s in pure_int_vars:
                                     cn[tn_s] = _TOP
@@ -1492,6 +1496,15 @@ def prove_bounded_int_ops(
                     for t in _target_names(st):
                         if t in pure_int_vars:
                             cur[t] = _TOP
+                        if t in dp_repeat_lists and not (
+                            not in_loop
+                            and isinstance(st, ast.Assign)
+                            and len(st.targets) == 1
+                            and isinstance(st.targets[0], ast.Subscript)
+                            and isinstance(st.targets[0].value, ast.Name)
+                            and st.targets[0].value.id == t
+                        ):
+                            cur[f"@dp:{t}"] = _TOP
                 else:
                     for t in ts:
                         if t.id in pure_int_vars:
@@ -1519,18 +1532,21 @@ def prove_bounded_int_ops(
                             op_bounds[aloc] = op_bounds.get(aloc, True) and ok_a
                     cur[st.target.id] = _eval_bounded(fake, cur)
                 else:
-                    if (
+                    is_simple_dp_aug = (
                         not in_loop
                         and isinstance(st.target, ast.Subscript)
                         and isinstance(st.target.value, ast.Name)
                         and st.target.value.id in dp_repeat_lists
-                    ):
-                        dp_k = f"@dp:{st.target.value.id}"
+                    )
+                    if is_simple_dp_aug:
+                        dp_k = f"@dp:{st.target.value.id}"  # type: ignore[union-attr]
                         fake_d = ast.BinOp(left=st.target, op=st.op, right=st.value)
                         cur[dp_k] = _join_iv(cur.get(dp_k), _eval_bounded(fake_d, cur))
                     for t in _target_names(st):
                         if t in pure_int_vars:
                             cur[t] = _TOP
+                        if t in dp_repeat_lists and not is_simple_dp_aug:
+                            cur[f"@dp:{t}"] = _TOP
                 continue
             if isinstance(st, ast.If):
                 if record:
@@ -1546,7 +1562,14 @@ def prove_bounded_int_ops(
             if isinstance(st, ast.While):
                 if st.orelse:
                     return None, None, None
+                while_dp_keys: Set[str] = set()
+                if dp_repeat_lists:
+                    for sub in ast.walk(ast.Module(body=st.body, type_ignores=[])):
+                        if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, ast.Store) and isinstance(sub.value, ast.Name) and sub.value.id in dp_repeat_lists:
+                            while_dp_keys.add(f"@dp:{sub.value.id}")
                 head = dict(cur)
+                for dk in while_dp_keys:
+                    head[dk] = _TOP
                 all_brk = None
                 for it in range(6):
                     b_in = _narrow(head, st.test, True)
@@ -1554,8 +1577,13 @@ def prove_bounded_int_ops(
                     all_brk = _join_env(all_brk, b_b)
                     back = _join_env(b_ft, b_c)
                     nxt = _join_env(cur, back)
+                    if nxt is not None:
+                        for dk in while_dp_keys:
+                            nxt[dk] = _TOP
                     if it >= 3 and nxt is not None:
                         for k in list(nxt.keys()):
+                            if k in while_dp_keys:
+                                continue
                             olo, ohi = head.get(k, _TOP)
                             nlo, nhi = nxt[k]
                             wlo = None if (olo is None or (nlo is not None and nlo < olo)) else nlo
@@ -1566,6 +1594,8 @@ def prove_bounded_int_ops(
                     head = nxt
                 else:
                     head = {k: _TOP for k in pure_int_vars}
+                    for dk in while_dp_keys:
+                        head[dk] = _TOP
                 if record:
                     _check_expr_ops(st.test, head, True)
                     b_in = _narrow(head, st.test, True)
@@ -1656,14 +1686,8 @@ def prove_bounded_int_ops(
                 if dp_repeat_lists:
                     body_wrap = ast.Module(body=st.body, type_ignores=[])
                     for sub in ast.walk(body_wrap):
-                        if isinstance(sub, ast.Assign):
-                            for tgt in sub.targets:
-                                if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name) and tgt.value.id in dp_repeat_lists:
-                                    dk = f"@dp:{tgt.value.id}"
-                                    if dk not in fixed_dps:
-                                        unfixed_dp_keys.add(dk)
-                        elif isinstance(sub, ast.AugAssign) and isinstance(sub.target, ast.Subscript) and isinstance(sub.target.value, ast.Name) and sub.target.value.id in dp_repeat_lists:
-                            dk = f"@dp:{sub.target.value.id}"
+                        if isinstance(sub, ast.Subscript) and isinstance(sub.ctx, ast.Store) and isinstance(sub.value, ast.Name) and sub.value.id in dp_repeat_lists:
+                            dk = f"@dp:{sub.value.id}"
                             if dk not in fixed_dps:
                                 unfixed_dp_keys.add(dk)
                 for it in range(6):
