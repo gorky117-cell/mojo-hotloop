@@ -1,6 +1,6 @@
 # Third-party notices and external toolchain
 
-The Hotloop Python distribution declares Apache-2.0 for its own code and has no mandatory third-party Python runtime dependency in the corrective candidate. NumPy is an optional external dependency (BSD-3-Clause); the candidate preserves its Python semantics through fallback. Historical descriptions of automatic ndarray zero-copy admission are not current support promises.
+The Hotloop Python distribution declares Apache-2.0 for its own code and has no mandatory third-party Python runtime dependency. NumPy is an optional external dependency (BSD-3-Clause); bounded 1D C-contiguous `float64`/`int64` `ndarray`, `array.array`, and `memoryview` inputs (`len >= 4` with loops, or forced-native loops) are pinned natively via live PEP-3118 buffer leases, while multi-dimensional, strided, unaligned, non-native-endian, unsupported-dtype, `len <= 3`, or mutating patterns fall back cleanly to Python to preserve exact NumPy semantics.
 
 Setuptools is the external build backend (MIT). Optional benchmarking tools such as Numba, RapidFuzz and the manually written C++ references are comparison tools, not automatic Hotloop output or required inference services.
 

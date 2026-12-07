@@ -7,6 +7,26 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [0.3.0a20] / Mojo Hotloop v0.3.0-alpha.20 — Candidate (Unreleased on `v0.3.0/alpha.20-engineering`, `0.3.0a20.dev0`)
+
+> Consolidated candidate summary covering **Alpha.5 → Alpha.20** (`85+` DCO-signed commits atop published `v0.3.0a4` `e5e21319`; frozen code/test commit `33a784b`). Preserves immutable `v0.3.0a4`, `main` (`v0.2.1`), and local checkpoints `checkpoint/v0.3.0-alpha.1`..`alpha.19`. Candidate for founder-authorized prerelease `v0.3.0a20`; **not yet published**.
+
+### Added (`v0.3.0a4` → `v0.3.0-alpha.20`)
+- **AVX2 SIMD & Contiguous PEP-3118 Buffer Computing (`Alpha.17`–`Alpha.20`):**
+  - Runtime CPUID/OSXSAVE/XCR0-gated AVX2 `libmvec` dispatch via `type_ptrs[14]` (`_ZGVdN4v_*`, `_ZGVdN4vv_*`) with `HOTLOOP_NO_AVX2=1` scalar override and exact `libm` / `OverflowError` / `ValueError` domain parity.
+  - Lowered `has_loop` buffer qualification floor (`16 -> 4`); added 4-wide float SIMD reductions and `argmin`/`argmax`/`minval`/`maxval` extrema across `abs()`, 2-arg `min`/`max` (`-0.0`/`NaN` precedence preserved), `math.hypot()`, `math.exp()`, `math.log()`, direct `for x in arr:` loop-local element AVX2 (`safe_elem_for_ids` excluding loop-carried recurrences), reciprocal `inv_div_vars`, scalar-tail bounds elision, and fixed-point `_ptr_may_return_np` taint pruning.
+  - Added fast C `hl_box_numpy_scalar` NumPy scalar return parity, `ptr_buffer_only` scalar-origin & loop-target provenance (`kadane_max_subarray`, `min`/`max` on arrays), and native `zip`/`enumerate`/`reversed`/`sum`/reduction-generator iteration over pinned 1D contiguous buffers (`examples/numpy_vector/verify.py` upgraded from `30/34` fallback mismatches in `v0.3.0a4` to `34/34` checks, `0` mismatches).
+- **Zero-Copy String Views, Unicode & Byte Streams (`Alpha.5`–`Alpha.20`):**
+  - Added zero-copy UTF-8 `_StrView` unboxing (`memchr`/`memmem` search, `count`/`find`/`rfind`/`index`/`rindex`), lazy zero-alloc `_PyListStrView` (with `@no_inline` non-ASCII cold path), `_StrView` DP promotion (`dp_stack_mode` for `ocr_matcher`), and non-compact `uraw_addr` outlining (`_capi_init_unicode_uptr_raw_fb`).
+  - Added `str.strip`/`lstrip`/`rstrip`, `removeprefix`/`removesuffix`, `partition`/`rpartition`, `split([sep, maxsplit])`/`rsplit`/`splitlines` (plus lazy iterator fusion and reusable `List[_StrView]`), `replace`, `zfill`, `ljust`/`rjust`/`center`, `capitalize`/`swapcase`, ASCII predicate checks (`isascii`/`isdigit`/`isalpha`/`isalnum`/`isspace`), zero-alloc case-fold literal comparisons, streaming `str.join()`, direct `_ByteBuf.to_pyobject_ptr()` `f`-string return lowering, and `llvm.expect.i1` `_ByteBuf._grow` branch hints.
+  - Extended `IfExp` (`a if cond else b`), `sorted()` (stable merge sort on `int`/`float`/`bool`/`str`/genexp with `-0.0` parity and safe `NaN` fallback), `reversed()`, `.count()`/`.index()`, `pow(a, b)`, `round(x)`, `divmod(int, int)`, `hex`/`bin`/`oct`, `math.trunc`/`math.fabs`, `int(s, base)`, homogeneous `[val] * n` stack-buffer list repetition (`stack_allocation[128, T]`), linear monotone DP bounds proofs, local typed `dict[K, V]` literals/comprehensions, and `f`-string format specs (`PyOS_double_to_string`).
+- **Dispatcher, Cache Security & Telemetry (`Alpha.6`–`Alpha.20`):**
+  - Replaced RDTSC with `CLOCK_MONOTONIC_COARSE` cache freshness checking (`hotloop/_fast_dispatch.c`), skipped redundant scalar type loops on fixed signatures, pruned unused `_fc_tp` / return-origin branches (`_make_tagged_call_block`, `ptr_ret_lines`), outlined cold C error setters, and enforced `flock`-guarded deterministic incremental staging (`__mojocache__/.stage_<module>/`) with `O_NOFOLLOW`/hardlink/FIFO/owner checks.
+- **Verification & Safety Hardening:**
+  - Expanded test suite from `416` (`v0.3.0a4`) to **`502` passing pytest tests** (`0` failed, `0` skipped), **`7,220/7,220`** canonical checks, **`34/34`** `numpy_vector` checks, **`25/25`** `M0-v3` reference checks (`15` default native, `20` forced native), **`15/15`** math exception parity checks, **`PYTHONMALLOC=debug -X dev`** `80,000`-call leak plateau (`+384 KB` mid-to-end RSS), and **`-fsanitize=address,undefined` (`46/46`) + LSan (`rc=0`)** clean passes.
+
+---
+
 ## [0.3.0a4] / Mojo Hotloop v0.3.0-alpha.4 — 2026-11-29 — Experimental Developer Preview (Pre-Release)
 
 > Public pre-release tag **`v0.3.0a4`** (Python distribution `mojo-hotloop==0.3.0a4`, GitHub title `Mojo Hotloop v0.3.0-alpha.4`) prepared on DCO-signed `v0.3.0/alpha.4-public-rc` from immutable local code checkpoint `checkpoint/v0.3.0-alpha.4` (`b0bd0c8`). Experimental developer preview; not production-certified.
