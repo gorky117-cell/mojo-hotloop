@@ -6244,6 +6244,7 @@ class MojoASTTranspiler:
         self.helper_list_bounds: Dict[str, Dict[str, Tuple[int, int]]] = helper_list_bounds or {}
         self.nonraising_ptr_funcs: Set[str] = set()
         self.origin_plan = None
+        self.ptr_buffer_safe_mode = False
         self.used_native_names = {"_native_" + name for name in (known_funcs or ())}
         self.known_funcs: Set[str] = known_funcs or set()
         self.tagged_names = {}
@@ -8046,11 +8047,17 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                 for n in ast.walk(func_def)
             )
         )
+        ptr_buf_only = bool(
+            plan is not None
+            and plan.reason
+            and getattr(plan, "ptr_buffer_only", False)
+            and getattr(plan, "ptr_buf_req_ids", set()) <= coll_indices
+        )
         can_use_ptr = (
             bool(safe_coll_args)
             and ret_elem_type is None
             and ret_mojo_type in ("Float64", "Int", "Bool")
-            and (plan is None or not plan.reason)
+            and (plan is None or not plan.reason or ptr_buf_only)
             and (not returns_coll or (bool(plan is not None and plan.scalar) and has_loop_for_ptr))
         )
         if can_use_ptr and len(args) == 1 and len(safe_coll_args) == 1:
@@ -8059,9 +8066,10 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
         np_ptr_unsafe = _np_ptr_has_unsafe_ops(func_def, set(safe_ptr_names.keys()), self.known_funcs, plan) if can_use_ptr else False
         ptr_native_code = ""
         if can_use_ptr:
-            use_origin_on_ptr = plan is not None and bool(plan.scalar and plan.returned)
+            use_origin_on_ptr = plan is not None and bool(plan.scalar and (plan.returned or ptr_buf_only))
             if use_origin_on_ptr:
                 self.origin_plan = plan
+            self.ptr_buffer_safe_mode = ptr_buf_only
             ptr_l_bounds = self.helper_list_bounds.get(func_def.name)
             ptr_inbounds: Set[Tuple[str, int, int]] = set()
             ptr_b_info = _opt_analysis.prove_bounded_int_ops(
@@ -8089,6 +8097,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                 )
             finally:
                 self.origin_plan = None
+                self.ptr_buffer_safe_mode = False
                 self.ptr_np_tracking = False
                 self.ptr_np_prefix = ""
                 self.ptr_np_vars = set()
@@ -8219,7 +8228,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
         native_code = f"""{slow_native_code}{_nat_deco}def _native_{func_def.name}({", ".join(native_args)}) raises -> {native_ret_type}:
 {body_code}"""
 
-        if plan is not None and plan.reason:
+        if plan is not None and plan.reason and not can_use_ptr:
             wrapper_code = f"""def _pywrap_{func_def.name}({wrapper_args_def}) raises -> PythonObject:
     raise Error("HOTLOOP_PYTHON_SEMANTICS: return-object provenance is unproven")"""
             native_code = (f"def _native_{func_def.name}({', '.join(native_args)}) raises -> {ret_mojo_type}:\n"
@@ -8228,7 +8237,13 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
             return export_reg, wrapper_code, native_code
 
         has_tagged = plan is not None and bool(plan.scalar and plan.returned)
-        if has_tagged:
+        if plan is not None and plan.reason and can_use_ptr:
+            native_code = (f"def _native_{func_def.name}({', '.join(native_args)}) raises -> {ret_mojo_type}:\n"
+                           '    raise Error("HOTLOOP_PYTHON_SEMANTICS: return-object provenance is unproven")')
+            capi_call_block = '        raise Error("HOTLOOP_PYTHON_SEMANTICS: return-object provenance is unproven")'
+            legacy_call_block = '    raise Error("HOTLOOP_PYTHON_SEMANTICS: return-object provenance is unproven")'
+            fc_call_block = '        raise Error("HOTLOOP_PYTHON_SEMANTICS: return-object provenance is unproven")'
+        elif has_tagged:
             tagged_name = self.tagged_names[func_def.name]
             use_direct_pyobj = bool(
                 ret_mojo_type == "String"
@@ -8498,11 +8513,11 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     self._box_return_ptr_block("_ptr_res[0]", "                "),
                 ])
 
-            capi_boxed_convs = [
+            capi_boxed_convs = [] if ptr_buf_only else [
                 _build_capi_unbox_stmt(j, name, py_type, mojo_type, elem_type, "                ")
                 for j, (name, py_type, mojo_type, elem_type) in enumerate(args)
             ]
-            fc_capi_boxed_convs = [
+            fc_capi_boxed_convs = [] if ptr_buf_only else [
                 _build_capi_unbox_stmt(j, name, py_type, mojo_type, elem_type, "                ", ptr_mode=True)
                 for j, (name, py_type, mojo_type, elem_type) in enumerate(args)
             ]
@@ -8760,6 +8775,8 @@ def _fc_{func_def.name}(
             len_expr = self.active_ptr_lens.get(container, f"len({container})")
             elem_acc = f"{container}[unsafe_offset={index}]" if container in self.active_ptr_lens else f"{container}[{index}]"
             lines=[emit(f"var {index} = _checked_list_index({self.visit_expr(source.slice)}, {len_expr})")]
+            if container in self.active_ptr_lens:
+                return lines,elem_acc,"-1","-1"
             return lines,elem_acc,str(plan.arguments[container]),index
         if kind=="slice":
             container=node.value.id
@@ -8855,6 +8872,12 @@ def _fc_{func_def.name}(
             lines.append(emit(f"var {value} = {result}[0]"))
             self.var_types[value]=parse_type_annotation(callee_plan.fn.returns)[1]
             return lines,value,tag,slot
+        if (
+            self.ptr_buffer_safe_mode
+            and plan is not None
+            and (plan.origins(node) <= (plan.layout.canonical_tokens | plan.ptr_buf_req_ids))
+        ):
+            return [], self.visit_expr(node), "-1", "-1"
         raise ASTTranspileError("Unproven return expression")
 
     def _iter_target_np_map(self, target: ast.AST, iter_node: ast.AST) -> Dict[str, str]:
@@ -10994,7 +11017,6 @@ def _fc_{func_def.name}(
 
     def _visit_stmt_with_origin(self, node: ast.stmt) -> str:
         plan=self.origin_plan
-        ptr_np_upd = self._emit_ptr_np_update(node)
         if plan is None:
             if not self.ptr_np_tracking:
                 return self._visit_stmt(node)
@@ -11007,6 +11029,7 @@ def _fc_{func_def.name}(
                 return val_stmt
             self._last_simd_emitted = False
             res = self._visit_stmt(node)
+            ptr_np_upd = self._emit_ptr_np_update(node)
             if ptr_np_upd is not None:
                 if isinstance(node, ast.For) and self._last_simd_emitted:
                     self._last_simd_emitted = False
@@ -11058,6 +11081,7 @@ def _fc_{func_def.name}(
                     if tname in plan.tags:
                         lines_u.append(f"{ind}{plan.tags[tname]} = {tmp_t}")
                         lines_u.append(f"{ind}{plan.slots[tname]} = {tmp_s}")
+                ptr_np_upd = self._emit_ptr_np_update(node)
                 if ptr_np_upd is not None:
                     lines_u.append(ptr_np_upd)
                 return "\n".join(lines_u)
@@ -11185,6 +11209,7 @@ def _fc_{func_def.name}(
             else:
                 for name in tracked:
                     result+=f"\n{self.indent()}{plan.tags[name]} = {tag}\n{self.indent()}{plan.slots[name]} = {slot}"
+                ptr_np_upd = self._emit_ptr_np_update(node)
                 if ptr_np_upd is not None:
                     result+=f"\n{ptr_np_upd}"
             return "\n".join([*lines,result])
@@ -11192,6 +11217,7 @@ def _fc_{func_def.name}(
         result=self._visit_stmt(node)
         for name in tracked:
             result+=f"\n{self.indent()}{plan.tags[name]} = -1\n{self.indent()}{plan.slots[name]} = -1"
+        ptr_np_upd = self._emit_ptr_np_update(node)
         if ptr_np_upd is not None:
             if isinstance(node, ast.For) and self._last_simd_emitted:
                 self._last_simd_emitted = False

@@ -270,6 +270,8 @@ class ReturnOrigin:
         self.needed = {name for name in self.needed if self.sources.get(name)}
         self.assigned = {name for node in ast.walk(fn) for name in _targets(node)}
         self.slice_list_str = is_slice_list_str_eligible(fn)
+        self.ptr_buffer_only = False
+        self.ptr_buf_req_ids = set()
         self.reason = self._restriction()
         self.scalar = (self.fn.returns is not None and not ast.unparse(self.fn.returns).startswith("list[")) and (self.slice_list_str is None)
         occupied = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)} | set(self.arguments)
@@ -1197,22 +1199,31 @@ class ReturnOrigin:
                 return "container return may retain Python objects"
             if not self._container_aliases_safe():
                 return "container element sharing is unproven"
-        if any(self.descriptor(node)[0] == "unknown" for node in self.returns):
-            return "return expression has unproven object provenance"
+        first_prov_err = None
+        unknown_exprs = []
+        for node in self.returns:
+            if self.descriptor(node)[0] == "unknown":
+                if first_prov_err is None:
+                    first_prov_err = "return expression has unproven object provenance"
+                unknown_exprs.append(node)
         for node in self.assignments:
             pairs = _unpack_pairs(node)
             if pairs is not None:
                 for tname, rhs_elt in pairs:
                     if tname in self.needed:
                         if self.descriptor(rhs_elt)[0] == "unknown":
-                            return "local alias has unproven object provenance"
+                            if first_prov_err is None:
+                                first_prov_err = "local alias has unproven object provenance"
+                            unknown_exprs.append(rhs_elt)
                         if isinstance(rhs_elt, ast.Name) and self.types.get(tname) and self.types.get(rhs_elt.id) and self.types[tname] != self.types[rhs_elt.id]:
                             return "alias annotation changes the native representation"
             elif set(_targets(node)) & self.needed:
                 if isinstance(node, ast.AnnAssign) and node.value is None:
                     return "annotation-only alias binding is unproven"
                 if (not isinstance(node,ast.AugAssign) or self.types.get(_targets(node)[0])=="str") and self.descriptor(node.value)[0] == "unknown":
-                    return "local alias has unproven object provenance"
+                    if first_prov_err is None:
+                        first_prov_err = "local alias has unproven object provenance"
+                    unknown_exprs.append(node.value)
                 if isinstance(node.value, ast.Name):
                     target = _targets(node)[0]
                     if (self.types.get(target) and self.types.get(node.value.id)
@@ -1223,6 +1234,27 @@ class ReturnOrigin:
                 for tname in _extract_target_names(node.target):
                     if tname in self.needed:
                         return "loop target return provenance is unproven"
+        if first_prov_err is not None:
+            ret_t = ast.unparse(self.fn.returns)
+            buf_ids = {
+                self.arguments[name]
+                for name in self.arguments
+                if self.types.get(name) in ("list[int]", "list[float]")
+            }
+            if ret_t in ("int", "float", "bool") and buf_ids:
+                allowed = self.layout.canonical_tokens | buf_ids
+                req = set()
+                ok = True
+                for ex in unknown_exprs:
+                    origs = self.origins(ex)
+                    if not (origs <= allowed):
+                        ok = False
+                        break
+                    req |= (origs & buf_ids)
+                if ok and req:
+                    self.ptr_buffer_only = True
+                    self.ptr_buf_req_ids = req
+            return first_prov_err
         return None
 
     def temporary(self):

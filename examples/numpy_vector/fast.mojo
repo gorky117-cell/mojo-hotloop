@@ -577,8 +577,8 @@ def _ptr_exponential_decay_filter(signal: UnsafePointer[Float64, ImmUntrackedOri
     var _hotloop_origin_index_1 = _checked_list_index(0, _len_signal)
     var _hotloop_origin_index_2 = signal[unsafe_offset=_hotloop_origin_index_1]
     var state: Float64 = _hotloop_origin_index_2
-    _hotloop_origin_0 = 0
-    _hotloop_origin_0_item = _hotloop_origin_index_1
+    _hotloop_origin_0 = -1
+    _hotloop_origin_0_item = -1
     _hotloop_origin_np_state = _np_signal
     var weight: Float64 = _checked_sub(1.0, decay)
     _hotloop_origin_np_weight = _hotloop_origin_np_decay
