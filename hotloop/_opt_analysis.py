@@ -2920,10 +2920,12 @@ def analyze_ptr_simd_loop(
             return False
         if isinstance(e, ast.Subscript):
             return _parse_ptr_sub(e) is not None
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id == "abs" and len(e.args) == 1 and not e.keywords:
+            return _is_safe_float_expr(e.args[0])
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute) and isinstance(e.func.value, ast.Name) and e.func.value.id == "math":
             if e.func.attr in ("sin", "cos", "fabs") and len(e.args) == 1:
                 return _is_safe_float_expr(e.args[0])
-            if e.func.attr == "atan2" and len(e.args) == 2:
+            if e.func.attr in ("atan2", "hypot") and len(e.args) == 2:
                 return _is_safe_float_expr(e.args[0]) and _is_safe_float_expr(e.args[1])
             if e.func.attr == "sqrt" and len(e.args) == 1:
                 if not _is_safe_float_expr(e.args[0]):

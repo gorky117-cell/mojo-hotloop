@@ -1131,6 +1131,36 @@ def _checked_math_fabs(x: Float64) -> Float64:
     return abs(x)
 
 @always_inline
+def _checked_math_hypot(x: Float64, y: Float64) raises -> Float64:
+    var result = external_call["hypot", c_double](c_double(x), c_double(y))
+    if math.isinf(result) and math.isfinite(x) and math.isfinite(y):
+        raise Error("HOTLOOP_MATH_RANGE_ERROR: math range error")
+    return result
+
+@always_inline
+def _simd_hypot(
+    x: SIMD[DType.float64, 4], y: SIMD[DType.float64, 4], vm_hypot: Int
+) raises -> SIMD[DType.float64, 4]:
+    var res: SIMD[DType.float64, 4]
+    if vm_hypot != 0:
+        var _fn = Pointer(to=vm_hypot).unsafe_bitcast[
+            def(SIMD[DType.float64, 4], SIMD[DType.float64, 4]) thin abi("C") -> SIMD[DType.float64, 4]
+        ]()[]
+        res = _fn(x, y)
+    else:
+        res = SIMD[DType.float64, 4](
+            external_call["hypot", c_double](c_double(x[0]), c_double(y[0])),
+            external_call["hypot", c_double](c_double(x[1]), c_double(y[1])),
+            external_call["hypot", c_double](c_double(x[2]), c_double(y[2])),
+            external_call["hypot", c_double](c_double(x[3]), c_double(y[3])),
+        )
+    if any(res.gt(SIMD[DType.float64, 4](1.7976931348623157e308))):
+        for _k in range(4):
+            if math.isinf(res[_k]) and math.isfinite(x[_k]) and math.isfinite(y[_k]):
+                raise Error("HOTLOOP_MATH_RANGE_ERROR: math range error")
+    return res
+
+@always_inline
 def _checked_math_trunc(x: Int) -> Int:
     return x
 
@@ -11422,11 +11452,15 @@ def _fc_{func_def.name}(
                     rv = _simd_expr(e.right)
                     sym = self.visit_op(e.op)
                     return f"({lv} {sym} {rv})"
+                if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id == "abs" and len(e.args) == 1:
+                    return f"abs({_simd_expr(e.args[0])})"
                 if isinstance(e, ast.Call) and isinstance(e.func, ast.Attribute):
                     fn = e.func.attr
                     if fn == "fabs":
                         return f"abs({_simd_expr(e.args[0])})"
                     cargs = ", ".join(_simd_expr(a) for a in e.args)
+                    if fn == "hypot":
+                        return f"_simd_hypot({cargs}, {'_vm_hypot' if use_vmath else '0'})"
                     if use_vmath and fn in _used_mvec:
                         return f"_vfn_{fn}({cargs})"
                     return f"math.{fn}({cargs})"
