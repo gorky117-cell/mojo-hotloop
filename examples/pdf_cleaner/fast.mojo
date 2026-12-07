@@ -1244,30 +1244,32 @@ def _native_clean_pdf_text(text: _ByteSpan) raises -> String:
     var i: Int = 0
     while (i < n):
         if (i + 32) <= n:
-            while (i + 32) <= n:
-                var _bs_v_1 = text._ptr.unsafe_load[width=32](text._start + i)
-                var _bs_m_2 = _bs_v_1.eq(9) | _bs_v_1.eq(10) | _bs_v_1.eq(12) | _bs_v_1.eq(32) | _bs_v_1.eq(45)
-                if any(_bs_m_2):
-                    var _bs_k_3 = _bs_find_first_lane(_bs_m_2)
-                    if _bs_k_3 > 0:
-                        result.write_simd32_prefix(_bs_v_1, _bs_k_3)
-                        i += _bs_k_3
+            var _bs_b0_1 = text._ptr[unsafe_offset=text._start + i]
+            if not ((_bs_b0_1 == UInt8(9)) or (_bs_b0_1 == UInt8(10)) or (_bs_b0_1 == UInt8(12)) or (_bs_b0_1 == UInt8(32)) or (_bs_b0_1 == UInt8(45))):
+                while (i + 32) <= n:
+                    var _bs_v_2 = text._ptr.unsafe_load[width=32](text._start + i)
+                    var _bs_m_3 = _bs_v_2.eq(9) | _bs_v_2.eq(10) | _bs_v_2.eq(12) | _bs_v_2.eq(32) | _bs_v_2.eq(45)
+                    if any(_bs_m_3):
+                        var _bs_k_4 = _bs_find_first_lane(_bs_m_3)
+                        if _bs_k_4 > 0:
+                            result.write_simd32_prefix(_bs_v_2, _bs_k_4)
+                            i += _bs_k_4
+                        break
+                    result.write_simd32_prefix(_bs_v_2, 32)
+                    i += 32
+                if i >= n:
                     break
-                result.write_simd32_prefix(_bs_v_1, 32)
-                i += 32
-            if i >= n:
-                break
         var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
         if ((ch == 45) and ((i + 1) < n)):
-            var _cse_ord_4: Int = text.get_ord_unchecked((i + 1))
-            if ((_cse_ord_4 == 10) or (_cse_ord_4 == 13)):
+            var _cse_ord_5: Int = text.get_ord_unchecked((i + 1))
+            if ((_cse_ord_5 == 10) or (_cse_ord_5 == 13)):
                 if (i > 0):
-                    var _cse_ord_5: Int = text.get_ord_unchecked((i - 1))
-                    if (((_cse_ord_5 >= 97) and (_cse_ord_5 <= 122)) or ((_cse_ord_5 >= 65) and (_cse_ord_5 <= 90))):
+                    var _cse_ord_6: Int = text.get_ord_unchecked((i - 1))
+                    if (((_cse_ord_6 >= 97) and (_cse_ord_6 <= 122)) or ((_cse_ord_6 >= 65) and (_cse_ord_6 <= 90))):
                         i += 1
                         while (i < n):
-                            var _cse_ord_6: Int = text.get_ord_unchecked(i)
-                            if not (((_cse_ord_6 == 10) or (_cse_ord_6 == 13) or (_cse_ord_6 == 32) or (_cse_ord_6 == 9))):
+                            var _cse_ord_7: Int = text.get_ord_unchecked(i)
+                            if not (((_cse_ord_7 == 10) or (_cse_ord_7 == 13) or (_cse_ord_7 == 32) or (_cse_ord_7 == 9))):
                                 break
                             i += 1
                         continue
@@ -1275,8 +1277,8 @@ def _native_clean_pdf_text(text: _ByteSpan) raises -> String:
             result.write_byte2(UInt8(10), UInt8(10))
             i += 1
             while (i < n):
-                var _cse_ord_7: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_7 == 32) or (_cse_ord_7 == 9) or (_cse_ord_7 == 10) or (_cse_ord_7 == 13))):
+                var _cse_ord_8: Int = text.get_ord_unchecked(i)
+                if not (((_cse_ord_8 == 32) or (_cse_ord_8 == 9) or (_cse_ord_8 == 10) or (_cse_ord_8 == 13))):
                     break
                 i += 1
             continue
@@ -1292,16 +1294,16 @@ def _native_clean_pdf_text(text: _ByteSpan) raises -> String:
             result.write_byte(UInt8(32))
             i += 1
             while (i < n):
-                var _cse_ord_8: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_8 == 32) or (_cse_ord_8 == 9))):
+                var _cse_ord_9: Int = text.get_ord_unchecked(i)
+                if not (((_cse_ord_9 == 32) or (_cse_ord_9 == 9))):
                     break
                 i += 1
             continue
         if (ch == 10):
             var nl_count: Int = 0
             while (i < n):
-                var _cse_ord_9: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_9 == 10) or (_cse_ord_9 == 13))):
+                var _cse_ord_10: Int = text.get_ord_unchecked(i)
+                if not (((_cse_ord_10 == 10) or (_cse_ord_10 == 13))):
                     break
                 if (Int(text._ptr[unsafe_offset=text._start + i]) == 10):
                     nl_count = _checked_add(nl_count, 1)
@@ -1328,34 +1330,36 @@ def _native_return_origin_clean_pdf_text(text: _ByteSpan) raises -> Tuple[PyObje
     var i: Int = 0
     while (i < n):
         if (i + 32) <= n:
-            while (i + 32) <= n:
-                var _bs_v_1 = text._ptr.unsafe_load[width=32](text._start + i)
-                var _bs_m_2 = _bs_v_1.eq(9) | _bs_v_1.eq(10) | _bs_v_1.eq(12) | _bs_v_1.eq(32) | _bs_v_1.eq(45)
-                if any(_bs_m_2):
-                    var _bs_k_3 = _bs_find_first_lane(_bs_m_2)
-                    if _bs_k_3 > 0:
-                        result.write_simd32_prefix(_bs_v_1, _bs_k_3)
-                        i += _bs_k_3
-                        _hotloop_origin_0 = -1
-                        _hotloop_origin_0_item = -1
+            var _bs_b0_1 = text._ptr[unsafe_offset=text._start + i]
+            if not ((_bs_b0_1 == UInt8(9)) or (_bs_b0_1 == UInt8(10)) or (_bs_b0_1 == UInt8(12)) or (_bs_b0_1 == UInt8(32)) or (_bs_b0_1 == UInt8(45))):
+                while (i + 32) <= n:
+                    var _bs_v_2 = text._ptr.unsafe_load[width=32](text._start + i)
+                    var _bs_m_3 = _bs_v_2.eq(9) | _bs_v_2.eq(10) | _bs_v_2.eq(12) | _bs_v_2.eq(32) | _bs_v_2.eq(45)
+                    if any(_bs_m_3):
+                        var _bs_k_4 = _bs_find_first_lane(_bs_m_3)
+                        if _bs_k_4 > 0:
+                            result.write_simd32_prefix(_bs_v_2, _bs_k_4)
+                            i += _bs_k_4
+                            _hotloop_origin_0 = -1
+                            _hotloop_origin_0_item = -1
+                        break
+                    result.write_simd32_prefix(_bs_v_2, 32)
+                    i += 32
+                    _hotloop_origin_0 = -1
+                    _hotloop_origin_0_item = -1
+                if i >= n:
                     break
-                result.write_simd32_prefix(_bs_v_1, 32)
-                i += 32
-                _hotloop_origin_0 = -1
-                _hotloop_origin_0_item = -1
-            if i >= n:
-                break
         var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
         if ((ch == 45) and ((i + 1) < n)):
-            var _cse_ord_4: Int = text.get_ord_unchecked((i + 1))
-            if ((_cse_ord_4 == 10) or (_cse_ord_4 == 13)):
+            var _cse_ord_5: Int = text.get_ord_unchecked((i + 1))
+            if ((_cse_ord_5 == 10) or (_cse_ord_5 == 13)):
                 if (i > 0):
-                    var _cse_ord_5: Int = text.get_ord_unchecked((i - 1))
-                    if (((_cse_ord_5 >= 97) and (_cse_ord_5 <= 122)) or ((_cse_ord_5 >= 65) and (_cse_ord_5 <= 90))):
+                    var _cse_ord_6: Int = text.get_ord_unchecked((i - 1))
+                    if (((_cse_ord_6 >= 97) and (_cse_ord_6 <= 122)) or ((_cse_ord_6 >= 65) and (_cse_ord_6 <= 90))):
                         i += 1
                         while (i < n):
-                            var _cse_ord_6: Int = text.get_ord_unchecked(i)
-                            if not (((_cse_ord_6 == 10) or (_cse_ord_6 == 13) or (_cse_ord_6 == 32) or (_cse_ord_6 == 9))):
+                            var _cse_ord_7: Int = text.get_ord_unchecked(i)
+                            if not (((_cse_ord_7 == 10) or (_cse_ord_7 == 13) or (_cse_ord_7 == 32) or (_cse_ord_7 == 9))):
                                 break
                             i += 1
                         continue
@@ -1369,8 +1373,8 @@ def _native_return_origin_clean_pdf_text(text: _ByteSpan) raises -> Tuple[PyObje
             result.write_byte2(UInt8(10), UInt8(10))
             i += 1
             while (i < n):
-                var _cse_ord_7: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_7 == 32) or (_cse_ord_7 == 9) or (_cse_ord_7 == 10) or (_cse_ord_7 == 13))):
+                var _cse_ord_8: Int = text.get_ord_unchecked(i)
+                if not (((_cse_ord_8 == 32) or (_cse_ord_8 == 9) or (_cse_ord_8 == 10) or (_cse_ord_8 == 13))):
                     break
                 i += 1
             continue
@@ -1392,16 +1396,16 @@ def _native_return_origin_clean_pdf_text(text: _ByteSpan) raises -> Tuple[PyObje
             result.write_byte(UInt8(32))
             i += 1
             while (i < n):
-                var _cse_ord_8: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_8 == 32) or (_cse_ord_8 == 9))):
+                var _cse_ord_9: Int = text.get_ord_unchecked(i)
+                if not (((_cse_ord_9 == 32) or (_cse_ord_9 == 9))):
                     break
                 i += 1
             continue
         if (ch == 10):
             var nl_count: Int = 0
             while (i < n):
-                var _cse_ord_9: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_9 == 10) or (_cse_ord_9 == 13))):
+                var _cse_ord_10: Int = text.get_ord_unchecked(i)
+                if not (((_cse_ord_10 == 10) or (_cse_ord_10 == 13))):
                     break
                 if (Int(text._ptr[unsafe_offset=text._start + i]) == 10):
                     nl_count = _checked_add(nl_count, 1)

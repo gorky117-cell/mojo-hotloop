@@ -1622,27 +1622,29 @@ def _native_scrub_pii(text: _ByteSpan) raises -> String:
     var _rl_cnt_digits: Int = 0
     while (i < n):
         if (i + 32) <= n:
-            while (i + 32) <= n:
-                var _bs_v_1 = text._ptr.unsafe_load[width=32](text._start + i)
-                var _bs_m_2 = _bs_v_1.eq(43) | (_bs_v_1 - 48).le(9) | (_bs_v_1 - 65).le(25)
-                if any(_bs_m_2):
-                    var _bs_k_3 = _bs_find_first_lane(_bs_m_2)
-                    if _bs_k_3 > 0:
-                        result.write_simd32_prefix(_bs_v_1, _bs_k_3)
-                        i += _bs_k_3
+            var _bs_b0_1 = text._ptr[unsafe_offset=text._start + i]
+            if not ((_bs_b0_1 == UInt8(43)) or ((_bs_b0_1 - UInt8(48)) <= UInt8(9)) or ((_bs_b0_1 - UInt8(65)) <= UInt8(25))):
+                while (i + 32) <= n:
+                    var _bs_v_2 = text._ptr.unsafe_load[width=32](text._start + i)
+                    var _bs_m_3 = _bs_v_2.eq(43) | (_bs_v_2 - 48).le(9) | (_bs_v_2 - 65).le(25)
+                    if any(_bs_m_3):
+                        var _bs_k_4 = _bs_find_first_lane(_bs_m_3)
+                        if _bs_k_4 > 0:
+                            result.write_simd32_prefix(_bs_v_2, _bs_k_4)
+                            i += _bs_k_4
+                        break
+                    result.write_simd32_prefix(_bs_v_2, 32)
+                    i += 32
+                if i >= n:
                     break
-                result.write_simd32_prefix(_bs_v_1, 32)
-                i += 32
-            if i >= n:
-                break
         var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
         if ((ch >= 65) and (ch <= 90) and ((i == 0) or (not (((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 65) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 90)) or ((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 57)))))):
             if ((i + 10) <= n):
                 var candidate: _ByteSpan = text.subspan(i, (i + 10))
                 var boundary_after: Bool = True
                 if not (((i + 10) == n)):
-                    var _cse_ord_4: Int = text.get_ord_unchecked((i + 10))
-                    boundary_after = (not (((_cse_ord_4 >= 65) and (_cse_ord_4 <= 90)) or ((_cse_ord_4 >= 48) and (_cse_ord_4 <= 57))))
+                    var _cse_ord_5: Int = text.get_ord_unchecked((i + 10))
+                    boundary_after = (not (((_cse_ord_5 >= 65) and (_cse_ord_5 <= 90)) or ((_cse_ord_5 >= 48) and (_cse_ord_5 <= 57))))
                 if (boundary_after and _py_bool(_bs_check_pan(candidate))):
                     result.write_lit('[REDACTED_PAN]'.as_bytes().unsafe_ptr(), 14)
                     i += 10
@@ -1650,8 +1652,8 @@ def _native_scrub_pii(text: _ByteSpan) raises -> String:
         var is_num_start: Bool = (((ch >= 48) and (ch <= 57)) or ((ch == 43) and ((i + 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57)))
         var boundary_before: Bool = True
         if not ((i == 0)):
-            var _cse_ord_5: Int = text.get_ord_unchecked((i - 1))
-            boundary_before = (not (((_cse_ord_5 >= 65) and (_cse_ord_5 <= 90)) or ((_cse_ord_5 >= 97) and (_cse_ord_5 <= 122)) or ((_cse_ord_5 >= 48) and (_cse_ord_5 <= 57))))
+            var _cse_ord_6: Int = text.get_ord_unchecked((i - 1))
+            boundary_before = (not (((_cse_ord_6 >= 65) and (_cse_ord_6 <= 90)) or ((_cse_ord_6 >= 97) and (_cse_ord_6 <= 122)) or ((_cse_ord_6 >= 48) and (_cse_ord_6 <= 57))))
         if (is_num_start and boundary_before):
             var start_idx: Int = i
             _rl_cnt_digits = 0
@@ -1671,8 +1673,8 @@ def _native_scrub_pii(text: _ByteSpan) raises -> String:
             var candidate_num: _ByteSpan = text.subspan(start_idx, i)
             var boundary_after_num: Bool = True
             if not ((i == n)):
-                var _cse_ord_6: Int = text.get_ord_unchecked(i)
-                boundary_after_num = (not (((_cse_ord_6 >= 65) and (_cse_ord_6 <= 90)) or ((_cse_ord_6 >= 97) and (_cse_ord_6 <= 122)) or ((_cse_ord_6 >= 48) and (_cse_ord_6 <= 57))))
+                var _cse_ord_7: Int = text.get_ord_unchecked(i)
+                boundary_after_num = (not (((_cse_ord_7 >= 65) and (_cse_ord_7 <= 90)) or ((_cse_ord_7 >= 97) and (_cse_ord_7 <= 122)) or ((_cse_ord_7 >= 48) and (_cse_ord_7 <= 57))))
             if (boundary_after_num and _py_bool(_ptr_check_luhn(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
                 result.write_lit('[REDACTED_CC]'.as_bytes().unsafe_ptr(), 13)
             elif (boundary_after_num and _py_bool(_ptr_check_verhoeff(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
@@ -1702,31 +1704,33 @@ def _native_return_origin_scrub_pii(text: _ByteSpan) raises -> Tuple[PyObjectPtr
     var _rl_cnt_digits: Int = 0
     while (i < n):
         if (i + 32) <= n:
-            while (i + 32) <= n:
-                var _bs_v_1 = text._ptr.unsafe_load[width=32](text._start + i)
-                var _bs_m_2 = _bs_v_1.eq(43) | (_bs_v_1 - 48).le(9) | (_bs_v_1 - 65).le(25)
-                if any(_bs_m_2):
-                    var _bs_k_3 = _bs_find_first_lane(_bs_m_2)
-                    if _bs_k_3 > 0:
-                        result.write_simd32_prefix(_bs_v_1, _bs_k_3)
-                        i += _bs_k_3
-                        _hotloop_origin_1 = -1
-                        _hotloop_origin_1_item = -1
+            var _bs_b0_1 = text._ptr[unsafe_offset=text._start + i]
+            if not ((_bs_b0_1 == UInt8(43)) or ((_bs_b0_1 - UInt8(48)) <= UInt8(9)) or ((_bs_b0_1 - UInt8(65)) <= UInt8(25))):
+                while (i + 32) <= n:
+                    var _bs_v_2 = text._ptr.unsafe_load[width=32](text._start + i)
+                    var _bs_m_3 = _bs_v_2.eq(43) | (_bs_v_2 - 48).le(9) | (_bs_v_2 - 65).le(25)
+                    if any(_bs_m_3):
+                        var _bs_k_4 = _bs_find_first_lane(_bs_m_3)
+                        if _bs_k_4 > 0:
+                            result.write_simd32_prefix(_bs_v_2, _bs_k_4)
+                            i += _bs_k_4
+                            _hotloop_origin_1 = -1
+                            _hotloop_origin_1_item = -1
+                        break
+                    result.write_simd32_prefix(_bs_v_2, 32)
+                    i += 32
+                    _hotloop_origin_1 = -1
+                    _hotloop_origin_1_item = -1
+                if i >= n:
                     break
-                result.write_simd32_prefix(_bs_v_1, 32)
-                i += 32
-                _hotloop_origin_1 = -1
-                _hotloop_origin_1_item = -1
-            if i >= n:
-                break
         var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
         if ((ch >= 65) and (ch <= 90) and ((i == 0) or (not (((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 65) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 90)) or ((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 57)))))):
             if ((i + 10) <= n):
                 var candidate: _ByteSpan = text.subspan(i, (i + 10))
                 var boundary_after: Bool = True
                 if not (((i + 10) == n)):
-                    var _cse_ord_4: Int = text.get_ord_unchecked((i + 10))
-                    boundary_after = (not (((_cse_ord_4 >= 65) and (_cse_ord_4 <= 90)) or ((_cse_ord_4 >= 48) and (_cse_ord_4 <= 57))))
+                    var _cse_ord_5: Int = text.get_ord_unchecked((i + 10))
+                    boundary_after = (not (((_cse_ord_5 >= 65) and (_cse_ord_5 <= 90)) or ((_cse_ord_5 >= 48) and (_cse_ord_5 <= 57))))
                 if (boundary_after and _py_bool(_bs_check_pan(candidate))):
                     if result.is_empty():
                         _hotloop_origin_1 = -2
@@ -1740,8 +1744,8 @@ def _native_return_origin_scrub_pii(text: _ByteSpan) raises -> Tuple[PyObjectPtr
         var is_num_start: Bool = (((ch >= 48) and (ch <= 57)) or ((ch == 43) and ((i + 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57)))
         var boundary_before: Bool = True
         if not ((i == 0)):
-            var _cse_ord_5: Int = text.get_ord_unchecked((i - 1))
-            boundary_before = (not (((_cse_ord_5 >= 65) and (_cse_ord_5 <= 90)) or ((_cse_ord_5 >= 97) and (_cse_ord_5 <= 122)) or ((_cse_ord_5 >= 48) and (_cse_ord_5 <= 57))))
+            var _cse_ord_6: Int = text.get_ord_unchecked((i - 1))
+            boundary_before = (not (((_cse_ord_6 >= 65) and (_cse_ord_6 <= 90)) or ((_cse_ord_6 >= 97) and (_cse_ord_6 <= 122)) or ((_cse_ord_6 >= 48) and (_cse_ord_6 <= 57))))
         if (is_num_start and boundary_before):
             var start_idx: Int = i
             _rl_cnt_digits = 0
@@ -1773,8 +1777,8 @@ def _native_return_origin_scrub_pii(text: _ByteSpan) raises -> Tuple[PyObjectPtr
             _hotloop_origin_0_item = _hotloop_origin_index_6
             var boundary_after_num: Bool = True
             if not ((i == n)):
-                var _cse_ord_6: Int = text.get_ord_unchecked(i)
-                boundary_after_num = (not (((_cse_ord_6 >= 65) and (_cse_ord_6 <= 90)) or ((_cse_ord_6 >= 97) and (_cse_ord_6 <= 122)) or ((_cse_ord_6 >= 48) and (_cse_ord_6 <= 57))))
+                var _cse_ord_7: Int = text.get_ord_unchecked(i)
+                boundary_after_num = (not (((_cse_ord_7 >= 65) and (_cse_ord_7 <= 90)) or ((_cse_ord_7 >= 97) and (_cse_ord_7 <= 122)) or ((_cse_ord_7 >= 48) and (_cse_ord_7 <= 57))))
             if (boundary_after_num and _py_bool(_ptr_check_luhn(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
                 if result.is_empty():
                     _hotloop_origin_1 = -2

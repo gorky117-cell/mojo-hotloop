@@ -912,20 +912,14 @@ hl_check_stale_slow(
     HotloopDispatcherObject *d,
     PyObject *const *args,
     Py_ssize_t nargs,
-    uint64_t tsc,
+    int64_t now_ns,
     int *out_abort
 )
 {
     *out_abort = 0;
-    int64_t now_ns = (d->check_interval_ns > 0) ? hl_monotonic_ns(d->check_interval_ns >= 10000000LL) : 0;
-#if defined(__x86_64__) || defined(_M_X64)
-    if (g_tsc_guard_enabled && d->check_interval_ns >= 10000000LL) {
-        uint64_t cur_tsc = (tsc != 0) ? tsc : hl_read_tsc();
-        d->last_tsc = cur_tsc ? cur_tsc : 1ULL;
+    if (d->check_interval_ns > 0 && now_ns == 0) {
+        now_ns = hl_monotonic_ns(d->check_interval_ns >= 10000000LL);
     }
-#else
-    (void)tsc;
-#endif
     if (HL_UNLIKELY(d->check_interval_ns == 0 || (now_ns - d->last_check_ns) >= d->check_interval_ns)) {
         d->last_check_ns = now_ns;
         PyObject *stale_res = PyObject_CallNoArgs(d->stale_checker);
@@ -1022,67 +1016,67 @@ HotloopDispatcher_vectorcall(
         }
     }
 
-    int is_forced = -1;
-    int needs_slower = 0;
-    Py_ssize_t max_u = -1;
-    int check_ret_list = d->returns_list_str;
-    if (HL_UNLIKELY(check_ret_list && d->min_ret_str_len < 0)) {
-        is_forced = hl_compute_is_forced(d);
-        if (!is_forced) {
-            needs_slower = 1;
-        }
-        check_ret_list = 0;
-    }
-
-    for (Py_ssize_t i = 0; i < nargs; i++) {
-        PyTypeObject *vt = Py_TYPE(args[i]);
-        if (HL_LIKELY(
-            vt == &PyLong_Type ||
-            vt == &PyFloat_Type ||
-            vt == &PyUnicode_Type ||
-            vt == &PyBool_Type
-        )) {
-            if (HL_UNLIKELY(check_ret_list && vt == &PyUnicode_Type)) {
-                Py_ssize_t ulen = PyUnicode_GET_LENGTH(args[i]);
-                if (ulen > max_u) {
-                    max_u = ulen;
-                }
+    if (d->min_buf_len >= 0 || d->min_list_len >= 0 || d->returns_list_str) {
+        int is_forced = -1;
+        int needs_slower = 0;
+        Py_ssize_t max_u = -1;
+        int check_ret_list = d->returns_list_str;
+        if (HL_UNLIKELY(check_ret_list && d->min_ret_str_len < 0)) {
+            is_forced = hl_compute_is_forced(d);
+            if (!is_forced) {
+                needs_slower = 1;
             }
-            continue;
+            check_ret_list = 0;
         }
-        int handled = 0;
-        PyObject *slow_ret = hl_check_nonscalar_slow(d, args, nargs, i, &is_forced, &needs_slower, &handled);
-        if (!handled) {
-            return slow_ret;
-        }
-    }
 
-    if (HL_UNLIKELY(check_ret_list && max_u < d->min_ret_str_len)) {
-        is_forced = hl_compute_is_forced(d);
-        if (!is_forced) {
-            needs_slower = 1;
+        for (Py_ssize_t i = 0; i < nargs; i++) {
+            PyTypeObject *vt = Py_TYPE(args[i]);
+            if (HL_LIKELY(
+                vt == &PyLong_Type ||
+                vt == &PyFloat_Type ||
+                vt == &PyUnicode_Type ||
+                vt == &PyBool_Type
+            )) {
+                if (HL_UNLIKELY(check_ret_list && vt == &PyUnicode_Type)) {
+                    Py_ssize_t ulen = PyUnicode_GET_LENGTH(args[i]);
+                    if (ulen > max_u) {
+                        max_u = ulen;
+                    }
+                }
+                continue;
+            }
+            int handled = 0;
+            PyObject *slow_ret = hl_check_nonscalar_slow(d, args, nargs, i, &is_forced, &needs_slower, &handled);
+            if (!handled) {
+                return slow_ret;
+            }
         }
-    }
 
-    if (HL_UNLIKELY(needs_slower)) {
-        return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SLOWER, NULL);
+        if (HL_UNLIKELY(check_ret_list && max_u < d->min_ret_str_len)) {
+            is_forced = hl_compute_is_forced(d);
+            if (!is_forced) {
+                needs_slower = 1;
+            }
+        }
+
+        if (HL_UNLIKELY(needs_slower)) {
+            return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SLOWER, NULL);
+        }
     }
 
     if (d->check_interval_ns >= 0 && d->mod_file != Py_None) {
-        uint64_t tsc = 0;
-        int do_clock = 1;
-#if defined(__x86_64__) || defined(_M_X64)
-        if (g_tsc_guard_enabled && d->check_interval_ns >= 10000000LL && d->last_tsc != 0) {
-            tsc = hl_read_tsc();
-            /* Conservative 32K-cycle window: safe down to ~3.3 MHz virtualized clocks; wrap -> >= 32768. */
-            if (HL_LIKELY((uint64_t)(tsc - d->last_tsc) < 32768ULL)) {
-                do_clock = 0;
+        if (HL_LIKELY(d->check_interval_ns >= 10000000LL)) {
+            int64_t now_ns = hl_monotonic_ns(1);
+            if (HL_UNLIKELY((now_ns - d->last_check_ns) >= d->check_interval_ns)) {
+                int aborted = 0;
+                PyObject *st_ret = hl_check_stale_slow(d, args, nargs, now_ns, &aborted);
+                if (aborted) {
+                    return st_ret;
+                }
             }
-        }
-#endif
-        if (HL_UNLIKELY(do_clock)) {
+        } else {
             int aborted = 0;
-            PyObject *st_ret = hl_check_stale_slow(d, args, nargs, tsc, &aborted);
+            PyObject *st_ret = hl_check_stale_slow(d, args, nargs, 0, &aborted);
             if (aborted) {
                 return st_ret;
             }
@@ -1608,6 +1602,7 @@ PyInit__fast_dispatch(void)
     }
 
     g_tsc_guard_enabled = hl_detect_invariant_tsc();
+    (void)g_tsc_guard_enabled;
     if (!g_str_native) g_str_native = PyUnicode_InternFromString("native");
     if (!g_str_environ) g_str_environ = PyUnicode_InternFromString("environ");
     if (!g_str_get) g_str_get = PyUnicode_InternFromString("get");

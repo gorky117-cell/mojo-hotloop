@@ -12831,38 +12831,48 @@ def _fc_{func_def.name}(
                 sp_v = self.byte_stream_plan["str_param"]  # type: ignore[index]
                 bb_v = self.byte_stream_plan["builder_var"]  # type: ignore[index]
                 bs_ind = self.indent()
+                bs_b0 = self._next_tmp("_bs_b0")
                 bs_vec = self._next_tmp("_bs_v")
                 bs_msk = self._next_tmp("_bs_m")
                 bs_k = self._next_tmp("_bs_k")
                 terms = [f"{bs_vec}.eq({b})" for b in bs_simd["eq_bytes"]]
+                s_terms = [f"({bs_b0} == UInt8({b}))" for b in bs_simd["eq_bytes"]]
                 for lo_b, hi_b in bs_simd["ranges"]:
-                    terms.append(f"({bs_vec} - {lo_b}).le({hi_b - lo_b})")
+                    span = hi_b - lo_b
+                    terms.append(f"({bs_vec} - {lo_b}).le({span})")
+                    if span >= 255:
+                        s_terms.append("True")
+                    else:
+                        s_terms.append(f"(({bs_b0} - UInt8({lo_b})) <= UInt8({span}))")
                 mask_expr = " | ".join(terms)
+                scalar_trig = " or ".join(s_terms) if s_terms else "False"
                 orig_lines_k = []
                 orig_lines_32 = []
                 if self.origin_plan is not None and bb_v in self.origin_plan.tags:
                     otag, oslot = self.origin_plan.reference(bb_v)
-                    orig_lines_k.append(f"{bs_ind}                {otag} = -1")
-                    orig_lines_k.append(f"{bs_ind}                {oslot} = -1")
-                    orig_lines_32.append(f"{bs_ind}        {otag} = -1")
-                    orig_lines_32.append(f"{bs_ind}        {oslot} = -1")
+                    orig_lines_k.append(f"{bs_ind}                    {otag} = -1")
+                    orig_lines_k.append(f"{bs_ind}                    {oslot} = -1")
+                    orig_lines_32.append(f"{bs_ind}            {otag} = -1")
+                    orig_lines_32.append(f"{bs_ind}            {oslot} = -1")
                 lines.extend([
                     f"{bs_ind}if ({idx_v} + 32) <= {lim_v}:",
-                    f"{bs_ind}    while ({idx_v} + 32) <= {lim_v}:",
-                    f"{bs_ind}        var {bs_vec} = {sp_v}._ptr.unsafe_load[width=32]({sp_v}._start + {idx_v})",
-                    f"{bs_ind}        var {bs_msk} = {mask_expr}",
-                    f"{bs_ind}        if any({bs_msk}):",
-                    f"{bs_ind}            var {bs_k} = _bs_find_first_lane({bs_msk})",
-                    f"{bs_ind}            if {bs_k} > 0:",
-                    f"{bs_ind}                {bb_v}.write_simd32_prefix({bs_vec}, {bs_k})",
-                    f"{bs_ind}                {idx_v} += {bs_k}",
+                    f"{bs_ind}    var {bs_b0} = {sp_v}._ptr[unsafe_offset={sp_v}._start + {idx_v}]",
+                    f"{bs_ind}    if not ({scalar_trig}):",
+                    f"{bs_ind}        while ({idx_v} + 32) <= {lim_v}:",
+                    f"{bs_ind}            var {bs_vec} = {sp_v}._ptr.unsafe_load[width=32]({sp_v}._start + {idx_v})",
+                    f"{bs_ind}            var {bs_msk} = {mask_expr}",
+                    f"{bs_ind}            if any({bs_msk}):",
+                    f"{bs_ind}                var {bs_k} = _bs_find_first_lane({bs_msk})",
+                    f"{bs_ind}                if {bs_k} > 0:",
+                    f"{bs_ind}                    {bb_v}.write_simd32_prefix({bs_vec}, {bs_k})",
+                    f"{bs_ind}                    {idx_v} += {bs_k}",
                     *orig_lines_k,
-                    f"{bs_ind}            break",
-                    f"{bs_ind}        {bb_v}.write_simd32_prefix({bs_vec}, 32)",
-                    f"{bs_ind}        {idx_v} += 32",
+                    f"{bs_ind}                break",
+                    f"{bs_ind}            {bb_v}.write_simd32_prefix({bs_vec}, 32)",
+                    f"{bs_ind}            {idx_v} += 32",
                     *orig_lines_32,
-                    f"{bs_ind}    if {idx_v} >= {lim_v}:",
-                    f"{bs_ind}        break",
+                    f"{bs_ind}        if {idx_v} >= {lim_v}:",
+                    f"{bs_ind}            break",
                 ])
             w_digs = {v for v in (self.byte_ord_vars | self.unicode_ord_vars) if v not in self.guarded_ascii_digits and _opt_analysis._cond_guards_ascii_digit(node.test, v)}
             self.guarded_ascii_digits |= w_digs
