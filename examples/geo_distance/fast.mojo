@@ -3,7 +3,7 @@ from std.python._cpython import PyObjectPtr
 from std.python.bindings import PythonModuleBuilder
 from std.collections import List
 from std.ffi import c_int, c_double, external_call
-from std.memory import Pointer, UnsafePointer, bitcast
+from std.memory import Pointer, UnsafePointer, bitcast, stack_allocation
 from std.os import abort
 import std.math as math
 
@@ -332,7 +332,7 @@ def _capi_try_acquire_buffer_ptr(
         is_np_out = False
         return -2
     if is_mv:
-        external_call["Py_IncRef", NoneType](p)
+        _capi_incref(p)
         var mv_obj = PythonObject(from_owned=p)
         var _bmod = Python.import_module("hotloop._buffer")
         if not Bool(py=_bmod.verify_buffer_owner(mv_obj)):
@@ -390,22 +390,35 @@ def _capi_try_acquire_buffer(
     )
 
 @always_inline
-def _capi_unbox_float_list_ptr(p: PyObjectPtr, list_tp: Int, float_tp: Int) raises -> List[Float64]:
+def _capi_unbox_float_buf_ptr(
+    p: PyObjectPtr,
+    list_tp: Int,
+    float_tp: Int,
+    st_ptr: UnsafePointer[Float64, MutAnyOrigin],
+    st_cap: Int,
+    mut hp: List[Float64],
+    mut out_len: Int,
+) raises -> UnsafePointer[Float64, ImmUntrackedOrigin]:
     if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
     var n = _raw_list_size(p)
+    out_len = n
+    if n <= 0:
+        return st_ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
     var items = _raw_list_items(p)
-    var out = List[Float64](capacity=n)
+    var dst: UnsafePointer[Float64, MutAnyOrigin]
+    if n <= st_cap:
+        dst = st_ptr
+    else:
+        hp = List[Float64](capacity=n)
+        hp.resize(unsafe_uninit_length=n)
+        dst = hp.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]()
     for i in range(n):
         var item = items[unsafe_offset=i]
         if _raw_ob_type_addr(item) != float_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-        out.append(external_call["PyFloat_AsDouble", Float64](item))
-    return out^
-
-@always_inline
-def _capi_unbox_float_list(arg: PythonObject, list_tp: Int, float_tp: Int) raises -> List[Float64]:
-    return _capi_unbox_float_list_ptr(arg._obj_ptr, list_tp, float_tp)
+        dst[unsafe_offset=i] = Pointer(to=item).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+    return dst.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
 
 @always_inline
 def _capi_make_capsule(ptr: UnsafePointer[NoneType, MutAnyOrigin]) raises -> PythonObject:
@@ -414,6 +427,16 @@ def _capi_make_capsule(ptr: UnsafePointer[NoneType, MutAnyOrigin]) raises -> Pyt
         external_call["PyErr_Clear", NoneType]()
         raise Error("MemoryError")
     return PythonObject(from_owned=cap)
+
+@always_inline
+def _capi_incref(p: PyObjectPtr):
+    if not p:
+        return
+    var rp = Pointer(to=p).unsafe_bitcast[UnsafePointer[UInt32, MutAnyOrigin]]()[]
+    var c = rp[unsafe_offset=0]
+    var n = c + 1
+    if n != 0:
+        rp[unsafe_offset=0] = n
 
 # --- hotloop module body ---
 # Python-only entries: 
@@ -450,13 +473,20 @@ def _pywrap_accumulate_haversine_distance(_hotloop_origin_context: PythonObject,
                     return _hotloop_origin_context[_ptr_res[2]]
                 return PythonObject(_ptr_res[0])
             elif _plen_lats == -1 and _plen_lons == -1:
-                var lats = _capi_unbox_float_list(arg0, _htp.list_tp, _htp.float_tp)
-                var lons = _capi_unbox_float_list(arg1, _htp.list_tp, _htp.float_tp)
-                var _hotloop_origin_result = _native_return_origin_accumulate_haversine_distance(lats, lons)
-                if _hotloop_origin_result[1] == -2:
-                    return _hotloop_origin_context[_hotloop_origin_result[2]]
-                var _res = _hotloop_origin_result[0]
-                return PythonObject(_res)
+                var _bx_st_lats = stack_allocation[128, Float64]()
+                var _bx_hp_lats = List[Float64]()
+                var _bx_len_lats: Int = 0
+                var _bx_ptr_lats = _capi_unbox_float_buf_ptr(arg0._obj_ptr, _htp.list_tp, _htp.float_tp, _bx_st_lats.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_lats, _bx_len_lats)
+                var _bx_st_lons = stack_allocation[128, Float64]()
+                var _bx_hp_lons = List[Float64]()
+                var _bx_len_lons: Int = 0
+                var _bx_ptr_lons = _capi_unbox_float_buf_ptr(arg1._obj_ptr, _htp.list_tp, _htp.float_tp, _bx_st_lons.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_lons, _bx_len_lons)
+                var _bx_res = _ptr_accumulate_haversine_distance(_bx_ptr_lats, _bx_len_lats, False, _bx_ptr_lons, _bx_len_lons, False)
+                _ = _bx_hp_lats
+                _ = _bx_hp_lons
+                if _bx_res[1] == -2:
+                    return _hotloop_origin_context[_bx_res[2]]
+                return PythonObject(_bx_res[0])
             elif (_plen_lats == -2 and (_py_ob_type_addr(arg0) == _htp.array_tp or _py_ob_type_addr(arg0) == _htp.mv_tp or (_htp.ndarray_tp != 0 and _py_ob_type_addr(arg0) == _htp.ndarray_tp))) or (_plen_lons == -2 and (_py_ob_type_addr(arg1) == _htp.array_tp or _py_ob_type_addr(arg1) == _htp.mv_tp or (_htp.ndarray_tp != 0 and _py_ob_type_addr(arg1) == _htp.ndarray_tp))):
                 raise Error("HOTLOOP_INCOMPATIBLE_LAYOUT: incompatible buffer or mixed layout")
             else:
@@ -512,7 +542,7 @@ def _fc_accumulate_haversine_distance(
                 var _ptr_res = _ptr_accumulate_haversine_distance(_ptr_lats, _plen_lats, _pnp_lats, _ptr_lons, _plen_lons, _pnp_lons, types_ptr[unsafe_offset=14])
                 if _ptr_res[1] == -2:
                     var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]
-                    external_call["Py_IncRef", NoneType](_cp)
+                    _capi_incref(_cp)
                     return _cp
                 var _res = _ptr_res[0]
                 var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)
@@ -521,14 +551,22 @@ def _fc_accumulate_haversine_distance(
                     raise Error("MemoryError")
                 return _fp
             elif _plen_lats == -1 and _plen_lons == -1:
-                var lats = _capi_unbox_float_list_ptr(args_ptr[unsafe_offset=0], _fc_tp_list_tp, _fc_tp_float_tp)
-                var lons = _capi_unbox_float_list_ptr(args_ptr[unsafe_offset=1], _fc_tp_list_tp, _fc_tp_float_tp)
-                var _hotloop_origin_result = _native_return_origin_accumulate_haversine_distance(lats, lons)
-                if _hotloop_origin_result[1] == -2:
-                    var _cp = pool_ptr[unsafe_offset=_hotloop_origin_result[2]]
-                    external_call["Py_IncRef", NoneType](_cp)
+                var _bx_st_lats = stack_allocation[128, Float64]()
+                var _bx_hp_lats = List[Float64]()
+                var _bx_len_lats: Int = 0
+                var _bx_ptr_lats = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=0], _fc_tp_list_tp, _fc_tp_float_tp, _bx_st_lats.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_lats, _bx_len_lats)
+                var _bx_st_lons = stack_allocation[128, Float64]()
+                var _bx_hp_lons = List[Float64]()
+                var _bx_len_lons: Int = 0
+                var _bx_ptr_lons = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=1], _fc_tp_list_tp, _fc_tp_float_tp, _bx_st_lons.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_lons, _bx_len_lons)
+                var _bx_res = _ptr_accumulate_haversine_distance(_bx_ptr_lats, _bx_len_lats, False, _bx_ptr_lons, _bx_len_lons, False, types_ptr[unsafe_offset=14])
+                _ = _bx_hp_lats
+                _ = _bx_hp_lons
+                if _bx_res[1] == -2:
+                    var _cp = pool_ptr[unsafe_offset=_bx_res[2]]
+                    _capi_incref(_cp)
                     return _cp
-                var _res = _hotloop_origin_result[0]
+                var _res = _bx_res[0]
                 var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)
                 if not _fp:
                     external_call["PyErr_Clear", NoneType]()

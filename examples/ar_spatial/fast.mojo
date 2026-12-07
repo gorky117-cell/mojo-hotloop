@@ -3,7 +3,7 @@ from std.python._cpython import PyObjectPtr
 from std.python.bindings import PythonModuleBuilder
 from std.collections import List
 from std.ffi import c_int, c_double, external_call
-from std.memory import Pointer, UnsafePointer
+from std.memory import Pointer, UnsafePointer, stack_allocation
 from std.os import abort
 from std.sys import llvm_intrinsic
 
@@ -335,7 +335,7 @@ def _capi_try_acquire_buffer_ptr(
         is_np_out = False
         return -2
     if is_mv:
-        external_call["Py_IncRef", NoneType](p)
+        _capi_incref(p)
         var mv_obj = PythonObject(from_owned=p)
         var _bmod = Python.import_module("hotloop._buffer")
         if not Bool(py=_bmod.verify_buffer_owner(mv_obj)):
@@ -403,22 +403,35 @@ def _capi_check_float(arg: PythonObject, float_tp: Int) raises -> Float64:
     return _capi_check_float_ptr(arg._obj_ptr, float_tp)
 
 @always_inline
-def _capi_unbox_float_list_ptr(p: PyObjectPtr, list_tp: Int, float_tp: Int) raises -> List[Float64]:
+def _capi_unbox_float_buf_ptr(
+    p: PyObjectPtr,
+    list_tp: Int,
+    float_tp: Int,
+    st_ptr: UnsafePointer[Float64, MutAnyOrigin],
+    st_cap: Int,
+    mut hp: List[Float64],
+    mut out_len: Int,
+) raises -> UnsafePointer[Float64, ImmUntrackedOrigin]:
     if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
     var n = _raw_list_size(p)
+    out_len = n
+    if n <= 0:
+        return st_ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
     var items = _raw_list_items(p)
-    var out = List[Float64](capacity=n)
+    var dst: UnsafePointer[Float64, MutAnyOrigin]
+    if n <= st_cap:
+        dst = st_ptr
+    else:
+        hp = List[Float64](capacity=n)
+        hp.resize(unsafe_uninit_length=n)
+        dst = hp.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]()
     for i in range(n):
         var item = items[unsafe_offset=i]
         if _raw_ob_type_addr(item) != float_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-        out.append(external_call["PyFloat_AsDouble", Float64](item))
-    return out^
-
-@always_inline
-def _capi_unbox_float_list(arg: PythonObject, list_tp: Int, float_tp: Int) raises -> List[Float64]:
-    return _capi_unbox_float_list_ptr(arg._obj_ptr, list_tp, float_tp)
+        dst[unsafe_offset=i] = Pointer(to=item).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+    return dst.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
 
 @always_inline
 def _capi_make_capsule(ptr: UnsafePointer[NoneType, MutAnyOrigin]) raises -> PythonObject:
@@ -427,6 +440,16 @@ def _capi_make_capsule(ptr: UnsafePointer[NoneType, MutAnyOrigin]) raises -> Pyt
         external_call["PyErr_Clear", NoneType]()
         raise Error("MemoryError")
     return PythonObject(from_owned=cap)
+
+@always_inline
+def _capi_incref(p: PyObjectPtr):
+    if not p:
+        return
+    var rp = Pointer(to=p).unsafe_bitcast[UnsafePointer[UInt32, MutAnyOrigin]]()[]
+    var c = rp[unsafe_offset=0]
+    var n = c + 1
+    if n != 0:
+        rp[unsafe_offset=0] = n
 
 # --- hotloop module body ---
 # Python-only entries: 
@@ -475,20 +498,31 @@ def _pywrap_find_closest_point_to_ray(_hotloop_origin_context: PythonObject, arg
                     return _hotloop_origin_context[_ptr_res[2]]
                 return PythonObject(_ptr_res[0])
             elif _plen_xs == -1 and _plen_ys == -1 and _plen_zs == -1:
-                var xs = _capi_unbox_float_list(arg0, _htp.list_tp, _htp.float_tp)
-                var ys = _capi_unbox_float_list(arg1, _htp.list_tp, _htp.float_tp)
-                var zs = _capi_unbox_float_list(arg2, _htp.list_tp, _htp.float_tp)
-                var ray_ox = _capi_check_float(arg3, _htp.float_tp)
-                var ray_oy = _capi_check_float(arg4, _htp.float_tp)
-                var ray_oz = _capi_check_float(arg5, _htp.float_tp)
-                var ray_dx = _capi_check_float(arg6, _htp.float_tp)
-                var ray_dy = _capi_check_float(arg7, _htp.float_tp)
-                var ray_dz = _capi_check_float(arg8, _htp.float_tp)
-                var _hotloop_origin_result = _native_return_origin_find_closest_point_to_ray(xs, ys, zs, ray_ox, ray_oy, ray_oz, ray_dx, ray_dy, ray_dz)
-                if _hotloop_origin_result[1] == -2:
-                    return _hotloop_origin_context[_hotloop_origin_result[2]]
-                var _res = _hotloop_origin_result[0]
-                return PythonObject(_res)
+                var _bx_st_xs = stack_allocation[128, Float64]()
+                var _bx_hp_xs = List[Float64]()
+                var _bx_len_xs: Int = 0
+                var _bx_ptr_xs = _capi_unbox_float_buf_ptr(arg0._obj_ptr, _htp.list_tp, _htp.float_tp, _bx_st_xs.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_xs, _bx_len_xs)
+                var _bx_st_ys = stack_allocation[128, Float64]()
+                var _bx_hp_ys = List[Float64]()
+                var _bx_len_ys: Int = 0
+                var _bx_ptr_ys = _capi_unbox_float_buf_ptr(arg1._obj_ptr, _htp.list_tp, _htp.float_tp, _bx_st_ys.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_ys, _bx_len_ys)
+                var _bx_st_zs = stack_allocation[128, Float64]()
+                var _bx_hp_zs = List[Float64]()
+                var _bx_len_zs: Int = 0
+                var _bx_ptr_zs = _capi_unbox_float_buf_ptr(arg2._obj_ptr, _htp.list_tp, _htp.float_tp, _bx_st_zs.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_zs, _bx_len_zs)
+                var _bx_s_ray_ox = _capi_check_float(arg3, _htp.float_tp)
+                var _bx_s_ray_oy = _capi_check_float(arg4, _htp.float_tp)
+                var _bx_s_ray_oz = _capi_check_float(arg5, _htp.float_tp)
+                var _bx_s_ray_dx = _capi_check_float(arg6, _htp.float_tp)
+                var _bx_s_ray_dy = _capi_check_float(arg7, _htp.float_tp)
+                var _bx_s_ray_dz = _capi_check_float(arg8, _htp.float_tp)
+                var _bx_res = _ptr_find_closest_point_to_ray(_bx_ptr_xs, _bx_len_xs, False, _bx_ptr_ys, _bx_len_ys, False, _bx_ptr_zs, _bx_len_zs, False, _bx_s_ray_ox, _bx_s_ray_oy, _bx_s_ray_oz, _bx_s_ray_dx, _bx_s_ray_dy, _bx_s_ray_dz)
+                _ = _bx_hp_xs
+                _ = _bx_hp_ys
+                _ = _bx_hp_zs
+                if _bx_res[1] == -2:
+                    return _hotloop_origin_context[_bx_res[2]]
+                return PythonObject(_bx_res[0])
             elif (_plen_xs == -2 and (_py_ob_type_addr(arg0) == _htp.array_tp or _py_ob_type_addr(arg0) == _htp.mv_tp or (_htp.ndarray_tp != 0 and _py_ob_type_addr(arg0) == _htp.ndarray_tp))) or (_plen_ys == -2 and (_py_ob_type_addr(arg1) == _htp.array_tp or _py_ob_type_addr(arg1) == _htp.mv_tp or (_htp.ndarray_tp != 0 and _py_ob_type_addr(arg1) == _htp.ndarray_tp))) or (_plen_zs == -2 and (_py_ob_type_addr(arg2) == _htp.array_tp or _py_ob_type_addr(arg2) == _htp.mv_tp or (_htp.ndarray_tp != 0 and _py_ob_type_addr(arg2) == _htp.ndarray_tp))):
                 raise Error("HOTLOOP_INCOMPATIBLE_LAYOUT: incompatible buffer or mixed layout")
             else:
@@ -574,7 +608,7 @@ def _fc_find_closest_point_to_ray(
                 var _ptr_res = _ptr_find_closest_point_to_ray(_ptr_xs, _plen_xs, _pnp_xs, _ptr_ys, _plen_ys, _pnp_ys, _ptr_zs, _plen_zs, _pnp_zs, _p_ray_ox, _p_ray_oy, _p_ray_oz, _p_ray_dx, _p_ray_dy, _p_ray_dz)
                 if _ptr_res[1] == -2:
                     var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]
-                    external_call["Py_IncRef", NoneType](_cp)
+                    _capi_incref(_cp)
                     return _cp
                 var _res = _ptr_res[0]
                 var _lp = external_call["PyLong_FromLong", PyObjectPtr](_res)
@@ -583,21 +617,33 @@ def _fc_find_closest_point_to_ray(
                     raise Error("MemoryError")
                 return _lp
             elif _plen_xs == -1 and _plen_ys == -1 and _plen_zs == -1:
-                var xs = _capi_unbox_float_list_ptr(args_ptr[unsafe_offset=0], _fc_tp_list_tp, _fc_tp_float_tp)
-                var ys = _capi_unbox_float_list_ptr(args_ptr[unsafe_offset=1], _fc_tp_list_tp, _fc_tp_float_tp)
-                var zs = _capi_unbox_float_list_ptr(args_ptr[unsafe_offset=2], _fc_tp_list_tp, _fc_tp_float_tp)
-                var ray_ox = _capi_check_float_ptr(args_ptr[unsafe_offset=3], _fc_tp_float_tp)
-                var ray_oy = _capi_check_float_ptr(args_ptr[unsafe_offset=4], _fc_tp_float_tp)
-                var ray_oz = _capi_check_float_ptr(args_ptr[unsafe_offset=5], _fc_tp_float_tp)
-                var ray_dx = _capi_check_float_ptr(args_ptr[unsafe_offset=6], _fc_tp_float_tp)
-                var ray_dy = _capi_check_float_ptr(args_ptr[unsafe_offset=7], _fc_tp_float_tp)
-                var ray_dz = _capi_check_float_ptr(args_ptr[unsafe_offset=8], _fc_tp_float_tp)
-                var _hotloop_origin_result = _native_return_origin_find_closest_point_to_ray(xs, ys, zs, ray_ox, ray_oy, ray_oz, ray_dx, ray_dy, ray_dz)
-                if _hotloop_origin_result[1] == -2:
-                    var _cp = pool_ptr[unsafe_offset=_hotloop_origin_result[2]]
-                    external_call["Py_IncRef", NoneType](_cp)
+                var _bx_st_xs = stack_allocation[128, Float64]()
+                var _bx_hp_xs = List[Float64]()
+                var _bx_len_xs: Int = 0
+                var _bx_ptr_xs = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=0], _fc_tp_list_tp, _fc_tp_float_tp, _bx_st_xs.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_xs, _bx_len_xs)
+                var _bx_st_ys = stack_allocation[128, Float64]()
+                var _bx_hp_ys = List[Float64]()
+                var _bx_len_ys: Int = 0
+                var _bx_ptr_ys = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=1], _fc_tp_list_tp, _fc_tp_float_tp, _bx_st_ys.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_ys, _bx_len_ys)
+                var _bx_st_zs = stack_allocation[128, Float64]()
+                var _bx_hp_zs = List[Float64]()
+                var _bx_len_zs: Int = 0
+                var _bx_ptr_zs = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=2], _fc_tp_list_tp, _fc_tp_float_tp, _bx_st_zs.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_zs, _bx_len_zs)
+                var _bx_s_ray_ox = _capi_check_float_ptr(args_ptr[unsafe_offset=3], _fc_tp_float_tp)
+                var _bx_s_ray_oy = _capi_check_float_ptr(args_ptr[unsafe_offset=4], _fc_tp_float_tp)
+                var _bx_s_ray_oz = _capi_check_float_ptr(args_ptr[unsafe_offset=5], _fc_tp_float_tp)
+                var _bx_s_ray_dx = _capi_check_float_ptr(args_ptr[unsafe_offset=6], _fc_tp_float_tp)
+                var _bx_s_ray_dy = _capi_check_float_ptr(args_ptr[unsafe_offset=7], _fc_tp_float_tp)
+                var _bx_s_ray_dz = _capi_check_float_ptr(args_ptr[unsafe_offset=8], _fc_tp_float_tp)
+                var _bx_res = _ptr_find_closest_point_to_ray(_bx_ptr_xs, _bx_len_xs, False, _bx_ptr_ys, _bx_len_ys, False, _bx_ptr_zs, _bx_len_zs, False, _bx_s_ray_ox, _bx_s_ray_oy, _bx_s_ray_oz, _bx_s_ray_dx, _bx_s_ray_dy, _bx_s_ray_dz)
+                _ = _bx_hp_xs
+                _ = _bx_hp_ys
+                _ = _bx_hp_zs
+                if _bx_res[1] == -2:
+                    var _cp = pool_ptr[unsafe_offset=_bx_res[2]]
+                    _capi_incref(_cp)
                     return _cp
-                var _res = _hotloop_origin_result[0]
+                var _res = _bx_res[0]
                 var _lp = external_call["PyLong_FromLong", PyObjectPtr](_res)
                 if not _lp:
                     external_call["PyErr_Clear", NoneType]()

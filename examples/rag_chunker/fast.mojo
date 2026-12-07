@@ -987,7 +987,7 @@ def _native_chunk_document_slow(text: PyObjectPtr, chunk_size: Int, chunk_overla
     var _dummy_u8_text: UInt8 = 0
     var _udata_text = Pointer(to=_dummy_u8_text).unsafe_bitcast[UnsafePointer[UInt8, ImmUntrackedOrigin]]()[]
     var _py_len_text: Int = _capi_init_unicode_uptr(text, _hl_uraw, _ukind_text, _udata_text)
-    var _sl_st_chunks = stack_allocation[256, Int]()
+    var _sl_st_chunks = stack_allocation[512, Int]()
     var _sl_hp_chunks = List[Int]()
     var _sl_cnt_chunks: Int = 0
     var n: Int = _py_len_text
@@ -995,7 +995,7 @@ def _native_chunk_document_slow(text: PyObjectPtr, chunk_size: Int, chunk_overla
         var _slout_1: PyObjectPtr
         if _sl_cnt_chunks == 0:
             _slout_1 = _capi_empty_list_ptr()
-        elif _sl_cnt_chunks <= 128:
+        elif _sl_cnt_chunks <= 256:
             _slout_1 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks, _hl_mat)
         else:
             _slout_1 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr(), _hl_mat)
@@ -1014,14 +1014,14 @@ def _native_chunk_document_slow(text: PyObjectPtr, chunk_size: Int, chunk_overla
                 _sle_5 = _py_len_text
             if _sls_4 > _sle_5:
                 _sls_4 = _sle_5
-            if _sl_cnt_chunks < 128:
+            if _sl_cnt_chunks < 256:
                 var _slpos_6 = _sl_cnt_chunks * 2
                 _sl_st_chunks[unsafe_offset=_slpos_6] = _sls_4
                 _sl_st_chunks[unsafe_offset=_slpos_6 + 1] = _sle_5
             else:
-                if _sl_cnt_chunks == 128:
-                    _sl_hp_chunks.reserve(320)
-                    for _slsp_7 in range(256):
+                if _sl_cnt_chunks == 256:
+                    _sl_hp_chunks.reserve(576)
+                    for _slsp_7 in range(512):
                         _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_7])
                 _sl_hp_chunks.append(_sls_4)
                 _sl_hp_chunks.append(_sle_5)
@@ -1042,14 +1042,14 @@ def _native_chunk_document_slow(text: PyObjectPtr, chunk_size: Int, chunk_overla
         if (boundary > start):
             end = boundary
         var _slb_8 = _py_slice_clamp(start, end, _py_len_text)
-        if _sl_cnt_chunks < 128:
+        if _sl_cnt_chunks < 256:
             var _slpos_9 = _sl_cnt_chunks * 2
             _sl_st_chunks[unsafe_offset=_slpos_9] = _slb_8[0]
             _sl_st_chunks[unsafe_offset=_slpos_9 + 1] = _slb_8[1]
         else:
-            if _sl_cnt_chunks == 128:
-                _sl_hp_chunks.reserve(320)
-                for _slsp_10 in range(256):
+            if _sl_cnt_chunks == 256:
+                _sl_hp_chunks.reserve(576)
+                for _slsp_10 in range(512):
                     _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_10])
             _sl_hp_chunks.append(_slb_8[0])
             _sl_hp_chunks.append(_slb_8[1])
@@ -1063,7 +1063,7 @@ def _native_chunk_document_slow(text: PyObjectPtr, chunk_size: Int, chunk_overla
     var _slout_11: PyObjectPtr
     if _sl_cnt_chunks == 0:
         _slout_11 = _capi_empty_list_ptr()
-    elif _sl_cnt_chunks <= 128:
+    elif _sl_cnt_chunks <= 256:
         _slout_11 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks, _hl_mat)
     else:
         _slout_11 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr(), _hl_mat)
@@ -1078,7 +1078,7 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
     var _py_len_text: Int = _capi_init_unicode_uptr(text, _hl_uraw, _ukind_text, _udata_text)
     if ((chunk_size < -1099511627776) or (chunk_size > 1099511627776) or (chunk_overlap < -1099511627776) or (chunk_overlap > 1099511627776) or (_py_len_text > 1099511627776)):
         return _native_chunk_document_slow(text, chunk_size, chunk_overlap, _hl_uraw, _hl_mat)
-    var _sl_st_chunks = stack_allocation[256, Int]()
+    var _sl_st_chunks = stack_allocation[512, Int]()
     var _sl_hp_chunks = List[Int]()
     var _sl_cnt_chunks: Int = 0
     var n: Int = _py_len_text
@@ -1086,7 +1086,7 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
         var _slout_1: PyObjectPtr
         if _sl_cnt_chunks == 0:
             _slout_1 = _capi_empty_list_ptr()
-        elif _sl_cnt_chunks <= 128:
+        elif _sl_cnt_chunks <= 256:
             _slout_1 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks, _hl_mat)
         else:
             _slout_1 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr(), _hl_mat)
@@ -1099,14 +1099,14 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
     while (start < n):
         var ideal_end: Int = (start + chunk_size)
         if (ideal_end >= n):
-            if _sl_cnt_chunks < 128:
+            if _sl_cnt_chunks < 256:
                 var _slpos_4 = _sl_cnt_chunks * 2
                 _sl_st_chunks[unsafe_offset=_slpos_4] = start
                 _sl_st_chunks[unsafe_offset=_slpos_4 + 1] = n
             else:
-                if _sl_cnt_chunks == 128:
-                    _sl_hp_chunks.reserve(320)
-                    for _slsp_5 in range(256):
+                if _sl_cnt_chunks == 256:
+                    _sl_hp_chunks.reserve(576)
+                    for _slsp_5 in range(512):
                         _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_5])
                 _sl_hp_chunks.append(start)
                 _sl_hp_chunks.append(n)
@@ -1148,14 +1148,14 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
         var end: Int = ideal_end
         if (boundary > start):
             end = boundary
-        if _sl_cnt_chunks < 128:
+        if _sl_cnt_chunks < 256:
             var _slpos_7 = _sl_cnt_chunks * 2
             _sl_st_chunks[unsafe_offset=_slpos_7] = start
             _sl_st_chunks[unsafe_offset=_slpos_7 + 1] = end
         else:
-            if _sl_cnt_chunks == 128:
-                _sl_hp_chunks.reserve(320)
-                for _slsp_8 in range(256):
+            if _sl_cnt_chunks == 256:
+                _sl_hp_chunks.reserve(576)
+                for _slsp_8 in range(512):
                     _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_8])
             _sl_hp_chunks.append(start)
             _sl_hp_chunks.append(end)
@@ -1169,7 +1169,7 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
     var _slout_9: PyObjectPtr
     if _sl_cnt_chunks == 0:
         _slout_9 = _capi_empty_list_ptr()
-    elif _sl_cnt_chunks <= 128:
+    elif _sl_cnt_chunks <= 256:
         _slout_9 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks, _hl_mat)
     else:
         _slout_9 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr(), _hl_mat)

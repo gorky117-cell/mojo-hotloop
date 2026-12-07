@@ -931,6 +931,16 @@ def _capi_make_capsule(ptr: UnsafePointer[NoneType, MutAnyOrigin]) raises -> Pyt
         raise Error("MemoryError")
     return PythonObject(from_owned=cap)
 
+@always_inline
+def _capi_incref(p: PyObjectPtr):
+    if not p:
+        return
+    var rp = Pointer(to=p).unsafe_bitcast[UnsafePointer[UInt32, MutAnyOrigin]]()[]
+    var c = rp[unsafe_offset=0]
+    var n = c + 1
+    if n != 0:
+        rp[unsafe_offset=0] = n
+
 # --- hotloop module body ---
 # Python-only entries: 
 @export
@@ -992,7 +1002,7 @@ def _fc_find_closest_match(
         var _hotloop_origin_result = _native_return_origin_find_closest_match(query, candidates, max_distance)
         if _hotloop_origin_result[1] == -2:
             var _cp = pool_ptr[unsafe_offset=_hotloop_origin_result[2]]
-            external_call["Py_IncRef", NoneType](_cp)
+            _capi_incref(_cp)
             return _cp
         var _res = _hotloop_origin_result[0]
         var _lp = external_call["PyLong_FromLong", PyObjectPtr](_res)

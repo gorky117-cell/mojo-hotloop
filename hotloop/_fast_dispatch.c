@@ -1058,11 +1058,10 @@ HotloopDispatcher_vectorcall(
         return hl_call_slow(d, args, nargs, kwnames, HL_SLOW_GENERIC, NULL);
     }
 
-    if (HL_UNLIKELY(d->compiled != d->provenance_entry || d->fast_fn == NULL)) {
-        return hl_handle_unready_slow(d, args, nargs);
-    }
-
-    if (HL_UNLIKELY(!d->prepared)) {
+    if (HL_UNLIKELY(!d->prepared || d->compiled != d->provenance_entry || d->fast_fn == NULL)) {
+        if (d->compiled != d->provenance_entry || d->fast_fn == NULL) {
+            return hl_handle_unready_slow(d, args, nargs);
+        }
         PyObject *prep_ok = hl_prepare_slow(d, args, nargs);
         if (prep_ok != Py_None) {
             return prep_ok;

@@ -18,6 +18,18 @@ import copy
 import json
 import math as _py_math
 import re
+import sys
+import sysconfig
+
+_CAN_INLINE_CPY312_INCREF = (
+    sys.version_info[:2] == (3, 12)
+    and sys.byteorder == "little"
+    and sys.maxsize > (1 << 32)
+    and not sysconfig.get_config_var("Py_DEBUG")
+    and not sysconfig.get_config_var("Py_TRACE_REFS")
+    and not sysconfig.get_config_var("Py_GIL_DISABLED")
+    and not hasattr(sys, "gettotalrefcount")
+)
 from . import _opt_analysis
 from . import _provenance
 from . import _return_origin
@@ -1468,7 +1480,7 @@ def _capi_try_acquire_buffer_ptr(
         is_np_out = False
         return -2
     if is_mv:
-        external_call["Py_IncRef", NoneType](p)
+        _capi_incref(p)
         var mv_obj = PythonObject(from_owned=p)
         var _bmod = Python.import_module("hotloop._buffer")
         if not Bool(py=_bmod.verify_buffer_owner(mv_obj)):
@@ -1905,14 +1917,49 @@ def _capi_unbox_float_list_ptr(p: PyObjectPtr, list_tp: Int, float_tp: Int) rais
     if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
     var n = _raw_list_size(p)
+    if n <= 0:
+        return List[Float64]()
     var items = _raw_list_items(p)
     var out = List[Float64](capacity=n)
+    out.resize(unsafe_uninit_length=n)
+    var dst = out.unsafe_ptr()
     for i in range(n):
         var item = items[unsafe_offset=i]
         if _raw_ob_type_addr(item) != float_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-        out.append(external_call["PyFloat_AsDouble", Float64](item))
+        dst[unsafe_offset=i] = Pointer(to=item).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
     return out^
+
+@always_inline
+def _capi_unbox_float_buf_ptr(
+    p: PyObjectPtr,
+    list_tp: Int,
+    float_tp: Int,
+    st_ptr: UnsafePointer[Float64, MutAnyOrigin],
+    st_cap: Int,
+    mut hp: List[Float64],
+    mut out_len: Int,
+) raises -> UnsafePointer[Float64, ImmUntrackedOrigin]:
+    if _raw_ob_type_addr(p) != list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
+    var n = _raw_list_size(p)
+    out_len = n
+    if n <= 0:
+        return st_ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var items = _raw_list_items(p)
+    var dst: UnsafePointer[Float64, MutAnyOrigin]
+    if n <= st_cap:
+        dst = st_ptr
+    else:
+        hp = List[Float64](capacity=n)
+        hp.resize(unsafe_uninit_length=n)
+        dst = hp.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]()
+    for i in range(n):
+        var item = items[unsafe_offset=i]
+        if _raw_ob_type_addr(item) != float_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        dst[unsafe_offset=i] = Pointer(to=item).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+    return dst.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
 
 @always_inline
 def _capi_unbox_float_list(arg: PythonObject, list_tp: Int, float_tp: Int) raises -> List[Float64]:
@@ -1923,18 +1970,73 @@ def _capi_unbox_int_list_ptr(p: PyObjectPtr, list_tp: Int, int_tp: Int) raises -
     if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
     var n = _raw_list_size(p)
+    if n <= 0:
+        return List[Int]()
     var items = _raw_list_items(p)
     var out = List[Int](capacity=n)
+    out.resize(unsafe_uninit_length=n)
+    var dst = out.unsafe_ptr()
     for i in range(n):
         var item = items[unsafe_offset=i]
         if _raw_ob_type_addr(item) != int_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-        var ovf = c_int(0)
-        var v = external_call["PyLong_AsLongAndOverflow", Int](item, Pointer(to=ovf))
-        if ovf != 0:
-            raise Error("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
-        out.append(v)
+        var lv_tag = Pointer(to=item).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        if lv_tag == 8:
+            dst[unsafe_offset=i] = Int(Pointer(to=item).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+        elif lv_tag == 10:
+            dst[unsafe_offset=i] = -Int(Pointer(to=item).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+        elif lv_tag == 1:
+            dst[unsafe_offset=i] = 0
+        else:
+            var ovf = c_int(0)
+            var v = external_call["PyLong_AsLongAndOverflow", Int](item, Pointer(to=ovf))
+            if ovf != 0:
+                raise Error("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
+            dst[unsafe_offset=i] = v
     return out^
+
+@always_inline
+def _capi_unbox_int_buf_ptr(
+    p: PyObjectPtr,
+    list_tp: Int,
+    int_tp: Int,
+    st_ptr: UnsafePointer[Int, MutAnyOrigin],
+    st_cap: Int,
+    mut hp: List[Int],
+    mut out_len: Int,
+) raises -> UnsafePointer[Int, ImmUntrackedOrigin]:
+    if _raw_ob_type_addr(p) != list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
+    var n = _raw_list_size(p)
+    out_len = n
+    if n <= 0:
+        return st_ptr.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var items = _raw_list_items(p)
+    var dst: UnsafePointer[Int, MutAnyOrigin]
+    if n <= st_cap:
+        dst = st_ptr
+    else:
+        hp = List[Int](capacity=n)
+        hp.resize(unsafe_uninit_length=n)
+        dst = hp.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]()
+    for i in range(n):
+        var item = items[unsafe_offset=i]
+        if _raw_ob_type_addr(item) != int_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        var lv_tag = Pointer(to=item).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        if lv_tag == 8:
+            dst[unsafe_offset=i] = Int(Pointer(to=item).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+        elif lv_tag == 10:
+            dst[unsafe_offset=i] = -Int(Pointer(to=item).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+        elif lv_tag == 1:
+            dst[unsafe_offset=i] = 0
+        else:
+            var ovf = c_int(0)
+            var v = external_call["PyLong_AsLongAndOverflow", Int](item, Pointer(to=ovf))
+            if ovf != 0:
+                raise Error("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
+            dst[unsafe_offset=i] = v
+    return dst.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
 
 @always_inline
 def _capi_unbox_int_list(arg: PythonObject, list_tp: Int, int_tp: Int) raises -> List[Int]:
@@ -2274,6 +2376,7 @@ def _bs_find_first_lane(m: SIMD[DType.bool, 32]) -> Int:
     else:
         return Int(m.select(SIMD[DType.uint8, 32](0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31), SIMD[DType.uint8, 32](32)).reduce_min())
 
+
 @always_inline
 def _py_bool(x: _ByteSpan) -> Bool:
     return x._len > 0
@@ -2360,6 +2463,7 @@ struct _ByteBuf(Sized, Movable):
             self._grow(32)
         self._ptr.unsafe_store[width=32](self._len, v)
         self._len += k
+
 
     @always_inline
     def write_bytes(mut self, p: UnsafePointer[UInt8, _], n: Int):
@@ -5623,7 +5727,7 @@ def _capi_fresh_str_ptr(s: String) raises -> PyObjectPtr:
     var _owners = Python.import_module("hotloop._provenance")
     var _fs = _owners.fresh_string(_capi_box_str(s))
     var _fp = _fs._obj_ptr
-    external_call["Py_IncRef", NoneType](_fp)
+    _capi_incref(_fp)
     _ = _fs^
     return _fp
 
@@ -5634,7 +5738,32 @@ def _capi_make_capsule(ptr: UnsafePointer[NoneType, MutAnyOrigin]) raises -> Pyt
         external_call["PyErr_Clear", NoneType]()
         raise Error("MemoryError")
     return PythonObject(from_owned=cap)
+
+@always_inline
+def _capi_incref(p: PyObjectPtr):
+    if not p:
+        return
+    var rp = Pointer(to=p).unsafe_bitcast[UnsafePointer[UInt32, MutAnyOrigin]]()[]
+    var c = rp[unsafe_offset=0]
+    var n = c + 1
+    if n != 0:
+        rp[unsafe_offset=0] = n
 """
+if not _CAN_INLINE_CPY312_INCREF:
+    CHECKED_HELPERS_MOJO = CHECKED_HELPERS_MOJO.replace(
+        '''@always_inline
+def _capi_incref(p: PyObjectPtr):
+    if not p:
+        return
+    var rp = Pointer(to=p).unsafe_bitcast[UnsafePointer[UInt32, MutAnyOrigin]]()[]
+    var c = rp[unsafe_offset=0]
+    var n = c + 1
+    if n != 0:
+        rp[unsafe_offset=0] = n''',
+        '''@always_inline
+def _capi_incref(p: PyObjectPtr):
+    external_call["Py_IncRef", NoneType](p)''',
+    )
 
 class ASTTranspileError(Exception):
     """Raised when an AST node cannot be deterministically transpiled to Mojo."""
@@ -6427,7 +6556,7 @@ class MojoASTTranspiler:
     def _slice_list_meta(self, var_name: str):
         srcs = sorted(self.unicode_ptr_vars)
         multi = len(srcs) > 1
-        stack_pairs = 128
+        stack_pairs = 256
         stride = 3 if multi else 2
         return (
             srcs,
@@ -6477,7 +6606,7 @@ class MojoASTTranspiler:
             tptr = self._next_tmp("_slretp")
             return (
                 f"{ind}var {tptr} = {var_name}._obj_ptr\n"
-                f'{ind}external_call["Py_IncRef", NoneType]({tptr})\n'
+                f'{ind}_capi_incref({tptr})\n'
                 f"{ind}_ = {var_name}^\n"
                 f"{ind}return {tptr}"
             )
@@ -6799,7 +6928,7 @@ class MojoASTTranspiler:
         elif self.ret_mojo_type == "Bool":
             lines.append(f"{indent}var _bidx = 8 if _res else 9")
             lines.append(f"{indent}var _bp = {types_ptr_var}.unsafe_bitcast[PyObjectPtr]()[unsafe_offset=_bidx]")
-            lines.append(f'{indent}external_call["Py_IncRef", NoneType](_bp)')
+            lines.append(f'{indent}_capi_incref(_bp)')
             lines.append(f"{indent}return _bp")
         elif self.ret_mojo_type == "Float64":
             lines.append(f'{indent}var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)')
@@ -8184,10 +8313,10 @@ class MojoASTTranspiler:
         )
         use_direct_pystr_native = bool(has_bb_ret and not has_tagged_pre)
         is_str_kernel = bool(self.byte_stream_plans.get(func_def.name) is not None)
+        _st_list_nodes = sum(sum(1 for _ in ast.walk(lst)) for _, _, lst in fn_st_lists.values())
         is_small_helper = (
             func_def.name in self.called_funcs
-            and not fn_st_lists
-            and sum(1 for _ in ast.walk(func_def)) <= 120
+            and (sum(1 for _ in ast.walk(func_def)) - _st_list_nodes) <= 120
         )
         slow_native_code = ""
         self.direct_pystr_ret = use_direct_pystr_native
@@ -8525,7 +8654,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         lines += [
                             f"{indent}if {result}[1] == -2:",
                             f"{indent}    var _cp = pool_ptr[unsafe_offset={result}[2]]",
-                            f'{indent}    external_call["Py_IncRef", NoneType](_cp)',
+                            f'{indent}    _capi_incref(_cp)',
                             f"{indent}    return _cp",
                         ]
                     if ret_mojo_type == "String" and not use_direct_pyobj:
@@ -8538,12 +8667,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             lines += [
                                 f"{indent}    if {result}[2] >= 0:",
                                 f'{indent}        var _el_p = external_call["PyList_GetItem", PyObjectPtr](args_ptr[unsafe_offset={i}], {result}[2])',
-                                f'{indent}        external_call["Py_IncRef", NoneType](_el_p)',
+                                f'{indent}        _capi_incref(_el_p)',
                                 f"{indent}        return _el_p",
                             ]
                         lines += [
                             f"{indent}    var _ap = args_ptr[unsafe_offset={i}]",
-                            f'{indent}    external_call["Py_IncRef", NoneType](_ap)',
+                            f'{indent}    _capi_incref(_ap)',
                             f"{indent}    return _ap",
                         ]
                     if use_direct_pyobj:
@@ -8566,7 +8695,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             lines += [
                                 f"{indent}    if {result}[2] >= 0:",
                                 f'{indent}        var _el_p = external_call["PyList_GetItem", PyObjectPtr](arg{i}._obj_ptr, {result}[2])',
-                                f'{indent}        external_call["Py_IncRef", NoneType](_el_p)',
+                                f'{indent}        _capi_incref(_el_p)',
                                 f"{indent}        return PythonObject(from_owned=_el_p)",
                             ]
                         else:
@@ -8702,7 +8831,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 fc_ptr_ret_lines.extend([
                     "                if _ptr_res[1] == -2:",
                     "                    var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]",
-                    '                    external_call["Py_IncRef", NoneType](_cp)',
+                    '                    _capi_incref(_cp)',
                     "                    return _cp",
                 ])
             for j, (_, _, _, element) in enumerate(args):
@@ -8714,7 +8843,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     fc_ptr_ret_lines.extend([
                         f"                if _ptr_res[1] == {j}:",
                         f"                    var _ap = args_ptr[unsafe_offset={j}]",
-                        '                    external_call["Py_IncRef", NoneType](_ap)',
+                        '                    _capi_incref(_ap)',
                         "                    return _ap",
                     ])
             if self._ptr_may_return_np:
@@ -8753,7 +8882,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     '                    var _buf_mod = Python.import_module("hotloop._buffer")',
                     f'                    var _bx = _buf_mod.box_numpy_scalar("{ret_mojo_type}", PythonObject(_ptr_res[0]))',
                     "                    var _bxp = _bx._obj_ptr",
-                    '                    external_call["Py_IncRef", NoneType](_bxp)',
+                    '                    _capi_incref(_bxp)',
                     "                    _ = _bx^",
                     "                    return _bxp",
                     self._box_return_ptr_block("_ptr_res[0]", "                "),
@@ -8764,22 +8893,83 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     '                    var _buf_mod = Python.import_module("hotloop._buffer")',
                     f'                    var _bx = _buf_mod.box_numpy_scalar("{ret_mojo_type}", PythonObject(_ptr_res[0]))',
                     "                    var _bxp = _bx._obj_ptr",
-                    '                    external_call["Py_IncRef", NoneType](_bxp)',
+                    '                    _capi_incref(_bxp)',
                     "                    _ = _bx^",
                     "                    return _bxp",
                     self._box_return_ptr_block("_ptr_res[0]", "                "),
                 ])
 
-            capi_boxed_convs = [] if ptr_buf_only else [
-                _build_capi_unbox_stmt(j, name, py_type, mojo_type, elem_type, "                ")
-                for j, (name, py_type, mojo_type, elem_type) in enumerate(args)
-            ]
-            fc_capi_boxed_convs = [] if ptr_buf_only else [
-                _build_capi_unbox_stmt(j, name, py_type, mojo_type, elem_type, "                ", ptr_mode=True)
-                for j, (name, py_type, mojo_type, elem_type) in enumerate(args)
-            ]
-            capi_boxed_call = "\n".join("        " + line for line in capi_call_block.splitlines())
-            fc_boxed_call = "\n".join("        " + line for line in fc_call_block.splitlines())
+            if ptr_buf_only:
+                capi_boxed_convs = []
+                fc_capi_boxed_convs = []
+                capi_boxed_call = "\n".join("        " + line for line in capi_call_block.splitlines())
+                fc_boxed_call = "\n".join("        " + line for line in fc_call_block.splitlines())
+            else:
+                bx_prep: List[str] = []
+                fc_bx_prep: List[str] = []
+                bx_keepalive: List[str] = []
+                bx_call_args: List[str] = []
+                for j, (name, py_type, mojo_type, elem_type) in enumerate(args):
+                    if name in safe_ptr_names:
+                        inner_mojo = "Int" if elem_type == "int" else "Float64"
+                        unbox_fn = "_capi_unbox_int_buf_ptr" if elem_type == "int" else "_capi_unbox_float_buf_ptr"
+                        tp_fld = "int_tp" if elem_type == "int" else "float_tp"
+                        bx_prep.extend([
+                            f"                var _bx_st_{name} = stack_allocation[128, {inner_mojo}]()",
+                            f"                var _bx_hp_{name} = List[{inner_mojo}]()",
+                            f"                var _bx_len_{name}: Int = 0",
+                            f"                var _bx_ptr_{name} = {unbox_fn}(arg{j}._obj_ptr, _htp.list_tp, _htp.{tp_fld}, _bx_st_{name}.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_{name}, _bx_len_{name})",
+                        ])
+                        fc_bx_prep.extend([
+                            f"                var _bx_st_{name} = stack_allocation[128, {inner_mojo}]()",
+                            f"                var _bx_hp_{name} = List[{inner_mojo}]()",
+                            f"                var _bx_len_{name}: Int = 0",
+                            f"                var _bx_ptr_{name} = {unbox_fn}(args_ptr[unsafe_offset={j}], _fc_tp_list_tp, _fc_tp_{tp_fld}, _bx_st_{name}.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_{name}, _bx_len_{name})",
+                        ])
+                        bx_keepalive.append(f"                _ = _bx_hp_{name}")
+                        bx_call_args.extend([f"_bx_ptr_{name}", f"_bx_len_{name}", "False"])
+                    else:
+                        bx_prep.append(_build_capi_unbox_stmt(j, f"_bx_s_{name}", py_type, mojo_type, elem_type, "                "))
+                        fc_bx_prep.append(_build_capi_unbox_stmt(j, f"_bx_s_{name}", py_type, mojo_type, elem_type, "                ", ptr_mode=True))
+                        bx_call_args.append(f"_bx_s_{name}")
+                _fc_bx_call_args = [*bx_call_args, "types_ptr[unsafe_offset=14]"] if self._ptr_uses_vmath else bx_call_args
+                bx_ret_lines = [
+                    f"                var _bx_res = _ptr_{func_def.name}({', '.join(bx_call_args)})",
+                    *bx_keepalive,
+                ]
+                fc_bx_ret_lines = [
+                    f"                var _bx_res = _ptr_{func_def.name}({', '.join(_fc_bx_call_args)})",
+                    *bx_keepalive,
+                ]
+                if _ptr_has_canonical:
+                    bx_ret_lines.extend([
+                        "                if _bx_res[1] == -2:",
+                        f"                    return {context_name}[_bx_res[2]]",
+                    ])
+                    fc_bx_ret_lines.extend([
+                        "                if _bx_res[1] == -2:",
+                        "                    var _cp = pool_ptr[unsafe_offset=_bx_res[2]]",
+                        '                    _capi_incref(_cp)',
+                        "                    return _cp",
+                    ])
+                for j, (_, _, _, element) in enumerate(args):
+                    if element is None and use_origin_on_ptr and plan is not None and (j in plan.returned or _return_origin.UNKNOWN in plan.returned):
+                        bx_ret_lines.extend([
+                            f"                if _bx_res[1] == {j}:",
+                            f"                    return arg{j}",
+                        ])
+                        fc_bx_ret_lines.extend([
+                            f"                if _bx_res[1] == {j}:",
+                            f"                    var _ap = args_ptr[unsafe_offset={j}]",
+                            '                    _capi_incref(_ap)',
+                            "                    return _ap",
+                        ])
+                bx_ret_lines.append("                return PythonObject(_bx_res[0])")
+                fc_bx_ret_lines.append(self._box_return_ptr_block("_bx_res[0]", "                "))
+                capi_boxed_convs = bx_prep
+                fc_capi_boxed_convs = fc_bx_prep
+                capi_boxed_call = "\n".join(bx_ret_lines)
+                fc_boxed_call = "\n".join(fc_bx_ret_lines)
             wrapper_code = f"""def _pywrap_{func_def.name}({wrapper_args_def}) raises -> PythonObject:
     var _htp = _extract_hotloop_types({context_name}, {self.meta_idx})
     if _htp.valid:
@@ -8900,7 +9090,7 @@ def _fc_{func_def.name}(
     var _fc_tp_str_tp = types_ptr[unsafe_offset=3]
     var _ep0 = args_ptr[unsafe_offset=0]
     if _raw_ob_type_addr(_ep0) == _fc_tp_str_tp and _raw_unicode_is_compact_ascii(_ep0) and _raw_ascii_len(_ep0) == 0:
-        external_call["Py_IncRef", NoneType](_ep0)
+        _capi_incref(_ep0)
         return _ep0
     return _fc_slow_{func_def.name}(pool_ptr, ctx_obj, args_ptr, types_ptr, buf_mod, err_out)"""
                 else:
@@ -13260,6 +13450,29 @@ def _fc_{func_def.name}(
                     orig_lines_k.append(f"{bs_ind}                    {oslot} = -1")
                     orig_lines_32.append(f"{bs_ind}            {otag} = -1")
                     orig_lines_32.append(f"{bs_ind}            {oslot} = -1")
+                bs_b0_16 = self._next_tmp("_bs_b0_16")
+                bs_vec16 = self._next_tmp("_bs_v16")
+                bs_msk16 = self._next_tmp("_bs_m16")
+                bs_k16 = self._next_tmp("_bs_k16")
+                terms16 = [f"{bs_vec16}.eq({b})" for b in bs_simd["eq_bytes"]]
+                s_terms16 = [f"({bs_b0_16} == UInt8({b}))" for b in bs_simd["eq_bytes"]]
+                for lo_b, hi_b in bs_simd["ranges"]:
+                    span = hi_b - lo_b
+                    terms16.append(f"({bs_vec16} - {lo_b}).le({span})")
+                    if span >= 255:
+                        s_terms16.append("True")
+                    else:
+                        s_terms16.append(f"(({bs_b0_16} - UInt8({lo_b})) <= UInt8({span}))")
+                mask_expr16 = " | ".join(terms16)
+                scalar_trig16 = " or ".join(s_terms16) if s_terms16 else "False"
+                orig_lines_16k = []
+                orig_lines_16 = []
+                if self.origin_plan is not None and bb_v in self.origin_plan.tags:
+                    otag, oslot = self.origin_plan.reference(bb_v)
+                    orig_lines_16k.append(f"{bs_ind}                {otag} = -1")
+                    orig_lines_16k.append(f"{bs_ind}                {oslot} = -1")
+                    orig_lines_16.append(f"{bs_ind}            {otag} = -1")
+                    orig_lines_16.append(f"{bs_ind}            {oslot} = -1")
                 lines.extend([
                     f"{bs_ind}if ({idx_v} + 32) <= {lim_v}:",
                     f"{bs_ind}    var {bs_b0} = {sp_v}._ptr[unsafe_offset={sp_v}._start + {idx_v}]",
@@ -13279,6 +13492,7 @@ def _fc_{func_def.name}(
                     *orig_lines_32,
                     f"{bs_ind}        if {idx_v} >= {lim_v}:",
                     f"{bs_ind}            break",
+
                 ])
             w_digs = {v for v in (self.byte_ord_vars | self.unicode_ord_vars) if v not in self.guarded_ascii_digits and _opt_analysis._cond_guards_ascii_digit(node.test, v)}
             self.guarded_ascii_digits |= w_digs

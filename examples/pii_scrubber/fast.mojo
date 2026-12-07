@@ -981,6 +981,7 @@ struct _ByteBuf(Sized, Movable):
         self._ptr.unsafe_store[width=32](self._len, v)
         self._len += k
 
+
     @always_inline
     def write_bytes(mut self, p: UnsafePointer[UInt8, _], n: Int):
         if n <= 0:
@@ -1318,6 +1319,16 @@ def _capi_make_capsule(ptr: UnsafePointer[NoneType, MutAnyOrigin]) raises -> Pyt
         raise Error("MemoryError")
     return PythonObject(from_owned=cap)
 
+@always_inline
+def _capi_incref(p: PyObjectPtr):
+    if not p:
+        return
+    var rp = Pointer(to=p).unsafe_bitcast[UnsafePointer[UInt32, MutAnyOrigin]]()[]
+    var c = rp[unsafe_offset=0]
+    var n = c + 1
+    if n != 0:
+        rp[unsafe_offset=0] = n
+
 # --- hotloop module body ---
 comptime _ST_U8_0 = StaticTuple[UInt8, 100](0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 2, 3, 4, 0, 6, 7, 8, 9, 5, 2, 3, 4, 0, 1, 7, 8, 9, 5, 6, 3, 4, 0, 1, 2, 8, 9, 5, 6, 7, 4, 0, 1, 2, 3, 9, 5, 6, 7, 8, 5, 9, 8, 7, 6, 0, 4, 3, 2, 1, 6, 5, 9, 8, 7, 1, 0, 4, 3, 2, 7, 6, 5, 9, 8, 2, 1, 0, 4, 3, 8, 7, 6, 5, 9, 3, 2, 1, 0, 4, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0)
 comptime _ST_U8_1 = StaticTuple[UInt8, 80](0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1, 5, 7, 6, 2, 8, 3, 0, 9, 4, 5, 8, 0, 3, 7, 9, 6, 1, 4, 2, 8, 9, 1, 6, 0, 4, 3, 5, 2, 7, 9, 4, 5, 3, 1, 2, 6, 8, 7, 0, 4, 2, 8, 6, 5, 7, 3, 9, 0, 1, 2, 7, 9, 3, 8, 0, 6, 4, 1, 5, 7, 0, 4, 6, 9, 1, 3, 2, 5, 8)
@@ -1374,11 +1385,11 @@ def _fc_slow_scrub_pii(
         var _hotloop_origin_result = _native_return_origin_scrub_pii(text)
         if _hotloop_origin_result[1] == -2:
             var _cp = pool_ptr[unsafe_offset=_hotloop_origin_result[2]]
-            external_call["Py_IncRef", NoneType](_cp)
+            _capi_incref(_cp)
             return _cp
         if _hotloop_origin_result[1] == 0:
             var _ap = args_ptr[unsafe_offset=0]
-            external_call["Py_IncRef", NoneType](_ap)
+            _capi_incref(_ap)
             return _ap
         return _hotloop_origin_result[0]
     except e:
@@ -1395,7 +1406,7 @@ def _fc_scrub_pii(
     var _fc_tp_str_tp = types_ptr[unsafe_offset=3]
     var _ep0 = args_ptr[unsafe_offset=0]
     if _raw_ob_type_addr(_ep0) == _fc_tp_str_tp and _raw_unicode_is_compact_ascii(_ep0) and _raw_ascii_len(_ep0) == 0:
-        external_call["Py_IncRef", NoneType](_ep0)
+        _capi_incref(_ep0)
         return _ep0
     return _fc_slow_scrub_pii(pool_ptr, ctx_obj, args_ptr, types_ptr, buf_mod, err_out)
 
@@ -1635,8 +1646,8 @@ def _native_scrub_pii(text: _ByteSpan) raises -> String:
                 var candidate: _ByteSpan = text.subspan(i, (i + 10))
                 var boundary_after: Bool = True
                 if not (((i + 10) == n)):
-                    var _cse_ord_5: Int = text.get_ord_unchecked((i + 10))
-                    boundary_after = (not (((_cse_ord_5 >= 65) and (_cse_ord_5 <= 90)) or ((_cse_ord_5 >= 48) and (_cse_ord_5 <= 57))))
+                    var _cse_ord_9: Int = text.get_ord_unchecked((i + 10))
+                    boundary_after = (not (((_cse_ord_9 >= 65) and (_cse_ord_9 <= 90)) or ((_cse_ord_9 >= 48) and (_cse_ord_9 <= 57))))
                 if (boundary_after and _py_bool(_bs_check_pan(candidate))):
                     result.write_lit('[REDACTED_PAN]'.as_bytes().unsafe_ptr(), 14)
                     i += 10
@@ -1644,8 +1655,8 @@ def _native_scrub_pii(text: _ByteSpan) raises -> String:
         var is_num_start: Bool = (((ch >= 48) and (ch <= 57)) or ((ch == 43) and ((i + 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57)))
         var boundary_before: Bool = True
         if not ((i == 0)):
-            var _cse_ord_6: Int = text.get_ord_unchecked((i - 1))
-            boundary_before = (not (((_cse_ord_6 >= 65) and (_cse_ord_6 <= 90)) or ((_cse_ord_6 >= 97) and (_cse_ord_6 <= 122)) or ((_cse_ord_6 >= 48) and (_cse_ord_6 <= 57))))
+            var _cse_ord_10: Int = text.get_ord_unchecked((i - 1))
+            boundary_before = (not (((_cse_ord_10 >= 65) and (_cse_ord_10 <= 90)) or ((_cse_ord_10 >= 97) and (_cse_ord_10 <= 122)) or ((_cse_ord_10 >= 48) and (_cse_ord_10 <= 57))))
         if (is_num_start and boundary_before):
             var start_idx: Int = i
             _rl_cnt_digits = 0
@@ -1665,8 +1676,8 @@ def _native_scrub_pii(text: _ByteSpan) raises -> String:
             var candidate_num: _ByteSpan = text.subspan(start_idx, i)
             var boundary_after_num: Bool = True
             if not ((i == n)):
-                var _cse_ord_7: Int = text.get_ord_unchecked(i)
-                boundary_after_num = (not (((_cse_ord_7 >= 65) and (_cse_ord_7 <= 90)) or ((_cse_ord_7 >= 97) and (_cse_ord_7 <= 122)) or ((_cse_ord_7 >= 48) and (_cse_ord_7 <= 57))))
+                var _cse_ord_11: Int = text.get_ord_unchecked(i)
+                boundary_after_num = (not (((_cse_ord_11 >= 65) and (_cse_ord_11 <= 90)) or ((_cse_ord_11 >= 97) and (_cse_ord_11 <= 122)) or ((_cse_ord_11 >= 48) and (_cse_ord_11 <= 57))))
             if (boundary_after_num and _py_bool(_ptr_check_luhn(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
                 result.write_lit('[REDACTED_CC]'.as_bytes().unsafe_ptr(), 13)
             elif (boundary_after_num and _py_bool(_ptr_check_verhoeff(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
@@ -1721,8 +1732,8 @@ def _native_return_origin_scrub_pii(text: _ByteSpan) raises -> Tuple[PyObjectPtr
                 var candidate: _ByteSpan = text.subspan(i, (i + 10))
                 var boundary_after: Bool = True
                 if not (((i + 10) == n)):
-                    var _cse_ord_5: Int = text.get_ord_unchecked((i + 10))
-                    boundary_after = (not (((_cse_ord_5 >= 65) and (_cse_ord_5 <= 90)) or ((_cse_ord_5 >= 48) and (_cse_ord_5 <= 57))))
+                    var _cse_ord_9: Int = text.get_ord_unchecked((i + 10))
+                    boundary_after = (not (((_cse_ord_9 >= 65) and (_cse_ord_9 <= 90)) or ((_cse_ord_9 >= 48) and (_cse_ord_9 <= 57))))
                 if (boundary_after and _py_bool(_bs_check_pan(candidate))):
                     if result.is_empty():
                         _hotloop_origin_1 = -2
@@ -1736,8 +1747,8 @@ def _native_return_origin_scrub_pii(text: _ByteSpan) raises -> Tuple[PyObjectPtr
         var is_num_start: Bool = (((ch >= 48) and (ch <= 57)) or ((ch == 43) and ((i + 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57)))
         var boundary_before: Bool = True
         if not ((i == 0)):
-            var _cse_ord_6: Int = text.get_ord_unchecked((i - 1))
-            boundary_before = (not (((_cse_ord_6 >= 65) and (_cse_ord_6 <= 90)) or ((_cse_ord_6 >= 97) and (_cse_ord_6 <= 122)) or ((_cse_ord_6 >= 48) and (_cse_ord_6 <= 57))))
+            var _cse_ord_10: Int = text.get_ord_unchecked((i - 1))
+            boundary_before = (not (((_cse_ord_10 >= 65) and (_cse_ord_10 <= 90)) or ((_cse_ord_10 >= 97) and (_cse_ord_10 <= 122)) or ((_cse_ord_10 >= 48) and (_cse_ord_10 <= 57))))
         if (is_num_start and boundary_before):
             var start_idx: Int = i
             _rl_cnt_digits = 0
@@ -1769,8 +1780,8 @@ def _native_return_origin_scrub_pii(text: _ByteSpan) raises -> Tuple[PyObjectPtr
             _hotloop_origin_0_item = _hotloop_origin_index_6
             var boundary_after_num: Bool = True
             if not ((i == n)):
-                var _cse_ord_7: Int = text.get_ord_unchecked(i)
-                boundary_after_num = (not (((_cse_ord_7 >= 65) and (_cse_ord_7 <= 90)) or ((_cse_ord_7 >= 97) and (_cse_ord_7 <= 122)) or ((_cse_ord_7 >= 48) and (_cse_ord_7 <= 57))))
+                var _cse_ord_11: Int = text.get_ord_unchecked(i)
+                boundary_after_num = (not (((_cse_ord_11 >= 65) and (_cse_ord_11 <= 90)) or ((_cse_ord_11 >= 97) and (_cse_ord_11 <= 122)) or ((_cse_ord_11 >= 48) and (_cse_ord_11 <= 57))))
             if (boundary_after_num and _py_bool(_ptr_check_luhn(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
                 if result.is_empty():
                     _hotloop_origin_1 = -2

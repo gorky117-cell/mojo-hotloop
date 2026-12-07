@@ -267,6 +267,12 @@ def _is_str_ann(ann: Optional[ast.expr]) -> bool:
     )
 
 
+def _is_fixed_scalar_ann(ann: Optional[ast.expr]) -> bool:
+    return (isinstance(ann, ast.Name) and ann.id in ("int", "float", "bool", "str")) or (
+        isinstance(ann, ast.Constant) and ann.value in ("int", "float", "bool", "str")
+    )
+
+
 def _is_coll_ann(ann: Optional[ast.expr]) -> bool:
     if isinstance(ann, ast.Name) and ann.id in ("list", "dict", "set"):
         return True
@@ -296,11 +302,15 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
 
     has_loop = False
     heavy_loop = False
+    all_fixed_scalar = False
     try:
         src = textwrap.dedent(inspect.getsource(fn))
         tree = ast.parse(src)
         fdef = next((n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)), None)
         if fdef is not None:
+            if fdef.args.vararg is None and fdef.args.kwarg is None:
+                _all_params = list(getattr(fdef.args, "posonlyargs", ())) + list(fdef.args.args) + list(fdef.args.kwonlyargs)
+                all_fixed_scalar = all(_is_fixed_scalar_ann(a.annotation) for a in _all_params)
             def _walk_loop(stmts, depth):
                 nonlocal has_loop, heavy_loop
                 for st in stmts:
@@ -351,7 +361,9 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
     except Exception:
         return False, 16, 1_000_000_000, -1
 
-    if heavy_loop:
+    if all_fixed_scalar:
+        res = (False, -1, -1, -1)
+    elif heavy_loop:
         res = (False, 4, 8, -1)
     elif has_loop:
         res = (False, 4, 32, -1)

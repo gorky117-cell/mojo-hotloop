@@ -819,6 +819,7 @@ struct _ByteBuf(Sized, Movable):
         self._ptr.unsafe_store[width=32](self._len, v)
         self._len += k
 
+
     @always_inline
     def write_bytes(mut self, p: UnsafePointer[UInt8, _], n: Int):
         if n <= 0:
@@ -1156,6 +1157,16 @@ def _capi_make_capsule(ptr: UnsafePointer[NoneType, MutAnyOrigin]) raises -> Pyt
         raise Error("MemoryError")
     return PythonObject(from_owned=cap)
 
+@always_inline
+def _capi_incref(p: PyObjectPtr):
+    if not p:
+        return
+    var rp = Pointer(to=p).unsafe_bitcast[UnsafePointer[UInt32, MutAnyOrigin]]()[]
+    var c = rp[unsafe_offset=0]
+    var n = c + 1
+    if n != 0:
+        rp[unsafe_offset=0] = n
+
 # --- hotloop module body ---
 # Python-only entries: 
 @export
@@ -1204,7 +1215,7 @@ def _fc_clean_pdf_text(
         var _hotloop_origin_result = _native_return_origin_clean_pdf_text(text)
         if _hotloop_origin_result[1] == -2:
             var _cp = pool_ptr[unsafe_offset=_hotloop_origin_result[2]]
-            external_call["Py_IncRef", NoneType](_cp)
+            _capi_incref(_cp)
             return _cp
         return _hotloop_origin_result[0]
     except e:
@@ -1245,15 +1256,15 @@ def _native_clean_pdf_text(text: _ByteSpan) raises -> String:
                     break
         var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
         if ((ch == 45) and ((i + 1) < n)):
-            var _cse_ord_5: Int = text.get_ord_unchecked((i + 1))
-            if ((_cse_ord_5 == 10) or (_cse_ord_5 == 13)):
+            var _cse_ord_9: Int = text.get_ord_unchecked((i + 1))
+            if ((_cse_ord_9 == 10) or (_cse_ord_9 == 13)):
                 if (i > 0):
-                    var _cse_ord_6: Int = text.get_ord_unchecked((i - 1))
-                    if (((_cse_ord_6 >= 97) and (_cse_ord_6 <= 122)) or ((_cse_ord_6 >= 65) and (_cse_ord_6 <= 90))):
+                    var _cse_ord_10: Int = text.get_ord_unchecked((i - 1))
+                    if (((_cse_ord_10 >= 97) and (_cse_ord_10 <= 122)) or ((_cse_ord_10 >= 65) and (_cse_ord_10 <= 90))):
                         i += 1
                         while (i < n):
-                            var _cse_ord_7: Int = text.get_ord_unchecked(i)
-                            if not (((_cse_ord_7 == 10) or (_cse_ord_7 == 13) or (_cse_ord_7 == 32) or (_cse_ord_7 == 9))):
+                            var _cse_ord_11: Int = text.get_ord_unchecked(i)
+                            if not (((_cse_ord_11 == 10) or (_cse_ord_11 == 13) or (_cse_ord_11 == 32) or (_cse_ord_11 == 9))):
                                 break
                             i += 1
                         continue
@@ -1261,8 +1272,8 @@ def _native_clean_pdf_text(text: _ByteSpan) raises -> String:
             result.write_byte2(UInt8(10), UInt8(10))
             i += 1
             while (i < n):
-                var _cse_ord_8: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_8 == 32) or (_cse_ord_8 == 9) or (_cse_ord_8 == 10) or (_cse_ord_8 == 13))):
+                var _cse_ord_12: Int = text.get_ord_unchecked(i)
+                if not (((_cse_ord_12 == 32) or (_cse_ord_12 == 9) or (_cse_ord_12 == 10) or (_cse_ord_12 == 13))):
                     break
                 i += 1
             continue
@@ -1278,16 +1289,16 @@ def _native_clean_pdf_text(text: _ByteSpan) raises -> String:
             result.write_byte(UInt8(32))
             i += 1
             while (i < n):
-                var _cse_ord_9: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_9 == 32) or (_cse_ord_9 == 9))):
+                var _cse_ord_13: Int = text.get_ord_unchecked(i)
+                if not (((_cse_ord_13 == 32) or (_cse_ord_13 == 9))):
                     break
                 i += 1
             continue
         if (ch == 10):
             var nl_count: Int = 0
             while (i < n):
-                var _cse_ord_10: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_10 == 10) or (_cse_ord_10 == 13))):
+                var _cse_ord_14: Int = text.get_ord_unchecked(i)
+                if not (((_cse_ord_14 == 10) or (_cse_ord_14 == 13))):
                     break
                 if (Int(text._ptr[unsafe_offset=text._start + i]) == 10):
                     nl_count = _checked_add(nl_count, 1)
@@ -1335,15 +1346,15 @@ def _native_return_origin_clean_pdf_text(text: _ByteSpan) raises -> Tuple[PyObje
                     break
         var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
         if ((ch == 45) and ((i + 1) < n)):
-            var _cse_ord_5: Int = text.get_ord_unchecked((i + 1))
-            if ((_cse_ord_5 == 10) or (_cse_ord_5 == 13)):
+            var _cse_ord_9: Int = text.get_ord_unchecked((i + 1))
+            if ((_cse_ord_9 == 10) or (_cse_ord_9 == 13)):
                 if (i > 0):
-                    var _cse_ord_6: Int = text.get_ord_unchecked((i - 1))
-                    if (((_cse_ord_6 >= 97) and (_cse_ord_6 <= 122)) or ((_cse_ord_6 >= 65) and (_cse_ord_6 <= 90))):
+                    var _cse_ord_10: Int = text.get_ord_unchecked((i - 1))
+                    if (((_cse_ord_10 >= 97) and (_cse_ord_10 <= 122)) or ((_cse_ord_10 >= 65) and (_cse_ord_10 <= 90))):
                         i += 1
                         while (i < n):
-                            var _cse_ord_7: Int = text.get_ord_unchecked(i)
-                            if not (((_cse_ord_7 == 10) or (_cse_ord_7 == 13) or (_cse_ord_7 == 32) or (_cse_ord_7 == 9))):
+                            var _cse_ord_11: Int = text.get_ord_unchecked(i)
+                            if not (((_cse_ord_11 == 10) or (_cse_ord_11 == 13) or (_cse_ord_11 == 32) or (_cse_ord_11 == 9))):
                                 break
                             i += 1
                         continue
@@ -1357,8 +1368,8 @@ def _native_return_origin_clean_pdf_text(text: _ByteSpan) raises -> Tuple[PyObje
             result.write_byte2(UInt8(10), UInt8(10))
             i += 1
             while (i < n):
-                var _cse_ord_8: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_8 == 32) or (_cse_ord_8 == 9) or (_cse_ord_8 == 10) or (_cse_ord_8 == 13))):
+                var _cse_ord_12: Int = text.get_ord_unchecked(i)
+                if not (((_cse_ord_12 == 32) or (_cse_ord_12 == 9) or (_cse_ord_12 == 10) or (_cse_ord_12 == 13))):
                     break
                 i += 1
             continue
@@ -1380,16 +1391,16 @@ def _native_return_origin_clean_pdf_text(text: _ByteSpan) raises -> Tuple[PyObje
             result.write_byte(UInt8(32))
             i += 1
             while (i < n):
-                var _cse_ord_9: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_9 == 32) or (_cse_ord_9 == 9))):
+                var _cse_ord_13: Int = text.get_ord_unchecked(i)
+                if not (((_cse_ord_13 == 32) or (_cse_ord_13 == 9))):
                     break
                 i += 1
             continue
         if (ch == 10):
             var nl_count: Int = 0
             while (i < n):
-                var _cse_ord_10: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_10 == 10) or (_cse_ord_10 == 13))):
+                var _cse_ord_14: Int = text.get_ord_unchecked(i)
+                if not (((_cse_ord_14 == 10) or (_cse_ord_14 == 13))):
                     break
                 if (Int(text._ptr[unsafe_offset=text._start + i]) == 10):
                     nl_count = _checked_add(nl_count, 1)

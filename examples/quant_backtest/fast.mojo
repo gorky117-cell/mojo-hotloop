@@ -238,6 +238,16 @@ def _capi_make_capsule(ptr: UnsafePointer[NoneType, MutAnyOrigin]) raises -> Pyt
         raise Error("MemoryError")
     return PythonObject(from_owned=cap)
 
+@always_inline
+def _capi_incref(p: PyObjectPtr):
+    if not p:
+        return
+    var rp = Pointer(to=p).unsafe_bitcast[UnsafePointer[UInt32, MutAnyOrigin]]()[]
+    var c = rp[unsafe_offset=0]
+    var n = c + 1
+    if n != 0:
+        rp[unsafe_offset=0] = n
+
 # --- hotloop module body ---
 # Python-only entries: 
 @export
@@ -300,11 +310,11 @@ def _fc_stateful_trailing_backtest(
         var _hotloop_origin_result = _native_return_origin_stateful_trailing_backtest(ticks, start_price, stop_pct, fee_rate)
         if _hotloop_origin_result[1] == -2:
             var _cp = pool_ptr[unsafe_offset=_hotloop_origin_result[2]]
-            external_call["Py_IncRef", NoneType](_cp)
+            _capi_incref(_cp)
             return _cp
         if _hotloop_origin_result[1] == 1:
             var _ap = args_ptr[unsafe_offset=1]
-            external_call["Py_IncRef", NoneType](_ap)
+            _capi_incref(_ap)
             return _ap
         var _res = _hotloop_origin_result[0]
         var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)
