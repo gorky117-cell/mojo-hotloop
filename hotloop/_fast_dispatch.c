@@ -106,7 +106,7 @@ typedef struct {
     PyObject **guard_bdicts;
     PyObject **guard_funcs;
     Py_ssize_t n_guard_bdicts;
-    int64_t type_ptrs[13];
+    int64_t type_ptrs[14];
 
     char strict_flag;
     char force_native;
@@ -247,6 +247,11 @@ static PyObject *g_str_reason_obj = NULL;
 
 static PyObject *g_set_truthy = NULL;
 static PyObject *g_set_falsy = NULL;
+
+static PyObject *g_np_mod_cached = NULL;
+static PyObject *g_np_f64_cls = NULL;
+static PyObject *g_np_i64_cls = NULL;
+static PyObject *g_np_bool_cls = NULL;
 
 static int g_tsc_guard_enabled = 0;
 
@@ -496,6 +501,61 @@ hl_materialize_slice_list_n(PyObject *const *srcs, int64_t cnt, const int64_t *b
         PyList_SET_ITEM(out, k, sub);
     }
     return out;
+}
+
+static PyObject *
+hl_box_numpy_scalar(int64_t kind, int64_t raw_bits)
+{
+    PyObject *mods = PyImport_GetModuleDict();
+    PyObject *np_mod = mods ? PyDict_GetItemWithError(mods, g_str_numpy) : NULL;
+    if (!np_mod) {
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+        }
+        return NULL;
+    }
+    if (HL_UNLIKELY(np_mod != g_np_mod_cached || !g_np_f64_cls || !g_np_i64_cls || !g_np_bool_cls)) {
+        PyObject *f64 = PyObject_GetAttrString(np_mod, "float64");
+        PyObject *i64 = PyObject_GetAttrString(np_mod, "int64");
+        PyObject *bl = PyObject_GetAttrString(np_mod, "bool_");
+        if (!f64 || !i64 || !bl) {
+            Py_XDECREF(f64);
+            Py_XDECREF(i64);
+            Py_XDECREF(bl);
+            if (PyErr_Occurred()) {
+                PyErr_Clear();
+            }
+            return NULL;
+        }
+        Py_XSETREF(g_np_mod_cached, Py_NewRef(np_mod));
+        Py_XSETREF(g_np_f64_cls, f64);
+        Py_XSETREF(g_np_i64_cls, i64);
+        Py_XSETREF(g_np_bool_cls, bl);
+    }
+    if (kind == 0) {
+        double dv;
+        memcpy(&dv, &raw_bits, sizeof(double));
+        PyObject *py_val = PyFloat_FromDouble(dv);
+        if (!py_val) {
+            return NULL;
+        }
+        PyObject *res = PyObject_CallOneArg(g_np_f64_cls, py_val);
+        Py_DECREF(py_val);
+        return res;
+    }
+    if (kind == 1) {
+        PyObject *py_val = PyLong_FromLongLong((long long)raw_bits);
+        if (!py_val) {
+            return NULL;
+        }
+        PyObject *res = PyObject_CallOneArg(g_np_i64_cls, py_val);
+        Py_DECREF(py_val);
+        return res;
+    }
+    if (kind == 2) {
+        return PyObject_CallOneArg(g_np_bool_cls, raw_bits ? Py_True : Py_False);
+    }
+    return NULL;
 }
 
 static PyObject *
@@ -1449,6 +1509,7 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     d->type_ptrs[10] = (int64_t)(uintptr_t)&hl_unicode_raw;
     d->type_ptrs[11] = (int64_t)(uintptr_t)&hl_materialize_slice_list_1;
     d->type_ptrs[12] = (int64_t)(uintptr_t)&hl_materialize_slice_list_n;
+    d->type_ptrs[13] = (int64_t)(uintptr_t)&hl_box_numpy_scalar;
     d->has_ndarray_type = d->nd_cls != NULL;
     d->prepared = 0;
     d->watchers_armed = 0;
@@ -1503,6 +1564,10 @@ fastdispatch_free(void *m)
     Py_CLEAR(g_str_reason_obj);
     Py_CLEAR(g_set_truthy);
     Py_CLEAR(g_set_falsy);
+    Py_CLEAR(g_np_mod_cached);
+    Py_CLEAR(g_np_f64_cls);
+    Py_CLEAR(g_np_i64_cls);
+    Py_CLEAR(g_np_bool_cls);
 }
 
 static struct PyModuleDef fastdispatchmodule = {

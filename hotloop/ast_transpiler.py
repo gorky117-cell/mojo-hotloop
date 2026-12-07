@@ -5886,8 +5886,15 @@ def _np_ptr_has_unsafe_ops(
             if expr_tainted(node.operand):
                 return True
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
-            if node.func.id in ("min", "max") and any(expr_tainted(a) for a in node.args):
-                return True
+            if node.func.id in ("min", "max"):
+                if len(node.args) >= 2 and not node.keywords and any(expr_tainted(a) for a in node.args):
+                    if plan is None:
+                        return True
+                    t0 = plan.expression_type(node.args[0])
+                    if t0 not in ("int", "float", "bool") or any(plan.expression_type(a) != t0 for a in node.args[1:]):
+                        return True
+                elif any(expr_tainted(a) for a in node.args):
+                    return True
             if node.func.id in known_funcs and any(expr_tainted(a) for a in node.args):
                 return True
     return False
@@ -6259,6 +6266,7 @@ class MojoASTTranspiler:
         self.ptr_np_tracking: bool = False
         self.ptr_np_prefix: str = ""
         self.ptr_np_vars: Set[str] = set()
+        self.ptr_np_call_exprs: Dict[int, str] = {}
         self.static_tuple_lists: Dict[str, Tuple[str, int, ast.List]] = {}
         self.static_tuple_lens: Dict[str, int] = {}
         self.ptr_single_arg_funcs: Dict[str, str] = {}
@@ -6606,6 +6614,8 @@ class MojoASTTranspiler:
                 acc = self._or_np_expr(acc, self._emit_is_np(val))
             return acc
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if id(node) in self.ptr_np_call_exprs:
+                return self.ptr_np_call_exprs[id(node)]
             if node.func.id == "abs" and len(node.args) == 1:
                 return self._emit_is_np(node.args[0])
             if (
@@ -7657,6 +7667,7 @@ class MojoASTTranspiler:
         self.cse_ord_map = {}
         self._proven_safe_int_depth = 0
         self._tmp_counter = 0
+        self.ptr_np_call_exprs = {}
         self.dp_plan = None
         self.dp_stack_mode = False
         self.dp_stack_size = 128
@@ -8445,16 +8456,47 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 f'                    return _buf_mod.box_numpy_scalar("{ret_mojo_type}", PythonObject(_ptr_res[0]))',
                 "                return PythonObject(_ptr_res[0])",
             ])
-            fc_ptr_ret_lines.extend([
-                "                if _ptr_res[3]:",
-                '                    var _buf_mod = Python.import_module("hotloop._buffer")',
-                f'                    var _bx = _buf_mod.box_numpy_scalar("{ret_mojo_type}", PythonObject(_ptr_res[0]))',
-                "                    var _bxp = _bx._obj_ptr",
-                '                    external_call["Py_IncRef", NoneType](_bxp)',
-                "                    _ = _bx^",
-                "                    return _bxp",
-                self._box_return_ptr_block("_ptr_res[0]", "                "),
-            ])
+            if ret_mojo_type in ("Float64", "Int", "Bool"):
+                if ret_mojo_type == "Float64":
+                    np_kind_lit = 0
+                    bits_line = "                        var _bx_bits = Pointer(to=_bx_v).unsafe_bitcast[Int]()[]"
+                elif ret_mojo_type == "Int":
+                    np_kind_lit = 1
+                    bits_line = "                        var _bx_bits = _bx_v"
+                else:
+                    np_kind_lit = 2
+                    bits_line = "                        var _bx_bits = 1 if _bx_v else 0"
+                fc_ptr_ret_lines.extend([
+                    "                if _ptr_res[3]:",
+                    "                    var _box_addr = types_ptr[unsafe_offset=13]",
+                    "                    if _box_addr != 0:",
+                    "                        var _bx_v = _ptr_res[0]",
+                    bits_line,
+                    '                        var _box_fn = Pointer(to=_box_addr).unsafe_bitcast[def(Int, Int) thin abi("C") -> PyObjectPtr]()[]',
+                    f"                        var _bxp = _box_fn({np_kind_lit}, _bx_bits)",
+                    "                        if not _bxp:",
+                    '                            external_call["PyErr_Clear", NoneType]()',
+                    '                            raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar boxing failed")',
+                    "                        return _bxp",
+                    '                    var _buf_mod = Python.import_module("hotloop._buffer")',
+                    f'                    var _bx = _buf_mod.box_numpy_scalar("{ret_mojo_type}", PythonObject(_ptr_res[0]))',
+                    "                    var _bxp = _bx._obj_ptr",
+                    '                    external_call["Py_IncRef", NoneType](_bxp)',
+                    "                    _ = _bx^",
+                    "                    return _bxp",
+                    self._box_return_ptr_block("_ptr_res[0]", "                "),
+                ])
+            else:
+                fc_ptr_ret_lines.extend([
+                    "                if _ptr_res[3]:",
+                    '                    var _buf_mod = Python.import_module("hotloop._buffer")',
+                    f'                    var _bx = _buf_mod.box_numpy_scalar("{ret_mojo_type}", PythonObject(_ptr_res[0]))',
+                    "                    var _bxp = _bx._obj_ptr",
+                    '                    external_call["Py_IncRef", NoneType](_bxp)',
+                    "                    _ = _bx^",
+                    "                    return _bxp",
+                    self._box_return_ptr_block("_ptr_res[0]", "                "),
+                ])
 
             capi_boxed_convs = [
                 _build_capi_unbox_stmt(j, name, py_type, mojo_type, elem_type, "                ")
@@ -13823,6 +13865,17 @@ def _fc_{func_def.name}(
                         val0 = self._coerce_typed_val(raw_vals[0], raw_ts[0], mm_t)
                         b0 = f"{val0}^" if (raw_vals[0] in self._owned_tmps and val0 == raw_vals[0]) else (f"{val0}.copy()" if (mm_t == "String" and isinstance(node.args[0], ast.Name) and raw_ts[0] == "String") else val0)
                         self._pre_stmt_lines.append(f"{ind_m}var {best_v}: {mm_t} = {b0}")
+                        track_np_mm = bool(self.ptr_np_tracking and key_arg is None and mm_t in ("Int", "Float64", "Bool"))
+                        best_np_v = ""
+                        arg_np_exprs: List[str] = []
+                        if track_np_mm:
+                            arg_np_exprs = [self._emit_is_np(a) for a in node.args]
+                            if any(e != "False" for e in arg_np_exprs):
+                                best_np_v = self._next_tmp(f"_{fn_name}_np")
+                                self._pre_stmt_lines.append(f"{ind_m}var {best_np_v}: Bool = {arg_np_exprs[0]}")
+                                self.ptr_np_call_exprs[id(node)] = best_np_v
+                            else:
+                                track_np_mm = False
                         if mm_t == "String":
                             self._owned_tmps.add(best_v)
                         self.var_types[best_v] = mm_t
@@ -13835,7 +13888,7 @@ def _fc_{func_def.name}(
                             key_t = kt_inf if kt_inf in ("Int", "Float64", "Bool", "String") else "Int"
                             k0b = f"{k0}^" if k0 in self._owned_tmps else k0
                             self._pre_stmt_lines.append(f"{ind_m}var {best_kv}: {key_t} = {k0b}")
-                        for a_n, a_raw, a_rt in zip(node.args[1:], raw_vals[1:], raw_ts[1:]):
+                        for a_idx, (a_n, a_raw, a_rt) in enumerate(zip(node.args[1:], raw_vals[1:], raw_ts[1:]), start=1):
                             cand_v = self._next_tmp(f"_{fn_name}_c")
                             vc = self._coerce_typed_val(a_raw, a_rt, mm_t)
                             cb = f"{vc}^" if (a_raw in self._owned_tmps and vc == a_raw) else (f"{vc}.copy()" if (mm_t == "String" and isinstance(a_n, ast.Name) and a_rt == "String") else vc)
@@ -13856,6 +13909,8 @@ def _fc_{func_def.name}(
                                 cmp_s = self._cmp_lt_gt(cand_v, best_v, op_sym, mm_t)
                                 self._pre_stmt_lines.append(f"{ind_m}if {cmp_s}:")
                                 self._pre_stmt_lines.append(f"{ind_m}    {best_v} = {cand_v}{mv_m}")
+                                if track_np_mm:
+                                    self._pre_stmt_lines.append(f"{ind_m}    {best_np_v} = {arg_np_exprs[a_idx]}")
                         return best_v
                     arg0 = node.args[0]
                     mm_t = self._infer_expr_mojo_type(node) or "Int"
