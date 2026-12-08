@@ -413,11 +413,25 @@ def _capi_unbox_float_buf_ptr(
         hp = List[Float64](capacity=n)
         hp.resize(unsafe_uninit_length=n)
         dst = hp.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]()
-    for i in range(n):
+    var i: Int = 0
+    while i + 4 <= n:
+        var p0 = items[unsafe_offset=i]
+        var p1 = items[unsafe_offset=i + 1]
+        var p2 = items[unsafe_offset=i + 2]
+        var p3 = items[unsafe_offset=i + 3]
+        if ((_raw_ob_type_addr(p0) ^ float_tp) | (_raw_ob_type_addr(p1) ^ float_tp) | (_raw_ob_type_addr(p2) ^ float_tp) | (_raw_ob_type_addr(p3) ^ float_tp)) != 0:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        dst[unsafe_offset=i] = Pointer(to=p0).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        dst[unsafe_offset=i + 1] = Pointer(to=p1).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        dst[unsafe_offset=i + 2] = Pointer(to=p2).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        dst[unsafe_offset=i + 3] = Pointer(to=p3).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        i += 4
+    while i < n:
         var item = items[unsafe_offset=i]
         if _raw_ob_type_addr(item) != float_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
         dst[unsafe_offset=i] = Pointer(to=item).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        i += 1
     return dst.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
 
 @always_inline
@@ -473,14 +487,14 @@ def _pywrap_accumulate_haversine_distance(_hotloop_origin_context: PythonObject,
                     return _hotloop_origin_context[_ptr_res[2]]
                 return PythonObject(_ptr_res[0])
             elif _plen_lats == -1 and _plen_lons == -1:
-                var _bx_st_lats = stack_allocation[128, Float64]()
+                var _bx_st_lats = stack_allocation[256, Float64]()
                 var _bx_hp_lats = List[Float64]()
                 var _bx_len_lats: Int = 0
-                var _bx_ptr_lats = _capi_unbox_float_buf_ptr(arg0._obj_ptr, _htp.list_tp, _htp.float_tp, _bx_st_lats.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_lats, _bx_len_lats)
-                var _bx_st_lons = stack_allocation[128, Float64]()
+                var _bx_ptr_lats = _capi_unbox_float_buf_ptr(arg0._obj_ptr, _htp.list_tp, _htp.float_tp, _bx_st_lats.unsafe_origin_cast[MutAnyOrigin](), 256, _bx_hp_lats, _bx_len_lats)
+                var _bx_st_lons = stack_allocation[256, Float64]()
                 var _bx_hp_lons = List[Float64]()
                 var _bx_len_lons: Int = 0
-                var _bx_ptr_lons = _capi_unbox_float_buf_ptr(arg1._obj_ptr, _htp.list_tp, _htp.float_tp, _bx_st_lons.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_lons, _bx_len_lons)
+                var _bx_ptr_lons = _capi_unbox_float_buf_ptr(arg1._obj_ptr, _htp.list_tp, _htp.float_tp, _bx_st_lons.unsafe_origin_cast[MutAnyOrigin](), 256, _bx_hp_lons, _bx_len_lons)
                 var _bx_res = _ptr_accumulate_haversine_distance(_bx_ptr_lats, _bx_len_lats, False, _bx_ptr_lons, _bx_len_lons, False)
                 _ = _bx_hp_lats
                 _ = _bx_hp_lons
@@ -525,6 +539,28 @@ def _fc_accumulate_haversine_distance(
         var _fc_tp_array_tp = types_ptr[unsafe_offset=5]
         var _fc_tp_mv_tp = types_ptr[unsafe_offset=6]
         var _fc_tp_ndarray_tp = types_ptr[unsafe_offset=7]
+        if _raw_ob_type_addr(args_ptr[unsafe_offset=0]) == _fc_tp_list_tp and _raw_ob_type_addr(args_ptr[unsafe_offset=1]) == _fc_tp_list_tp:
+            var _bx_st_lats = stack_allocation[256, Float64]()
+            var _bx_hp_lats = List[Float64]()
+            var _bx_len_lats: Int = 0
+            var _bx_ptr_lats = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=0], _fc_tp_list_tp, _fc_tp_float_tp, _bx_st_lats.unsafe_origin_cast[MutAnyOrigin](), 256, _bx_hp_lats, _bx_len_lats)
+            var _bx_st_lons = stack_allocation[256, Float64]()
+            var _bx_hp_lons = List[Float64]()
+            var _bx_len_lons: Int = 0
+            var _bx_ptr_lons = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=1], _fc_tp_list_tp, _fc_tp_float_tp, _bx_st_lons.unsafe_origin_cast[MutAnyOrigin](), 256, _bx_hp_lons, _bx_len_lons)
+            var _bx_res = _ptr_accumulate_haversine_distance(_bx_ptr_lats, _bx_len_lats, False, _bx_ptr_lons, _bx_len_lons, False, types_ptr[unsafe_offset=14])
+            _ = _bx_hp_lats
+            _ = _bx_hp_lons
+            if _bx_res[1] == -2:
+                var _cp = pool_ptr[unsafe_offset=_bx_res[2]]
+                _capi_incref(_cp)
+                return _cp
+            var _res = _bx_res[0]
+            var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)
+            if not _fp:
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("MemoryError")
+            return _fp
         var _pb_lats = _PyCBuffer()
         var _plen_lats: Int = -1
         var _pnp_lats: Bool = False
@@ -545,28 +581,6 @@ def _fc_accumulate_haversine_distance(
                     _capi_incref(_cp)
                     return _cp
                 var _res = _ptr_res[0]
-                var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)
-                if not _fp:
-                    external_call["PyErr_Clear", NoneType]()
-                    raise Error("MemoryError")
-                return _fp
-            elif _plen_lats == -1 and _plen_lons == -1:
-                var _bx_st_lats = stack_allocation[128, Float64]()
-                var _bx_hp_lats = List[Float64]()
-                var _bx_len_lats: Int = 0
-                var _bx_ptr_lats = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=0], _fc_tp_list_tp, _fc_tp_float_tp, _bx_st_lats.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_lats, _bx_len_lats)
-                var _bx_st_lons = stack_allocation[128, Float64]()
-                var _bx_hp_lons = List[Float64]()
-                var _bx_len_lons: Int = 0
-                var _bx_ptr_lons = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=1], _fc_tp_list_tp, _fc_tp_float_tp, _bx_st_lons.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_lons, _bx_len_lons)
-                var _bx_res = _ptr_accumulate_haversine_distance(_bx_ptr_lats, _bx_len_lats, False, _bx_ptr_lons, _bx_len_lons, False, types_ptr[unsafe_offset=14])
-                _ = _bx_hp_lats
-                _ = _bx_hp_lons
-                if _bx_res[1] == -2:
-                    var _cp = pool_ptr[unsafe_offset=_bx_res[2]]
-                    _capi_incref(_cp)
-                    return _cp
-                var _res = _bx_res[0]
                 var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)
                 if not _fp:
                     external_call["PyErr_Clear", NoneType]()

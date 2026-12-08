@@ -1126,6 +1126,9 @@ HotloopDispatcher_vectorcall(
                 }
                 continue;
             }
+            if (HL_LIKELY(vt == &PyList_Type && PyList_GET_SIZE(args[i]) >= d->min_list_len)) {
+                continue;
+            }
             int handled = 0;
             PyObject *slow_ret = hl_check_nonscalar_slow(d, args, nargs, i, &is_forced, &needs_slower, &handled);
             if (!handled) {

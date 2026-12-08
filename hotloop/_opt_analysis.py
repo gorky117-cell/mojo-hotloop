@@ -2857,13 +2857,16 @@ def analyze_ptr_simd_loop(
     loop-local `for x in ptr_arr:` inside pointer-qualified functions for 4-wide
     `SIMD[DType.float64, 4]` codegen while preserving exact exception/order parity.
     """
-    if not ptr_float_vars or for_node.orelse or not isinstance(for_node.target, ast.Name) or not for_node.body:
+    if not ptr_float_vars or for_node.orelse or not for_node.body:
         return None
 
     iter_arr: Optional[str] = None
     elem_var: Optional[str] = None
+    iter_pairs: List[Tuple[str, str]] = []
+    zip_strict: bool = False
     if (
-        isinstance(for_node.iter, ast.Call)
+        isinstance(for_node.target, ast.Name)
+        and isinstance(for_node.iter, ast.Call)
         and isinstance(for_node.iter.func, ast.Name)
         and for_node.iter.func.id == "range"
         and len(for_node.iter.args) in (1, 2)
@@ -2873,12 +2876,14 @@ def analyze_ptr_simd_loop(
         start_expr: ast.expr = ast.Constant(value=0) if len(for_node.iter.args) == 1 else for_node.iter.args[0]
         stop_expr: ast.expr = for_node.iter.args[0] if len(for_node.iter.args) == 1 else for_node.iter.args[1]
     elif (
-        isinstance(for_node.iter, ast.Name)
+        isinstance(for_node.target, ast.Name)
+        and isinstance(for_node.iter, ast.Name)
         and for_node.iter.id in ptr_float_vars
         and (safe_elem_loops is None or id(for_node) in safe_elem_loops)
     ):
         iter_arr = for_node.iter.id
         elem_var = for_node.target.id
+        iter_pairs = [(elem_var, iter_arr)]
         ivar = "_simd_idx"
         start_expr = ast.Constant(value=0)
         stop_expr = ast.Call(
@@ -2886,25 +2891,66 @@ def analyze_ptr_simd_loop(
             args=[ast.Name(id=iter_arr, ctx=ast.Load())],
             keywords=[],
         )
+    elif (
+        isinstance(for_node.target, (ast.Tuple, ast.List))
+        and isinstance(for_node.iter, ast.Call)
+        and isinstance(for_node.iter.func, ast.Name)
+        and for_node.iter.func.id == "zip"
+        and len(for_node.iter.args) >= 1
+        and len(for_node.target.elts) == len(for_node.iter.args)
+        and all(
+            kw.arg == "strict" and isinstance(kw.value, ast.Constant) and type(kw.value.value) is bool
+            for kw in for_node.iter.keywords
+        )
+        and (safe_elem_loops is None or id(for_node) in safe_elem_loops)
+        and all(isinstance(el, ast.Name) for el in for_node.target.elts)
+        and all(isinstance(arg, ast.Name) and arg.id in ptr_float_vars for arg in for_node.iter.args)
+    ):
+        elem_names = [el.id for el in for_node.target.elts]  # type: ignore[attr-defined]
+        arr_names = [arg.id for arg in for_node.iter.args]  # type: ignore[attr-defined]
+        if len(set(elem_names)) != len(elem_names):
+            return None
+        for kw in for_node.iter.keywords:
+            if kw.arg == "strict" and isinstance(kw.value, ast.Constant):
+                zip_strict = bool(kw.value.value)
+        iter_pairs = list(zip(elem_names, arr_names))
+        if len(iter_pairs) == 1:
+            elem_var, iter_arr = iter_pairs[0]
+        ivar = "_simd_idx"
+        start_expr = ast.Constant(value=0)
+        len_calls: List[ast.expr] = [
+            ast.Call(
+                func=ast.Name(id="len", ctx=ast.Load()),
+                args=[ast.Name(id=aname, ctx=ast.Load())],
+                keywords=[],
+            )
+            for aname in arr_names
+        ]
+        stop_expr = len_calls[0]
+        for lc_call in len_calls[1:]:
+            stop_expr = ast.Call(
+                func=ast.Name(id="min", ctx=ast.Load()),
+                args=[stop_expr, lc_call],
+                keywords=[],
+            )
     else:
         return None
 
     loop_mutated: Set[str] = set()
     for _bs in for_node.body:
         loop_mutated |= collect_assigned_names(_bs)
-    if elem_var is not None and elem_var in loop_mutated:
+    elem_var_set = {ev for ev, _ in iter_pairs}
+    if elem_var_set & loop_mutated:
         return None
-    if iter_arr is not None and elem_var == iter_arr:
+    if elem_var_set & set(arr_names_set := {an for _, an in iter_pairs}):
         return None
 
     buf_offsets: Dict[str, Tuple[int, int]] = {}
-    if iter_arr is not None:
-        buf_offsets[iter_arr] = (0, 0)
+    for _, an in iter_pairs:
+        buf_offsets[an] = (0, 0)
     # Exclude any scalar mutated inside the loop until it is unconditionally assigned
     # in body[:-1]; prevents loop-carried recurrences (e.g. Kadane/EMA) from SIMDizing.
-    loop_floats: Set[str] = scalar_float_vars - loop_mutated
-    if elem_var is not None:
-        loop_floats.add(elem_var)
+    loop_floats: Set[str] = (scalar_float_vars - loop_mutated) | elem_var_set
     sqrt_checks: List[ast.expr] = []
     log_checks: List[ast.expr] = []
     inv_div_vars: List[str] = []
@@ -2935,6 +2981,21 @@ def analyze_ptr_simd_loop(
         buf_offsets[bname] = (min(lo, off), max(hi, off))
         return bname, off
 
+    def _is_safe_cond_expr(cond: ast.expr) -> bool:
+        if isinstance(cond, ast.Compare):
+            if not cond.ops or len(cond.ops) != len(cond.comparators):
+                return False
+            if not all(isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)) for op in cond.ops):
+                return False
+            return _is_safe_float_expr(cond.left, allow_raising=False) and all(
+                _is_safe_float_expr(c, allow_raising=False) for c in cond.comparators
+            )
+        if isinstance(cond, ast.BoolOp) and isinstance(cond.op, (ast.And, ast.Or)) and cond.values:
+            return all(_is_safe_cond_expr(v) for v in cond.values)
+        if isinstance(cond, ast.UnaryOp) and isinstance(cond.op, ast.Not):
+            return _is_safe_cond_expr(cond.operand)
+        return False
+
     def _is_safe_float_expr(e: ast.expr, allow_raising: bool = True) -> bool:
         if isinstance(e, ast.Constant) and isinstance(e.value, (int, float)) and not isinstance(e.value, bool):
             return True
@@ -2958,7 +3019,7 @@ def analyze_ptr_simd_loop(
                     isinstance(e.right, ast.Name)
                     and e.right.id in scalar_float_vars
                     and e.right.id not in loop_mutated
-                    and e.right.id != elem_var
+                    and e.right.id not in elem_var_set
                 ):
                     if not allow_raising:
                         return False
@@ -2970,13 +3031,7 @@ def analyze_ptr_simd_loop(
         if isinstance(e, ast.Subscript):
             return _parse_ptr_sub(e) is not None
         if isinstance(e, ast.IfExp):
-            if (
-                isinstance(e.test, ast.Compare)
-                and len(e.test.ops) == 1
-                and isinstance(e.test.ops[0], (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq))
-                and _is_safe_float_expr(e.test.left, allow_raising=False)
-                and _is_safe_float_expr(e.test.comparators[0], allow_raising=False)
-            ):
+            if _is_safe_cond_expr(e.test):
                 return _is_safe_float_expr(e.body, allow_raising=False) and _is_safe_float_expr(e.orelse, allow_raising=False)
             return False
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and not e.keywords:
@@ -3110,7 +3165,7 @@ def analyze_ptr_simd_loop(
     idx_tail = len(body) - 1
     while idx_tail >= 0 and len(sum_shapes_rev) < 4:
         ms = _match_sum_shape(body[idx_tail])
-        if ms is None or ms[0] in seen_acc_names or ms[0] == elem_var:
+        if ms is None or ms[0] in seen_acc_names or ms[0] in elem_var_set:
             break
         seen_acc_names.add(ms[0])
         sum_shapes_rev.append(ms)
@@ -3163,6 +3218,8 @@ def analyze_ptr_simd_loop(
             "ivar": ivar,
             "iter_arr": iter_arr,
             "elem_var": elem_var,
+            "iter_pairs": iter_pairs,
+            "zip_strict": zip_strict,
             "start_expr": start_expr,
             "stop_expr": stop_expr,
             "buf_offsets": buf_offsets,
@@ -3209,7 +3266,7 @@ def analyze_ptr_simd_loop(
         ):
             if (
                 len(last.body) == 2
-                and iter_arr is None
+                and not iter_pairs
                 and isinstance(last.body[1], ast.Assign)
                 and len(last.body[1].targets) == 1
                 and isinstance(last.body[1].targets[0], ast.Name)
@@ -3225,6 +3282,8 @@ def analyze_ptr_simd_loop(
                     "ivar": ivar,
                     "iter_arr": None,
                     "elem_var": None,
+                    "iter_pairs": [],
+                    "zip_strict": False,
                     "start_expr": start_expr,
                     "stop_expr": stop_expr,
                     "buf_offsets": buf_offsets,
@@ -3245,6 +3304,8 @@ def analyze_ptr_simd_loop(
                     "ivar": ivar,
                     "iter_arr": iter_arr,
                     "elem_var": elem_var,
+                    "iter_pairs": iter_pairs,
+                    "zip_strict": zip_strict,
                     "start_expr": start_expr,
                     "stop_expr": stop_expr,
                     "buf_offsets": buf_offsets,

@@ -93,7 +93,9 @@ def host_abi():
     return _json_hash([
         sys.platform, platform.machine(), sys.byteorder, struct.calcsize("P"),
         sys.implementation.cache_tag, sysconfig.get_config_var("SOABI"),
-        sysconfig.get_config_var("Py_DEBUG"), sys.flags.optimize, platform.libc_ver(), cpu,
+        sysconfig.get_config_var("Py_DEBUG"), sysconfig.get_config_var("Py_TRACE_REFS"),
+        sysconfig.get_config_var("Py_GIL_DISABLED"), hasattr(sys, "gettotalrefcount"),
+        sys.flags.optimize, platform.libc_ver(), cpu,
     ])
 
 

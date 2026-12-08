@@ -1954,11 +1954,25 @@ def _capi_unbox_float_buf_ptr(
         hp = List[Float64](capacity=n)
         hp.resize(unsafe_uninit_length=n)
         dst = hp.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]()
-    for i in range(n):
+    var i: Int = 0
+    while i + 4 <= n:
+        var p0 = items[unsafe_offset=i]
+        var p1 = items[unsafe_offset=i + 1]
+        var p2 = items[unsafe_offset=i + 2]
+        var p3 = items[unsafe_offset=i + 3]
+        if ((_raw_ob_type_addr(p0) ^ float_tp) | (_raw_ob_type_addr(p1) ^ float_tp) | (_raw_ob_type_addr(p2) ^ float_tp) | (_raw_ob_type_addr(p3) ^ float_tp)) != 0:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        dst[unsafe_offset=i] = Pointer(to=p0).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        dst[unsafe_offset=i + 1] = Pointer(to=p1).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        dst[unsafe_offset=i + 2] = Pointer(to=p2).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        dst[unsafe_offset=i + 3] = Pointer(to=p3).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        i += 4
+    while i < n:
         var item = items[unsafe_offset=i]
         if _raw_ob_type_addr(item) != float_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
         dst[unsafe_offset=i] = Pointer(to=item).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        i += 1
     return dst.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
 
 @always_inline
@@ -7905,13 +7919,19 @@ class MojoASTTranspiler:
             if isinstance(nd, ast.For):
                 _walk_elem_loops(nd.iter, active)
                 if isinstance(nd.target, ast.Name):
-                    _tnm = nd.target.id
-                    if _tnm in active:
-                        _unsafe_elem.add(_tnm)
+                    _tnms = [nd.target.id]
+                elif isinstance(nd.target, (ast.Tuple, ast.List)) and all(isinstance(el, ast.Name) for el in nd.target.elts):
+                    _tnms = [el.id for el in nd.target.elts]  # type: ignore[attr-defined]
+                else:
+                    _tnms = []
+                if _tnms:
+                    for _tnm in _tnms:
+                        if _tnm in active:
+                            _unsafe_elem.add(_tnm)
+                        _for_tgts.setdefault(_tnm, 0)
+                        _for_tgts[_tnm] += 1
                     _for_cands.add(id(nd))
-                    _for_tgts.setdefault(_tnm, 0)
-                    _for_tgts[_tnm] += 1
-                    _sub_active = active | {_tnm}
+                    _sub_active = active | set(_tnms)
                 else:
                     _walk_elem_loops(nd.target, active)
                     _sub_active = active
@@ -7932,8 +7952,13 @@ class MojoASTTranspiler:
             for nd in ast.walk(ast.Module(body=func_def.body, type_ignores=[]))
             if isinstance(nd, ast.For)
             and id(nd) in _for_cands
-            and isinstance(nd.target, ast.Name)
-            and nd.target.id not in _unsafe_elem
+            and (
+                (isinstance(nd.target, ast.Name) and nd.target.id not in _unsafe_elem)
+                or (
+                    isinstance(nd.target, (ast.Tuple, ast.List))
+                    and all(isinstance(el, ast.Name) and el.id not in _unsafe_elem for el in nd.target.elts)
+                )
+            )
         }
         self.dp_ptr_pool = None
         self.dp_ptr_base = None
@@ -8926,16 +8951,16 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         unbox_fn = "_capi_unbox_int_buf_ptr" if elem_type == "int" else "_capi_unbox_float_buf_ptr"
                         tp_fld = "int_tp" if elem_type == "int" else "float_tp"
                         bx_prep.extend([
-                            f"                var _bx_st_{name} = stack_allocation[128, {inner_mojo}]()",
+                            f"                var _bx_st_{name} = stack_allocation[256, {inner_mojo}]()",
                             f"                var _bx_hp_{name} = List[{inner_mojo}]()",
                             f"                var _bx_len_{name}: Int = 0",
-                            f"                var _bx_ptr_{name} = {unbox_fn}(arg{j}._obj_ptr, _htp.list_tp, _htp.{tp_fld}, _bx_st_{name}.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_{name}, _bx_len_{name})",
+                            f"                var _bx_ptr_{name} = {unbox_fn}(arg{j}._obj_ptr, _htp.list_tp, _htp.{tp_fld}, _bx_st_{name}.unsafe_origin_cast[MutAnyOrigin](), 256, _bx_hp_{name}, _bx_len_{name})",
                         ])
                         fc_bx_prep.extend([
-                            f"                var _bx_st_{name} = stack_allocation[128, {inner_mojo}]()",
+                            f"                var _bx_st_{name} = stack_allocation[256, {inner_mojo}]()",
                             f"                var _bx_hp_{name} = List[{inner_mojo}]()",
                             f"                var _bx_len_{name}: Int = 0",
-                            f"                var _bx_ptr_{name} = {unbox_fn}(args_ptr[unsafe_offset={j}], _fc_tp_list_tp, _fc_tp_{tp_fld}, _bx_st_{name}.unsafe_origin_cast[MutAnyOrigin](), 128, _bx_hp_{name}, _bx_len_{name})",
+                            f"                var _bx_ptr_{name} = {unbox_fn}(args_ptr[unsafe_offset={j}], _fc_tp_list_tp, _fc_tp_{tp_fld}, _bx_st_{name}.unsafe_origin_cast[MutAnyOrigin](), 256, _bx_hp_{name}, _bx_len_{name})",
                         ])
                         bx_keepalive.append(f"                _ = _bx_hp_{name}")
                         bx_call_args.extend([f"_bx_ptr_{name}", f"_bx_len_{name}", "False"])
@@ -9001,9 +9026,33 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 {chr(10).join(finally_rel)}
 {chr(10).join(legacy_convs)}
 {legacy_call_block}"""
+            _fc_fast_list_block = ""
+            _fc_list_fast_cond = ""
+            if not ptr_buf_only and not returns_coll and safe_coll_args:
+                _fc_list_fast_cond = " and ".join(
+                    f"_raw_ob_type_addr(args_ptr[unsafe_offset={idx}]) == _fc_tp_list_tp"
+                    for _, _, _, _, idx in safe_coll_args
+                )
+                _fast_list_lines = [
+                    line[4:] if line.startswith("    ") else line
+                    for line in [*fc_capi_boxed_convs, *fc_boxed_call.splitlines()]
+                ]
+                _fc_fast_list_block = (
+                    f"        if {_fc_list_fast_cond}:\n"
+                    + "\n".join(_fast_list_lines)
+                    + "\n"
+                )
+            _fc_boxed_branch = ""
+            if not _fc_fast_list_block:
+                _fc_boxed_branch = (
+                    f"            elif {boxed_cond}:\n"
+                    f"{chr(10).join(fc_capi_boxed_convs)}\n"
+                    f"{fc_boxed_call}\n"
+                )
             _fc_body_str = "\n".join([
+                _fc_fast_list_block,
                 *lease_decl, *fc_lease_acq, ptr_cond, *fc_ptr_prep, *fc_ptr_ret_lines,
-                boxed_cond, *fc_capi_boxed_convs, fc_boxed_call, fc_incompat_cond, *finally_rel,
+                _fc_boxed_branch, fc_incompat_cond, *finally_rel,
             ])
             fc_code = f"""def _fc_{func_def.name}(
     pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
@@ -9015,16 +9064,13 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 ) abi("C") -> PyObjectPtr:
     try:
 {_prune_fc_tp(fc_tp_decl, _fc_body_str)}
-{chr(10).join(lease_decl)}
+{_fc_fast_list_block}{chr(10).join(lease_decl)}
         try:
 {chr(10).join(fc_lease_acq)}
             if {ptr_cond}:
 {chr(10).join(fc_ptr_prep)}
 {chr(10).join(fc_ptr_ret_lines)}
-            elif {boxed_cond}:
-{chr(10).join(fc_capi_boxed_convs)}
-{fc_boxed_call}
-            elif {fc_incompat_cond}:
+{_fc_boxed_branch}            elif {fc_incompat_cond}:
                 raise Error("HOTLOOP_INCOMPATIBLE_LAYOUT: incompatible buffer or mixed layout")
             else:
                 raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
@@ -11747,6 +11793,10 @@ def _fc_{func_def.name}(
         }
         iter_arr = plan.get("iter_arr")
         elem_var = plan.get("elem_var")
+        iter_pairs: List[Tuple[str, str]] = list(
+            plan.get("iter_pairs") or ([(elem_var, iter_arr)] if iter_arr is not None and elem_var is not None else [])
+        )
+        zip_strict = bool(plan.get("zip_strict", False))
         log_checks = plan.get("log_checks", ())
         for _dv in plan.get("inv_div_vars", ()):
             lines.append(f"{b_ind}if {_dv} == 0.0:")
@@ -11772,9 +11822,7 @@ def _fc_{func_def.name}(
             for _, _, _te in plan.get("sums", ()):
                 _scan_mvec(_te)
 
-        _vec_loop_vars: Set[str] = set()
-        if elem_var is not None:
-            _vec_loop_vars.add(elem_var)
+        _vec_loop_vars: Set[str] = {ev for ev, _ in iter_pairs}
         _tail_n = plan.get("tail_count", 1)
         for _pst in node.body[:-_tail_n]:
             if isinstance(_pst, ast.AnnAssign) and isinstance(_pst.target, ast.Name):
@@ -11787,6 +11835,24 @@ def _fc_{func_def.name}(
                 if isinstance(e, ast.Name) and e.id not in _vec_loop_vars:
                     return f"SIMD[DType.float64, 4]({e.id})"
                 return _simd_expr(e)
+
+            _CMP_MAP = {ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge", ast.Eq: "eq", ast.NotEq: "ne"}
+
+            def _simd_mask(cond: ast.expr) -> str:
+                if isinstance(cond, ast.Compare):
+                    cur_l = _simd_vec(cond.left)
+                    parts: List[str] = []
+                    for op, r_n in zip(cond.ops, cond.comparators):
+                        cr = _simd_vec(r_n)
+                        parts.append(f"({cur_l}).{_CMP_MAP[type(op)]}({cr})")
+                        cur_l = cr
+                    return f"({' & '.join(parts)})" if len(parts) > 1 else parts[0]
+                if isinstance(cond, ast.BoolOp):
+                    joiner = " & " if isinstance(cond.op, ast.And) else " | "
+                    return f"({joiner.join(_simd_mask(v) for v in cond.values)})"
+                if isinstance(cond, ast.UnaryOp) and isinstance(cond.op, ast.Not):
+                    return f"(~{_simd_mask(cond.operand)})"
+                raise ASTTranspileError(f"Unsupported SIMD condition: {ast.dump(cond)}")
 
             def _simd_expr(e: ast.expr) -> str:
                 if isinstance(e, ast.Constant):
@@ -11811,12 +11877,10 @@ def _fc_{func_def.name}(
                     sym = self.visit_op(e.op)
                     return f"({lv} {sym} {rv})"
                 if isinstance(e, ast.IfExp):
-                    cmp_m = {ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge", ast.Eq: "eq", ast.NotEq: "ne"}[type(e.test.ops[0])]  # type: ignore[attr-defined]
-                    cl = _simd_vec(e.test.left)  # type: ignore[attr-defined]
-                    cr = _simd_vec(e.test.comparators[0])  # type: ignore[attr-defined]
+                    mk = _simd_mask(e.test)
                     bt = _simd_vec(e.body)
                     bf = _simd_vec(e.orelse)
-                    return f"(({cl}).{cmp_m}({cr})).select({bt}, {bf})"
+                    return f"({mk}).select({bt}, {bf})"
                 if isinstance(e, ast.Call) and isinstance(e.func, ast.Name):
                     if e.func.id == "abs" and len(e.args) == 1:
                         return f"abs({_simd_vec(e.args[0])})"
@@ -11862,8 +11926,8 @@ def _fc_{func_def.name}(
                     _sig_a = "SIMD[DType.float64, 4]" if _arity == 1 else "SIMD[DType.float64, 4], SIMD[DType.float64, 4]"
                     lines.append(f'{w_ind[:-4]}var _vfn_{_vn} = Pointer(to=_vm_{_vn}).unsafe_bitcast[def({_sig_a}) thin abi("C") -> SIMD[DType.float64, 4]]()[]')
             lines.append(f"{w_ind[:-4]}while ({ivar} + 4) <= {e_tmp}:")
-            if iter_arr is not None and elem_var is not None:
-                lines.append(f"{w_ind}var {elem_var} = {iter_arr}.unsafe_load[width=4]({ivar})")
+            for _ev, _ia in iter_pairs:
+                lines.append(f"{w_ind}var {_ev} = {_ia}.unsafe_load[width=4]({ivar})")
             for st in node.body[:-_tail_n]:
                 if isinstance(st, (ast.AnnAssign, ast.Assign)):
                     tn = st.target.id if isinstance(st, ast.AnnAssign) else st.targets[0].id  # type: ignore[attr-defined]
@@ -11972,9 +12036,7 @@ def _fc_{func_def.name}(
                     lines.append(f"{b_ind}{self.origin_plan.tags[_acc]} = -1")
                     lines.append(f"{b_ind}{self.origin_plan.slots[_acc]} = -1")
             if self.ptr_np_tracking and any(_acc in self.ptr_np_vars for _acc, _, _ in sums):
-                _np_env: Dict[str, bool] = {}
-                if elem_var is not None:
-                    _np_env[elem_var] = True
+                _np_env: Dict[str, bool] = {_ev: True for _ev, _ in iter_pairs}
                 def _expr_has_np(ex: ast.expr) -> bool:
                     if isinstance(ex, ast.Constant):
                         return False
@@ -12015,32 +12077,32 @@ def _fc_{func_def.name}(
             self.scopes.append({ivar})
             prev_it = self.var_types.get(ivar)
             self.var_types[ivar] = "Int"
-            prev_el_vt = self.var_types.get(elem_var) if elem_var is not None else None
+            prev_el_vts = {ev: self.var_types.get(ev) for ev, _ in iter_pairs}
             snap_b = self._snapshot_bounds()
             if in_while:
                 _min_neg = min([0] + [mo for mo, _ in plan["buf_offsets"].values()])
                 self.var_min_val[ivar] = max(self.var_min_val.get(ivar, 0), -_min_neg)
                 for _bn, (_mo, _mx) in plan["buf_offsets"].items():
                     self.bound_facts.setdefault(ivar, []).append((_bn, _mo, _mx))
-            if iter_arr is not None and elem_var is not None:
+            for _ev, _ia in iter_pairs:
                 _b_ind = self.indent()
-                if any(elem_var in sc for sc in self.scopes):
-                    lines.append(f"{_b_ind}{elem_var} = {iter_arr}[unsafe_offset={ivar}]")
+                if any(_ev in sc for sc in self.scopes):
+                    lines.append(f"{_b_ind}{_ev} = {_ia}[unsafe_offset={ivar}]")
                 else:
-                    self.scopes[-1].add(elem_var)
-                    lines.append(f"{_b_ind}var {elem_var}: Float64 = {iter_arr}[unsafe_offset={ivar}]")
-                self.var_types[elem_var] = "Float64"
-                if self.ptr_np_tracking and elem_var in self.ptr_np_vars:
-                    lines.append(f"{_b_ind}{self.ptr_np_prefix}{elem_var} = _np_{iter_arr}")
+                    self.scopes[-1].add(_ev)
+                    lines.append(f"{_b_ind}var {_ev}: Float64 = {_ia}[unsafe_offset={ivar}]")
+                self.var_types[_ev] = "Float64"
+                if self.ptr_np_tracking and _ev in self.ptr_np_vars:
+                    lines.append(f"{_b_ind}{self.ptr_np_prefix}{_ev} = _np_{_ia}")
             for s in node.body:
                 lines.append(self.visit_stmt(s))
             if in_while:
                 lines.append(f"{b_ind}    {ivar} += 1")
-            if elem_var is not None:
+            for _ev, prev_el_vt in prev_el_vts.items():
                 if prev_el_vt is not None:
-                    self.var_types[elem_var] = prev_el_vt
+                    self.var_types[_ev] = prev_el_vt
                 else:
-                    self.var_types.pop(elem_var, None)
+                    self.var_types.pop(_ev, None)
             if prev_it is not None:
                 self.var_types[ivar] = prev_it
             else:
@@ -12059,6 +12121,13 @@ def _fc_{func_def.name}(
         self.indent_level += 1
         _emit_scalar_simd_body(False)
         self.indent_level -= 2
+        if zip_strict and len(iter_pairs) > 1:
+            _base_len = self.active_ptr_lens[iter_pairs[0][1]]
+            _mism = " or ".join(
+                f"({self.active_ptr_lens[_ia]} != {_base_len})" for _, _ia in iter_pairs[1:]
+            )
+            lines.append(f"{ind}if {_mism}:")
+            lines.append(f'{ind}    raise Error("HOTLOOP_VALUE_ERROR: zip() argument length mismatch")')
         self._last_simd_emitted = True
         return "\n".join(lines)
 
