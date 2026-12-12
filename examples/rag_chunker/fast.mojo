@@ -72,14 +72,6 @@ def _checked_sub(a: Int, b: Float64) -> Float64:
     return Float64(a) - b
 
 @always_inline
-def _checked_index(idx: Int, n: Int) raises -> Int:
-    if UInt(idx) < UInt(n):
-        return idx
-    if idx < 0 and idx >= -n:
-        return idx + n
-    return _raise_int_err("HOTLOOP_INDEX_ERROR: index out of range")
-
-@always_inline
 def _checked_add(a: String, b: String) -> String:
     var res = String()
     res.reserve_bytes(a.byte_length() + b.byte_length())
@@ -96,370 +88,9 @@ def _checked_add(a: String, b: Codepoint) -> String:
     return res^
 
 @always_inline
-def _len(s: String) -> Int:
-    var raw = s.as_bytes()
-    for k in range(len(raw)):
-        if raw[k] >= 128:
-            return len(s.codepoints())
-    return len(raw)
-
-@always_inline
-def _len(l: List[Int]) -> Int:
-    return len(l)
-
-@always_inline
-def _len(l: List[Float64]) -> Int:
-    return len(l)
-
-@always_inline
-def _len(l: List[Bool]) -> Int:
-    return len(l)
-
-@always_inline
-def _len(l: List[String]) -> Int:
-    return len(l)
-
-@always_inline
-def _len(l: List[_PyStr]) -> Int:
-    return len(l)
-
-@always_inline
-def _bytes_is_ascii(ptr: UnsafePointer[UInt8, _], n: Int) -> Bool:
-    var acc = SIMD[DType.uint8, 32](0)
-    var k = 0
-    while k + 32 <= n:
-        acc |= ptr.unsafe_load[width=32](k)
-        k += 32
-    if (acc.reduce_or() & 0x80) != 0:
-        return False
-    while k < n:
-        if ptr[unsafe_offset=k] >= 128:
-            return False
-        k += 1
-    return True
-
-struct _PyStr(Sized, Copyable, Movable):
-    var _s: String
-    var _ext_ptr: Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]
-    var _ext_len: Int
-    var _py_len: Int
-    var _cps: List[Codepoint]
-    var _is_ascii: Bool
-
-    @always_inline
-    def __init__(out self, s: String):
-        self._s = s
-        self._ext_ptr = None
-        self._ext_len = 0
-        var n = self._s.byte_length()
-        var raw = self._s.as_bytes()
-        var is_ascii = _bytes_is_ascii(raw.unsafe_ptr(), n)
-        self._is_ascii = is_ascii
-        self._cps = List[Codepoint]()
-        if not is_ascii:
-            self._cps = List[Codepoint](capacity=n)
-            for cp in self._s.codepoints():
-                self._cps.append(cp)
-            self._py_len = len(self._cps)
-        else:
-            self._py_len = n
-
-    @always_inline
-    def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], byte_len: Int):
-        self._s = String()
-        self._ext_ptr = ptr
-        self._ext_len = byte_len
-        var is_ascii = _bytes_is_ascii(ptr, byte_len)
-        self._is_ascii = is_ascii
-        self._cps = List[Codepoint]()
-        if not is_ascii:
-            var sp = StringSlice(unsafe_from_utf8=Span(unsafe_ptr=ptr, length=byte_len))
-            self._cps = List[Codepoint](capacity=byte_len)
-            for cp in sp.codepoints():
-                self._cps.append(cp)
-            self._py_len = len(self._cps)
-        else:
-            self._py_len = byte_len
-
-    @always_inline
-    def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], byte_len: Int, py_len: Int):
-        self._s = String()
-        self._ext_ptr = ptr
-        self._ext_len = byte_len
-        self._py_len = py_len
-        var is_ascii = (byte_len == py_len)
-        self._is_ascii = is_ascii
-        self._cps = List[Codepoint]()
-        if not is_ascii:
-            var sp = StringSlice(unsafe_from_utf8=Span(unsafe_ptr=ptr, length=byte_len))
-            self._cps = List[Codepoint](capacity=py_len)
-            for cp in sp.codepoints():
-                self._cps.append(cp)
-
-    @always_inline
-    def _byte_ptr(self) -> UnsafePointer[UInt8, ImmUntrackedOrigin]:
-        if self._ext_ptr:
-            return self._ext_ptr.unsafe_value()
-        return self._s.as_bytes().unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
-
-    @always_inline
-    def _byte_at(self, i: Int) -> UInt8:
-        if self._ext_ptr:
-            return self._ext_ptr.unsafe_value()[unsafe_offset=i]
-        return self._s.as_bytes()[i]
-
-    @always_inline
-    def _byte_len(self) -> Int:
-        return self._ext_len if self._ext_ptr else self._s.byte_length()
-
-    @always_inline
-    def __len__(self) -> Int:
-        return self._py_len
-
-    @always_inline
-    def to_string(self) -> String:
-        if self._ext_ptr:
-            return String(unsafe_from_utf8=Span(unsafe_ptr=self._ext_ptr.unsafe_value(), length=self._ext_len))
-        return self._s
-
-    @always_inline
-    def __getitem__(self, idx: Int) raises -> String:
-        return String(self.get_cp(idx))
-
-    @always_inline
-    def get_cp(self, idx: Int) raises -> Codepoint:
-        var i = _checked_index(idx, len(self))
-        if self._is_ascii:
-            return Codepoint(self._byte_at(i))
-        return self._cps[i]
-
-    @always_inline
-    def get_cp_unchecked(self, i: Int) -> Codepoint:
-        if self._is_ascii:
-            return Codepoint(self._byte_at(i))
-        return self._cps[i]
-
-    @always_inline
-    def get_ord(self, idx: Int) raises -> Int:
-        var i = _checked_index(idx, len(self))
-        if self._is_ascii:
-            return Int(self._byte_at(i))
-        return Int(self._cps[i])
-
-    @always_inline
-    def get_ord_unchecked(self, i: Int) -> Int:
-        if self._is_ascii:
-            return Int(self._byte_at(i))
-        return Int(self._cps[i])
-
-    @always_inline
-    def __getitem__(self, s: Slice) -> String:
-        var n = len(self)
-        var start = s.start.or_else(0)
-        var end = s.end.or_else(n)
-        if start < 0:
-            start += n
-        if end < 0:
-            end += n
-        var s_c = max(0, min(n, start))
-        var e_c = max(0, min(n, end))
-        if s_c >= e_c:
-            return String()
-        if self._is_ascii:
-            if self._ext_ptr:
-                return String(unsafe_from_utf8=Span(unsafe_ptr=self._ext_ptr.unsafe_value().unsafe_offset(s_c), length=e_c - s_c))
-            return String(self._s[byte=s_c:e_c])
-        var res = String()
-        res.reserve_bytes((e_c - s_c) * 4)
-        for k in range(s_c, e_c):
-            res.write(self._cps[k])
-        return res^
-
-    @always_inline
-    def eq_slice(self, start_in: Int, end_in: Int, lit: String) -> Bool:
-        var n = len(self)
-        var start = start_in + n if start_in < 0 else start_in
-        var end = end_in + n if end_in < 0 else end_in
-        var s_c = max(0, min(n, start))
-        var e_c = max(0, min(n, end))
-        if s_c >= e_c:
-            return lit.byte_length() == 0
-        if self._is_ascii:
-            var lraw = lit.as_bytes()
-            if (e_c - s_c) != len(lraw):
-                return False
-            if self._ext_ptr:
-                var ptr = self._ext_ptr.unsafe_value()
-                for k in range(len(lraw)):
-                    if ptr[unsafe_offset=s_c + k] != lraw[k]:
-                        return False
-                return True
-            var raw = self._s.as_bytes()
-            for k in range(len(lraw)):
-                if raw[s_c + k] != lraw[k]:
-                    return False
-            return True
-        return self[s_c:e_c] == lit
-
-    @always_inline
-    def slice_step(self, has_start: Bool, start_val: Int, has_end: Bool, end_val: Int, step_val: Int) raises -> String:
-        if step_val == 0:
-            raise Error("HOTLOOP_VALUE_ERROR: slice step cannot be zero")
-        var n = len(self)
-        var s_c: Int
-        var e_c: Int
-        if step_val > 0:
-            s_c = start_val if has_start else 0
-            if s_c < 0:
-                s_c += n
-            s_c = max(0, min(n, s_c))
-            e_c = end_val if has_end else n
-            if e_c < 0:
-                e_c += n
-            e_c = max(0, min(n, e_c))
-        else:
-            s_c = start_val if has_start else (n - 1)
-            if s_c < 0:
-                s_c += n
-            s_c = max(-1, min(n - 1, s_c))
-            if has_end:
-                e_c = end_val
-                if e_c < 0:
-                    e_c += n
-                e_c = max(-1, min(n - 1, e_c))
-            else:
-                e_c = -1
-        var res = String()
-        if self._is_ascii:
-            res.reserve_bytes(n)
-            var k = s_c
-            if step_val > 0:
-                while k < e_c:
-                    res.write(Codepoint(self._byte_at(k)))
-                    if step_val >= e_c - k:
-                        break
-                    k += step_val
-            else:
-                while k > e_c:
-                    res.write(Codepoint(self._byte_at(k)))
-                    if step_val <= e_c - k:
-                        break
-                    k += step_val
-        else:
-            res.reserve_bytes(n * 4)
-            var k = s_c
-            if step_val > 0:
-                while k < e_c:
-                    res.write(self._cps[k])
-                    if step_val >= e_c - k:
-                        break
-                    k += step_val
-            else:
-                while k > e_c:
-                    res.write(self._cps[k])
-                    if step_val <= e_c - k:
-                        break
-                    k += step_val
-        return res^
-
-    @always_inline
-    def codepoints(self) -> List[Codepoint]:
-        if self._is_ascii:
-            var blen = self._byte_len()
-            var out = List[Codepoint](capacity=blen)
-            if self._ext_ptr:
-                var sp = StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ext_ptr.unsafe_value(), length=blen))
-                for cp in sp.codepoints():
-                    out.append(cp)
-            else:
-                for cp in self._s.codepoints():
-                    out.append(cp)
-            return out^
-        return self._cps.copy()
-
-    @always_inline
-    def startswith(self, prefix: String) -> Bool:
-        if self._ext_ptr:
-            return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ext_ptr.unsafe_value(), length=self._ext_len)).startswith(prefix)
-        return self._s.startswith(prefix)
-
-    @always_inline
-    def startswith(self, prefix: _PyStr) -> Bool:
-        return self.startswith(prefix.to_string())
-
-    @always_inline
-    def startswith(self, prefix: _ByteSpan) -> Bool:
-        return self.startswith(prefix.to_string())
-
-    @always_inline
-    def startswith(self, prefix: String, start: Int) -> Bool:
-        if self._is_ascii:
-            if self._ext_ptr:
-                return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ext_ptr.unsafe_value(), length=self._ext_len)).startswith(prefix, start)
-            return self._s.startswith(prefix, start)
-        return self[start:].startswith(prefix)
-
-    @always_inline
-    def startswith(self, prefix: String, start: Int, end: Int) -> Bool:
-        if self._is_ascii:
-            if self._ext_ptr:
-                return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ext_ptr.unsafe_value(), length=self._ext_len)).startswith(prefix, start, end)
-            return self._s.startswith(prefix, start, end)
-        return self[start:end].startswith(prefix)
-
-    @always_inline
-    def endswith(self, suffix: String) -> Bool:
-        if self._ext_ptr:
-            return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ext_ptr.unsafe_value(), length=self._ext_len)).endswith(suffix)
-        return self._s.endswith(suffix)
-
-    @always_inline
-    def endswith(self, suffix: _PyStr) -> Bool:
-        return self.endswith(suffix.to_string())
-
-    @always_inline
-    def endswith(self, suffix: _ByteSpan) -> Bool:
-        return self.endswith(suffix.to_string())
-
-    @always_inline
-    def endswith(self, suffix: String, start: Int) -> Bool:
-        if self._is_ascii:
-            if self._ext_ptr:
-                return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ext_ptr.unsafe_value(), length=self._ext_len)).endswith(suffix, start)
-            return self._s.endswith(suffix, start)
-        return self[start:].endswith(suffix)
-
-    @always_inline
-    def endswith(self, suffix: String, start: Int, end: Int) -> Bool:
-        if self._is_ascii:
-            if self._ext_ptr:
-                return StringSlice(unsafe_from_utf8=Span(unsafe_ptr=self._ext_ptr.unsafe_value(), length=self._ext_len)).endswith(suffix, start, end)
-            return self._s.endswith(suffix, start, end)
-        return self[start:end].endswith(suffix)
-
-@always_inline
-def _len(s: _PyStr) -> Int:
-    return len(s)
-
-@always_inline
 def _raw_ob_type_addr(raw_ptr: PyObjectPtr) -> Int:
     var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
     return p[unsafe_offset=1]
-
-@always_inline
-def _raw_unicode_is_compact_ascii(raw_ptr: PyObjectPtr) -> Bool:
-    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[UInt8, ImmutAnyOrigin]]()[]
-    return (Int(p[unsafe_offset=32]) & 0x7C) == 0x64
-
-@always_inline
-def _raw_ascii_len(raw_ptr: PyObjectPtr) -> Int:
-    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
-    return p[unsafe_offset=2]
-
-@always_inline
-def _raw_ascii_bytes(raw_ptr: PyObjectPtr) -> UnsafePointer[UInt8, ImmUntrackedOrigin]:
-    var p = Pointer(to=raw_ptr).unsafe_bitcast[UnsafePointer[UInt8, ImmUntrackedOrigin]]()[]
-    return p.unsafe_offset(40)
 
 @always_inline
 def _py_obj_addr(obj: PythonObject) -> Int:
@@ -538,25 +169,6 @@ def _capi_check_int_ptr(p: PyObjectPtr, int_tp: Int) raises -> Int:
 @always_inline
 def _capi_check_int(arg: PythonObject, int_tp: Int) raises -> Int:
     return _capi_check_int_ptr(arg._obj_ptr, int_tp)
-
-@always_inline
-def _capi_unbox_pystr_ptr(p: PyObjectPtr, str_tp: Int) raises -> _PyStr:
-    if _raw_ob_type_addr(p) != str_tp:
-        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-    if _raw_unicode_is_compact_ascii(p):
-        var alen = _raw_ascii_len(p)
-        return _PyStr(_raw_ascii_bytes(p), alen, alen)
-    var sz: Int = 0
-    var cptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](p, Pointer(to=sz))
-    if not cptr:
-        external_call["PyErr_Clear", NoneType]()
-        raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")
-    var py_len = external_call["PyUnicode_GetLength", Int](p)
-    return _PyStr(cptr.unsafe_value(), sz, py_len)
-
-@always_inline
-def _capi_unbox_pystr(arg: PythonObject, str_tp: Int) raises -> _PyStr:
-    return _capi_unbox_pystr_ptr(arg._obj_ptr, str_tp)
 
 @always_inline
 def _capi_check_str_ptr_raw(p: PyObjectPtr, str_tp: Int) raises -> PyObjectPtr:
@@ -732,151 +344,6 @@ def _capi_box_int_list_ptr(res: List[Int]) raises -> PyObjectPtr:
 def _capi_box_int_list(res: List[Int]) raises -> PythonObject:
     return PythonObject(from_owned=_capi_box_int_list_ptr(res))
 
-struct _ByteSpan(Sized, ImplicitlyCopyable, Copyable, Movable):
-    var _ptr: UnsafePointer[UInt8, ImmUntrackedOrigin]
-    var _start: Int
-    var _len: Int
-    var _total_len: Int
-
-    @always_inline
-    def __init__(out self, ptr: UnsafePointer[UInt8, ImmUntrackedOrigin], start: Int, length: Int, total_len: Int):
-        self._ptr = ptr
-        self._start = start
-        self._len = length
-        self._total_len = total_len
-
-    @always_inline
-    def __len__(self) -> Int:
-        return self._len
-
-    @always_inline
-    def get_ord_unchecked(self, i: Int) -> Int:
-        return Int(self._ptr[unsafe_offset=self._start + i])
-
-    @always_inline
-    def get_ord(self, idx: Int) raises -> Int:
-        var i = _checked_index(idx, self._len)
-        return Int(self._ptr[unsafe_offset=self._start + i])
-
-    @always_inline
-    def get_cp_unchecked(self, i: Int) -> Codepoint:
-        return Codepoint(self._ptr[unsafe_offset=self._start + i])
-
-    @always_inline
-    def get_cp(self, idx: Int) raises -> Codepoint:
-        var i = _checked_index(idx, self._len)
-        return Codepoint(self._ptr[unsafe_offset=self._start + i])
-
-    @always_inline
-    def subspan(self, start_in: Int, end_in: Int) -> _ByteSpan:
-        var n = self._len
-        var start = start_in + n if start_in < 0 else start_in
-        var end = end_in + n if end_in < 0 else end_in
-        var s_c = max(0, min(n, start))
-        var e_c = max(0, min(n, end))
-        var slen = max(0, e_c - s_c)
-        return _ByteSpan(self._ptr, self._start + s_c, slen, self._total_len)
-
-    @always_inline
-    def eq_lit(self, start_in: Int, end_in: Int, lptr: UnsafePointer[UInt8, _], llen: Int) -> Bool:
-        var n = self._len
-        var start = start_in + n if start_in < 0 else start_in
-        var end = end_in + n if end_in < 0 else end_in
-        var s_c = max(0, min(n, start))
-        var e_c = max(0, min(n, end))
-        if s_c >= e_c:
-            return llen == 0
-        if (e_c - s_c) != llen:
-            return False
-        var base = self._start + s_c
-        for k in range(llen):
-            if self._ptr[unsafe_offset=base + k] != lptr[unsafe_offset=k]:
-                return False
-        return True
-
-    @always_inline
-    def eq_lit_nonneg(self, start: Int, end: Int, lptr: UnsafePointer[UInt8, _], llen: Int) -> Bool:
-        if end > self._len or (end - start) != llen:
-            return False
-        var base = self._start + start
-        for k in range(llen):
-            if self._ptr[unsafe_offset=base + k] != lptr[unsafe_offset=k]:
-                return False
-        return True
-
-    @always_inline
-    def eq_slice(self, start_in: Int, end_in: Int, lit: String) -> Bool:
-        return self.eq_lit(start_in, end_in, lit.as_bytes().unsafe_ptr(), lit.byte_length())
-
-    @always_inline
-    def codepoints(self) -> List[Codepoint]:
-        var out = List[Codepoint](capacity=self._len)
-        for k in range(self._len):
-            out.append(Codepoint(self._ptr[unsafe_offset=self._start + k]))
-        return out^
-
-    @always_inline
-    def startswith(self, prefix: String) -> Bool:
-        var plen = prefix.byte_length()
-        if plen > self._len:
-            return False
-        var p = prefix.as_bytes().unsafe_ptr()
-        for k in range(plen):
-            if self._ptr[unsafe_offset=self._start + k] != p[unsafe_offset=k]:
-                return False
-        return True
-
-    @always_inline
-    def startswith(self, prefix: _ByteSpan) -> Bool:
-        var plen = prefix._len
-        if plen > self._len:
-            return False
-        for k in range(plen):
-            if self._ptr[unsafe_offset=self._start + k] != prefix._ptr[unsafe_offset=prefix._start + k]:
-                return False
-        return True
-
-    @always_inline
-    def startswith(self, prefix: _PyStr) -> Bool:
-        return self.startswith(prefix.to_string())
-
-    @always_inline
-    def endswith(self, suffix: String) -> Bool:
-        var slen = suffix.byte_length()
-        if slen > self._len:
-            return False
-        var p = suffix.as_bytes().unsafe_ptr()
-        var off = self._start + self._len - slen
-        for k in range(slen):
-            if self._ptr[unsafe_offset=off + k] != p[unsafe_offset=k]:
-                return False
-        return True
-
-    @always_inline
-    def endswith(self, suffix: _ByteSpan) -> Bool:
-        var slen = suffix._len
-        if slen > self._len:
-            return False
-        var off = self._start + self._len - slen
-        for k in range(slen):
-            if self._ptr[unsafe_offset=off + k] != suffix._ptr[unsafe_offset=suffix._start + k]:
-                return False
-        return True
-
-    @always_inline
-    def endswith(self, suffix: _PyStr) -> Bool:
-        return self.endswith(suffix.to_string())
-
-    @always_inline
-    def to_string(self) -> String:
-        if self._len <= 0:
-            return String()
-        return String(unsafe_from_utf8=Span(unsafe_ptr=self._ptr.unsafe_offset(self._start), length=self._len))
-
-@always_inline
-def _len(x: _ByteSpan) -> Int:
-    return x._len
-
 @always_inline
 def _capi_make_capsule(ptr: UnsafePointer[NoneType, MutAnyOrigin]) raises -> PythonObject:
     var cap = external_call["PyCapsule_New", PyObjectPtr](ptr, Int(0), Int(0))
@@ -936,14 +403,14 @@ def _fc_chunk_document(
 def _pywrap_chunk_document_offsets(_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject, arg2: PythonObject) raises -> PythonObject:
     var _htp = _extract_hotloop_types(_hotloop_origin_context, 22)
     if _htp.valid:
-        var text = _capi_unbox_pystr(arg0, _htp.str_tp)
+        var text = _capi_check_str_ptr(arg0, _htp.str_tp)
         var chunk_size = _capi_check_int(arg1, _htp.int_tp)
         var chunk_overlap = _capi_check_int(arg2, _htp.int_tp)
         var _res = _native_chunk_document_offsets(text, chunk_size, chunk_overlap)
         return _capi_box_int_list(_res)
     var _guard = Python.import_module("hotloop._arguments")
     var _input0 = _guard.checked_argument(arg0, "str")
-    var text = _PyStr(String(py=_input0))
+    var text = _input0._obj_ptr
     var _input1 = _guard.checked_argument(arg1, "int")
     var chunk_size = Int(py=_input1)
     var _input2 = _guard.checked_argument(arg2, "int")
@@ -962,10 +429,10 @@ def _fc_chunk_document_offsets(
     try:
         var _fc_tp_int_tp = types_ptr[unsafe_offset=0]
         var _fc_tp_str_tp = types_ptr[unsafe_offset=3]
-        var text = _capi_unbox_pystr_ptr(args_ptr[unsafe_offset=0], _fc_tp_str_tp)
+        var text = _capi_check_str_ptr_raw(args_ptr[unsafe_offset=0], _fc_tp_str_tp)
         var chunk_size = _capi_check_int_ptr(args_ptr[unsafe_offset=1], _fc_tp_int_tp)
         var chunk_overlap = _capi_check_int_ptr(args_ptr[unsafe_offset=2], _fc_tp_int_tp)
-        var _res = _native_chunk_document_offsets(text, chunk_size, chunk_overlap)
+        var _res = _native_chunk_document_offsets(text, chunk_size, chunk_overlap, types_ptr[unsafe_offset=10])
         return _capi_box_int_list_ptr(_res)
     except e:
         return _capi_set_err_out(e, err_out)
@@ -1177,10 +644,14 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
     return _slout_9
 
 @no_inline
-def _native_chunk_document_offsets_slow(text: _PyStr, chunk_size: Int, chunk_overlap: Int) raises -> List[Int]:
+def _native_chunk_document_offsets_slow(text: PyObjectPtr, chunk_size: Int, chunk_overlap: Int, _hl_uraw: Int = 0) raises -> List[Int]:
+    var _ukind_text: Int = 0
+    var _dummy_u8_text: UInt8 = 0
+    var _udata_text = Pointer(to=_dummy_u8_text).unsafe_bitcast[UnsafePointer[UInt8, ImmUntrackedOrigin]]()[]
+    var _py_len_text: Int = _capi_init_unicode_uptr(text, _hl_uraw, _ukind_text, _udata_text)
     '\n    Computes [start_0, end_0, start_1, end_1, ...] offsets.\n    Returning paired integer offsets eliminates the per-chunk string object allocation\n    across the FFI boundary. Slices can be viewed or materialized in Python as text[s:e].\n    '
     var offsets: List[Int] = List[Int]()
-    var n: Int = _len(text)
+    var n: Int = _py_len_text
     if ((n == 0) or (chunk_size <= 0)):
         return offsets^
     var step: Int = _checked_sub(chunk_size, chunk_overlap)
@@ -1199,8 +670,8 @@ def _native_chunk_document_offsets_slow(text: _PyStr, chunk_size: Int, chunk_ove
         var boundary: Int = -1
         var idx: Int = ideal_end
         while (idx > lookback_limit):
-            var ch: Codepoint = text.get_cp_unchecked(idx)
-            if ((Int(ch) == 32) or (Int(ch) == 10) or (Int(ch) == 9)):
+            var ch: Int = _capi_read_char_uptr(text, idx, _ukind_text, _udata_text)
+            if ((ch == 32) or (ch == 10) or (ch == 9)):
                 boundary = idx
                 break
             idx -= 1
@@ -1217,12 +688,16 @@ def _native_chunk_document_offsets_slow(text: _PyStr, chunk_size: Int, chunk_ove
         start = next_start
     return offsets^
 
-def _native_chunk_document_offsets(text: _PyStr, chunk_size: Int, chunk_overlap: Int) raises -> List[Int]:
-    if ((chunk_size < -1099511627776) or (chunk_size > 1099511627776) or (chunk_overlap < -1099511627776) or (chunk_overlap > 1099511627776) or (_len(text) > 1099511627776)):
-        return _native_chunk_document_offsets_slow(text, chunk_size, chunk_overlap)
+def _native_chunk_document_offsets(text: PyObjectPtr, chunk_size: Int, chunk_overlap: Int, _hl_uraw: Int = 0) raises -> List[Int]:
+    var _ukind_text: Int = 0
+    var _dummy_u8_text: UInt8 = 0
+    var _udata_text = Pointer(to=_dummy_u8_text).unsafe_bitcast[UnsafePointer[UInt8, ImmUntrackedOrigin]]()[]
+    var _py_len_text: Int = _capi_init_unicode_uptr(text, _hl_uraw, _ukind_text, _udata_text)
+    if ((chunk_size < -1099511627776) or (chunk_size > 1099511627776) or (chunk_overlap < -1099511627776) or (chunk_overlap > 1099511627776) or (_py_len_text > 1099511627776)):
+        return _native_chunk_document_offsets_slow(text, chunk_size, chunk_overlap, _hl_uraw)
     '\n    Computes [start_0, end_0, start_1, end_1, ...] offsets.\n    Returning paired integer offsets eliminates the per-chunk string object allocation\n    across the FFI boundary. Slices can be viewed or materialized in Python as text[s:e].\n    '
     var offsets: List[Int] = List[Int]()
-    var n: Int = _len(text)
+    var n: Int = _py_len_text
     if ((n == 0) or (chunk_size <= 0)):
         return offsets^
     var step: Int = (chunk_size - chunk_overlap)
@@ -1240,12 +715,34 @@ def _native_chunk_document_offsets(text: _PyStr, chunk_size: Int, chunk_overlap:
             lookback_limit = start
         var boundary: Int = -1
         var idx: Int = ideal_end
-        while (idx > lookback_limit):
-            var ch: Codepoint = text.get_cp_unchecked(idx)
-            if ((Int(ch) == 32) or (Int(ch) == 10) or (Int(ch) == 9)):
-                boundary = idx
-                break
-            idx -= 1
+        if _ukind_text == 1:
+            while (idx > lookback_limit):
+                var ch: Int = Int(_udata_text[unsafe_offset=idx])
+                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                    boundary = idx
+                    break
+                idx -= 1
+        elif _ukind_text == 2:
+            while (idx > lookback_limit):
+                var ch: Int = Int(_udata_text.unsafe_bitcast[UInt16]()[unsafe_offset=idx])
+                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                    boundary = idx
+                    break
+                idx -= 1
+        elif _ukind_text == 4:
+            while (idx > lookback_limit):
+                var ch: Int = Int(_udata_text.unsafe_bitcast[UInt32]()[unsafe_offset=idx])
+                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                    boundary = idx
+                    break
+                idx -= 1
+        else:
+            while (idx > lookback_limit):
+                var ch: Int = _capi_read_char_uptr(text, idx, _ukind_text, _udata_text)
+                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                    boundary = idx
+                    break
+                idx -= 1
         var end: Int = ideal_end
         if (boundary > start):
             end = boundary

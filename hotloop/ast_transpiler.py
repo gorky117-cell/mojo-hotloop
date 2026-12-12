@@ -2390,6 +2390,24 @@ def _bs_find_first_lane(m: SIMD[DType.bool, 32]) -> Int:
     else:
         return Int(m.select(SIMD[DType.uint8, 32](0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31), SIMD[DType.uint8, 32](32)).reduce_min())
 
+@always_inline
+def _bs_find_first_lane8(m: SIMD[DType.bool, 8]) -> Int:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = bitcast[DType.int8, 32](m.select(SIMD[DType.int32, 8](-1), SIMD[DType.int32, 8](0)))
+        var mask = llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+        return Int(count_trailing_zeros(mask)) >> 2
+    else:
+        return Int(m.select(SIMD[DType.uint8, 8](0, 1, 2, 3, 4, 5, 6, 7), SIMD[DType.uint8, 8](8)).reduce_min())
+
+@always_inline
+def _bs_find_first_lane16(m: SIMD[DType.bool, 16]) -> Int:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = bitcast[DType.int8, 32](m.select(SIMD[DType.int16, 16](-1), SIMD[DType.int16, 16](0)))
+        var mask = llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+        return Int(count_trailing_zeros(mask)) >> 1
+    else:
+        return Int(m.select(SIMD[DType.uint8, 16](0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), SIMD[DType.uint8, 16](16)).reduce_min())
+
 
 @always_inline
 def _py_bool(x: _ByteSpan) -> Bool:
@@ -2476,6 +2494,20 @@ struct _ByteBuf(Sized, Movable):
         if llvm_intrinsic["llvm.expect.i1", Bool](self._len + 32 > self._cap, False):
             self._grow(32)
         self._ptr.unsafe_store[width=32](self._len, v)
+        self._len += k
+
+    @always_inline
+    def write_simd16_prefix(mut self, v: SIMD[DType.uint8, 16], k: Int):
+        if llvm_intrinsic["llvm.expect.i1", Bool](self._len + 16 > self._cap, False):
+            self._grow(16)
+        self._ptr.unsafe_store[width=16](self._len, v)
+        self._len += k
+
+    @always_inline
+    def write_simd8_prefix(mut self, v: SIMD[DType.uint8, 8], k: Int):
+        if llvm_intrinsic["llvm.expect.i1", Bool](self._len + 8 > self._cap, False):
+            self._grow(8)
+        self._ptr.unsafe_store[width=8](self._len, v)
         self._len += k
 
 
@@ -7717,6 +7749,90 @@ class MojoASTTranspiler:
 
         return _Replacer().visit(cloned)
 
+    @staticmethod
+    def _collect_ro_unicode_ptr_params(
+        func_def: ast.FunctionDef,
+        args: List[Tuple[str, str, str, Optional[str]]],
+        exclude_vars: Set[str],
+    ) -> Set[str]:
+        if not any(isinstance(n, (ast.For, ast.While)) for n in ast.walk(func_def)):
+            return set()
+        str_names = {nm for nm, py_t, mojo_t, elem_t in args if py_t == "str" and elem_t is None and nm not in exclude_vars}
+        if not str_names:
+            return set()
+        body_mod = ast.Module(body=func_def.body, type_ignores=[])
+        parent_map: Dict[int, ast.AST] = {}
+        for par in ast.walk(body_mod):
+            for ch in ast.iter_child_nodes(par):
+                parent_map[id(ch)] = par
+        def _is_1char_str(node: ast.expr) -> bool:
+            return isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) == 1
+
+        def _is_nm_sub(node: ast.expr, nm: str) -> bool:
+            return (
+                isinstance(node, ast.Subscript)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == nm
+                and not isinstance(node.slice, ast.Slice)
+            )
+
+        ro_vars: Set[str] = set()
+        for nm in str_names:
+            cp_vars = _collect_codepoint_vars(func_def, {nm})
+            bad_cp: Set[str] = set()
+            for n in ast.walk(body_mod):
+                if isinstance(n, ast.Name) and n.id in cp_vars and isinstance(n.ctx, ast.Load):
+                    par = parent_map.get(id(n))
+                    if isinstance(par, ast.Compare):
+                        items = [par.left] + list(par.comparators)
+                        if all(_is_1char_str(x) or _is_nm_sub(x, nm) or (isinstance(x, ast.Name) and x.id in cp_vars) for x in items):
+                            continue
+                    if isinstance(par, ast.Call) and isinstance(par.func, ast.Name) and par.func.id == "ord" and len(par.args) == 1 and par.args[0] is n and not par.keywords:
+                        continue
+                    bad_cp.add(n.id)
+            cp_vars -= bad_cp
+
+            used_sub = False
+            ok = True
+            for n in ast.walk(body_mod):
+                if isinstance(n, ast.Name) and n.id == nm:
+                    if not isinstance(n.ctx, ast.Load):
+                        ok = False
+                        break
+                    par = parent_map.get(id(n))
+                    if isinstance(par, ast.Subscript) and par.value is n and not isinstance(par.slice, ast.Slice):
+                        gpar = parent_map.get(id(par))
+                        sub_ok = False
+                        if isinstance(gpar, ast.Call) and isinstance(gpar.func, ast.Name) and gpar.func.id == "ord" and len(gpar.args) == 1 and gpar.args[0] is par and not gpar.keywords:
+                            sub_ok = True
+                        elif isinstance(gpar, ast.Compare):
+                            items = [gpar.left] + list(gpar.comparators)
+                            if all(_is_1char_str(x) or _is_nm_sub(x, nm) or (isinstance(x, ast.Name) and x.id in cp_vars) for x in items):
+                                sub_ok = True
+                        elif isinstance(gpar, ast.AnnAssign) and gpar.value is par and isinstance(gpar.target, ast.Name) and gpar.target.id in cp_vars:
+                            sub_ok = True
+                        elif isinstance(gpar, ast.Assign) and gpar.value is par and len(gpar.targets) == 1 and isinstance(gpar.targets[0], ast.Name) and gpar.targets[0].id in cp_vars:
+                            sub_ok = True
+                        if not sub_ok:
+                            ok = False
+                            break
+                        used_sub = True
+                        continue
+                    if (
+                        isinstance(par, ast.Call)
+                        and isinstance(par.func, ast.Name)
+                        and par.func.id == "len"
+                        and len(par.args) == 1
+                        and par.args[0] is n
+                        and not par.keywords
+                    ):
+                        continue
+                    ok = False
+                    break
+            if ok and used_sub:
+                ro_vars.add(nm)
+        return ro_vars
+
     def _transpile_body(
         self,
         func_def: ast.FunctionDef,
@@ -7757,6 +7873,15 @@ class MojoASTTranspiler:
         slice_list_spec = None if ptr_coll_names else (plan_fn.slice_list_str if plan_fn is not None else None)
         self.slice_list_ret_var = slice_list_spec[0] if slice_list_spec is not None else None
         self.unicode_ptr_vars = set(slice_list_spec[1]) if slice_list_spec is not None else set()
+        if (
+            not ptr_coll_names
+            and bytespan_param is None
+            and slice_list_spec is None
+            and func_def.name not in self.called_funcs
+        ):
+            _bs_pre = _opt_analysis.analyze_utf8_byte_stream(func_def, self.bytespan_helpers, parse_type_annotation)
+            _excl_uptr = {_bs_pre["str_param"]} if _bs_pre is not None else set()
+            self.unicode_ptr_vars |= self._collect_ro_unicode_ptr_params(func_def, args, _excl_uptr)
         self.unicode_ord_vars = set()
         self.licm_expr_map = {}
 
@@ -8259,8 +8384,10 @@ class MojoASTTranspiler:
                     else:
                         g_conds.append(f"(_len({bs_n}) > {b_limit})")
                 fwd_names = [sa.split(":")[0].strip() for sa in sig_args]
+                if self.unicode_ptr_vars:
+                    fwd_names.append("_hl_uraw")
                 if self.slice_list_ret_var is not None:
-                    fwd_names.extend(["_hl_uraw", "_hl_mat"])
+                    fwd_names.append("_hl_mat")
                 if g_conds:
                     body_lines.append(f"    if ({' or '.join(g_conds)}):")
                     body_lines.append(f"        return {slow_callee}({', '.join(fwd_names)})")
@@ -8275,8 +8402,9 @@ class MojoASTTranspiler:
                 self.bounded_nonneg_slices = set()
                 self.bounded_exact_slices = set()
                 self.bounded_inbounds_slices = set()
-        if self.slice_list_ret_var is not None:
+        if self.unicode_ptr_vars:
             sig_args.append("_hl_uraw: Int = 0")
+        if self.slice_list_ret_var is not None:
             sig_args.append("_hl_mat: Int = 0")
         return sig_args, "\n".join(body_lines)
 
@@ -8506,7 +8634,15 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
         fn_strview_params = self.func_strview_params.get(func_def.name, set())
         fn_strview_list_params = self.func_strview_list_params.get(func_def.name, set())
         fn_slice_list_str = plan.slice_list_str if plan is not None else None
-        fn_unicode_ptr_names = fn_slice_list_str[1] if fn_slice_list_str is not None else set()
+        fn_unicode_ptr_names = set(fn_slice_list_str[1]) if fn_slice_list_str is not None else set()
+        if (
+            not can_use_ptr
+            and fn_slice_list_str is None
+            and func_def.name not in self.called_funcs
+        ):
+            _bs_c = self.byte_stream_plans.get(func_def.name)
+            _excl_c = {_bs_c["str_param"]} if _bs_c is not None else set()
+            fn_unicode_ptr_names |= self._collect_ro_unicode_ptr_params(func_def, args, _excl_c)
         fn_bs_plan = self.byte_stream_plans.get(func_def.name)
         fn_byte_stream_names = {fn_bs_plan["str_param"]} if (fn_bs_plan is not None and fn_slice_list_str is None) else set()
 
@@ -8747,9 +8883,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             legacy_call_block = f"    return PythonObject(from_owned=_native_{func_def.name}({', '.join(call_args)}))"
             fc_call_block = f"        return _native_{func_def.name}({', '.join(call_args)})"
         else:
+            _fc_u_args = [*call_args, "types_ptr[unsafe_offset=10]"] if fn_unicode_ptr_names else call_args
             capi_call_block = self._box_return_block(f"_native_{func_def.name}({', '.join(call_args)})", "        ", has_builtins=False)
             legacy_call_block = self._box_return_block(f"_native_{func_def.name}({', '.join(call_args)})", "    ", has_builtins=False)
-            fc_call_block = self._box_return_ptr_block(f"_native_{func_def.name}({', '.join(call_args)})", "        ")
+            fc_call_block = self._box_return_ptr_block(f"_native_{func_def.name}({', '.join(_fc_u_args)})", "        ")
 
         fc_tp_decl = [
             "        var _fc_tp_int_tp = types_ptr[unsafe_offset=0]",
@@ -9119,24 +9256,14 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     )
                 )
                 if has_empty_fast:
-                    _fc_tp_used = _prune_fc_tp(fc_tp_decl, *fc_capi_convs, fc_call_block)
-                    fc_code = f"""@no_inline
-def _fc_slow_{func_def.name}(
-    pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
-    ctx_obj: PyObjectPtr,
-    args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
-    types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
-    buf_mod: PyObjectPtr,
-    err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
-) -> PyObjectPtr:
-    try:
-{_fc_tp_used}
-{chr(10).join(fc_capi_convs)}
-{fc_call_block}
-    except e:
-        return _capi_set_err_out(e, err_out)
-
-def _fc_{func_def.name}(
+                    _fc_tp_used = _prune_fc_tp(
+                        [d for d in fc_tp_decl if "_fc_tp_str_tp" not in d],
+                        fc_call_block,
+                    )
+                    _fc_tp_in = "\n".join("    " + ln for ln in _fc_tp_used.splitlines() if ln)
+                    _fc_cb_in = "\n".join("    " + ln for ln in fc_call_block.splitlines() if ln)
+                    _p0_nm = args[0][0]
+                    fc_code = f"""def _fc_{func_def.name}(
     pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
     ctx_obj: PyObjectPtr,
     args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
@@ -9146,10 +9273,21 @@ def _fc_{func_def.name}(
 ) abi("C") -> PyObjectPtr:
     var _fc_tp_str_tp = types_ptr[unsafe_offset=3]
     var _ep0 = args_ptr[unsafe_offset=0]
-    if _raw_ob_type_addr(_ep0) == _fc_tp_str_tp and _raw_unicode_is_compact_ascii(_ep0) and _raw_ascii_len(_ep0) == 0:
-        _capi_incref(_ep0)
-        return _ep0
-    return _fc_slow_{func_def.name}(pool_ptr, ctx_obj, args_ptr, types_ptr, buf_mod, err_out)"""
+    if _raw_ob_type_addr(_ep0) == _fc_tp_str_tp and _raw_unicode_is_compact_ascii(_ep0):
+        var _alen0 = _raw_ascii_len(_ep0)
+        if _alen0 == 0:
+            _capi_incref(_ep0)
+            return _ep0
+        try:
+{(_fc_tp_in + chr(10)) if _fc_tp_in else ""}            var {_p0_nm} = _ByteSpan(_raw_ascii_bytes(_ep0), 0, _alen0, _alen0)
+{_fc_cb_in}
+        except e:
+            return _capi_set_err_out(e, err_out)
+    try:
+{(_fc_tp_used + chr(10)) if _fc_tp_used else ""}{chr(10).join(fc_capi_convs)}
+{fc_call_block}
+    except e:
+        return _capi_set_err_out(e, err_out)"""
                 else:
                     _fc_tp_used = _prune_fc_tp(fc_tp_decl, *fc_capi_convs, fc_call_block)
                     fc_code = f"""def _fc_{func_def.name}(
@@ -12412,12 +12550,14 @@ def _fc_{func_def.name}(
                 else:
                     expr_code = f"{mojo_type}()"
             elif mojo_type == "String" and isinstance(node.value, ast.Constant) and node.value.value == "" and self.byte_builder_var == var_name:
-                init_cap = f"max(64, _len({self.primary_str_arg}) + (_len({self.primary_str_arg}) >> 2))" if self.primary_str_arg else "64"
+                _plen = (f"_py_len_{self.primary_str_arg}" if self.primary_str_arg in self.unicode_ptr_vars else f"_len({self.primary_str_arg})") if self.primary_str_arg else None
+                init_cap = f"max(64, {_plen} + ({_plen} >> 2))" if _plen else "64"
                 self.var_types[var_name] = "_ByteBuf"
                 self.scopes[-1].add(var_name)
                 return f"{self.indent()}var {var_name}: _ByteBuf = _ByteBuf({init_cap})"
             elif mojo_type == "String" and isinstance(node.value, ast.Constant) and node.value.value == "":
-                reserve_call = f"\n{self.indent()}{var_name}.reserve_bytes(_len({self.primary_str_arg}))" if self.primary_str_arg else ""
+                _plen = (f"_py_len_{self.primary_str_arg}" if self.primary_str_arg in self.unicode_ptr_vars else f"_len({self.primary_str_arg})") if self.primary_str_arg else None
+                reserve_call = f"\n{self.indent()}{var_name}.reserve_bytes({_plen})" if _plen else ""
                 expr_code = f"String(){reserve_call}"
             elif mojo_type == "String" and isinstance(node.value, ast.Name) and self.var_types.get(node.value.id) == "_PyStr":
                 expr_code = f"{node.value.id}.to_string()"
@@ -13608,7 +13748,40 @@ def _fc_{func_def.name}(
                     *orig_lines_32,
                     f"{bs_ind}        if {idx_v} >= {lim_v}:",
                     f"{bs_ind}            break",
-
+                    f"{bs_ind}if ({idx_v} + 16) <= {lim_v}:",
+                    f"{bs_ind}    var {bs_b0_16} = {sp_v}._ptr[unsafe_offset={sp_v}._start + {idx_v}]",
+                    f"{bs_ind}    if not ({scalar_trig16}):",
+                    f"{bs_ind}        var {bs_vec16} = {sp_v}._ptr.unsafe_load[width=16]({sp_v}._start + {idx_v})",
+                    f"{bs_ind}        var {bs_msk16} = {mask_expr16}",
+                    f"{bs_ind}        if any({bs_msk16}):",
+                    f"{bs_ind}            var {bs_k16} = _bs_find_first_lane16({bs_msk16})",
+                    f"{bs_ind}            if {bs_k16} > 0:",
+                    f"{bs_ind}                {bb_v}.write_simd16_prefix({bs_vec16}, {bs_k16})",
+                    f"{bs_ind}                {idx_v} += {bs_k16}",
+                    *orig_lines_16k,
+                    f"{bs_ind}        else:",
+                    f"{bs_ind}            {bb_v}.write_simd16_prefix({bs_vec16}, 16)",
+                    f"{bs_ind}            {idx_v} += 16",
+                    *orig_lines_16,
+                    f"{bs_ind}            if {idx_v} >= {lim_v}:",
+                    f"{bs_ind}                break",
+                    f"{bs_ind}if ({idx_v} + 8) <= {lim_v}:",
+                    f"{bs_ind}    var _bs8_b0 = {sp_v}._ptr[unsafe_offset={sp_v}._start + {idx_v}]",
+                    f"{bs_ind}    if not ({scalar_trig16.replace(bs_b0_16, '_bs8_b0')}):",
+                    f"{bs_ind}        var _bs8_v = {sp_v}._ptr.unsafe_load[width=8]({sp_v}._start + {idx_v})",
+                    f"{bs_ind}        var _bs8_m = {mask_expr16.replace(bs_vec16, '_bs8_v')}",
+                    f"{bs_ind}        if any(_bs8_m):",
+                    f"{bs_ind}            var _bs8_k = _bs_find_first_lane8(_bs8_m)",
+                    f"{bs_ind}            if _bs8_k > 0:",
+                    f"{bs_ind}                {bb_v}.write_simd8_prefix(_bs8_v, _bs8_k)",
+                    f"{bs_ind}                {idx_v} += _bs8_k",
+                    *orig_lines_16k,
+                    f"{bs_ind}        else:",
+                    f"{bs_ind}            {bb_v}.write_simd8_prefix(_bs8_v, 8)",
+                    f"{bs_ind}            {idx_v} += 8",
+                    *orig_lines_16,
+                    f"{bs_ind}            if {idx_v} >= {lim_v}:",
+                    f"{bs_ind}                break",
                 ])
             w_digs = {v for v in (self.byte_ord_vars | self.unicode_ord_vars) if v not in self.guarded_ascii_digits and _opt_analysis._cond_guards_ascii_digit(node.test, v)}
             self.guarded_ascii_digits |= w_digs

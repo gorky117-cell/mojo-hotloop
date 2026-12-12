@@ -5,7 +5,7 @@ from std.bit import count_trailing_zeros
 from std.collections import List
 from std.utils import StaticTuple
 from std.ffi import c_int, c_double, external_call
-from std.memory import Pointer, UnsafePointer, stack_allocation
+from std.memory import Pointer, UnsafePointer, bitcast, stack_allocation
 from std.os import abort
 from std.sys import llvm_intrinsic
 from std.sys.info import CompilationTarget
@@ -901,6 +901,24 @@ def _bs_find_first_lane(m: SIMD[DType.bool, 32]) -> Int:
         return Int(m.select(SIMD[DType.uint8, 32](0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31), SIMD[DType.uint8, 32](32)).reduce_min())
 
 @always_inline
+def _bs_find_first_lane8(m: SIMD[DType.bool, 8]) -> Int:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = bitcast[DType.int8, 32](m.select(SIMD[DType.int32, 8](-1), SIMD[DType.int32, 8](0)))
+        var mask = llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+        return Int(count_trailing_zeros(mask)) >> 2
+    else:
+        return Int(m.select(SIMD[DType.uint8, 8](0, 1, 2, 3, 4, 5, 6, 7), SIMD[DType.uint8, 8](8)).reduce_min())
+
+@always_inline
+def _bs_find_first_lane16(m: SIMD[DType.bool, 16]) -> Int:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = bitcast[DType.int8, 32](m.select(SIMD[DType.int16, 16](-1), SIMD[DType.int16, 16](0)))
+        var mask = llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+        return Int(count_trailing_zeros(mask)) >> 1
+    else:
+        return Int(m.select(SIMD[DType.uint8, 16](0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), SIMD[DType.uint8, 16](16)).reduce_min())
+
+@always_inline
 def _py_bool(x: _ByteSpan) -> Bool:
     return x._len > 0
 
@@ -979,6 +997,20 @@ struct _ByteBuf(Sized, Movable):
         if llvm_intrinsic["llvm.expect.i1", Bool](self._len + 32 > self._cap, False):
             self._grow(32)
         self._ptr.unsafe_store[width=32](self._len, v)
+        self._len += k
+
+    @always_inline
+    def write_simd16_prefix(mut self, v: SIMD[DType.uint8, 16], k: Int):
+        if llvm_intrinsic["llvm.expect.i1", Bool](self._len + 16 > self._cap, False):
+            self._grow(16)
+        self._ptr.unsafe_store[width=16](self._len, v)
+        self._len += k
+
+    @always_inline
+    def write_simd8_prefix(mut self, v: SIMD[DType.uint8, 8], k: Int):
+        if llvm_intrinsic["llvm.expect.i1", Bool](self._len + 8 > self._cap, False):
+            self._grow(8)
+        self._ptr.unsafe_store[width=8](self._len, v)
         self._len += k
 
 
@@ -1370,17 +1402,36 @@ def _pywrap_scrub_pii(_hotloop_origin_context: PythonObject, arg0: PythonObject)
         return arg0
     return PythonObject(from_owned=_hotloop_origin_result[0])
 
-@no_inline
-def _fc_slow_scrub_pii(
+def _fc_scrub_pii(
     pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
     ctx_obj: PyObjectPtr,
     args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
     types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
     buf_mod: PyObjectPtr,
     err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
-) -> PyObjectPtr:
+) abi("C") -> PyObjectPtr:
+    var _fc_tp_str_tp = types_ptr[unsafe_offset=3]
+    var _ep0 = args_ptr[unsafe_offset=0]
+    if _raw_ob_type_addr(_ep0) == _fc_tp_str_tp and _raw_unicode_is_compact_ascii(_ep0):
+        var _alen0 = _raw_ascii_len(_ep0)
+        if _alen0 == 0:
+            _capi_incref(_ep0)
+            return _ep0
+        try:
+            var text = _ByteSpan(_raw_ascii_bytes(_ep0), 0, _alen0, _alen0)
+            var _hotloop_origin_result = _native_return_origin_scrub_pii(text)
+            if _hotloop_origin_result[1] == -2:
+                var _cp = pool_ptr[unsafe_offset=_hotloop_origin_result[2]]
+                _capi_incref(_cp)
+                return _cp
+            if _hotloop_origin_result[1] == 0:
+                var _ap = args_ptr[unsafe_offset=0]
+                _capi_incref(_ap)
+                return _ap
+            return _hotloop_origin_result[0]
+        except e:
+            return _capi_set_err_out(e, err_out)
     try:
-        var _fc_tp_str_tp = types_ptr[unsafe_offset=3]
         var text = _capi_unbox_utf8_ptr(args_ptr[unsafe_offset=0], _fc_tp_str_tp)
         var _hotloop_origin_result = _native_return_origin_scrub_pii(text)
         if _hotloop_origin_result[1] == -2:
@@ -1394,21 +1445,6 @@ def _fc_slow_scrub_pii(
         return _hotloop_origin_result[0]
     except e:
         return _capi_set_err_out(e, err_out)
-
-def _fc_scrub_pii(
-    pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
-    ctx_obj: PyObjectPtr,
-    args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
-    types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
-    buf_mod: PyObjectPtr,
-    err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
-) abi("C") -> PyObjectPtr:
-    var _fc_tp_str_tp = types_ptr[unsafe_offset=3]
-    var _ep0 = args_ptr[unsafe_offset=0]
-    if _raw_ob_type_addr(_ep0) == _fc_tp_str_tp and _raw_unicode_is_compact_ascii(_ep0) and _raw_ascii_len(_ep0) == 0:
-        _capi_incref(_ep0)
-        return _ep0
-    return _fc_slow_scrub_pii(pool_ptr, ctx_obj, args_ptr, types_ptr, buf_mod, err_out)
 
 def _hotloop_context_spec_impl() raises -> PythonObject:
     return PythonObject(String('{"builtins":{"check_luhn":["len","range"],"check_pan":["len","range"],"check_phone":["len"],"check_verhoeff":["len","range"],"scrub_pii":["int","len"]},"calls":{"check_luhn":[],"check_pan":[],"check_phone":[],"check_verhoeff":[],"scrub_pii":["check_luhn","check_pan","check_phone","check_verhoeff"]},"canonical":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,43,44,45,48,49,53,56,57,59,61,63,65,66,67,68,70,72,74,77,81,82,84,86,87,89,91,93,95,97,101,103,106,107,109,111,121],"codes":{"check_luhn":"b7ddaff453a545c044096974b68576a01f56e957054cf51c61ced1d6b7883ecd","check_pan":"75bab45b808ef52c814a78ffb4de7ec10b0d44fbfe12c20ef1190d507523629f","check_phone":"c84a00dd49aced46f138e8fb0e10f3a373be1a25062c87545318959ed615092c","check_verhoeff":"47102f3abbbe9baac5e5879c8b36ef438deab35bba78e10a30c8c6d5535cab89","scrub_pii":"97aed1cdd5f59be96c6a469431e0ad1b1b06f303a91411d03220f0b459ca3b8b"},"constants":[["check_luhn",1],["check_luhn",2],["check_luhn",3],["check_luhn",4],["check_luhn",5],["check_luhn",5],["check_luhn",5],["check_luhn",6],["check_luhn",6],["check_luhn",7],["check_luhn",4],["check_verhoeff",1],["check_verhoeff",2],["check_verhoeff",3],["check_verhoeff",4],["check_verhoeff",2],["check_verhoeff",3],["check_verhoeff",7],["check_verhoeff",8],["check_verhoeff",9],["check_verhoeff",8],["check_verhoeff",3],["check_phone",1],["check_phone",2],["check_phone",3],["check_phone",4],["check_phone",2],["check_phone",2],["check_phone",5],["check_phone",3],["check_phone",6],["check_phone",2],["check_phone",7],["check_phone",5],["check_phone",5],["check_phone",8],["check_phone",3],["check_phone",9],["check_pan",1],["check_pan",2],["check_pan",3],["check_pan",4],["check_pan",5],["check_pan",2],["check_pan",3],["check_pan",6],["check_pan",7],["check_pan",8],["check_pan",2],["check_pan",6],["check_pan",4],["check_pan",5],["scrub_pii",1],["scrub_pii",2],["scrub_pii",3],["scrub_pii",4],["scrub_pii",2],["scrub_pii",5],["scrub_pii",3],["scrub_pii",5],["scrub_pii",4],["scrub_pii",5],["scrub_pii",6],["scrub_pii",5],["scrub_pii",7],["scrub_pii",8],["scrub_pii",8],["scrub_pii",8],["scrub_pii",8],["scrub_pii",3],["scrub_pii",8],["scrub_pii",4],["scrub_pii",8],["scrub_pii",6],["scrub_pii",8],["scrub_pii",7],["scrub_pii",9],["scrub_pii",8],["scrub_pii",6],["scrub_pii",7],["scrub_pii",10],["scrub_pii",5],["scrub_pii",5],["scrub_pii",6],["scrub_pii",5],["scrub_pii",7],["scrub_pii",2],["scrub_pii",5],["scrub_pii",3],["scrub_pii",5],["scrub_pii",4],["scrub_pii",5],["scrub_pii",11],["scrub_pii",5],["scrub_pii",12],["scrub_pii",5],["scrub_pii",6],["scrub_pii",5],["scrub_pii",7],["scrub_pii",6],["scrub_pii",7],["scrub_pii",5],["scrub_pii",10],["scrub_pii",5],["scrub_pii",13],["scrub_pii",14],["scrub_pii",5],["scrub_pii",5],["scrub_pii",6],["scrub_pii",5],["scrub_pii",7],["scrub_pii",5],["scrub_pii",3],["scrub_pii",4],["scrub_pii",11],["scrub_pii",12],["scrub_pii",6],["scrub_pii",7],["scrub_pii",15],["scrub_pii",16],["scrub_pii",17],["scrub_pii",5]],"math":{"check_luhn":[],"check_pan":[],"check_phone":[],"check_verhoeff":[],"scrub_pii":[]},"profile":"cpython-3.12.16-pylong30-linux-x86_64-gil","version":1}'))
@@ -1640,6 +1676,36 @@ def _native_scrub_pii(text: _ByteSpan) raises -> String:
                     i += 32
                 if i >= n:
                     break
+        if (i + 16) <= n:
+            var _bs_b0_16_5 = text._ptr[unsafe_offset=text._start + i]
+            if not ((_bs_b0_16_5 == UInt8(43)) or ((_bs_b0_16_5 - UInt8(48)) <= UInt8(9)) or ((_bs_b0_16_5 - UInt8(65)) <= UInt8(25))):
+                var _bs_v16_6 = text._ptr.unsafe_load[width=16](text._start + i)
+                var _bs_m16_7 = _bs_v16_6.eq(43) | (_bs_v16_6 - 48).le(9) | (_bs_v16_6 - 65).le(25)
+                if any(_bs_m16_7):
+                    var _bs_k16_8 = _bs_find_first_lane16(_bs_m16_7)
+                    if _bs_k16_8 > 0:
+                        result.write_simd16_prefix(_bs_v16_6, _bs_k16_8)
+                        i += _bs_k16_8
+                else:
+                    result.write_simd16_prefix(_bs_v16_6, 16)
+                    i += 16
+                    if i >= n:
+                        break
+        if (i + 8) <= n:
+            var _bs8_b0 = text._ptr[unsafe_offset=text._start + i]
+            if not ((_bs8_b0 == UInt8(43)) or ((_bs8_b0 - UInt8(48)) <= UInt8(9)) or ((_bs8_b0 - UInt8(65)) <= UInt8(25))):
+                var _bs8_v = text._ptr.unsafe_load[width=8](text._start + i)
+                var _bs8_m = _bs8_v.eq(43) | (_bs8_v - 48).le(9) | (_bs8_v - 65).le(25)
+                if any(_bs8_m):
+                    var _bs8_k = _bs_find_first_lane8(_bs8_m)
+                    if _bs8_k > 0:
+                        result.write_simd8_prefix(_bs8_v, _bs8_k)
+                        i += _bs8_k
+                else:
+                    result.write_simd8_prefix(_bs8_v, 8)
+                    i += 8
+                    if i >= n:
+                        break
         var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
         if ((ch >= 65) and (ch <= 90) and ((i == 0) or (not (((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 65) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 90)) or ((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 57)))))):
             if ((i + 10) <= n):
@@ -1726,6 +1792,44 @@ def _native_return_origin_scrub_pii(text: _ByteSpan) raises -> Tuple[PyObjectPtr
                     _hotloop_origin_1_item = -1
                 if i >= n:
                     break
+        if (i + 16) <= n:
+            var _bs_b0_16_5 = text._ptr[unsafe_offset=text._start + i]
+            if not ((_bs_b0_16_5 == UInt8(43)) or ((_bs_b0_16_5 - UInt8(48)) <= UInt8(9)) or ((_bs_b0_16_5 - UInt8(65)) <= UInt8(25))):
+                var _bs_v16_6 = text._ptr.unsafe_load[width=16](text._start + i)
+                var _bs_m16_7 = _bs_v16_6.eq(43) | (_bs_v16_6 - 48).le(9) | (_bs_v16_6 - 65).le(25)
+                if any(_bs_m16_7):
+                    var _bs_k16_8 = _bs_find_first_lane16(_bs_m16_7)
+                    if _bs_k16_8 > 0:
+                        result.write_simd16_prefix(_bs_v16_6, _bs_k16_8)
+                        i += _bs_k16_8
+                        _hotloop_origin_1 = -1
+                        _hotloop_origin_1_item = -1
+                else:
+                    result.write_simd16_prefix(_bs_v16_6, 16)
+                    i += 16
+                    _hotloop_origin_1 = -1
+                    _hotloop_origin_1_item = -1
+                    if i >= n:
+                        break
+        if (i + 8) <= n:
+            var _bs8_b0 = text._ptr[unsafe_offset=text._start + i]
+            if not ((_bs8_b0 == UInt8(43)) or ((_bs8_b0 - UInt8(48)) <= UInt8(9)) or ((_bs8_b0 - UInt8(65)) <= UInt8(25))):
+                var _bs8_v = text._ptr.unsafe_load[width=8](text._start + i)
+                var _bs8_m = _bs8_v.eq(43) | (_bs8_v - 48).le(9) | (_bs8_v - 65).le(25)
+                if any(_bs8_m):
+                    var _bs8_k = _bs_find_first_lane8(_bs8_m)
+                    if _bs8_k > 0:
+                        result.write_simd8_prefix(_bs8_v, _bs8_k)
+                        i += _bs8_k
+                        _hotloop_origin_1 = -1
+                        _hotloop_origin_1_item = -1
+                else:
+                    result.write_simd8_prefix(_bs8_v, 8)
+                    i += 8
+                    _hotloop_origin_1 = -1
+                    _hotloop_origin_1_item = -1
+                    if i >= n:
+                        break
         var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
         if ((ch >= 65) and (ch <= 90) and ((i == 0) or (not (((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 65) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 90)) or ((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 57)))))):
             if ((i + 10) <= n):

@@ -4,7 +4,7 @@ from std.python.bindings import PythonModuleBuilder
 from std.bit import count_trailing_zeros
 from std.collections import List
 from std.ffi import c_int, c_double, external_call
-from std.memory import Pointer, UnsafePointer, stack_allocation
+from std.memory import Pointer, UnsafePointer, bitcast, stack_allocation
 from std.os import abort
 from std.sys import llvm_intrinsic
 from std.sys.info import CompilationTarget
@@ -743,6 +743,24 @@ def _bs_find_first_lane(m: SIMD[DType.bool, 32]) -> Int:
         return Int(m.select(SIMD[DType.uint8, 32](0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31), SIMD[DType.uint8, 32](32)).reduce_min())
 
 @always_inline
+def _bs_find_first_lane8(m: SIMD[DType.bool, 8]) -> Int:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = bitcast[DType.int8, 32](m.select(SIMD[DType.int32, 8](-1), SIMD[DType.int32, 8](0)))
+        var mask = llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+        return Int(count_trailing_zeros(mask)) >> 2
+    else:
+        return Int(m.select(SIMD[DType.uint8, 8](0, 1, 2, 3, 4, 5, 6, 7), SIMD[DType.uint8, 8](8)).reduce_min())
+
+@always_inline
+def _bs_find_first_lane16(m: SIMD[DType.bool, 16]) -> Int:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = bitcast[DType.int8, 32](m.select(SIMD[DType.int16, 16](-1), SIMD[DType.int16, 16](0)))
+        var mask = llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+        return Int(count_trailing_zeros(mask)) >> 1
+    else:
+        return Int(m.select(SIMD[DType.uint8, 16](0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), SIMD[DType.uint8, 16](16)).reduce_min())
+
+@always_inline
 def _len(x: _ByteSpan) -> Int:
     return x._len
 
@@ -817,6 +835,20 @@ struct _ByteBuf(Sized, Movable):
         if llvm_intrinsic["llvm.expect.i1", Bool](self._len + 32 > self._cap, False):
             self._grow(32)
         self._ptr.unsafe_store[width=32](self._len, v)
+        self._len += k
+
+    @always_inline
+    def write_simd16_prefix(mut self, v: SIMD[DType.uint8, 16], k: Int):
+        if llvm_intrinsic["llvm.expect.i1", Bool](self._len + 16 > self._cap, False):
+            self._grow(16)
+        self._ptr.unsafe_store[width=16](self._len, v)
+        self._len += k
+
+    @always_inline
+    def write_simd8_prefix(mut self, v: SIMD[DType.uint8, 8], k: Int):
+        if llvm_intrinsic["llvm.expect.i1", Bool](self._len + 8 > self._cap, False):
+            self._grow(8)
+        self._ptr.unsafe_store[width=8](self._len, v)
         self._len += k
 
 
@@ -1254,6 +1286,36 @@ def _native_clean_pdf_text(text: _ByteSpan) raises -> String:
                     i += 32
                 if i >= n:
                     break
+        if (i + 16) <= n:
+            var _bs_b0_16_5 = text._ptr[unsafe_offset=text._start + i]
+            if not ((_bs_b0_16_5 == UInt8(9)) or (_bs_b0_16_5 == UInt8(10)) or (_bs_b0_16_5 == UInt8(12)) or (_bs_b0_16_5 == UInt8(32)) or (_bs_b0_16_5 == UInt8(45))):
+                var _bs_v16_6 = text._ptr.unsafe_load[width=16](text._start + i)
+                var _bs_m16_7 = _bs_v16_6.eq(9) | _bs_v16_6.eq(10) | _bs_v16_6.eq(12) | _bs_v16_6.eq(32) | _bs_v16_6.eq(45)
+                if any(_bs_m16_7):
+                    var _bs_k16_8 = _bs_find_first_lane16(_bs_m16_7)
+                    if _bs_k16_8 > 0:
+                        result.write_simd16_prefix(_bs_v16_6, _bs_k16_8)
+                        i += _bs_k16_8
+                else:
+                    result.write_simd16_prefix(_bs_v16_6, 16)
+                    i += 16
+                    if i >= n:
+                        break
+        if (i + 8) <= n:
+            var _bs8_b0 = text._ptr[unsafe_offset=text._start + i]
+            if not ((_bs8_b0 == UInt8(9)) or (_bs8_b0 == UInt8(10)) or (_bs8_b0 == UInt8(12)) or (_bs8_b0 == UInt8(32)) or (_bs8_b0 == UInt8(45))):
+                var _bs8_v = text._ptr.unsafe_load[width=8](text._start + i)
+                var _bs8_m = _bs8_v.eq(9) | _bs8_v.eq(10) | _bs8_v.eq(12) | _bs8_v.eq(32) | _bs8_v.eq(45)
+                if any(_bs8_m):
+                    var _bs8_k = _bs_find_first_lane8(_bs8_m)
+                    if _bs8_k > 0:
+                        result.write_simd8_prefix(_bs8_v, _bs8_k)
+                        i += _bs8_k
+                else:
+                    result.write_simd8_prefix(_bs8_v, 8)
+                    i += 8
+                    if i >= n:
+                        break
         var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
         if ((ch == 45) and ((i + 1) < n)):
             var _cse_ord_9: Int = text.get_ord_unchecked((i + 1))
@@ -1344,6 +1406,44 @@ def _native_return_origin_clean_pdf_text(text: _ByteSpan) raises -> Tuple[PyObje
                     _hotloop_origin_0_item = -1
                 if i >= n:
                     break
+        if (i + 16) <= n:
+            var _bs_b0_16_5 = text._ptr[unsafe_offset=text._start + i]
+            if not ((_bs_b0_16_5 == UInt8(9)) or (_bs_b0_16_5 == UInt8(10)) or (_bs_b0_16_5 == UInt8(12)) or (_bs_b0_16_5 == UInt8(32)) or (_bs_b0_16_5 == UInt8(45))):
+                var _bs_v16_6 = text._ptr.unsafe_load[width=16](text._start + i)
+                var _bs_m16_7 = _bs_v16_6.eq(9) | _bs_v16_6.eq(10) | _bs_v16_6.eq(12) | _bs_v16_6.eq(32) | _bs_v16_6.eq(45)
+                if any(_bs_m16_7):
+                    var _bs_k16_8 = _bs_find_first_lane16(_bs_m16_7)
+                    if _bs_k16_8 > 0:
+                        result.write_simd16_prefix(_bs_v16_6, _bs_k16_8)
+                        i += _bs_k16_8
+                        _hotloop_origin_0 = -1
+                        _hotloop_origin_0_item = -1
+                else:
+                    result.write_simd16_prefix(_bs_v16_6, 16)
+                    i += 16
+                    _hotloop_origin_0 = -1
+                    _hotloop_origin_0_item = -1
+                    if i >= n:
+                        break
+        if (i + 8) <= n:
+            var _bs8_b0 = text._ptr[unsafe_offset=text._start + i]
+            if not ((_bs8_b0 == UInt8(9)) or (_bs8_b0 == UInt8(10)) or (_bs8_b0 == UInt8(12)) or (_bs8_b0 == UInt8(32)) or (_bs8_b0 == UInt8(45))):
+                var _bs8_v = text._ptr.unsafe_load[width=8](text._start + i)
+                var _bs8_m = _bs8_v.eq(9) | _bs8_v.eq(10) | _bs8_v.eq(12) | _bs8_v.eq(32) | _bs8_v.eq(45)
+                if any(_bs8_m):
+                    var _bs8_k = _bs_find_first_lane8(_bs8_m)
+                    if _bs8_k > 0:
+                        result.write_simd8_prefix(_bs8_v, _bs8_k)
+                        i += _bs8_k
+                        _hotloop_origin_0 = -1
+                        _hotloop_origin_0_item = -1
+                else:
+                    result.write_simd8_prefix(_bs8_v, 8)
+                    i += 8
+                    _hotloop_origin_0 = -1
+                    _hotloop_origin_0_item = -1
+                    if i >= n:
+                        break
         var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
         if ((ch == 45) and ((i + 1) < n)):
             var _cse_ord_9: Int = text.get_ord_unchecked((i + 1))
