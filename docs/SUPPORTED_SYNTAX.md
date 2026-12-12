@@ -39,6 +39,7 @@ All function parameters and return types **must** be annotated:
 - Calls returning unproven mutable/aliased objects or `list[str]` elements without slice/provenance proof fall back safely to preserve CPython `is` object identity.
 - Collection arguments/returns trigger performance qualification unless `@hotloop(force_native=True)` or `HOTLOOP_FORCE_NATIVE=1` is set (configurable sequence floor via `HOTLOOP_MIN_SEQ_LEN`).
 - Pre-import rebinding/shadowing of qualified stdlib `math` bindings or intrinsics is caught by CPython 3.12 function/dict guards and safely routes to Python.
+- Throttled runtime cache staleness (`HOTLOOP_CACHE_CHECK=runtime`/`interval`, default `20 ms`) uses an invariant-TSC (`CPUID 0x80000007 EDX[8]`, disabled via `HOTLOOP_NO_RDTSC=1`) 50%-period pre-gate bounded to at most `check_interval + tsc_interval + coarse_tick` (~34 ms); `HOTLOOP_CACHE_CHECK=always` bypasses TSC and checks every call. Cached `os.environ._data` reads verify live `os.environ` and `_data` identity on slow paths. `HOTLOOP_NO_AVX2=1` disables `libmvec` AVX2 vector math and routes `exp`/`hypot` scalar fallbacks through IEEE-754 `libm` (`external_call`) preserving `NaN`/`Inf` parity.
 
 ---
 
@@ -80,7 +81,7 @@ All function parameters and return types **must** be annotated:
 | List comprehensions (`[...]`) | Yes | Typed scalar/`str`/`List[...]` nested element expressions, multiple `for` clauses, `if` filters, lexical isolation |
 | Dict comprehensions (`{k: v ...}`) | Yes | Local typed `dict[int\|str, int\|float\|bool\|str]` comprehensions with filters and multiple `for` clauses |
 | Generator expressions inside reductions | Yes | Fused inside `sum()`, `any()`, `all()`, `min()`, `max()`; `Float64` `sum(...)` and single-filter `sum(expr for ... if cond)` promote automatically to 4-wide SIMD over zero-copy buffers and 4-wide unboxed lists when branch expressions cannot raise |
-| `sum(it, [start])` | Yes | Overflow-checked `Int` accumulation and `Float64` accumulation |
+| `sum(it, [start])` | Yes | Overflow-checked `Int` accumulation and CPython 3.12 Neumaier-compensated `Float64` accumulation on Python `float` sequences (4-wide SIMD Neumaier when contiguous; uncompensated CPython-matching `Float64` SIMD on `np.ndarray` inputs; dynamic `np.float64` return provenance on filtered `sum(... if cond)`) |
 | `any(it)`, `all(it)` | Yes | Short-circuiting evaluation with Python truthiness (`Int`, `Float64`, `Bool`, `Codepoint`, `String`) |
 | `min(...)`, `max(...)` | Yes | 1-iterable (lists, generators, comprehensions, strings) and N-arg scalar forms; `default=` and `key=` (builtin `abs`/`len`, local `lambda`, or user helper); empty iterable raises `ValueError`; IEEE `-0.0`/`NaN` first-wins parity; unsupported multi-arg `default=` raises `ASTTranspileError` -> `TypeError` fallback |
 

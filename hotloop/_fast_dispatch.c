@@ -84,6 +84,7 @@ typedef struct {
     PyObject *mg_tuple;
 
     PyObject *os_mod;
+    PyObject *env_obj;
     PyObject *env_dict;
     PyObject *buf_mod;
     PyObject *array_cls;
@@ -235,6 +236,7 @@ hl_sync_guard_bdicts(HotloopDispatcherObject *d)
 
 static PyObject *g_str_native = NULL;
 static PyObject *g_str_environ = NULL;
+static PyObject *g_str_data = NULL;
 static PyObject *g_str_get = NULL;
 static PyObject *g_str_strip = NULL;
 static PyObject *g_str_lower = NULL;
@@ -398,22 +400,44 @@ hl_monotonic_ns(int use_coarse)
 static uint64_t
 hl_calibrate_tsc_khz(void)
 {
-    int64_t t0 = hl_monotonic_ns(0);
-    uint64_t c0 = hl_read_tsc();
-    int64_t t1 = t0;
-    for (int spin = 0; spin < 1000000; spin++) {
-        t1 = hl_monotonic_ns(0);
-        if ((t1 - t0) >= 250000LL) {
-            break;
+    uint64_t khz_samples[3];
+    int valid = 0;
+    for (int trial = 0; trial < 3; trial++) {
+        uint64_t ca0 = hl_read_tsc();
+        int64_t t0 = hl_monotonic_ns(0);
+        uint64_t cb0 = hl_read_tsc();
+        uint64_t ca1 = ca0, cb1 = cb0;
+        int64_t t1 = t0;
+        for (int spin = 0; spin < 1000000; spin++) {
+            ca1 = hl_read_tsc();
+            t1 = hl_monotonic_ns(0);
+            cb1 = hl_read_tsc();
+            if ((t1 - t0) >= 200000LL) {
+                break;
+            }
+        }
+        int64_t dt = t1 - t0;
+        if (dt >= 100000LL && dt <= 2000000LL && cb0 >= ca0 && cb1 >= ca1 &&
+            (cb0 - ca0) < 200000ULL && (cb1 - ca1) < 200000ULL) {
+            uint64_t mid0 = ca0 + ((cb0 - ca0) >> 1);
+            uint64_t mid1 = ca1 + ((cb1 - ca1) >> 1);
+            if (mid1 > mid0) {
+                uint64_t khz = ((mid1 - mid0) * 1000000ULL) / (uint64_t)dt;
+                if (khz < 500000ULL) khz = 500000ULL;
+                if (khz > 10000000ULL) khz = 10000000ULL;
+                khz_samples[valid++] = khz;
+            }
         }
     }
-    uint64_t c1 = hl_read_tsc();
-    int64_t dt = t1 - t0;
-    if (dt > 0 && c1 > c0) {
-        uint64_t khz = ((c1 - c0) * 1000000ULL) / (uint64_t)dt;
-        if (khz < 500000ULL) khz = 500000ULL;
-        if (khz > 10000000ULL) khz = 10000000ULL;
-        return khz;
+    if (valid == 3) {
+        uint64_t a = khz_samples[0], b = khz_samples[1], c = khz_samples[2];
+        if (a > b) { uint64_t tmp = a; a = b; b = tmp; }
+        if (b > c) { uint64_t tmp = b; b = c; c = tmp; }
+        if (a > b) { uint64_t tmp = a; a = b; b = tmp; }
+        return b;
+    }
+    if (valid > 0) {
+        return khz_samples[0];
     }
     return 1000000ULL;
 }
@@ -439,11 +463,41 @@ hl_bytes_env_is_truthy(PyObject *bval)
     return 0;
 }
 
-static inline int
-hl_env_truthy(PyObject *os_mod, PyObject *env_dict, PyObject *key_str, PyObject *key_bytes)
+static inline PyObject *
+hl_get_live_env_dict(HotloopDispatcherObject *d)
 {
+    PyObject *ed = d->env_dict;
+    if (HL_UNLIKELY(ed == NULL || !PyDict_CheckExact(ed) || d->os_mod == NULL || d->env_obj == NULL)) {
+        return NULL;
+    }
+    PyObject *os_dict = PyModule_GetDict(d->os_mod);
+    if (HL_UNLIKELY(!os_dict || !PyDict_CheckExact(os_dict))) {
+        return NULL;
+    }
+    PyObject *cur_env = PyDict_GetItemWithError(os_dict, g_str_environ);
+    if (HL_UNLIKELY(cur_env != d->env_obj)) {
+        if (PyErr_Occurred()) PyErr_Clear();
+        return NULL;
+    }
+    PyObject **edict_ptr = _PyObject_GetDictPtr(cur_env);
+    if (HL_LIKELY(edict_ptr != NULL && *edict_ptr != NULL && PyDict_CheckExact(*edict_ptr))) {
+        PyObject *cur_data = PyDict_GetItemWithError(*edict_ptr, g_str_data);
+        if (HL_LIKELY(cur_data == ed)) {
+            return ed;
+        }
+        if (PyErr_Occurred()) PyErr_Clear();
+        return NULL;
+    }
+    return NULL;
+}
+
+static inline int
+hl_env_truthy(HotloopDispatcherObject *d, PyObject *key_str, PyObject *key_bytes)
+{
+    PyObject *os_mod = d->os_mod;
+    PyObject *env_dict = hl_get_live_env_dict(d);
     PyObject *val = NULL;
-    if (HL_LIKELY(env_dict != NULL && PyDict_CheckExact(env_dict))) {
+    if (HL_LIKELY(env_dict != NULL)) {
         PyObject *raw = key_bytes ? PyDict_GetItemWithError(env_dict, key_bytes) : NULL;
         if (raw == NULL && !PyErr_Occurred() && key_str) {
             raw = PyDict_GetItemWithError(env_dict, key_str);
@@ -526,8 +580,8 @@ hl_compute_is_forced(HotloopDispatcherObject *d)
     if (d->force_native || d->strict_flag) {
         return 1;
     }
-    return hl_env_truthy(d->os_mod, d->env_dict, g_str_force_env, g_bytes_force_env)
-        || hl_env_truthy(d->os_mod, d->env_dict, g_str_strict_env, g_bytes_strict_env);
+    return hl_env_truthy(d, g_str_force_env, g_bytes_force_env)
+        || hl_env_truthy(d, g_str_strict_env, g_bytes_strict_env);
 }
 
 static int64_t
@@ -1216,10 +1270,11 @@ HotloopDispatcher_vectorcall(
         }
 
         if (HL_UNLIKELY(needs_slower)) {
-            if (HL_LIKELY(d->warned_slower && d->env_dict != NULL)) {
-                PyObject *sp = PyDict_GetItemWithError(d->env_dict, g_bytes_strict_perf_env);
+            PyObject *live_ed = d->warned_slower ? hl_get_live_env_dict(d) : NULL;
+            if (HL_LIKELY(live_ed != NULL)) {
+                PyObject *sp = PyDict_GetItemWithError(live_ed, g_bytes_strict_perf_env);
                 if (sp == NULL && !PyErr_Occurred()) {
-                    sp = PyDict_GetItemWithError(d->env_dict, g_str_strict_perf_env);
+                    sp = PyDict_GetItemWithError(live_ed, g_str_strict_perf_env);
                 }
                 if (HL_LIKELY(sp == NULL && !PyErr_Occurred())) {
                     if (HL_UNLIKELY(d->last_backend != g_str_fallback_slower)) {
@@ -1332,6 +1387,7 @@ HotloopDispatcher_traverse(HotloopDispatcherObject *self, visitproc visit, void 
     Py_VISIT(self->bg_tuple);
     Py_VISIT(self->mg_tuple);
     Py_VISIT(self->os_mod);
+    Py_VISIT(self->env_obj);
     Py_VISIT(self->env_dict);
     Py_VISIT(self->buf_mod);
     Py_VISIT(self->array_cls);
@@ -1384,6 +1440,7 @@ HotloopDispatcher_clear(HotloopDispatcherObject *self)
     Py_CLEAR(self->bg_tuple);
     Py_CLEAR(self->mg_tuple);
     Py_CLEAR(self->os_mod);
+    Py_CLEAR(self->env_obj);
     Py_CLEAR(self->env_dict);
     Py_CLEAR(self->buf_mod);
     Py_CLEAR(self->array_cls);
@@ -1598,6 +1655,7 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     d->bg_tuple = NULL;
     d->mg_tuple = NULL;
     d->os_mod = NULL;
+    d->env_obj = NULL;
     d->env_dict = NULL;
     d->buf_mod = NULL;
     d->warned_slower = 0;
@@ -1662,8 +1720,9 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     {
         PyObject *env_obj = PyObject_GetAttr(d->os_mod, g_str_environ);
         if (env_obj) {
-            PyObject *ed = PyObject_GetAttrString(env_obj, "_data");
+            PyObject *ed = PyObject_GetAttr(env_obj, g_str_data);
             if (ed && PyDict_CheckExact(ed)) {
+                d->env_obj = Py_NewRef(env_obj);
                 d->env_dict = ed;
             } else {
                 Py_XDECREF(ed);
@@ -1859,6 +1918,7 @@ PyInit__fast_dispatch(void)
     g_hl_avx2_hw = hl_detect_avx2_osxsave();
     if (!g_str_native) g_str_native = PyUnicode_InternFromString("native");
     if (!g_str_environ) g_str_environ = PyUnicode_InternFromString("environ");
+    if (!g_str_data) g_str_data = PyUnicode_InternFromString("_data");
     if (!g_str_get) g_str_get = PyUnicode_InternFromString("get");
     if (!g_str_strip) g_str_strip = PyUnicode_InternFromString("strip");
     if (!g_str_lower) g_str_lower = PyUnicode_InternFromString("lower");

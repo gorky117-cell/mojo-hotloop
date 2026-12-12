@@ -189,6 +189,25 @@ def _checked_add(a: Float64, b: Float64) -> Float64:
     return a + b
 
 @always_inline
+def _hl_neumaier_step(mut s: Float64, mut c: Float64, y: Float64):
+    var t = s + y
+    if (t - t) == 0.0 and ((s != 0.0) or (y != 0.0)):
+        c += ((s - t) + y) if abs(s) >= abs(y) else ((y - t) + s)
+    s = t
+
+@always_inline
+def _hl_neumaier_step4(mut sv: SIMD[DType.float64, 4], mut cv: SIMD[DType.float64, 4], y: SIMD[DType.float64, 4]):
+    var t = sv + y
+    var corr = abs(sv).ge(abs(y)).select((sv - t) + y, (y - t) + sv)
+    var apply = (t - t).eq(0.0) & (sv.ne(0.0) | y.ne(0.0))
+    cv += apply.select(corr, SIMD[DType.float64, 4](0.0))
+    sv = t
+
+@always_inline
+def _hl_neumaier_finish(s: Float64, c: Float64) -> Float64:
+    return (s + c) if (s - s) == 0.0 else s
+
+@always_inline
 def _checked_add(a: Float64, b: Int) -> Float64:
     return a + Float64(b)
 
@@ -1181,7 +1200,12 @@ def _simd_exp(x: SIMD[DType.float64, 4], vm_exp: Int) raises -> SIMD[DType.float
         ]()[]
         res = _fn(x)
     else:
-        res = math.exp(x)
+        res = SIMD[DType.float64, 4](
+            external_call["exp", c_double](c_double(x[0])),
+            external_call["exp", c_double](c_double(x[1])),
+            external_call["exp", c_double](c_double(x[2])),
+            external_call["exp", c_double](c_double(x[3])),
+        )
     if any(res.gt(SIMD[DType.float64, 4](1.7976931348623157e308))):
         for _k in range(4):
             if math.isinf(res[_k]) and math.isfinite(x[_k]):
@@ -11233,6 +11257,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
         default_arg: Optional[ast.expr] = None,
         key_arg: Optional[ast.expr] = None,
         val_node: Optional[ast.expr] = None,
+        call_node: Optional[ast.expr] = None,
     ) -> str:
         ind = self.indent()
         res_v = self._next_tmp(f"_{kind}_r")
@@ -11241,6 +11266,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
         key_t = ""
         def_v = ""
         is_mm = kind in ("min", "max")
+        sum_comp_v = ""
+        sum_np_cond = ""
+        sum_np_hit_v = ""
+        sum_np_hit_expr = ""
         if kind == "listcomp":
             elt_t = acc_type or "Int"
             self._pre_stmt_lines.append(f"{ind}var {res_v}: List[{elt_t}] = List[{elt_t}]()")
@@ -11265,6 +11294,25 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 s_code = "0.0" if sum_t == "Float64" else "0"
             self._pre_stmt_lines.append(f"{ind}var {res_v}: {sum_t} = {s_code}")
             self.var_types[res_v] = sum_t
+            if self.active_ptr_lens and len(generators) == 1:
+                _sg0 = generators[0]
+                _st_np_map = self._iter_target_np_map(_sg0.target, _sg0.iter)
+                _s_elt_names = {n.id for n in ast.walk(elt_node) if isinstance(n, ast.Name)}
+                _s_used_np = list(dict.fromkeys(_st_np_map[nm] for nm in sorted(_s_elt_names) if nm in _st_np_map))
+                if not _s_used_np and _st_np_map:
+                    _s_used_np = list(dict.fromkeys(_st_np_map.values()))
+                if _s_used_np:
+                    sum_np_cond = " or ".join(_s_used_np)
+                if _sg0.ifs and len(_sg0.ifs) == 1 and _s_used_np and call_node is not None and self.ptr_np_tracking:
+                    sum_np_hit_v = self._next_tmp(f"{self.ptr_np_prefix}sum_hit")
+                    sum_np_hit_expr = " or ".join(_s_used_np)
+                    self._pre_stmt_lines.append(f"{ind}var {sum_np_hit_v}: Bool = False")
+                    self.var_types[sum_np_hit_v] = "Bool"
+                    self.ptr_np_call_exprs[id(call_node)] = sum_np_hit_v
+            if sum_t == "Float64":
+                sum_comp_v = self._next_tmp("_sum_c")
+                self._pre_stmt_lines.append(f"{ind}var {sum_comp_v}: Float64 = -0.0")
+                self.var_types[sum_comp_v] = "Float64"
             if (
                 sum_t == "Float64"
                 and self.active_ptr_lens
@@ -11300,6 +11348,11 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         _synth_for, _p_floats, _s_floats | {res_v}, {id(_synth_for)}, _s_ints
                     )
                     if _simd_plan is not None:
+                        _simd_plan["is_builtin_sum"] = True
+                        _simd_plan["sum_comp_var"] = sum_comp_v
+                        _simd_plan["sum_np_cond"] = sum_np_cond
+                        if sum_np_hit_v and _sc.ifs:
+                            _simd_plan["sum_np_hit"] = (sum_np_hit_v, _sc.ifs[0], sum_np_hit_expr)
                         _simd_src = self._emit_ptr_simd_for(_synth_for, _simd_plan)
                         self._pre_stmt_lines.extend(_simd_src.splitlines())
                         return res_v
@@ -11483,7 +11536,18 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         elt_mt = self._infer_expr_mojo_type(elt_node)
                         sum_t = acc_type or "Int"
                         val_add = self._coerce_typed_val(elt_code, elt_mt, sum_t)
-                        self._pre_stmt_lines.append(f"{cur_ind}{res_v} = _checked_add({res_v}, {val_add})")
+                        if sum_np_hit_v and sum_np_hit_expr:
+                            self._pre_stmt_lines.append(f"{cur_ind}{sum_np_hit_v} = {sum_np_hit_v} or ({sum_np_hit_expr})")
+                        if sum_comp_v:
+                            if sum_np_cond:
+                                self._pre_stmt_lines.append(f"{cur_ind}if {sum_np_cond}:")
+                                self._pre_stmt_lines.append(f"{cur_ind}    {res_v} = _checked_add({res_v}, {val_add})")
+                                self._pre_stmt_lines.append(f"{cur_ind}else:")
+                                self._pre_stmt_lines.append(f"{cur_ind}    _hl_neumaier_step({res_v}, {sum_comp_v}, {val_add})")
+                            else:
+                                self._pre_stmt_lines.append(f"{cur_ind}_hl_neumaier_step({res_v}, {sum_comp_v}, {val_add})")
+                        else:
+                            self._pre_stmt_lines.append(f"{cur_ind}{res_v} = _checked_add({res_v}, {val_add})")
                     elif is_mm:
                         best_t = acc_type or "Int"
                         elt_mt = self._infer_expr_mojo_type(elt_node)
@@ -11551,6 +11615,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             else:
                 self._pre_stmt_lines.append(f"{ind}if not {has_v}:")
                 self._pre_stmt_lines.append(f'{ind}    raise Error("HOTLOOP_VALUE_ERROR: {kind}() iterable argument is empty")')
+        if sum_comp_v:
+            self._pre_stmt_lines.append(f"{ind}{res_v} = _hl_neumaier_finish({res_v}, {sum_comp_v})")
         return res_v
 
     @staticmethod
@@ -12130,6 +12196,25 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             _ok_expr = " and ".join(f"(_vm_{_vn} != 0)" for _vn in _vm_names)
             lines.append(f"{b_ind}    _vm_ok = {_ok_expr}")
 
+        def _make_simd_mask_fn(_se):
+            def _simd_mask(cond: ast.expr) -> str:
+                if isinstance(cond, ast.Compare):
+                    cur_l = _se(cond.left)
+                    parts: List[str] = []
+                    _CM = {ast.Lt: "lt", ast.LtE: "le", ast.Gt: "gt", ast.GtE: "ge", ast.Eq: "eq", ast.NotEq: "ne"}
+                    for op, r_n in zip(cond.ops, cond.comparators):
+                        cr = _se(r_n)
+                        parts.append(f"({cur_l}).{_CM[type(op)]}({cr})")
+                        cur_l = cr
+                    return f"({' & '.join(parts)})" if len(parts) > 1 else parts[0]
+                if isinstance(cond, ast.BoolOp):
+                    joiner = " & " if isinstance(cond.op, ast.And) else " | "
+                    return f"({joiner.join(_simd_mask(v) for v in cond.values)})"
+                if isinstance(cond, ast.UnaryOp) and isinstance(cond.op, ast.Not):
+                    return f"(~{_simd_mask(cond.operand)})"
+                raise ASTTranspileError(f"Unsupported SIMD condition: {ast.dump(cond)}")
+            return _simd_mask
+
         def _emit_simd_prelude(use_vmath: bool, w_ind: str, _se) -> None:
             if use_vmath:
                 for _vn in sorted(_used_mvec.keys()):
@@ -12221,6 +12306,64 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 if self.ptr_np_tracking and bv in self.ptr_np_vars and buf_np_exprs:
                     lines.append(f"{b_ind}if {ch_tmp}:")
                     lines.append(f"{b_ind}    {self.ptr_np_prefix}{bv} = {self.ptr_np_prefix}{bv} or ({' or '.join(buf_np_exprs)})")
+        elif plan.get("is_builtin_sum"):
+            sums = plan.get("sums") or [(plan["acc_var"], plan["op"], plan["term_expr"])]
+            _acc0, _, _term0 = sums[0]
+            _comp0 = plan["sum_comp_var"]
+            _bsum_np_cond = plan.get("sum_np_cond", "")
+            _hit_info = plan.get("sum_np_hit")
+            def _emit_bsum_while(use_vmath: bool, use_neu: bool, l_ind: str) -> None:
+                _se = _make_simd_expr(use_vmath)
+                def _simd_v_fn(ex: ast.expr) -> str:
+                    if isinstance(ex, ast.Name) and ex.id in _vec_loop_vars:
+                        return ex.id
+                    if isinstance(ex, ast.Name) and (ex.id in self.s_floats if hasattr(self, "s_floats") else False):
+                        return f"SIMD[DType.float64, 4]({ex.id})"
+                    rv = _se(ex)
+                    if isinstance(ex, ast.Name) and ex.id not in _vec_loop_vars and self.var_types.get(ex.id) in ("Float64", "Int"):
+                        return f"SIMD[DType.float64, 4](Float64({rv}))" if self.var_types.get(ex.id) == "Int" else f"SIMD[DType.float64, 4]({rv})"
+                    return rv
+                _sm = _make_simd_mask_fn(_simd_v_fn)
+                w_ind = l_ind + "    "
+                if use_neu:
+                    _sv = self._next_tmp("_s_nv")
+                    _cv = self._next_tmp("_s_cv")
+                    lines.append(f"{l_ind}var {_sv} = SIMD[DType.float64, 4]({_acc0}, -0.0, -0.0, -0.0)")
+                    lines.append(f"{l_ind}var {_cv} = SIMD[DType.float64, 4](-0.0)")
+                _emit_simd_prelude(use_vmath, w_ind, _se)
+                _tv = self._next_tmp("_term_v")
+                lines.append(f"{w_ind}var {_tv} = {_se(_term0)}")
+                if _hit_info is not None:
+                    _hv, _hc_ast, _hnp = _hit_info
+                    lines.append(f"{w_ind}if any({_sm(_hc_ast)}):")
+                    lines.append(f"{w_ind}    {_hv} = {_hv} or ({_hnp})")
+                if use_neu:
+                    lines.append(f"{w_ind}_hl_neumaier_step4({_sv}, {_cv}, {_tv})")
+                else:
+                    for ln_i in range(4):
+                        lines.append(f"{w_ind}{_acc0} = _checked_add({_acc0}, {_tv}[{ln_i}])")
+                lines.append(f"{w_ind}{ivar} += 4")
+                if use_neu:
+                    _mk = self._next_tmp("_nk")
+                    lines.append(f"{l_ind}{_acc0} = -0.0")
+                    lines.append(f"{l_ind}for {_mk} in range(4):")
+                    lines.append(f"{l_ind}    _hl_neumaier_step({_acc0}, {_comp0}, {_sv}[{_mk}])")
+                    lines.append(f"{l_ind}    _hl_neumaier_step({_acc0}, {_comp0}, {_cv}[{_mk}])")
+            def _emit_bsum_vm(use_neu: bool, c_ind: str) -> None:
+                if _emit_vm_pre:
+                    lines.append(f"{c_ind}if _vm_ok:")
+                    _emit_bsum_while(True, use_neu, c_ind + "    ")
+                    lines.append(f"{c_ind}else:")
+                    _emit_bsum_while(False, use_neu, c_ind + "    ")
+                else:
+                    _emit_bsum_while(False, use_neu, c_ind)
+            if _bsum_np_cond:
+                lines.append(f"{b_ind}if {_bsum_np_cond}:")
+                _emit_bsum_vm(False, b_ind + "    ")
+                lines.append(f"{b_ind}else:")
+                _emit_bsum_vm(True, b_ind + "    ")
+            else:
+                _emit_bsum_vm(True, b_ind)
         else:
             sums = plan.get("sums") or [(plan["acc_var"], plan["op"], plan["term_expr"])]
             def _emit_sum_while(use_vmath: bool, w_ind: str) -> None:
@@ -12305,8 +12448,48 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 self.var_types[_ev] = "Float64"
                 if self.ptr_np_tracking and _ev in self.ptr_np_vars:
                     lines.append(f"{_b_ind}{self.ptr_np_prefix}{_ev} = _np_{_ia}")
-            for s in node.body:
-                lines.append(self.visit_stmt(s))
+            if plan.get("is_builtin_sum"):
+                _acc0 = plan["acc_var"]
+                _comp0 = plan["sum_comp_var"]
+                _bsum_np_cond = plan.get("sum_np_cond", "")
+                _hit_info = plan.get("sum_np_hit")
+                _term_node = plan["term_expr"]
+                _sc_ind = self.indent()
+                if _hit_info is not None and isinstance(_term_node, ast.IfExp):
+                    _hv, _hc_ast, _hnp = _hit_info
+                    _hc_pre, _hc_expr = self._capture_pre_stmt(lambda: self._emit_cond_expr(_hc_ast))
+                    lines.extend(_hc_pre)
+                    lines.append(f"{_sc_ind}if {_hc_expr}:")
+                    self.indent_level += 1
+                    _in_ind = self.indent()
+                    lines.append(f"{_in_ind}{_hv} = {_hv} or ({_hnp})")
+                    _tp_pre, _tc_s = self._capture_pre_stmt(lambda: self.visit_expr(_term_node.body))
+                    lines.extend(_tp_pre)
+                    _tv_s = self._next_tmp("_tl_v")
+                    lines.append(f"{_in_ind}var {_tv_s}: Float64 = {_tc_s}")
+                    if _bsum_np_cond:
+                        lines.append(f"{_in_ind}if {_bsum_np_cond}:")
+                        lines.append(f"{_in_ind}    {_acc0} = _checked_add({_acc0}, {_tv_s})")
+                        lines.append(f"{_in_ind}else:")
+                        lines.append(f"{_in_ind}    _hl_neumaier_step({_acc0}, {_comp0}, {_tv_s})")
+                    else:
+                        lines.append(f"{_in_ind}_hl_neumaier_step({_acc0}, {_comp0}, {_tv_s})")
+                    self.indent_level -= 1
+                else:
+                    _tp_pre, _tc_s = self._capture_pre_stmt(lambda: self.visit_expr(_term_node))
+                    lines.extend(_tp_pre)
+                    _tv_s = self._next_tmp("_tl_v")
+                    lines.append(f"{_sc_ind}var {_tv_s}: Float64 = {_tc_s}")
+                    if _bsum_np_cond:
+                        lines.append(f"{_sc_ind}if {_bsum_np_cond}:")
+                        lines.append(f"{_sc_ind}    {_acc0} = _checked_add({_acc0}, {_tv_s})")
+                        lines.append(f"{_sc_ind}else:")
+                        lines.append(f"{_sc_ind}    _hl_neumaier_step({_acc0}, {_comp0}, {_tv_s})")
+                    else:
+                        lines.append(f"{_sc_ind}_hl_neumaier_step({_acc0}, {_comp0}, {_tv_s})")
+            else:
+                for s in node.body:
+                    lines.append(self.visit_stmt(s))
             if in_while:
                 lines.append(f"{b_ind}    {ivar} += 1")
             for _ev, prev_el_vt in prev_el_vts.items():
@@ -12339,6 +12522,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             )
             lines.append(f"{ind}if {_mism}:")
             lines.append(f'{ind}    raise Error("HOTLOOP_VALUE_ERROR: zip() argument length mismatch")')
+        if plan.get("is_builtin_sum"):
+            lines.append(f"{ind}{plan['acc_var']} = _hl_neumaier_finish({plan['acc_var']}, {plan['sum_comp_var']})")
         self._last_simd_emitted = True
         return "\n".join(lines)
 
@@ -13802,6 +13987,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     orig_lines_16k.append(f"{bs_ind}                {oslot} = -1")
                     orig_lines_16.append(f"{bs_ind}            {otag} = -1")
                     orig_lines_16.append(f"{bs_ind}            {oslot} = -1")
+                orig_lines_tail_k = [ln.replace(bs_ind, bs_ind + "    ", 1) for ln in orig_lines_16k]
+                orig_lines_tail = [ln.replace(bs_ind, bs_ind + "    ", 1) for ln in orig_lines_16]
                 lines.extend([
                     f"{bs_ind}if ({idx_v} + 32) <= {lim_v}:",
                     f"{bs_ind}    var {bs_b0} = {sp_v}._ptr[unsafe_offset={sp_v}._start + {idx_v}]",
@@ -13821,40 +14008,41 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     *orig_lines_32,
                     f"{bs_ind}        if {idx_v} >= {lim_v}:",
                     f"{bs_ind}            break",
-                    f"{bs_ind}if ({idx_v} + 16) <= {lim_v}:",
-                    f"{bs_ind}    var {bs_b0_16} = {sp_v}._ptr[unsafe_offset={sp_v}._start + {idx_v}]",
-                    f"{bs_ind}    if not ({scalar_trig16}):",
-                    f"{bs_ind}        var {bs_vec16} = {sp_v}._ptr.unsafe_load[width=16]({sp_v}._start + {idx_v})",
-                    f"{bs_ind}        var {bs_msk16} = {mask_expr16}",
-                    f"{bs_ind}        if any({bs_msk16}):",
-                    f"{bs_ind}            var {bs_k16} = _bs_find_first_lane16({bs_msk16})",
-                    f"{bs_ind}            if {bs_k16} > 0:",
-                    f"{bs_ind}                {bb_v}.write_simd16_prefix({bs_vec16}, {bs_k16})",
-                    f"{bs_ind}                {idx_v} += {bs_k16}",
-                    *orig_lines_16k,
-                    f"{bs_ind}        else:",
-                    f"{bs_ind}            {bb_v}.write_simd16_prefix({bs_vec16}, 16)",
-                    f"{bs_ind}            {idx_v} += 16",
-                    *orig_lines_16,
-                    f"{bs_ind}            if {idx_v} >= {lim_v}:",
-                    f"{bs_ind}                break",
-                    f"{bs_ind}if ({idx_v} + 8) <= {lim_v}:",
-                    f"{bs_ind}    var _bs8_b0 = {sp_v}._ptr[unsafe_offset={sp_v}._start + {idx_v}]",
-                    f"{bs_ind}    if not ({scalar_trig16.replace(bs_b0_16, '_bs8_b0')}):",
-                    f"{bs_ind}        var _bs8_v = {sp_v}._ptr.unsafe_load[width=8]({sp_v}._start + {idx_v})",
-                    f"{bs_ind}        var _bs8_m = {mask_expr16.replace(bs_vec16, '_bs8_v')}",
-                    f"{bs_ind}        if any(_bs8_m):",
-                    f"{bs_ind}            var _bs8_k = _bs_find_first_lane8(_bs8_m)",
-                    f"{bs_ind}            if _bs8_k > 0:",
-                    f"{bs_ind}                {bb_v}.write_simd8_prefix(_bs8_v, _bs8_k)",
-                    f"{bs_ind}                {idx_v} += _bs8_k",
-                    *orig_lines_16k,
-                    f"{bs_ind}        else:",
-                    f"{bs_ind}            {bb_v}.write_simd8_prefix(_bs8_v, 8)",
-                    f"{bs_ind}            {idx_v} += 8",
-                    *orig_lines_16,
-                    f"{bs_ind}            if {idx_v} >= {lim_v}:",
-                    f"{bs_ind}                break",
+                    f"{bs_ind}else:",
+                    f"{bs_ind}    if ({idx_v} + 16) <= {lim_v}:",
+                    f"{bs_ind}        var {bs_b0_16} = {sp_v}._ptr[unsafe_offset={sp_v}._start + {idx_v}]",
+                    f"{bs_ind}        if not ({scalar_trig16}):",
+                    f"{bs_ind}            var {bs_vec16} = {sp_v}._ptr.unsafe_load[width=16]({sp_v}._start + {idx_v})",
+                    f"{bs_ind}            var {bs_msk16} = {mask_expr16}",
+                    f"{bs_ind}            if any({bs_msk16}):",
+                    f"{bs_ind}                var {bs_k16} = _bs_find_first_lane16({bs_msk16})",
+                    f"{bs_ind}                if {bs_k16} > 0:",
+                    f"{bs_ind}                    {bb_v}.write_simd16_prefix({bs_vec16}, {bs_k16})",
+                    f"{bs_ind}                    {idx_v} += {bs_k16}",
+                    *orig_lines_tail_k,
+                    f"{bs_ind}            else:",
+                    f"{bs_ind}                {bb_v}.write_simd16_prefix({bs_vec16}, 16)",
+                    f"{bs_ind}                {idx_v} += 16",
+                    *orig_lines_tail,
+                    f"{bs_ind}                if {idx_v} >= {lim_v}:",
+                    f"{bs_ind}                    break",
+                    f"{bs_ind}    elif ({idx_v} + 8) <= {lim_v}:",
+                    f"{bs_ind}        var _bs8_b0 = {sp_v}._ptr[unsafe_offset={sp_v}._start + {idx_v}]",
+                    f"{bs_ind}        if not ({scalar_trig16.replace(bs_b0_16, '_bs8_b0')}):",
+                    f"{bs_ind}            var _bs8_v = {sp_v}._ptr.unsafe_load[width=8]({sp_v}._start + {idx_v})",
+                    f"{bs_ind}            var _bs8_m = {mask_expr16.replace(bs_vec16, '_bs8_v')}",
+                    f"{bs_ind}            if any(_bs8_m):",
+                    f"{bs_ind}                var _bs8_k = _bs_find_first_lane8(_bs8_m)",
+                    f"{bs_ind}                if _bs8_k > 0:",
+                    f"{bs_ind}                    {bb_v}.write_simd8_prefix(_bs8_v, _bs8_k)",
+                    f"{bs_ind}                    {idx_v} += _bs8_k",
+                    *orig_lines_tail_k,
+                    f"{bs_ind}            else:",
+                    f"{bs_ind}                {bb_v}.write_simd8_prefix(_bs8_v, 8)",
+                    f"{bs_ind}                {idx_v} += 8",
+                    *orig_lines_tail,
+                    f"{bs_ind}                if {idx_v} >= {lim_v}:",
+                    f"{bs_ind}                    break",
                 ])
             w_digs = {v for v in (self.byte_ord_vars | self.unicode_ord_vars) if v not in self.guarded_ascii_digits and _opt_analysis._cond_guards_ascii_digit(node.test, v)}
             self.guarded_ascii_digits |= w_digs
@@ -14834,10 +15022,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     start_arg = node.args[1] if len(node.args) == 2 else None
                     sum_t = self._infer_expr_mojo_type(node) or "Int"
                     if isinstance(arg0, ast.GeneratorExp):
-                        return self._emit_iter_lowered("sum", arg0.generators, arg0.elt, start_arg=start_arg, acc_type=sum_t)
+                        return self._emit_iter_lowered("sum", arg0.generators, arg0.elt, start_arg=start_arg, acc_type=sum_t, call_node=node)
                     v_el = self._next_tmp("_sum_el")
                     comp = ast.comprehension(target=ast.Name(id=v_el, ctx=ast.Store()), iter=arg0, ifs=[], is_async=0)
-                    return self._emit_iter_lowered("sum", [comp], ast.Name(id=v_el, ctx=ast.Load()), start_arg=start_arg, acc_type=sum_t)
+                    return self._emit_iter_lowered("sum", [comp], ast.Name(id=v_el, ctx=ast.Load()), start_arg=start_arg, acc_type=sum_t, call_node=node)
                 if fn_name in ("min", "max"):
                     if len(node.args) == 0:
                         raise ASTTranspileError(f"{fn_name}() expected at least 1 argument")

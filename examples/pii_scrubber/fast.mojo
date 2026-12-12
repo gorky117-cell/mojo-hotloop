@@ -1676,36 +1676,37 @@ def _native_scrub_pii(text: _ByteSpan) raises -> String:
                     i += 32
                 if i >= n:
                     break
-        if (i + 16) <= n:
-            var _bs_b0_16_5 = text._ptr[unsafe_offset=text._start + i]
-            if not ((_bs_b0_16_5 == UInt8(43)) or ((_bs_b0_16_5 - UInt8(48)) <= UInt8(9)) or ((_bs_b0_16_5 - UInt8(65)) <= UInt8(25))):
-                var _bs_v16_6 = text._ptr.unsafe_load[width=16](text._start + i)
-                var _bs_m16_7 = _bs_v16_6.eq(43) | (_bs_v16_6 - 48).le(9) | (_bs_v16_6 - 65).le(25)
-                if any(_bs_m16_7):
-                    var _bs_k16_8 = _bs_find_first_lane16(_bs_m16_7)
-                    if _bs_k16_8 > 0:
-                        result.write_simd16_prefix(_bs_v16_6, _bs_k16_8)
-                        i += _bs_k16_8
-                else:
-                    result.write_simd16_prefix(_bs_v16_6, 16)
-                    i += 16
-                    if i >= n:
-                        break
-        if (i + 8) <= n:
-            var _bs8_b0 = text._ptr[unsafe_offset=text._start + i]
-            if not ((_bs8_b0 == UInt8(43)) or ((_bs8_b0 - UInt8(48)) <= UInt8(9)) or ((_bs8_b0 - UInt8(65)) <= UInt8(25))):
-                var _bs8_v = text._ptr.unsafe_load[width=8](text._start + i)
-                var _bs8_m = _bs8_v.eq(43) | (_bs8_v - 48).le(9) | (_bs8_v - 65).le(25)
-                if any(_bs8_m):
-                    var _bs8_k = _bs_find_first_lane8(_bs8_m)
-                    if _bs8_k > 0:
-                        result.write_simd8_prefix(_bs8_v, _bs8_k)
-                        i += _bs8_k
-                else:
-                    result.write_simd8_prefix(_bs8_v, 8)
-                    i += 8
-                    if i >= n:
-                        break
+        else:
+            if (i + 16) <= n:
+                var _bs_b0_16_5 = text._ptr[unsafe_offset=text._start + i]
+                if not ((_bs_b0_16_5 == UInt8(43)) or ((_bs_b0_16_5 - UInt8(48)) <= UInt8(9)) or ((_bs_b0_16_5 - UInt8(65)) <= UInt8(25))):
+                    var _bs_v16_6 = text._ptr.unsafe_load[width=16](text._start + i)
+                    var _bs_m16_7 = _bs_v16_6.eq(43) | (_bs_v16_6 - 48).le(9) | (_bs_v16_6 - 65).le(25)
+                    if any(_bs_m16_7):
+                        var _bs_k16_8 = _bs_find_first_lane16(_bs_m16_7)
+                        if _bs_k16_8 > 0:
+                            result.write_simd16_prefix(_bs_v16_6, _bs_k16_8)
+                            i += _bs_k16_8
+                    else:
+                        result.write_simd16_prefix(_bs_v16_6, 16)
+                        i += 16
+                        if i >= n:
+                            break
+            elif (i + 8) <= n:
+                var _bs8_b0 = text._ptr[unsafe_offset=text._start + i]
+                if not ((_bs8_b0 == UInt8(43)) or ((_bs8_b0 - UInt8(48)) <= UInt8(9)) or ((_bs8_b0 - UInt8(65)) <= UInt8(25))):
+                    var _bs8_v = text._ptr.unsafe_load[width=8](text._start + i)
+                    var _bs8_m = _bs8_v.eq(43) | (_bs8_v - 48).le(9) | (_bs8_v - 65).le(25)
+                    if any(_bs8_m):
+                        var _bs8_k = _bs_find_first_lane8(_bs8_m)
+                        if _bs8_k > 0:
+                            result.write_simd8_prefix(_bs8_v, _bs8_k)
+                            i += _bs8_k
+                    else:
+                        result.write_simd8_prefix(_bs8_v, 8)
+                        i += 8
+                        if i >= n:
+                            break
         var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
         if ((ch >= 65) and (ch <= 90) and ((i == 0) or (not (((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 65) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 90)) or ((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 57)))))):
             if ((i + 10) <= n):
@@ -1792,44 +1793,45 @@ def _native_return_origin_scrub_pii(text: _ByteSpan) raises -> Tuple[PyObjectPtr
                     _hotloop_origin_1_item = -1
                 if i >= n:
                     break
-        if (i + 16) <= n:
-            var _bs_b0_16_5 = text._ptr[unsafe_offset=text._start + i]
-            if not ((_bs_b0_16_5 == UInt8(43)) or ((_bs_b0_16_5 - UInt8(48)) <= UInt8(9)) or ((_bs_b0_16_5 - UInt8(65)) <= UInt8(25))):
-                var _bs_v16_6 = text._ptr.unsafe_load[width=16](text._start + i)
-                var _bs_m16_7 = _bs_v16_6.eq(43) | (_bs_v16_6 - 48).le(9) | (_bs_v16_6 - 65).le(25)
-                if any(_bs_m16_7):
-                    var _bs_k16_8 = _bs_find_first_lane16(_bs_m16_7)
-                    if _bs_k16_8 > 0:
-                        result.write_simd16_prefix(_bs_v16_6, _bs_k16_8)
-                        i += _bs_k16_8
+        else:
+            if (i + 16) <= n:
+                var _bs_b0_16_5 = text._ptr[unsafe_offset=text._start + i]
+                if not ((_bs_b0_16_5 == UInt8(43)) or ((_bs_b0_16_5 - UInt8(48)) <= UInt8(9)) or ((_bs_b0_16_5 - UInt8(65)) <= UInt8(25))):
+                    var _bs_v16_6 = text._ptr.unsafe_load[width=16](text._start + i)
+                    var _bs_m16_7 = _bs_v16_6.eq(43) | (_bs_v16_6 - 48).le(9) | (_bs_v16_6 - 65).le(25)
+                    if any(_bs_m16_7):
+                        var _bs_k16_8 = _bs_find_first_lane16(_bs_m16_7)
+                        if _bs_k16_8 > 0:
+                            result.write_simd16_prefix(_bs_v16_6, _bs_k16_8)
+                            i += _bs_k16_8
+                            _hotloop_origin_1 = -1
+                            _hotloop_origin_1_item = -1
+                    else:
+                        result.write_simd16_prefix(_bs_v16_6, 16)
+                        i += 16
                         _hotloop_origin_1 = -1
                         _hotloop_origin_1_item = -1
-                else:
-                    result.write_simd16_prefix(_bs_v16_6, 16)
-                    i += 16
-                    _hotloop_origin_1 = -1
-                    _hotloop_origin_1_item = -1
-                    if i >= n:
-                        break
-        if (i + 8) <= n:
-            var _bs8_b0 = text._ptr[unsafe_offset=text._start + i]
-            if not ((_bs8_b0 == UInt8(43)) or ((_bs8_b0 - UInt8(48)) <= UInt8(9)) or ((_bs8_b0 - UInt8(65)) <= UInt8(25))):
-                var _bs8_v = text._ptr.unsafe_load[width=8](text._start + i)
-                var _bs8_m = _bs8_v.eq(43) | (_bs8_v - 48).le(9) | (_bs8_v - 65).le(25)
-                if any(_bs8_m):
-                    var _bs8_k = _bs_find_first_lane8(_bs8_m)
-                    if _bs8_k > 0:
-                        result.write_simd8_prefix(_bs8_v, _bs8_k)
-                        i += _bs8_k
+                        if i >= n:
+                            break
+            elif (i + 8) <= n:
+                var _bs8_b0 = text._ptr[unsafe_offset=text._start + i]
+                if not ((_bs8_b0 == UInt8(43)) or ((_bs8_b0 - UInt8(48)) <= UInt8(9)) or ((_bs8_b0 - UInt8(65)) <= UInt8(25))):
+                    var _bs8_v = text._ptr.unsafe_load[width=8](text._start + i)
+                    var _bs8_m = _bs8_v.eq(43) | (_bs8_v - 48).le(9) | (_bs8_v - 65).le(25)
+                    if any(_bs8_m):
+                        var _bs8_k = _bs_find_first_lane8(_bs8_m)
+                        if _bs8_k > 0:
+                            result.write_simd8_prefix(_bs8_v, _bs8_k)
+                            i += _bs8_k
+                            _hotloop_origin_1 = -1
+                            _hotloop_origin_1_item = -1
+                    else:
+                        result.write_simd8_prefix(_bs8_v, 8)
+                        i += 8
                         _hotloop_origin_1 = -1
                         _hotloop_origin_1_item = -1
-                else:
-                    result.write_simd8_prefix(_bs8_v, 8)
-                    i += 8
-                    _hotloop_origin_1 = -1
-                    _hotloop_origin_1_item = -1
-                    if i >= n:
-                        break
+                        if i >= n:
+                            break
         var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
         if ((ch >= 65) and (ch <= 90) and ((i == 0) or (not (((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 65) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 90)) or ((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 57)))))):
             if ((i + 10) <= n):
