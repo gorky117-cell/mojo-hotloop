@@ -84,6 +84,7 @@ typedef struct {
     PyObject *mg_tuple;
 
     PyObject *os_mod;
+    PyObject *env_dict;
     PyObject *buf_mod;
     PyObject *array_cls;
     PyObject *nd_cls;
@@ -105,6 +106,7 @@ typedef struct {
     int64_t check_interval_ns;
     int64_t last_check_ns;
     uint64_t last_tsc;
+    uint64_t tsc_interval;
     uint64_t validated_epoch;
     PyObject **guard_bdicts;
     PyObject **guard_funcs;
@@ -119,6 +121,7 @@ typedef struct {
     char prepared;
     char watchers_armed;
     char has_guards;
+    char warned_slower;
 } HotloopDispatcherObject;
 
 static int g_dict_wid = -1;
@@ -242,6 +245,11 @@ static PyObject *g_str_numpy = NULL;
 static PyObject *g_str_ndarray = NULL;
 static PyObject *g_str_strict_env = NULL;
 static PyObject *g_str_force_env = NULL;
+static PyObject *g_str_strict_perf_env = NULL;
+static PyObject *g_str_fallback_slower = NULL;
+static PyObject *g_bytes_strict_env = NULL;
+static PyObject *g_bytes_force_env = NULL;
+static PyObject *g_bytes_strict_perf_env = NULL;
 
 static PyObject *g_str_reason_ownership = NULL;
 static PyObject *g_str_reason_provenance = NULL;
@@ -257,6 +265,7 @@ static PyObject *g_np_i64_cls = NULL;
 static PyObject *g_np_bool_cls = NULL;
 
 static int g_tsc_guard_enabled = 0;
+static uint64_t g_tsc_khz = 1000000ULL;
 static int g_hl_avx2_hw = 0;
 static int g_hl_vmath_init = 0;
 static void *g_hl_mvec_handle = NULL;
@@ -386,27 +395,89 @@ hl_monotonic_ns(int use_coarse)
     return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
 }
 
-static inline int
-hl_env_truthy(PyObject *os_mod, PyObject *key_str)
+static uint64_t
+hl_calibrate_tsc_khz(void)
 {
-    if (!os_mod) {
-        return 0;
-    }
-    PyObject *os_dict = PyModule_GetDict(os_mod);
-    if (!os_dict || !PyDict_CheckExact(os_dict)) {
-        return 0;
-    }
-    PyObject *environ_obj = PyDict_GetItemWithError(os_dict, g_str_environ);
-    if (!environ_obj) {
-        if (PyErr_Occurred()) {
-            PyErr_Clear();
+    int64_t t0 = hl_monotonic_ns(0);
+    uint64_t c0 = hl_read_tsc();
+    int64_t t1 = t0;
+    for (int spin = 0; spin < 1000000; spin++) {
+        t1 = hl_monotonic_ns(0);
+        if ((t1 - t0) >= 250000LL) {
+            break;
         }
-        return 0;
     }
-    PyObject *val = PyObject_CallMethodOneArg(environ_obj, g_str_get, key_str);
-    if (!val) {
-        PyErr_Clear();
-        return 0;
+    uint64_t c1 = hl_read_tsc();
+    int64_t dt = t1 - t0;
+    if (dt > 0 && c1 > c0) {
+        uint64_t khz = ((c1 - c0) * 1000000ULL) / (uint64_t)dt;
+        if (khz < 500000ULL) khz = 500000ULL;
+        if (khz > 10000000ULL) khz = 10000000ULL;
+        return khz;
+    }
+    return 1000000ULL;
+}
+
+static inline int
+hl_bytes_env_is_truthy(PyObject *bval)
+{
+    const char *s = PyBytes_AS_STRING(bval);
+    Py_ssize_t n = PyBytes_GET_SIZE(bval);
+    Py_ssize_t l = 0, r = n;
+    while (l < r && (s[l] == ' ' || s[l] == '\t' || s[l] == '\n' || s[l] == '\r')) l++;
+    while (r > l && (s[r - 1] == ' ' || s[r - 1] == '\t' || s[r - 1] == '\n' || s[r - 1] == '\r')) r--;
+    Py_ssize_t m = r - l;
+    if (m == 1) return s[l] == '1';
+    if (m == 3) {
+        const char *p = s + l;
+        return (p[0] == 'y' || p[0] == 'Y') && (p[1] == 'e' || p[1] == 'E') && (p[2] == 's' || p[2] == 'S');
+    }
+    if (m == 4) {
+        const char *p = s + l;
+        return (p[0] == 't' || p[0] == 'T') && (p[1] == 'r' || p[1] == 'R') && (p[2] == 'u' || p[2] == 'U') && (p[3] == 'e' || p[3] == 'E');
+    }
+    return 0;
+}
+
+static inline int
+hl_env_truthy(PyObject *os_mod, PyObject *env_dict, PyObject *key_str, PyObject *key_bytes)
+{
+    PyObject *val = NULL;
+    if (HL_LIKELY(env_dict != NULL && PyDict_CheckExact(env_dict))) {
+        PyObject *raw = key_bytes ? PyDict_GetItemWithError(env_dict, key_bytes) : NULL;
+        if (raw == NULL && !PyErr_Occurred() && key_str) {
+            raw = PyDict_GetItemWithError(env_dict, key_str);
+        }
+        if (raw == NULL) {
+            if (PyErr_Occurred()) {
+                PyErr_Clear();
+            }
+            return 0;
+        }
+        if (PyBytes_Check(raw)) {
+            return hl_bytes_env_is_truthy(raw);
+        }
+        val = Py_NewRef(raw);
+    } else {
+        if (!os_mod) {
+            return 0;
+        }
+        PyObject *os_dict = PyModule_GetDict(os_mod);
+        if (!os_dict || !PyDict_CheckExact(os_dict)) {
+            return 0;
+        }
+        PyObject *environ_obj = PyDict_GetItemWithError(os_dict, g_str_environ);
+        if (!environ_obj) {
+            if (PyErr_Occurred()) {
+                PyErr_Clear();
+            }
+            return 0;
+        }
+        val = PyObject_CallMethodOneArg(environ_obj, g_str_get, key_str);
+        if (!val) {
+            PyErr_Clear();
+            return 0;
+        }
     }
     if (val == Py_None || !PyUnicode_Check(val)) {
         Py_DECREF(val);
@@ -455,7 +526,8 @@ hl_compute_is_forced(HotloopDispatcherObject *d)
     if (d->force_native || d->strict_flag) {
         return 1;
     }
-    return hl_env_truthy(d->os_mod, g_str_force_env) || hl_env_truthy(d->os_mod, g_str_strict_env);
+    return hl_env_truthy(d->os_mod, d->env_dict, g_str_force_env, g_bytes_force_env)
+        || hl_env_truthy(d->os_mod, d->env_dict, g_str_strict_env, g_bytes_strict_env);
 }
 
 static int64_t
@@ -1144,18 +1216,53 @@ HotloopDispatcher_vectorcall(
         }
 
         if (HL_UNLIKELY(needs_slower)) {
-            return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SLOWER, NULL);
+            if (HL_LIKELY(d->warned_slower && d->env_dict != NULL)) {
+                PyObject *sp = PyDict_GetItemWithError(d->env_dict, g_bytes_strict_perf_env);
+                if (sp == NULL && !PyErr_Occurred()) {
+                    sp = PyDict_GetItemWithError(d->env_dict, g_str_strict_perf_env);
+                }
+                if (HL_LIKELY(sp == NULL && !PyErr_Occurred())) {
+                    if (HL_UNLIKELY(d->last_backend != g_str_fallback_slower)) {
+                        Py_SETREF(d->last_backend, Py_NewRef(g_str_fallback_slower));
+                    }
+                    d->call_count_fallback++;
+                    return PyObject_Vectorcall(d->fn, args, (size_t)nargs, NULL);
+                }
+                if (PyErr_Occurred()) {
+                    PyErr_Clear();
+                }
+            }
+            PyObject *slow_res = hl_call_slow(d, args, nargs, NULL, HL_SLOW_SLOWER, NULL);
+            if (slow_res != NULL) {
+                d->warned_slower = 1;
+            }
+            return slow_res;
         }
     }
 
     if (d->check_interval_ns >= 0 && d->mod_file != Py_None) {
         if (HL_LIKELY(d->check_interval_ns >= 10000000LL)) {
-            int64_t now_ns = hl_monotonic_ns(1);
-            if (HL_UNLIKELY((now_ns - d->last_check_ns) >= d->check_interval_ns)) {
-                int aborted = 0;
-                PyObject *st_ret = hl_check_stale_slow(d, args, nargs, now_ns, &aborted);
-                if (aborted) {
-                    return st_ret;
+            if (HL_LIKELY(d->tsc_interval > 0)) {
+                uint64_t now_tsc = hl_read_tsc();
+                if (HL_UNLIKELY(d->last_tsc == 0 || (now_tsc - d->last_tsc) >= d->tsc_interval)) {
+                    d->last_tsc = now_tsc;
+                    int64_t now_ns = hl_monotonic_ns(1);
+                    if (HL_UNLIKELY((now_ns - d->last_check_ns) >= d->check_interval_ns)) {
+                        int aborted = 0;
+                        PyObject *st_ret = hl_check_stale_slow(d, args, nargs, now_ns, &aborted);
+                        if (aborted) {
+                            return st_ret;
+                        }
+                    }
+                }
+            } else {
+                int64_t now_ns = hl_monotonic_ns(1);
+                if (HL_UNLIKELY((now_ns - d->last_check_ns) >= d->check_interval_ns)) {
+                    int aborted = 0;
+                    PyObject *st_ret = hl_check_stale_slow(d, args, nargs, now_ns, &aborted);
+                    if (aborted) {
+                        return st_ret;
+                    }
                 }
             }
         } else {
@@ -1225,6 +1332,7 @@ HotloopDispatcher_traverse(HotloopDispatcherObject *self, visitproc visit, void 
     Py_VISIT(self->bg_tuple);
     Py_VISIT(self->mg_tuple);
     Py_VISIT(self->os_mod);
+    Py_VISIT(self->env_dict);
     Py_VISIT(self->buf_mod);
     Py_VISIT(self->array_cls);
     Py_VISIT(self->nd_cls);
@@ -1276,6 +1384,7 @@ HotloopDispatcher_clear(HotloopDispatcherObject *self)
     Py_CLEAR(self->bg_tuple);
     Py_CLEAR(self->mg_tuple);
     Py_CLEAR(self->os_mod);
+    Py_CLEAR(self->env_dict);
     Py_CLEAR(self->buf_mod);
     Py_CLEAR(self->array_cls);
     Py_CLEAR(self->nd_cls);
@@ -1489,7 +1598,9 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     d->bg_tuple = NULL;
     d->mg_tuple = NULL;
     d->os_mod = NULL;
+    d->env_dict = NULL;
     d->buf_mod = NULL;
+    d->warned_slower = 0;
     d->array_cls = NULL;
     d->nd_cls = NULL;
     d->dispatch_mod = NULL;
@@ -1525,6 +1636,12 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     d->check_interval_ns = PyLong_AsLongLong(args[9]);
     d->last_check_ns = 0;
     d->last_tsc = 0;
+    if (g_tsc_guard_enabled && d->check_interval_ns >= 10000000LL) {
+        uint64_t iv = (((uint64_t)(d->check_interval_ns / 1000000LL)) * g_tsc_khz) / 2ULL;
+        d->tsc_interval = iv > 0 ? iv : 1ULL;
+    } else {
+        d->tsc_interval = 0;
+    }
 
     d->param_count = PyLong_AsSsize_t(args[10]);
     d->can_bind_sig = (char)PyObject_IsTrue(args[11]);
@@ -1542,6 +1659,21 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     d->source_stamp = Py_NewRef(args[17]);
 
     d->os_mod = Py_NewRef(args[18]);
+    {
+        PyObject *env_obj = PyObject_GetAttr(d->os_mod, g_str_environ);
+        if (env_obj) {
+            PyObject *ed = PyObject_GetAttrString(env_obj, "_data");
+            if (ed && PyDict_CheckExact(ed)) {
+                d->env_dict = ed;
+            } else {
+                Py_XDECREF(ed);
+                if (PyErr_Occurred()) PyErr_Clear();
+            }
+            Py_DECREF(env_obj);
+        } else if (PyErr_Occurred()) {
+            PyErr_Clear();
+        }
+    }
     d->array_cls = Py_NewRef(args[19]);
     d->nd_cls = args[20] != Py_None ? Py_NewRef(args[20]) : NULL;
     d->buf_mod = NULL;
@@ -1658,6 +1790,11 @@ fastdispatch_free(void *m)
     Py_CLEAR(g_str_ndarray);
     Py_CLEAR(g_str_strict_env);
     Py_CLEAR(g_str_force_env);
+    Py_CLEAR(g_str_strict_perf_env);
+    Py_CLEAR(g_str_fallback_slower);
+    Py_CLEAR(g_bytes_strict_env);
+    Py_CLEAR(g_bytes_force_env);
+    Py_CLEAR(g_bytes_strict_perf_env);
     Py_CLEAR(g_str_reason_ownership);
     Py_CLEAR(g_str_reason_provenance);
     Py_CLEAR(g_str_reason_buf);
@@ -1716,7 +1853,9 @@ PyInit__fast_dispatch(void)
     }
 
     g_tsc_guard_enabled = hl_detect_invariant_tsc();
-    (void)g_tsc_guard_enabled;
+    if (g_tsc_guard_enabled) {
+        g_tsc_khz = hl_calibrate_tsc_khz();
+    }
     g_hl_avx2_hw = hl_detect_avx2_osxsave();
     if (!g_str_native) g_str_native = PyUnicode_InternFromString("native");
     if (!g_str_environ) g_str_environ = PyUnicode_InternFromString("environ");
@@ -1730,6 +1869,11 @@ PyInit__fast_dispatch(void)
     if (!g_str_ndarray) g_str_ndarray = PyUnicode_InternFromString("ndarray");
     if (!g_str_strict_env) g_str_strict_env = PyUnicode_InternFromString("HOTLOOP_STRICT");
     if (!g_str_force_env) g_str_force_env = PyUnicode_InternFromString("HOTLOOP_FORCE_NATIVE");
+    if (!g_str_strict_perf_env) g_str_strict_perf_env = PyUnicode_InternFromString("HOTLOOP_STRICT_PERF");
+    if (!g_str_fallback_slower) g_str_fallback_slower = PyUnicode_InternFromString("python_fallback_slower");
+    if (!g_bytes_strict_env) g_bytes_strict_env = PyBytes_FromString("HOTLOOP_STRICT");
+    if (!g_bytes_force_env) g_bytes_force_env = PyBytes_FromString("HOTLOOP_FORCE_NATIVE");
+    if (!g_bytes_strict_perf_env) g_bytes_strict_perf_env = PyBytes_FromString("HOTLOOP_STRICT_PERF");
 
     if (!g_str_reason_ownership) g_str_reason_ownership = PyUnicode_InternFromString("callable code/default ownership changed");
     if (!g_str_reason_provenance) g_str_reason_provenance = PyUnicode_InternFromString("return owner cannot be proven");

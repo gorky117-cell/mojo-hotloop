@@ -281,6 +281,10 @@ def _is_coll_ann(ann: Optional[ast.expr]) -> bool:
     return False
 
 
+def _is_str_list_ann(ann: Optional[ast.expr]) -> bool:
+    return isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "list" and _is_str_ann(ann.slice)
+
+
 def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
     """
     Derive collection admission thresholds statically from the function AST:
@@ -303,6 +307,7 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
     has_loop = False
     heavy_loop = False
     all_fixed_scalar = False
+    has_str_list_param = False
     try:
         src = textwrap.dedent(inspect.getsource(fn))
         tree = ast.parse(src)
@@ -311,6 +316,7 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
             if fdef.args.vararg is None and fdef.args.kwarg is None:
                 _all_params = list(getattr(fdef.args, "posonlyargs", ())) + list(fdef.args.args) + list(fdef.args.kwonlyargs)
                 all_fixed_scalar = all(_is_fixed_scalar_ann(a.annotation) for a in _all_params)
+                has_str_list_param = any(_is_str_list_ann(a.annotation) for a in _all_params)
             def _walk_loop(stmts, depth):
                 nonlocal has_loop, heavy_loop
                 for st in stmts:
@@ -366,7 +372,7 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
     elif heavy_loop:
         res = (False, 4, 8, -1)
     elif has_loop:
-        res = (False, 4, 32, -1)
+        res = (False, 4, 16 if has_str_list_param else 8, -1)
     else:
         res = (False, 1_000_000_000, 1_000_000_000, -1)
     if code_key is not None:

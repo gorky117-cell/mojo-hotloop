@@ -6,38 +6,46 @@ and box NumPy scalar outputs matching CPython's exact scalar class.
 """
 
 from array import array
-import ctypes
 import sys
 from typing import Any, Optional, Tuple
 
 _PyBUF_SIMPLE = 0x0000
 _PyBUF_FULL_RO = 0x011C
 
-
-class _PyBuffer(ctypes.Structure):
-    """Layout matching CPython 3.12's public Py_buffer ABI."""
-
-    _fields_ = [
-        ("buf", ctypes.c_void_p),
-        ("obj", ctypes.c_void_p),
-        ("len", ctypes.c_ssize_t),
-        ("itemsize", ctypes.c_ssize_t),
-        ("readonly", ctypes.c_int),
-        ("ndim", ctypes.c_int),
-        ("format", ctypes.c_char_p),
-        ("shape", ctypes.POINTER(ctypes.c_ssize_t)),
-        ("strides", ctypes.POINTER(ctypes.c_ssize_t)),
-        ("suboffsets", ctypes.POINTER(ctypes.c_ssize_t)),
-        ("internal", ctypes.c_void_p),
-    ]
+_CTYPES_BUFFER_API: Optional[Tuple[Any, Any, Any, Any]] = None
 
 
-_get_buffer = ctypes.pythonapi["PyObject_GetBuffer"]
-_get_buffer.argtypes = (ctypes.py_object, ctypes.POINTER(_PyBuffer), ctypes.c_int)
-_get_buffer.restype = ctypes.c_int
-_release_buffer = ctypes.pythonapi["PyBuffer_Release"]
-_release_buffer.argtypes = (ctypes.POINTER(_PyBuffer),)
-_release_buffer.restype = None
+def _ensure_ctypes_buffer_api() -> Tuple[Any, Any, Any, Any]:
+    global _CTYPES_BUFFER_API
+    if _CTYPES_BUFFER_API is not None:
+        return _CTYPES_BUFFER_API
+    import ctypes
+
+    class _PyBuffer(ctypes.Structure):
+        """Layout matching CPython 3.12's public Py_buffer ABI."""
+
+        _fields_ = [
+            ("buf", ctypes.c_void_p),
+            ("obj", ctypes.c_void_p),
+            ("len", ctypes.c_ssize_t),
+            ("itemsize", ctypes.c_ssize_t),
+            ("readonly", ctypes.c_int),
+            ("ndim", ctypes.c_int),
+            ("format", ctypes.c_char_p),
+            ("shape", ctypes.POINTER(ctypes.c_ssize_t)),
+            ("strides", ctypes.POINTER(ctypes.c_ssize_t)),
+            ("suboffsets", ctypes.POINTER(ctypes.c_ssize_t)),
+            ("internal", ctypes.c_void_p),
+        ]
+
+    get_buffer = ctypes.pythonapi["PyObject_GetBuffer"]
+    get_buffer.argtypes = (ctypes.py_object, ctypes.POINTER(_PyBuffer), ctypes.c_int)
+    get_buffer.restype = ctypes.c_int
+    release_buffer = ctypes.pythonapi["PyBuffer_Release"]
+    release_buffer.argtypes = (ctypes.POINTER(_PyBuffer),)
+    release_buffer.restype = None
+    _CTYPES_BUFFER_API = (ctypes, _PyBuffer, get_buffer, release_buffer)
+    return _CTYPES_BUFFER_API
 
 _BOXED_INFO = (0, -1, None, False)
 _UNSUPPORTED_INFO = (0, -2, None, False)
@@ -106,33 +114,35 @@ def verify_buffer_owner(value: Any) -> bool:
 
 def _buffer_extent(exporter: Any) -> Tuple[int, int]:
     """Extract buffer address and byte length strictly via CPython PyObject_GetBuffer."""
-    exported = _PyBuffer()
-    reference = ctypes.byref(exported)
+    ctypes_mod, py_buf_cls, get_buffer, release_buffer = _ensure_ctypes_buffer_api()
+    exported = py_buf_cls()
+    reference = ctypes_mod.byref(exported)
     try:
-        ret = _get_buffer(exporter, reference, _PyBUF_SIMPLE)
+        ret = get_buffer(exporter, reference, _PyBUF_SIMPLE)
     except (BufferError, TypeError, ValueError):
-        ctypes.pythonapi.PyErr_Clear()
+        ctypes_mod.pythonapi.PyErr_Clear()
         return 0, 0
     if ret != 0:
-        ctypes.pythonapi.PyErr_Clear()
+        ctypes_mod.pythonapi.PyErr_Clear()
         return 0, 0
     try:
         return (int(exported.buf or 0)), int(exported.len)
     finally:
-        _release_buffer(reference)
+        release_buffer(reference)
 
 
 def _buffer_full_probe(exporter: Any) -> Optional[Tuple[int, int, int, int, str, int, int, bool]]:
     """Inspect authoritative C Py_buffer metadata via PyBUF_FULL_RO and release immediately."""
-    exported = _PyBuffer()
-    reference = ctypes.byref(exported)
+    ctypes_mod, py_buf_cls, get_buffer, release_buffer = _ensure_ctypes_buffer_api()
+    exported = py_buf_cls()
+    reference = ctypes_mod.byref(exported)
     try:
-        ret = _get_buffer(exporter, reference, _PyBUF_FULL_RO)
+        ret = get_buffer(exporter, reference, _PyBUF_FULL_RO)
     except (BufferError, TypeError, ValueError):
-        ctypes.pythonapi.PyErr_Clear()
+        ctypes_mod.pythonapi.PyErr_Clear()
         return None
     if ret != 0:
-        ctypes.pythonapi.PyErr_Clear()
+        ctypes_mod.pythonapi.PyErr_Clear()
         return None
     try:
         address = int(exported.buf or 0)
@@ -150,7 +160,7 @@ def _buffer_full_probe(exporter: Any) -> Optional[Tuple[int, int, int, int, str,
     except (UnicodeDecodeError, ValueError):
         return None
     finally:
-        _release_buffer(reference)
+        release_buffer(reference)
 
 
 def numeric_lease_info(

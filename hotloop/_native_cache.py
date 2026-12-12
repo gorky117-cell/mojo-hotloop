@@ -7,11 +7,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import platform
-import shutil
 import stat
 import struct
-import subprocess
 import sys
 import sysconfig
 
@@ -80,6 +77,7 @@ def implementation_revision():
 
 @cache
 def host_abi():
+    import platform
     cpu = {}
     try:
         for line in Path("/proc/cpuinfo").read_text().splitlines():
@@ -110,6 +108,7 @@ def build_environment():
 
 
 def find_mojo():
+    import shutil
     env_bin = os.environ.get("MOJO_BIN", "").strip()
     if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
         return str(Path(env_bin).absolute())
@@ -190,6 +189,7 @@ def compilation_settings(env):
 
 @lru_cache(maxsize=16)
 def _version(launcher, fingerprint, settings, env):
+    import subprocess
     try:
         probe = subprocess.run(
             [launcher, "--version"], check=True, capture_output=True, text=True,
