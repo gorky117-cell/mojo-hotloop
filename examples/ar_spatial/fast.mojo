@@ -403,6 +403,33 @@ def _capi_check_float(arg: PythonObject, float_tp: Int) raises -> Float64:
     return _capi_check_float_ptr(arg._obj_ptr, float_tp)
 
 @always_inline
+def _capi_unbox_float_items_into(
+    items: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    n: Int,
+    float_tp: Int,
+    dst: UnsafePointer[Float64, MutAnyOrigin],
+) raises:
+    var i: Int = 0
+    while i + 4 <= n:
+        var p0 = items[unsafe_offset=i]
+        var p1 = items[unsafe_offset=i + 1]
+        var p2 = items[unsafe_offset=i + 2]
+        var p3 = items[unsafe_offset=i + 3]
+        if ((_raw_ob_type_addr(p0) ^ float_tp) | (_raw_ob_type_addr(p1) ^ float_tp) | (_raw_ob_type_addr(p2) ^ float_tp) | (_raw_ob_type_addr(p3) ^ float_tp)) != 0:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        dst[unsafe_offset=i] = Pointer(to=p0).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        dst[unsafe_offset=i + 1] = Pointer(to=p1).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        dst[unsafe_offset=i + 2] = Pointer(to=p2).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        dst[unsafe_offset=i + 3] = Pointer(to=p3).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        i += 4
+    while i < n:
+        var item = items[unsafe_offset=i]
+        if _raw_ob_type_addr(item) != float_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        dst[unsafe_offset=i] = Pointer(to=item).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        i += 1
+
+@always_inline
 def _capi_unbox_float_buf_ptr(
     p: PyObjectPtr,
     list_tp: Int,
@@ -426,25 +453,7 @@ def _capi_unbox_float_buf_ptr(
         hp = List[Float64](capacity=n)
         hp.resize(unsafe_uninit_length=n)
         dst = hp.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]()
-    var i: Int = 0
-    while i + 4 <= n:
-        var p0 = items[unsafe_offset=i]
-        var p1 = items[unsafe_offset=i + 1]
-        var p2 = items[unsafe_offset=i + 2]
-        var p3 = items[unsafe_offset=i + 3]
-        if ((_raw_ob_type_addr(p0) ^ float_tp) | (_raw_ob_type_addr(p1) ^ float_tp) | (_raw_ob_type_addr(p2) ^ float_tp) | (_raw_ob_type_addr(p3) ^ float_tp)) != 0:
-            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-        dst[unsafe_offset=i] = Pointer(to=p0).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
-        dst[unsafe_offset=i + 1] = Pointer(to=p1).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
-        dst[unsafe_offset=i + 2] = Pointer(to=p2).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
-        dst[unsafe_offset=i + 3] = Pointer(to=p3).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
-        i += 4
-    while i < n:
-        var item = items[unsafe_offset=i]
-        if _raw_ob_type_addr(item) != float_tp:
-            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-        dst[unsafe_offset=i] = Pointer(to=item).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
-        i += 1
+    _capi_unbox_float_items_into(items, n, float_tp, dst)
     return dst.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
 
 @always_inline

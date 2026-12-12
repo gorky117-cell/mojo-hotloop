@@ -1913,6 +1913,33 @@ def _capi_materialize_slice_list_n[M: Int](
     return _capi_materialize_slice_list_n_fb(srcs, cnt, mb)
 
 @always_inline
+def _capi_unbox_float_items_into(
+    items: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    n: Int,
+    float_tp: Int,
+    dst: UnsafePointer[Float64, MutAnyOrigin],
+) raises:
+    var i: Int = 0
+    while i + 4 <= n:
+        var p0 = items[unsafe_offset=i]
+        var p1 = items[unsafe_offset=i + 1]
+        var p2 = items[unsafe_offset=i + 2]
+        var p3 = items[unsafe_offset=i + 3]
+        if ((_raw_ob_type_addr(p0) ^ float_tp) | (_raw_ob_type_addr(p1) ^ float_tp) | (_raw_ob_type_addr(p2) ^ float_tp) | (_raw_ob_type_addr(p3) ^ float_tp)) != 0:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        dst[unsafe_offset=i] = Pointer(to=p0).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        dst[unsafe_offset=i + 1] = Pointer(to=p1).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        dst[unsafe_offset=i + 2] = Pointer(to=p2).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        dst[unsafe_offset=i + 3] = Pointer(to=p3).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        i += 4
+    while i < n:
+        var item = items[unsafe_offset=i]
+        if _raw_ob_type_addr(item) != float_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
+        dst[unsafe_offset=i] = Pointer(to=item).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        i += 1
+
+@always_inline
 def _capi_unbox_float_list_ptr(p: PyObjectPtr, list_tp: Int, float_tp: Int) raises -> List[Float64]:
     if _raw_ob_type_addr(p) != list_tp:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")
@@ -1922,12 +1949,7 @@ def _capi_unbox_float_list_ptr(p: PyObjectPtr, list_tp: Int, float_tp: Int) rais
     var items = _raw_list_items(p)
     var out = List[Float64](capacity=n)
     out.resize(unsafe_uninit_length=n)
-    var dst = out.unsafe_ptr()
-    for i in range(n):
-        var item = items[unsafe_offset=i]
-        if _raw_ob_type_addr(item) != float_tp:
-            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-        dst[unsafe_offset=i] = Pointer(to=item).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+    _capi_unbox_float_items_into(items, n, float_tp, out.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]())
     return out^
 
 @always_inline
@@ -1954,30 +1976,65 @@ def _capi_unbox_float_buf_ptr(
         hp = List[Float64](capacity=n)
         hp.resize(unsafe_uninit_length=n)
         dst = hp.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]()
+    _capi_unbox_float_items_into(items, n, float_tp, dst)
+    return dst.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
+
+@always_inline
+def _capi_unbox_float_list(arg: PythonObject, list_tp: Int, float_tp: Int) raises -> List[Float64]:
+    return _capi_unbox_float_list_ptr(arg._obj_ptr, list_tp, float_tp)
+
+@always_inline
+def _capi_unbox_int_val(item: PyObjectPtr, lv_tag: Int) raises -> Int:
+    if lv_tag == 8:
+        return Int(Pointer(to=item).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+    elif lv_tag == 10:
+        return -Int(Pointer(to=item).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+    elif lv_tag == 1:
+        return 0
+    else:
+        var ovf = c_int(0)
+        var v = external_call["PyLong_AsLongAndOverflow", Int](item, Pointer(to=ovf))
+        if ovf != 0:
+            raise Error("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
+        return v
+
+@always_inline
+def _capi_unbox_int_items_into(
+    items: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    n: Int,
+    int_tp: Int,
+    dst: UnsafePointer[Int, MutAnyOrigin],
+) raises:
     var i: Int = 0
     while i + 4 <= n:
         var p0 = items[unsafe_offset=i]
         var p1 = items[unsafe_offset=i + 1]
         var p2 = items[unsafe_offset=i + 2]
         var p3 = items[unsafe_offset=i + 3]
-        if ((_raw_ob_type_addr(p0) ^ float_tp) | (_raw_ob_type_addr(p1) ^ float_tp) | (_raw_ob_type_addr(p2) ^ float_tp) | (_raw_ob_type_addr(p3) ^ float_tp)) != 0:
+        if ((_raw_ob_type_addr(p0) ^ int_tp) | (_raw_ob_type_addr(p1) ^ int_tp) | (_raw_ob_type_addr(p2) ^ int_tp) | (_raw_ob_type_addr(p3) ^ int_tp)) != 0:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-        dst[unsafe_offset=i] = Pointer(to=p0).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
-        dst[unsafe_offset=i + 1] = Pointer(to=p1).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
-        dst[unsafe_offset=i + 2] = Pointer(to=p2).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
-        dst[unsafe_offset=i + 3] = Pointer(to=p3).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        var t0 = Pointer(to=p0).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        var t1 = Pointer(to=p1).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        var t2 = Pointer(to=p2).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        var t3 = Pointer(to=p3).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        if ((t0 ^ 8) | (t1 ^ 8) | (t2 ^ 8) | (t3 ^ 8)) == 0:
+            dst[unsafe_offset=i] = Int(Pointer(to=p0).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+            dst[unsafe_offset=i + 1] = Int(Pointer(to=p1).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+            dst[unsafe_offset=i + 2] = Int(Pointer(to=p2).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+            dst[unsafe_offset=i + 3] = Int(Pointer(to=p3).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+        else:
+            dst[unsafe_offset=i] = _capi_unbox_int_val(p0, t0)
+            dst[unsafe_offset=i + 1] = _capi_unbox_int_val(p1, t1)
+            dst[unsafe_offset=i + 2] = _capi_unbox_int_val(p2, t2)
+            dst[unsafe_offset=i + 3] = _capi_unbox_int_val(p3, t3)
         i += 4
     while i < n:
         var item = items[unsafe_offset=i]
-        if _raw_ob_type_addr(item) != float_tp:
+        if _raw_ob_type_addr(item) != int_tp:
             raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-        dst[unsafe_offset=i] = Pointer(to=item).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        var lv_tag = Pointer(to=item).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        dst[unsafe_offset=i] = _capi_unbox_int_val(item, lv_tag)
         i += 1
-    return dst.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
-
-@always_inline
-def _capi_unbox_float_list(arg: PythonObject, list_tp: Int, float_tp: Int) raises -> List[Float64]:
-    return _capi_unbox_float_list_ptr(arg._obj_ptr, list_tp, float_tp)
 
 @always_inline
 def _capi_unbox_int_list_ptr(p: PyObjectPtr, list_tp: Int, int_tp: Int) raises -> List[Int]:
@@ -1989,24 +2046,7 @@ def _capi_unbox_int_list_ptr(p: PyObjectPtr, list_tp: Int, int_tp: Int) raises -
     var items = _raw_list_items(p)
     var out = List[Int](capacity=n)
     out.resize(unsafe_uninit_length=n)
-    var dst = out.unsafe_ptr()
-    for i in range(n):
-        var item = items[unsafe_offset=i]
-        if _raw_ob_type_addr(item) != int_tp:
-            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-        var lv_tag = Pointer(to=item).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
-        if lv_tag == 8:
-            dst[unsafe_offset=i] = Int(Pointer(to=item).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
-        elif lv_tag == 10:
-            dst[unsafe_offset=i] = -Int(Pointer(to=item).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
-        elif lv_tag == 1:
-            dst[unsafe_offset=i] = 0
-        else:
-            var ovf = c_int(0)
-            var v = external_call["PyLong_AsLongAndOverflow", Int](item, Pointer(to=ovf))
-            if ovf != 0:
-                raise Error("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
-            dst[unsafe_offset=i] = v
+    _capi_unbox_int_items_into(items, n, int_tp, out.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]())
     return out^
 
 @always_inline
@@ -2033,23 +2073,7 @@ def _capi_unbox_int_buf_ptr(
         hp = List[Int](capacity=n)
         hp.resize(unsafe_uninit_length=n)
         dst = hp.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]()
-    for i in range(n):
-        var item = items[unsafe_offset=i]
-        if _raw_ob_type_addr(item) != int_tp:
-            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
-        var lv_tag = Pointer(to=item).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
-        if lv_tag == 8:
-            dst[unsafe_offset=i] = Int(Pointer(to=item).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
-        elif lv_tag == 10:
-            dst[unsafe_offset=i] = -Int(Pointer(to=item).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
-        elif lv_tag == 1:
-            dst[unsafe_offset=i] = 0
-        else:
-            var ovf = c_int(0)
-            var v = external_call["PyLong_AsLongAndOverflow", Int](item, Pointer(to=ovf))
-            if ovf != 0:
-                raise Error("HOTLOOP_INTEGER_OVERFLOW: integer exceeds native range")
-            dst[unsafe_offset=i] = v
+    _capi_unbox_int_items_into(items, n, int_tp, dst)
     return dst.unsafe_mut_cast[False]().unsafe_origin_cast[ImmUntrackedOrigin]()
 
 @always_inline
@@ -6898,11 +6922,22 @@ class MojoASTTranspiler:
                 if isinstance(s_arg, (ast.GeneratorExp, ast.ListComp)) and len(s_arg.generators) == 1 and not s_arg.generators[0].ifs:
                     g0 = s_arg.generators[0]
                     t_np_map = self._iter_target_np_map(g0.target, g0.iter)
-                    if t_np_map and isinstance(g0.iter, ast.Name) and g0.iter.id in self.active_ptr_lens:
-                        an = g0.iter.id
-                        elt_names = {n.id for n in ast.walk(s_arg.elt) if isinstance(n, ast.Name)}
-                        if elt_names & set(t_np_map.keys()):
+                    elt_names = {n.id for n in ast.walk(s_arg.elt) if isinstance(n, ast.Name)}
+                    used_np_vars = list(dict.fromkeys(t_np_map[nm] for nm in sorted(elt_names) if nm in t_np_map))
+                    if t_np_map and used_np_vars:
+                        if isinstance(g0.iter, ast.Name) and g0.iter.id in self.active_ptr_lens:
+                            an = g0.iter.id
                             return f"(_np_{an} and ({self.active_ptr_lens[an]} > 0))"
+                        if (
+                            isinstance(g0.iter, ast.Call)
+                            and isinstance(g0.iter.func, ast.Name)
+                            and g0.iter.func.id == "zip"
+                            and g0.iter.args
+                            and all(isinstance(za, ast.Name) and za.id in self.active_ptr_lens for za in g0.iter.args)
+                        ):
+                            len_cond = " and ".join(f"({self.active_ptr_lens[za.id]} > 0)" for za in g0.iter.args)  # type: ignore[attr-defined]
+                            np_cond = " or ".join(used_np_vars)
+                            return f"(({len_cond}) and ({np_cond}))"
             return "False"
         return "False"
 
@@ -11230,6 +11265,44 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 s_code = "0.0" if sum_t == "Float64" else "0"
             self._pre_stmt_lines.append(f"{ind}var {res_v}: {sum_t} = {s_code}")
             self.var_types[res_v] = sum_t
+            if (
+                sum_t == "Float64"
+                and self.active_ptr_lens
+                and not self.dp_stack_mode
+                and not self._comp_var_map
+                and len(generators) == 1
+                and len(generators[0].ifs) <= 1
+                and (not generators[0].ifs or start_arg is None)
+            ):
+                _sc = generators[0]
+                _t_names = {n.id for n in ast.walk(_sc.target) if isinstance(n, ast.Name)}
+                _scope_names = {nm for sc_s in self.scopes for nm in sc_s}
+                if _t_names and not (_t_names & _scope_names):
+                    _term_simd = (
+                        elt_node
+                        if not _sc.ifs
+                        else ast.IfExp(
+                            test=_sc.ifs[0],
+                            body=elt_node,
+                            orelse=ast.UnaryOp(op=ast.USub(), operand=ast.Constant(value=0.0)),
+                        )
+                    )
+                    _synth_for = ast.For(
+                        target=_sc.target,
+                        iter=_sc.iter,
+                        body=[ast.AugAssign(target=ast.Name(id=res_v, ctx=ast.Store()), op=ast.Add(), value=_term_simd)],
+                        orelse=[],
+                    )
+                    _p_floats = {k for k, t in self.var_types.items() if t == "UnsafePointer[Float64, ImmUntrackedOrigin]"}
+                    _s_floats = {k for k, t in self.var_types.items() if t == "Float64"}
+                    _s_ints = {k for k, t in self.var_types.items() if t == "Int"}
+                    _simd_plan = _opt_analysis.analyze_ptr_simd_loop(
+                        _synth_for, _p_floats, _s_floats | {res_v}, {id(_synth_for)}, _s_ints
+                    )
+                    if _simd_plan is not None:
+                        _simd_src = self._emit_ptr_simd_for(_synth_for, _simd_plan)
+                        self._pre_stmt_lines.extend(_simd_src.splitlines())
+                        return res_v
         elif kind == "join":
             assert val_node is not None
             sep_lit: Optional[str] = val_node.value if (isinstance(val_node, ast.Constant) and isinstance(val_node.value, str)) else None

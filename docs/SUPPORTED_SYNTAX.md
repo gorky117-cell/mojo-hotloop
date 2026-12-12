@@ -1,8 +1,8 @@
-> This guide describes AST lowering, not unconditional native qualification. `v0.3.0-alpha.20` enforces exact interpreter/platform, return-object provenance, buffer lease, and input restrictions described in [README](../README.md). Unsupported calls fall back safely to Python even when syntax lowers (or raise `HotloopNativeExecutionError` under `strict=True`).
+> This guide describes AST lowering, not unconditional native qualification. `v0.3.0-alpha.23` enforces exact interpreter/platform, return-object provenance, buffer lease, and input restrictions described in [README](../README.md). Unsupported calls fall back safely to Python even when syntax lowers (or raise `HotloopNativeExecutionError` under `strict=True`).
 
 # Supported Python Syntax — mojo-hotloop AST Transpiler
 
-> **Version**: mojo-hotloop `v0.3.0-alpha.20` (`0.3.0a20.dev0`, Candidate Developer Preview), Mojo 1.2.0 (`2016d0cd`) target  
+> **Version**: mojo-hotloop `v0.3.0-alpha.23` (`0.3.0a23.dev0`, Candidate Developer Preview), Mojo 1.2.0 (`2016d0cd`) target  
 > **Transpiler**: `hotloop/ast_transpiler.py`, offline AST engine (`0.3.0-ast`)
 
 This document describes which Python constructs the AST transpiler lowers natively, what runtime admission rules apply, and what triggers automatic Python fallback.
@@ -68,7 +68,7 @@ All function parameters and return types **must** be annotated:
 | `for a, b in zip(..., strict=...)` | Yes | Multiple iterators (`list`, `str`, `range`), nested unpacking, shortest-iterator semantics, and `strict=True` mismatch `ValueError` (skipping exhaustion raise on early `break`) |
 | `for x in reversed(seq)` | Yes | Supported for `list[*]`, `str` (reverse codepoints), and `range(...)` (including nested composition inside `enumerate`, `zip`, `sum`, `any`, `all`, `min`, `max`, and comprehensions); `reversed(enumerate/zip/reversed/genexp)` falls back safely to Python (`TypeError`) |
 | `while <condition>:` | Yes | Supports reduction pre-statements (e.g., `any(...)`) in test condition |
-| `if / elif / else` | Yes | Arbitrarily nested lexical scopes |
+| `if / elif / else` | Yes | Arbitrarily nested lexical scopes; trailing pure conditional `if cond: acc += term [else: acc += alt]` reductions promote to `.select()` 4-wide SIMD with exact `-0.0`/NaN parity |
 | `break`, `continue`, `return` | Yes | Including nested inner/outer `break` tracking |
 
 ---
@@ -79,7 +79,7 @@ All function parameters and return types **must** be annotated:
 |---------|-----------|-------|
 | List comprehensions (`[...]`) | Yes | Typed scalar/`str`/`List[...]` nested element expressions, multiple `for` clauses, `if` filters, lexical isolation |
 | Dict comprehensions (`{k: v ...}`) | Yes | Local typed `dict[int\|str, int\|float\|bool\|str]` comprehensions with filters and multiple `for` clauses |
-| Generator expressions inside reductions | Yes | Fused inside `sum()`, `any()`, `all()`, `min()`, `max()` |
+| Generator expressions inside reductions | Yes | Fused inside `sum()`, `any()`, `all()`, `min()`, `max()`; `Float64` `sum(...)` and single-filter `sum(expr for ... if cond)` promote automatically to 4-wide SIMD over zero-copy buffers and 4-wide unboxed lists when branch expressions cannot raise |
 | `sum(it, [start])` | Yes | Overflow-checked `Int` accumulation and `Float64` accumulation |
 | `any(it)`, `all(it)` | Yes | Short-circuiting evaluation with Python truthiness (`Int`, `Float64`, `Bool`, `Codepoint`, `String`) |
 | `min(...)`, `max(...)` | Yes | 1-iterable (lists, generators, comprehensions, strings) and N-arg scalar forms; `default=` and `key=` (builtin `abs`/`len`, local `lambda`, or user helper); empty iterable raises `ValueError`; IEEE `-0.0`/`NaN` first-wins parity; unsupported multi-arg `default=` raises `ASTTranspileError` -> `TypeError` fallback |

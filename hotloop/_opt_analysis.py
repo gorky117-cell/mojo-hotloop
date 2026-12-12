@@ -3197,6 +3197,41 @@ def analyze_ptr_simd_loop(
         else:
             return None
 
+    # Also recognize trailing conditional sum reduction:
+    #   if cond: acc += term1 [else: acc += term2]
+    # lowered as acc += (term1 if cond else -0.0) [or term2] via 4-wide SIMD .select()
+    # provided branch expressions cannot raise (`allow_raising=False`) and `-0.0` identity holds.
+    if not sum_shapes_rev and isinstance(body[-1], ast.If):
+        cif = body[-1]
+        if (
+            len(cif.body) == 1
+            and _is_safe_cond_expr(cif.test)
+        ):
+            m_then = _match_sum_shape(cif.body[0])
+            m_else = None
+            else_ok = False
+            if not cif.orelse:
+                else_ok = True
+            elif len(cif.orelse) == 1:
+                m_else = _match_sum_shape(cif.orelse[0])
+                if m_else is not None and m_then is not None and m_else[0] == m_then[0] and m_else[1] == m_then[1]:
+                    else_ok = True
+            if (
+                m_then is not None
+                and else_ok
+                and m_then[0] not in elem_var_set
+                and _is_safe_float_expr(m_then[2], allow_raising=False)
+                and (m_else is None or _is_safe_float_expr(m_else[2], allow_raising=False))
+            ):
+                _zero_ident: ast.expr = (
+                    ast.UnaryOp(op=ast.USub(), operand=ast.Constant(value=0.0))
+                    if m_then[1] == "+"
+                    else ast.Constant(value=0.0)
+                )
+                _orelse_e: ast.expr = m_else[2] if m_else is not None else _zero_ident
+                _synth_ifexp = ast.IfExp(test=cif.test, body=m_then[2], orelse=_orelse_e)
+                sum_shapes_rev = [(m_then[0], m_then[1], _synth_ifexp)]
+
     if sum_shapes_rev:
         sums = list(reversed(sum_shapes_rev))
         acc_set = {acc_v for acc_v, _, _ in sums}
