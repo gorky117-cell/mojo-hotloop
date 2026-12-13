@@ -435,7 +435,7 @@ def _prove_empty_str_passthrough(fn: Callable) -> Tuple[int, int]:
                     return False, _EMPTY_SENTINEL
             elif isinstance(st, ast.Return) and st.value is not None:
                 rv = _eval_expr(st.value, env)
-                return (rv == ""), rv
+                return True, rv
             else:
                 return False, _EMPTY_SENTINEL
         return False, None

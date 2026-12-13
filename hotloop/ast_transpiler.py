@@ -12835,20 +12835,27 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 sv_names.append(_svn)
             _emit_prelude(b_ind + "    ")
             w_ind = b_ind + "    "
-            tvs: List[Tuple[str, str, str, str]] = []
+            tvs: List[Tuple[str, str, str, str, str, str]] = []
             for _svn, (_acc, _op_s, _term_e) in zip(sv_names, sums):
                 _tv = self._next_tmp("_is_term")
+                _nx = self._next_tmp("_is_nx")
+                _ov = self._next_tmp("_is_ov")
                 lines.append(f"{w_ind}var {_tv} = {_is_vec(_term_e)}")
-                tvs.append((_acc, "_checked_add" if _op_s == "+" else "_checked_sub", _svn, _tv))
+                lines.append(f"{w_ind}var {_nx} = {_svn} + {_tv}")
+                lines.append(f"{w_ind}var {_ov} = (({_svn} ^ {_nx}) & ({_tv} ^ {_nx})).lt(0)")
+                tvs.append((_acc, "_checked_add" if _op_s == "+" else "_checked_sub", _svn, _tv, _nx, _ov))
+            _ov_any = " | ".join(_ov for _, _, _, _, _, _ov in tvs)
+            lines.append(f"{w_ind}if any({_ov_any}):")
+            lines.append(f"{w_ind}    break")
             if _hit_info is not None:
                 _hv, _hc_ast, _hnp = _hit_info
                 lines.append(f"{w_ind}if any({_is_mask(_hc_ast)}):")
                 lines.append(f"{w_ind}    {_hv} = {_hv} or ({_hnp})")
-            for _, _, _svn, _tv in tvs:
-                lines.append(f"{w_ind}{_svn} = _simd_i64_add({_svn}, {_tv})")
+            for _, _, _svn, _, _nx, _ in tvs:
+                lines.append(f"{w_ind}{_svn} = {_nx}")
             lines.append(f"{w_ind}{ivar} += 4")
             _mk = self._next_tmp("_ik")
-            for _acc, _helper, _svn, _ in tvs:
+            for _acc, _helper, _svn, _, _, _ in tvs:
                 lines.append(f"{b_ind}for {_mk} in range(4):")
                 lines.append(f"{b_ind}    {_acc} = {_helper}({_acc}, Int({_svn}[{_mk}]))")
             for _acc, _, _ in sums:
