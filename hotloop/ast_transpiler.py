@@ -1169,6 +1169,75 @@ def _checked_math_hypot(x: Float64, y: Float64) raises -> Float64:
     return result
 
 @always_inline
+def _checked_math_tan(x: Float64) raises -> Float64:
+    if math.isinf(x):
+        raise Error("HOTLOOP_VALUE_ERROR: math domain error")
+    return external_call["tan", c_double](c_double(x))
+
+@always_inline
+def _checked_math_expm1(x: Float64) raises -> Float64:
+    var result = external_call["expm1", c_double](c_double(x))
+    if math.isinf(result) and math.isfinite(x):
+        raise Error("HOTLOOP_MATH_RANGE_ERROR: math range error")
+    return result
+
+@always_inline
+def _checked_math_log1p(x: Float64) raises -> Float64:
+    if x <= -1.0:
+        raise Error("HOTLOOP_VALUE_ERROR: math domain error")
+    return external_call["log1p", c_double](c_double(x))
+
+@always_inline
+def _checked_math_log2(x: Float64) raises -> Float64:
+    if x <= 0.0:
+        raise Error("HOTLOOP_VALUE_ERROR: math domain error")
+    return external_call["log2", c_double](c_double(x))
+
+@always_inline
+def _checked_math_log10(x: Float64) raises -> Float64:
+    if x <= 0.0:
+        raise Error("HOTLOOP_VALUE_ERROR: math domain error")
+    return external_call["log10", c_double](c_double(x))
+
+@always_inline
+def _checked_math_sinh(x: Float64) raises -> Float64:
+    var result = external_call["sinh", c_double](c_double(x))
+    if math.isinf(result) and math.isfinite(x):
+        raise Error("HOTLOOP_MATH_RANGE_ERROR: math range error")
+    return result
+
+@always_inline
+def _checked_math_cosh(x: Float64) raises -> Float64:
+    var result = external_call["cosh", c_double](c_double(x))
+    if math.isinf(result) and math.isfinite(x):
+        raise Error("HOTLOOP_MATH_RANGE_ERROR: math range error")
+    return result
+
+@always_inline
+def _checked_math_tanh(x: Float64) -> Float64:
+    return external_call["tanh", c_double](c_double(x))
+
+@always_inline
+def _checked_math_asin(x: Float64) raises -> Float64:
+    if abs(x) > 1.0 or math.isinf(x):
+        raise Error("HOTLOOP_VALUE_ERROR: math domain error")
+    return external_call["asin", c_double](c_double(x))
+
+@always_inline
+def _checked_math_acos(x: Float64) raises -> Float64:
+    if abs(x) > 1.0 or math.isinf(x):
+        raise Error("HOTLOOP_VALUE_ERROR: math domain error")
+    return external_call["acos", c_double](c_double(x))
+
+@always_inline
+def _checked_math_atan(x: Float64) -> Float64:
+    return external_call["atan", c_double](c_double(x))
+
+@always_inline
+def _checked_math_copysign(x: Float64, y: Float64) -> Float64:
+    return external_call["copysign", c_double](c_double(x), c_double(y))
+
+@always_inline
 def _simd_hypot(
     x: SIMD[DType.float64, 4], y: SIMD[DType.float64, 4], vm_hypot: Int
 ) raises -> SIMD[DType.float64, 4]:
@@ -11660,12 +11729,48 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 _s_used_np = list(dict.fromkeys(_st_np_map[nm] for nm in sorted(_s_elt_names) if nm in _st_np_map))
                 if not _s_used_np and _st_np_map:
                     _s_used_np = list(dict.fromkeys(_st_np_map.values()))
-                if _s_used_np:
-                    sum_np_cond = " or ".join(_s_used_np)
-                if _sg0.ifs and len(_sg0.ifs) == 1 and _s_used_np and call_node is not None and self.ptr_np_tracking:
+                _elt_direct_np = ""
+                if self.ptr_np_tracking:
+                    def _gen_elt_np_expr(ex: Optional[ast.AST]) -> str:
+                        if ex is None or isinstance(ex, ast.Constant):
+                            return "False"
+                        if isinstance(ex, ast.Name):
+                            if ex.id in _st_np_map:
+                                return _st_np_map[ex.id]
+                            if ex.id in self.ptr_np_vars:
+                                return f"{self.ptr_np_prefix}{ex.id}"
+                            return "False"
+                        if isinstance(ex, ast.Subscript) and isinstance(ex.value, ast.Name) and ex.value.id in self.active_ptr_lens:
+                            return f"_np_{ex.value.id}"
+                        if isinstance(ex, ast.UnaryOp):
+                            return "False" if isinstance(ex.op, ast.Not) else _gen_elt_np_expr(ex.operand)
+                        if isinstance(ex, ast.BinOp):
+                            return self._or_np_expr(_gen_elt_np_expr(ex.left), _gen_elt_np_expr(ex.right))
+                        if isinstance(ex, ast.Compare):
+                            acc = _gen_elt_np_expr(ex.left)
+                            for c in ex.comparators:
+                                acc = self._or_np_expr(acc, _gen_elt_np_expr(c))
+                            return acc
+                        if isinstance(ex, ast.IfExp):
+                            return self._or_np_expr(_gen_elt_np_expr(ex.body), _gen_elt_np_expr(ex.orelse))
+                        if isinstance(ex, ast.BoolOp):
+                            acc = "False"
+                            for v in ex.values:
+                                acc = self._or_np_expr(acc, _gen_elt_np_expr(v))
+                            return acc
+                        if isinstance(ex, ast.Call) and isinstance(ex.func, ast.Name) and ex.func.id == "abs" and len(ex.args) == 1:
+                            return _gen_elt_np_expr(ex.args[0])
+                        return "False"
+                    _cand_np = _gen_elt_np_expr(elt_node)
+                    if _cand_np and _cand_np != "False":
+                        _elt_direct_np = _cand_np
+                if _elt_direct_np:
+                    sum_np_cond = _elt_direct_np
+                if call_node is not None and self.ptr_np_tracking and (_elt_direct_np and (_sg0.ifs or not _s_used_np)):
                     sum_np_hit_v = self._next_tmp(f"{self.ptr_np_prefix}sum_hit")
-                    sum_np_hit_expr = " or ".join(_s_used_np)
-                    self._pre_stmt_lines.append(f"{ind}var {sum_np_hit_v}: Bool = False")
+                    sum_np_hit_expr = _elt_direct_np
+                    _init_hit = self._emit_is_np(start_arg) if start_arg is not None else "False"
+                    self._pre_stmt_lines.append(f"{ind}var {sum_np_hit_v}: Bool = {_init_hit}")
                     self.var_types[sum_np_hit_v] = "Bool"
                     self.ptr_np_call_exprs[id(call_node)] = sum_np_hit_v
             if sum_t == "Float64":
@@ -11680,7 +11785,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 and not self._comp_var_map
                 and len(generators) == 1
                 and len(generators[0].ifs) <= 1
-                and (not generators[0].ifs or start_arg is None)
+                and (not generators[0].ifs or start_arg is None or sum_np_hit_v != "" or not self.ptr_np_tracking)
             ):
                 _sc = generators[0]
                 _t_names = {n.id for n in ast.walk(_sc.target) if isinstance(n, ast.Name)}
@@ -11717,8 +11822,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             _simd_plan["is_builtin_sum"] = True
                             _simd_plan["sum_comp_var"] = sum_comp_v
                             _simd_plan["sum_np_cond"] = sum_np_cond
-                            if sum_np_hit_v and _sc.ifs:
-                                _simd_plan["sum_np_hit"] = (sum_np_hit_v, _sc.ifs[0], sum_np_hit_expr)
+                            if sum_np_hit_v:
+                                _simd_plan["sum_np_hit"] = (sum_np_hit_v, _sc.ifs[0] if _sc.ifs else None, sum_np_hit_expr)
                             _simd_src = self._emit_ptr_simd_for(_synth_for, _simd_plan)
                             self._pre_stmt_lines.extend(_simd_src.splitlines())
                             return res_v
@@ -11730,8 +11835,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         )
                         if _is_plan is not None:
                             _is_plan["is_builtin_sum"] = True
-                            if sum_np_hit_v and _sc.ifs:
-                                _is_plan["sum_np_hit"] = (sum_np_hit_v, _sc.ifs[0], sum_np_hit_expr)
+                            if sum_np_hit_v:
+                                _is_plan["sum_np_hit"] = (sum_np_hit_v, _sc.ifs[0] if _sc.ifs else None, sum_np_hit_expr)
                             _simd_src = self._emit_ptr_int_simd_for(_synth_for, _is_plan)
                             self._pre_stmt_lines.extend(_simd_src.splitlines())
                             return res_v
@@ -12717,8 +12822,11 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 lines.append(f"{w_ind}var {_tv} = {_se(_term0)}")
                 if _hit_info is not None:
                     _hv, _hc_ast, _hnp = _hit_info
-                    lines.append(f"{w_ind}if any({_sm(_hc_ast)}):")
-                    lines.append(f"{w_ind}    {_hv} = {_hv} or ({_hnp})")
+                    if _hc_ast is None:
+                        lines.append(f"{w_ind}{_hv} = {_hv} or ({_hnp})")
+                    else:
+                        lines.append(f"{w_ind}if any({_sm(_hc_ast)}):")
+                        lines.append(f"{w_ind}    {_hv} = {_hv} or ({_hnp})")
                 if use_neu:
                     lines.append(f"{w_ind}_hl_neumaier_step4({_sv}, {_cv}, {_tv})")
                 else:
@@ -12837,7 +12945,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 _hit_info = plan.get("sum_np_hit")
                 _term_node = plan["term_expr"]
                 _sc_ind = self.indent()
-                if _hit_info is not None and isinstance(_term_node, ast.IfExp):
+                if _hit_info is not None and isinstance(_term_node, ast.IfExp) and _hit_info[1] is not None:
                     _hv, _hc_ast, _hnp = _hit_info
                     _hc_pre, _hc_expr = self._capture_pre_stmt(lambda: self._emit_cond_expr(_hc_ast))
                     lines.extend(_hc_pre)
@@ -12858,6 +12966,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         lines.append(f"{_in_ind}_hl_neumaier_step({_acc0}, {_comp0}, {_tv_s})")
                     self.indent_level -= 1
                 else:
+                    if _hit_info is not None and _hit_info[1] is None:
+                        lines.append(f"{_sc_ind}{_hit_info[0]} = {_hit_info[0]} or ({_hit_info[2]})")
                     _tp_pre, _tc_s = self._capture_pre_stmt(lambda: self.visit_expr(_term_node))
                     lines.extend(_tp_pre)
                     _tv_s = self._next_tmp("_tl_v")
@@ -13105,8 +13215,11 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             lines.append(f"{w_ind}    break")
             if _hit_info is not None:
                 _hv, _hc_ast, _hnp = _hit_info
-                lines.append(f"{w_ind}if any({_is_mask(_hc_ast)}):")
-                lines.append(f"{w_ind}    {_hv} = {_hv} or ({_hnp})")
+                if _hc_ast is None:
+                    lines.append(f"{w_ind}{_hv} = {_hv} or ({_hnp})")
+                else:
+                    lines.append(f"{w_ind}if any({_is_mask(_hc_ast)}):")
+                    lines.append(f"{w_ind}    {_hv} = {_hv} or ({_hnp})")
             for _, _, _svn, _, _nx, _ in tvs:
                 lines.append(f"{w_ind}{_svn} = {_nx}")
             lines.append(f"{w_ind}{ivar} += 4")
@@ -13164,7 +13277,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 _hit_info = plan.get("sum_np_hit")
                 _term_node = plan["term_expr"]
                 _sc_ind = self.indent()
-                if _hit_info is not None and isinstance(_term_node, ast.IfExp):
+                if _hit_info is not None and isinstance(_term_node, ast.IfExp) and _hit_info[1] is not None:
                     _hv, _hc_ast, _hnp = _hit_info
                     _hc_pre, _hc_expr = self._capture_pre_stmt(lambda: self._emit_cond_expr(_hc_ast))
                     lines.extend(_hc_pre)
@@ -13177,6 +13290,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     lines.append(f"{_in_ind}{_acc0} = _checked_add({_acc0}, {_tc_s})")
                     self.indent_level -= 1
                 else:
+                    if _hit_info is not None and _hit_info[1] is None:
+                        lines.append(f"{_sc_ind}{_hit_info[0]} = {_hit_info[0]} or ({_hit_info[2]})")
                     _tp_pre, _tc_s = self._capture_pre_stmt(lambda: self.visit_expr(_term_node))
                     lines.extend(_tp_pre)
                     lines.append(f"{_sc_ind}{_acc0} = _checked_add({_acc0}, {_tc_s})")
@@ -15033,6 +15148,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 if safety == "inbounds":
                     return f"Int({val}._ptr[unsafe_offset={val}._start + {idx}])"
                 return f"{val}.get_ord({idx})"
+            if val_type == "_PyUnicodePtr":
+                if isinstance(node.slice, ast.Slice):
+                    raise ASTTranspileError("Slice expression on unicode pointer requires Python fallback")
+                safety = self._check_subscript_safety(node.value.id, node.slice)  # type: ignore[arg-type]
+                idx = self._emit_index_for_safety(node.slice, safety)
+                return f"_py_chr({self._unicode_read(node.value.id, safety, idx)})"  # type: ignore[attr-defined]
             if val_type == "_PyStr":
                 if isinstance(node.slice, ast.Slice):
                     return self._emit_slice_expr(val, node.slice, as_method=True)
