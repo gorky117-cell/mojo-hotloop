@@ -3354,6 +3354,367 @@ def analyze_ptr_simd_loop(
     return None
 
 
+def analyze_ptr_int_simd_loop(
+    for_node: ast.For,
+    ptr_int_vars: Set[str],
+    scalar_int_vars: Set[str],
+    safe_elem_loops: Optional[Set[int]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Recognize pure elementwise Int64 reduction (`acc += expr`, `acc -= expr`),
+    value extrema (`minval`/`maxval`), or index extrema (`argmin`/`argmax`) over
+    `range(...)`, loop-local `for x in ptr_arr:`, or `zip(...)` inside
+    pointer-qualified functions for 4-wide overflow-checked `SIMD[DType.int64, 4]`.
+    """
+    if not ptr_int_vars or for_node.orelse or not for_node.body:
+        return None
+
+    iter_arr: Optional[str] = None
+    elem_var: Optional[str] = None
+    iter_pairs: List[Tuple[str, str]] = []
+    zip_strict: bool = False
+    if (
+        isinstance(for_node.target, ast.Name)
+        and isinstance(for_node.iter, ast.Call)
+        and isinstance(for_node.iter.func, ast.Name)
+        and for_node.iter.func.id == "range"
+        and len(for_node.iter.args) in (1, 2)
+        and not for_node.iter.keywords
+    ):
+        ivar = for_node.target.id
+        start_expr: ast.expr = ast.Constant(value=0) if len(for_node.iter.args) == 1 else for_node.iter.args[0]
+        stop_expr: ast.expr = for_node.iter.args[0] if len(for_node.iter.args) == 1 else for_node.iter.args[1]
+    elif (
+        isinstance(for_node.target, ast.Name)
+        and isinstance(for_node.iter, ast.Name)
+        and for_node.iter.id in ptr_int_vars
+        and (safe_elem_loops is None or id(for_node) in safe_elem_loops)
+    ):
+        iter_arr = for_node.iter.id
+        elem_var = for_node.target.id
+        iter_pairs = [(elem_var, iter_arr)]
+        ivar = "_simd_idx"
+        start_expr = ast.Constant(value=0)
+        stop_expr = ast.Call(
+            func=ast.Name(id="len", ctx=ast.Load()),
+            args=[ast.Name(id=iter_arr, ctx=ast.Load())],
+            keywords=[],
+        )
+    elif (
+        isinstance(for_node.target, (ast.Tuple, ast.List))
+        and isinstance(for_node.iter, ast.Call)
+        and isinstance(for_node.iter.func, ast.Name)
+        and for_node.iter.func.id == "zip"
+        and len(for_node.iter.args) >= 1
+        and len(for_node.target.elts) == len(for_node.iter.args)
+        and all(
+            kw.arg == "strict" and isinstance(kw.value, ast.Constant) and type(kw.value.value) is bool
+            for kw in for_node.iter.keywords
+        )
+        and (safe_elem_loops is None or id(for_node) in safe_elem_loops)
+        and all(isinstance(el, ast.Name) for el in for_node.target.elts)
+        and all(isinstance(arg, ast.Name) and arg.id in ptr_int_vars for arg in for_node.iter.args)
+    ):
+        elem_names = [el.id for el in for_node.target.elts]  # type: ignore[attr-defined]
+        arr_names = [arg.id for arg in for_node.iter.args]  # type: ignore[attr-defined]
+        if len(set(elem_names)) != len(elem_names):
+            return None
+        for kw in for_node.iter.keywords:
+            if kw.arg == "strict" and isinstance(kw.value, ast.Constant):
+                zip_strict = bool(kw.value.value)
+        iter_pairs = list(zip(elem_names, arr_names))
+        if len(iter_pairs) == 1:
+            elem_var, iter_arr = iter_pairs[0]
+        ivar = "_simd_idx"
+        start_expr = ast.Constant(value=0)
+        len_calls: List[ast.expr] = [
+            ast.Call(
+                func=ast.Name(id="len", ctx=ast.Load()),
+                args=[ast.Name(id=aname, ctx=ast.Load())],
+                keywords=[],
+            )
+            for aname in arr_names
+        ]
+        stop_expr = len_calls[0]
+        for lc_call in len_calls[1:]:
+            stop_expr = ast.Call(
+                func=ast.Name(id="min", ctx=ast.Load()),
+                args=[stop_expr, lc_call],
+                keywords=[],
+            )
+    else:
+        return None
+
+    loop_mutated: Set[str] = set()
+    for _bs in for_node.body:
+        loop_mutated |= collect_assigned_names(_bs)
+    elem_var_set = {ev for ev, _ in iter_pairs}
+    if elem_var_set & loop_mutated:
+        return None
+    if elem_var_set & {an for _, an in iter_pairs}:
+        return None
+
+    buf_offsets: Dict[str, Tuple[int, int]] = {}
+    for _, an in iter_pairs:
+        buf_offsets[an] = (0, 0)
+    loop_ints: Set[str] = ((scalar_int_vars - loop_mutated) | elem_var_set) - {ivar}
+
+    def _parse_int_ptr_sub(n: ast.Subscript) -> Optional[Tuple[str, int]]:
+        if not isinstance(n.value, ast.Name) or n.value.id not in ptr_int_vars or isinstance(n.slice, ast.Slice):
+            return None
+        bname = n.value.id
+        sl = n.slice
+        off: Optional[int] = None
+        if iter_arr is None and not iter_pairs:
+            if isinstance(sl, ast.Name) and sl.id == ivar:
+                off = 0
+            elif isinstance(sl, ast.BinOp) and isinstance(sl.left, ast.Name) and sl.left.id == ivar:
+                c = _is_exact_int_const(sl.right)
+                if c is not None:
+                    if isinstance(sl.op, ast.Add):
+                        off = c
+                    elif isinstance(sl.op, ast.Sub):
+                        off = -c
+        if off is None or abs(off) > 16:
+            return None
+        lo, hi = buf_offsets.get(bname, (off, off))
+        buf_offsets[bname] = (min(lo, off), max(hi, off))
+        return bname, off
+
+    def _is_safe_int_cond(cond: ast.expr) -> bool:
+        if isinstance(cond, ast.Compare):
+            if not cond.ops or len(cond.ops) != len(cond.comparators):
+                return False
+            if not all(isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)) for op in cond.ops):
+                return False
+            return _is_safe_int_expr(cond.left, allow_overflow=False) and all(
+                _is_safe_int_expr(c, allow_overflow=False) for c in cond.comparators
+            )
+        if isinstance(cond, ast.BoolOp) and isinstance(cond.op, (ast.And, ast.Or)) and cond.values:
+            return all(_is_safe_int_cond(v) for v in cond.values)
+        if isinstance(cond, ast.UnaryOp) and isinstance(cond.op, ast.Not):
+            return _is_safe_int_cond(cond.operand)
+        return False
+
+    def _is_safe_int_expr(e: ast.expr, allow_overflow: bool = True) -> bool:
+        if isinstance(e, ast.Constant) and type(e.value) is int:
+            return -(1 << 62) <= e.value <= (1 << 62)
+        if isinstance(e, ast.Name):
+            return e.id in loop_ints
+        if isinstance(e, ast.UnaryOp):
+            if isinstance(e.op, ast.UAdd):
+                return _is_safe_int_expr(e.operand, allow_overflow=allow_overflow)
+            if isinstance(e.op, ast.USub):
+                if not allow_overflow:
+                    return isinstance(e.operand, ast.Constant) and type(e.operand.value) is int and -(1 << 62) <= e.operand.value <= (1 << 62)
+                return _is_safe_int_expr(e.operand, allow_overflow=True)
+            return False
+        if isinstance(e, ast.BinOp):
+            if isinstance(e.op, (ast.BitAnd, ast.BitOr, ast.BitXor)):
+                return _is_safe_int_expr(e.left, allow_overflow=allow_overflow) and _is_safe_int_expr(e.right, allow_overflow=allow_overflow)
+            if isinstance(e.op, (ast.Add, ast.Sub, ast.Mult)):
+                if not allow_overflow:
+                    return False
+                return _is_safe_int_expr(e.left, allow_overflow=True) and _is_safe_int_expr(e.right, allow_overflow=True)
+            return False
+        if isinstance(e, ast.Subscript):
+            return _parse_int_ptr_sub(e) is not None
+        if isinstance(e, ast.IfExp):
+            if _is_safe_int_cond(e.test):
+                return _is_safe_int_expr(e.body, allow_overflow=False) and _is_safe_int_expr(e.orelse, allow_overflow=False)
+            return False
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and not e.keywords:
+            if e.func.id == "abs" and len(e.args) == 1:
+                if not allow_overflow:
+                    return False
+                return _is_safe_int_expr(e.args[0], allow_overflow=True)
+            if e.func.id in ("min", "max") and len(e.args) == 2:
+                return _is_safe_int_expr(e.args[0], allow_overflow=allow_overflow) and _is_safe_int_expr(e.args[1], allow_overflow=allow_overflow)
+            return False
+        return False
+
+    def _match_int_sum_shape(st: ast.stmt) -> Optional[Tuple[str, str, ast.expr]]:
+        if (
+            isinstance(st, ast.AugAssign)
+            and isinstance(st.target, ast.Name)
+            and isinstance(st.op, (ast.Add, ast.Sub))
+            and st.target.id in scalar_int_vars
+        ):
+            return (st.target.id, "+" if isinstance(st.op, ast.Add) else "-", st.value)
+        if (
+            isinstance(st, ast.Assign)
+            and len(st.targets) == 1
+            and isinstance(st.targets[0], ast.Name)
+            and st.targets[0].id in scalar_int_vars
+            and isinstance(st.value, ast.BinOp)
+            and isinstance(st.value.op, (ast.Add, ast.Sub))
+        ):
+            acc_cand = st.targets[0].id
+            if isinstance(st.value.left, ast.Name) and st.value.left.id == acc_cand:
+                return (acc_cand, "+" if isinstance(st.value.op, ast.Add) else "-", st.value.right)
+            if isinstance(st.value.op, ast.Add) and isinstance(st.value.right, ast.Name) and st.value.right.id == acc_cand:
+                return (acc_cand, "+", st.value.left)
+        return None
+
+    body = for_node.body
+    sum_shapes_rev: List[Tuple[str, str, ast.expr]] = []
+    seen_acc_names: Set[str] = set()
+    idx_tail = len(body) - 1
+    while idx_tail >= 0 and len(sum_shapes_rev) < 4:
+        ms = _match_int_sum_shape(body[idx_tail])
+        if ms is None or ms[0] in seen_acc_names or ms[0] in elem_var_set:
+            break
+        seen_acc_names.add(ms[0])
+        sum_shapes_rev.append(ms)
+        idx_tail -= 1
+
+    prefix_end = (len(body) - len(sum_shapes_rev)) if sum_shapes_rev else (len(body) - 1)
+    for st in body[:prefix_end]:
+        if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
+            if ast.unparse(st.annotation) != "int" or st.target.id == ivar or not _is_safe_int_expr(st.value):
+                return None
+            loop_ints.add(st.target.id)
+        elif isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+            tn = st.targets[0].id
+            if tn == ivar or not _is_safe_int_expr(st.value):
+                return None
+            loop_ints.add(tn)
+        else:
+            return None
+
+    if not sum_shapes_rev and isinstance(body[-1], ast.If):
+        cif = body[-1]
+        if len(cif.body) == 1 and _is_safe_int_cond(cif.test):
+            m_then = _match_int_sum_shape(cif.body[0])
+            m_else = None
+            else_ok = False
+            if not cif.orelse:
+                else_ok = True
+            elif len(cif.orelse) == 1:
+                m_else = _match_int_sum_shape(cif.orelse[0])
+                if m_else is not None and m_then is not None and m_else[0] == m_then[0] and m_else[1] == m_then[1]:
+                    else_ok = True
+            if (
+                m_then is not None
+                and else_ok
+                and m_then[0] not in elem_var_set
+                and _is_safe_int_expr(m_then[2], allow_overflow=False)
+                and (m_else is None or _is_safe_int_expr(m_else[2], allow_overflow=False))
+            ):
+                _orelse_e: ast.expr = m_else[2] if m_else is not None else ast.Constant(value=0)
+                _synth_ifexp = ast.IfExp(test=cif.test, body=m_then[2], orelse=_orelse_e)
+                sum_shapes_rev = [(m_then[0], m_then[1], _synth_ifexp)]
+
+    if sum_shapes_rev:
+        sums = list(reversed(sum_shapes_rev))
+        acc_set = {acc_v for acc_v, _, _ in sums}
+        for _, _, term_node in sums:
+            if not _is_safe_int_expr(term_node):
+                return None
+            if any(isinstance(n, ast.Name) and n.id in acc_set for n in ast.walk(term_node)):
+                return None
+        for st in body[:prefix_end]:
+            if any(isinstance(n, ast.Name) and n.id in acc_set for n in ast.walk(st)):
+                return None
+        if not buf_offsets:
+            return None
+        acc_var, op_str, term_node = sums[0]
+        return {
+            "kind": "sum",
+            "is_int_simd": True,
+            "ivar": ivar,
+            "iter_arr": iter_arr,
+            "elem_var": elem_var,
+            "iter_pairs": iter_pairs,
+            "zip_strict": zip_strict,
+            "start_expr": start_expr,
+            "stop_expr": stop_expr,
+            "buf_offsets": buf_offsets,
+            "acc_var": acc_var,
+            "op": op_str,
+            "term_expr": term_node,
+            "sums": sums,
+            "tail_count": len(sums),
+            "loop_ints": loop_ints,
+        }
+
+    last = body[-1]
+    if (
+        isinstance(last, ast.If)
+        and not last.orelse
+        and isinstance(last.test, ast.Compare)
+        and len(last.test.ops) == 1
+        and isinstance(last.test.ops[0], (ast.Lt, ast.Gt))
+        and isinstance(last.test.left, ast.Name)
+        and isinstance(last.test.comparators[0], ast.Name)
+        and len(last.body) in (1, 2)
+        and isinstance(last.body[0], ast.Assign)
+        and len(last.body[0].targets) == 1
+        and isinstance(last.body[0].targets[0], ast.Name)
+        and isinstance(last.body[0].value, ast.Name)
+    ):
+        cand_var = last.test.left.id
+        best_var = last.test.comparators[0].id
+        is_lt = isinstance(last.test.ops[0], ast.Lt)
+        if (
+            cand_var in loop_ints
+            and best_var in scalar_int_vars
+            and cand_var != best_var
+            and last.body[0].targets[0].id == best_var
+            and last.body[0].value.id == cand_var
+            and buf_offsets
+        ):
+            if (
+                len(last.body) == 2
+                and not iter_pairs
+                and isinstance(last.body[1], ast.Assign)
+                and len(last.body[1].targets) == 1
+                and isinstance(last.body[1].targets[0], ast.Name)
+                and isinstance(last.body[1].value, ast.Name)
+                and last.body[1].value.id == ivar
+            ):
+                best_idx_var = last.body[1].targets[0].id
+                for st in body[:-1]:
+                    if any(isinstance(n, ast.Name) and n.id in (best_var, best_idx_var) for n in ast.walk(st)):
+                        return None
+                return {
+                    "kind": "argmin" if is_lt else "argmax",
+                    "is_int_simd": True,
+                    "ivar": ivar,
+                    "iter_arr": None,
+                    "elem_var": None,
+                    "iter_pairs": [],
+                    "zip_strict": False,
+                    "start_expr": start_expr,
+                    "stop_expr": stop_expr,
+                    "buf_offsets": buf_offsets,
+                    "cand_var": cand_var,
+                    "best_var": best_var,
+                    "best_idx_var": best_idx_var,
+                    "loop_ints": loop_ints,
+                }
+            if len(last.body) == 1:
+                for st in body[:-1]:
+                    if any(isinstance(n, ast.Name) and n.id == best_var for n in ast.walk(st)):
+                        return None
+                return {
+                    "kind": "minval" if is_lt else "maxval",
+                    "is_int_simd": True,
+                    "ivar": ivar,
+                    "iter_arr": iter_arr,
+                    "elem_var": elem_var,
+                    "iter_pairs": iter_pairs,
+                    "zip_strict": zip_strict,
+                    "start_expr": start_expr,
+                    "stop_expr": stop_expr,
+                    "buf_offsets": buf_offsets,
+                    "cand_var": cand_var,
+                    "best_var": best_var,
+                    "loop_ints": loop_ints,
+                }
+    return None
+
+
 # ---------------------------------------------------------------------------
 # Phase B2: Byte-builder, UTF-8 byte-stream, and reusable loop-list analyses
 # ---------------------------------------------------------------------------
