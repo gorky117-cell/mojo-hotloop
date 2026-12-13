@@ -65,7 +65,8 @@ def run_tests():
             sys.exit(1)
 
         fb_res = accumulate_haversine_distance(lats, lons)
-        if not math.isclose(fb_res, py_res, rel_tol=1e-12) or accumulate_haversine_distance._last_backend != "python_fallback_slower":
+        exp_list_bk = "native" if len(lats) >= 4 else "python_fallback_slower"
+        if not math.isclose(fb_res, py_res, rel_tol=1e-12) or accumulate_haversine_distance._last_backend != exp_list_bk:
             print(f"[FAIL] List fallback check failed: {accumulate_haversine_distance._last_backend}")
             sys.exit(1)
 
