@@ -1,8 +1,8 @@
-> This guide describes AST lowering, not unconditional native qualification. `v0.3.0-alpha.23` enforces exact interpreter/platform, return-object provenance, buffer lease, and input restrictions described in [README](../README.md). Unsupported calls fall back safely to Python even when syntax lowers (or raise `HotloopNativeExecutionError` under `strict=True`).
+> This guide describes AST lowering, not unconditional native qualification. `v0.3.0-alpha.24` enforces exact interpreter/platform, return-object provenance, buffer lease, and input restrictions described in [README](../README.md). Unsupported calls fall back safely to Python even when syntax lowers (or raise `HotloopNativeExecutionError` under `strict=True`).
 
 # Supported Python Syntax — mojo-hotloop AST Transpiler
 
-> **Version**: mojo-hotloop `v0.3.0-alpha.23` (`0.3.0a23.dev0`, Candidate Developer Preview), Mojo 1.2.0 (`2016d0cd`) target  
+> **Version**: mojo-hotloop `v0.3.0-alpha.24` (`0.3.0a24.dev0`, Candidate Developer Preview), Mojo 1.2.0 (`2016d0cd`) target  
 > **Transpiler**: `hotloop/ast_transpiler.py`, offline AST engine (`0.3.0-ast`)
 
 This document describes which Python constructs the AST transpiler lowers natively, what runtime admission rules apply, and what triggers automatic Python fallback.
