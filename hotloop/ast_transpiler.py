@@ -2873,8 +2873,15 @@ struct _ByteBuf(Sized, Movable):
         return out^
 
     @always_inline
-    def to_pyobject_ptr(self) raises -> PyObjectPtr:
-        var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](self._ptr, self._len)
+    def to_pyobject_ptr(self, ascii_fn: Int = 0) raises -> PyObjectPtr:
+        var el: PyObjectPtr
+        if ascii_fn != 0:
+            var _afn = Pointer(to=ascii_fn).unsafe_bitcast[
+                def(UnsafePointer[UInt8, MutUntrackedOrigin], Int) thin abi("C") -> PyObjectPtr
+            ]()[]
+            el = _afn(self._ptr, self._len)
+        else:
+            el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](self._ptr, self._len)
         _ = self
         if not el:
             external_call["PyErr_Clear", NoneType]()
@@ -6658,6 +6665,7 @@ class MojoASTTranspiler:
         self.reused_list_vars: Set[str] = set()
         self.direct_pyobj_builder: bool = False
         self.direct_pystr_ret: bool = False
+        self.direct_ascii_fn_param: bool = False
         self._want_direct_pystr: bool = False
         self._direct_pystr_tmps: Set[str] = set()
         self.licm_expr_map: Dict[str, str] = {}
@@ -6800,6 +6808,41 @@ class MojoASTTranspiler:
             and len(expr.args[0].elts) >= 2
         )
 
+    def _is_ascii_only_bytebuf_fn(self, func_def: ast.FunctionDef) -> bool:
+        """Return True when every output byte produced from compact-ASCII input is proven ASCII."""
+        _SAFE_CALLS = {"len", "ord", "int", "float", "bool", "min", "max", "abs", "range"}
+        for node in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+            if isinstance(node, ast.JoinedStr):
+                return False
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                if not node.value.isascii():
+                    return False
+            if isinstance(node, ast.Constant) and isinstance(node.value, bytes):
+                if any(b >= 128 for b in node.value):
+                    return False
+            if isinstance(node, ast.Call):
+                fn = node.func
+                if isinstance(fn, ast.Name):
+                    if fn.id in _SAFE_CALLS:
+                        continue
+                    hf = self.func_map.get(fn.id)
+                    if hf is not None and hf.returns is not None:
+                        _, hm, he = parse_type_annotation(hf.returns)
+                        if he is None and hm in ("Bool", "Int", "Float64"):
+                            continue
+                    return False
+                elif isinstance(fn, ast.Attribute):
+                    if fn.attr in (
+                        "append", "clear", "startswith", "endswith",
+                        "isdigit", "isalpha", "isalnum", "isspace",
+                        "isascii", "find",
+                    ):
+                        continue
+                    return False
+                else:
+                    return False
+        return True
+
     @classmethod
     def _has_direct_bytebuf_return(cls, func_def: ast.FunctionDef) -> bool:
         """Return True if a -> str function returns a _ByteBuf, multi-part f-string, or literal str.join."""
@@ -6814,7 +6857,8 @@ class MojoASTTranspiler:
         """Materialize a _ByteBuf directly into a PyObjectPtr (when returning) or a Mojo String."""
         if want_ptr:
             fp_v = self._next_tmp(f"{pfx}_ptr")
-            self._pre_stmt_lines.append(f"{ind}var {fp_v}: PyObjectPtr = {buf_v}.to_pyobject_ptr()")
+            _af = "_hl_ascii_fn" if self.direct_ascii_fn_param else ""
+            self._pre_stmt_lines.append(f"{ind}var {fp_v}: PyObjectPtr = {buf_v}.to_pyobject_ptr({_af})")
             self._direct_pystr_tmps.add(fp_v)
             return fp_v
         fs_v = self._next_tmp(pfx)
@@ -6828,7 +6872,8 @@ class MojoASTTranspiler:
         if val in self._direct_pystr_tmps:
             return val
         if isinstance(value_node, ast.Name) and self.var_types.get(value_node.id) == "_ByteBuf":
-            return f"{val}.to_pyobject_ptr()"
+            _af = "_hl_ascii_fn" if self.direct_ascii_fn_param else ""
+            return f"{val}.to_pyobject_ptr({_af})"
         vtype = self.var_types.get(val)
         if vtype is None and isinstance(value_node, ast.Name):
             vtype = self.var_types.get(value_node.id)
@@ -8491,6 +8536,8 @@ class MojoASTTranspiler:
                     fwd_names.append("_hl_uraw")
                 if self.slice_list_ret_var is not None:
                     fwd_names.append("_hl_mat")
+                if self.direct_ascii_fn_param:
+                    fwd_names.append("_hl_ascii_fn")
                 if g_conds:
                     body_lines.append(f"    if ({' or '.join(g_conds)}):")
                     body_lines.append(f"        return {slow_callee}({', '.join(fwd_names)})")
@@ -8509,6 +8556,8 @@ class MojoASTTranspiler:
             sig_args.append("_hl_uraw: Int = 0")
         if self.slice_list_ret_var is not None:
             sig_args.append("_hl_mat: Int = 0")
+        if self.direct_ascii_fn_param:
+            sig_args.append("_hl_ascii_fn: Int = 0")
         return sig_args, "\n".join(body_lines)
 
     def transpile_function_components(self, func_def: ast.FunctionDef) -> Tuple[str, str, str]:
@@ -8568,6 +8617,17 @@ class MojoASTTranspiler:
             and self._has_direct_bytebuf_return(func_def)
         )
         use_direct_pystr_native = bool(has_bb_ret and not has_tagged_pre)
+        fn_bs_pre = self.byte_stream_plans.get(func_def.name)
+        _has_compact_ascii_str0 = bool(
+            len(args) == 1
+            and args[0][1] == "str"
+            and args[0][2] in ("String", "_ByteSpan")
+            and args[0][3] is None
+            and func_def.name not in self.called_funcs
+            and fn_bs_pre is not None
+            and fn_bs_pre.get("str_param") == args[0][0]
+        )
+        _ascii_bb_safe = bool(has_bb_ret and _has_compact_ascii_str0 and self._is_ascii_only_bytebuf_fn(func_def))
         is_str_kernel = bool(self.byte_stream_plans.get(func_def.name) is not None)
         _st_list_nodes = sum(sum(1 for _ in ast.walk(lst)) for _, _, lst in fn_st_lists.values())
         is_small_helper = (
@@ -8576,6 +8636,7 @@ class MojoASTTranspiler:
         )
         slow_native_code = ""
         self.direct_pystr_ret = use_direct_pystr_native
+        self.direct_ascii_fn_param = bool(use_direct_pystr_native and _ascii_bb_safe)
         try:
             if bounded_info is not None:
                 b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices = bounded_info
@@ -8603,6 +8664,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                 native_args, body_code = self._transpile_body(copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
         finally:
             self.direct_pystr_ret = False
+            self.direct_ascii_fn_param = False
 
         safe_coll_args = [
             (name, py_type, mojo_type, elem_type, i)
@@ -8872,6 +8934,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
             )
             self.origin_plan = plan
             self.direct_pyobj_builder = use_direct_pyobj
+            self.direct_ascii_fn_param = bool(use_direct_pyobj and _ascii_bb_safe)
             tagged_slow_code = ""
             try:
                 if bounded_info is not None:
@@ -8898,6 +8961,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
             finally:
                 self.direct_pyobj_builder = False
+                self.direct_ascii_fn_param = False
                 self.origin_plan = None
             tagged_ret_t = "PyObjectPtr" if use_direct_pyobj else ret_mojo_type
             _tag_deco = "@always_inline\n" if (is_str_kernel or is_small_helper or (func_def.name not in self.called_funcs and bounded_info is None)) else ""
@@ -8907,8 +8971,9 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 {tagged_body}"""
             result = plan.prefix + "_result"
 
-            def _make_tagged_call_block(indent: str, use_capi_list_idx: bool, ptr_mode: bool = False) -> str:
-                lines = [f"{indent}var {result} = {tagged_name}({', '.join(call_args)})"]
+            def _make_tagged_call_block(indent: str, use_capi_list_idx: bool, ptr_mode: bool = False, extra_call_args: Tuple[str, ...] = ()) -> str:
+                _all_call_args = [*call_args, *extra_call_args]
+                lines = [f"{indent}var {result} = {tagged_name}({', '.join(_all_call_args)})"]
                 _has_canonical_ret = (
                     plan is None
                     or any(t <= -2 and t != _return_origin.UNKNOWN for t in plan.returned)
@@ -8975,21 +9040,33 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             capi_call_block = _make_tagged_call_block("        ", True, ptr_mode=False)
             legacy_call_block = _make_tagged_call_block("    ", False, ptr_mode=False)
             fc_call_block = _make_tagged_call_block("        ", True, ptr_mode=True)
+            fc_ascii_call_block = (
+                _make_tagged_call_block("        ", True, ptr_mode=True, extra_call_args=("types_ptr[unsafe_offset=15]",))
+                if (use_direct_pyobj and _ascii_bb_safe)
+                else fc_call_block
+            )
         elif fn_slice_list_str is not None:
             mat_slot = 12 if len(fn_unicode_ptr_names) > 1 else 11
             fc_sl_args = [*call_args, "types_ptr[unsafe_offset=10]", f"types_ptr[unsafe_offset={mat_slot}]"]
             capi_call_block = f"        return PythonObject(from_owned=_native_{func_def.name}({', '.join(call_args)}))"
             legacy_call_block = f"    return PythonObject(from_owned=_native_{func_def.name}({', '.join(call_args)}))"
             fc_call_block = f"        return _native_{func_def.name}({', '.join(fc_sl_args)})"
+            fc_ascii_call_block = fc_call_block
         elif use_direct_pystr_native:
             capi_call_block = f"        return PythonObject(from_owned=_native_{func_def.name}({', '.join(call_args)}))"
             legacy_call_block = f"    return PythonObject(from_owned=_native_{func_def.name}({', '.join(call_args)}))"
             fc_call_block = f"        return _native_{func_def.name}({', '.join(call_args)})"
+            fc_ascii_call_block = (
+                f"        return _native_{func_def.name}({', '.join([*call_args, 'types_ptr[unsafe_offset=15]'])})"
+                if _ascii_bb_safe
+                else fc_call_block
+            )
         else:
             _fc_u_args = [*call_args, "types_ptr[unsafe_offset=10]"] if fn_unicode_ptr_names else call_args
             capi_call_block = self._box_return_block(f"_native_{func_def.name}({', '.join(call_args)})", "        ", has_builtins=False)
             legacy_call_block = self._box_return_block(f"_native_{func_def.name}({', '.join(call_args)})", "    ", has_builtins=False)
             fc_call_block = self._box_return_ptr_block(f"_native_{func_def.name}({', '.join(_fc_u_args)})", "        ")
+            fc_ascii_call_block = fc_call_block
 
         fc_tp_decl = [
             "        var _fc_tp_int_tp = types_ptr[unsafe_offset=0]",
@@ -9408,27 +9485,28 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 {chr(10).join(legacy_convs)}
 {legacy_call_block}"""
                 has_empty_fast = (
-                    len(args) == 1
-                    and args[0][1] == "str"
-                    and args[0][2] in ("String", "_ByteSpan")
-                    and args[0][3] is None
-                    and func_def.name not in self.called_funcs
-                    and self.byte_stream_plan is not None
-                    and self.byte_stream_plan.get("str_param") == args[0][0]
+                    _has_compact_ascii_str0
                     and _is_proven_empty_str_bb_passthrough(
                         func_def,
                         args[0][0],
                         _opt_analysis.analyze_byte_builder_var(func_def, parse_type_annotation),
                     )
                 )
-                if has_empty_fast:
+                if _has_compact_ascii_str0:
                     _fc_tp_used = _prune_fc_tp(
                         [d for d in fc_tp_decl if "_fc_tp_str_tp" not in d],
-                        fc_call_block,
+                        fc_ascii_call_block,
                     )
                     _fc_tp_in = "\n".join("    " + ln for ln in _fc_tp_used.splitlines() if ln)
-                    _fc_cb_in = "\n".join("    " + ln for ln in fc_call_block.splitlines() if ln)
+                    _fc_cb_in = "\n".join("    " + ln for ln in fc_ascii_call_block.splitlines() if ln)
                     _p0_nm = args[0][0]
+                    _empty_guard_lines = (
+                        "        if _alen0 == 0:\n"
+                        "            _capi_incref(_ep0)\n"
+                        "            return _ep0\n"
+                        if has_empty_fast
+                        else ""
+                    )
                     fc_code = f"""def _fc_{func_def.name}(
     pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
     ctx_obj: PyObjectPtr,
@@ -9441,10 +9519,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
     var _ep0 = args_ptr[unsafe_offset=0]
     if _raw_ob_type_addr(_ep0) == _fc_tp_str_tp and _raw_unicode_is_compact_ascii(_ep0):
         var _alen0 = _raw_ascii_len(_ep0)
-        if _alen0 == 0:
-            _capi_incref(_ep0)
-            return _ep0
-        try:
+{_empty_guard_lines}        try:
 {(_fc_tp_in + chr(10)) if _fc_tp_in else ""}            var {_p0_nm} = _ByteSpan(_raw_ascii_bytes(_ep0), 0, _alen0, _alen0)
 {_fc_cb_in}
         except e:
@@ -12084,7 +12159,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 elif self.direct_pyobj_builder:
                     ind = self.indent()
                     if isinstance(value, ast.Name) and self.var_types.get(value.id) == "_ByteBuf":
-                        ptr_expr = f"{value.id}.to_pyobject_ptr()"
+                        _af = "_hl_ascii_fn" if self.direct_ascii_fn_param else ""
+                        ptr_expr = f"{value.id}.to_pyobject_ptr({_af})"
                         if tag == "-1":
                             result = f"{ind}return ({ptr_expr}, -1, -1)"
                         else:

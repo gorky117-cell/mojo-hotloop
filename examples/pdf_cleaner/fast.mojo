@@ -1122,8 +1122,15 @@ struct _ByteBuf(Sized, Movable):
         return out^
 
     @always_inline
-    def to_pyobject_ptr(self) raises -> PyObjectPtr:
-        var el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](self._ptr, self._len)
+    def to_pyobject_ptr(self, ascii_fn: Int = 0) raises -> PyObjectPtr:
+        var el: PyObjectPtr
+        if ascii_fn != 0:
+            var _afn = Pointer(to=ascii_fn).unsafe_bitcast[
+                def(UnsafePointer[UInt8, MutUntrackedOrigin], Int) thin abi("C") -> PyObjectPtr
+            ]()[]
+            el = _afn(self._ptr, self._len)
+        else:
+            el = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](self._ptr, self._len)
         _ = self
         if not el:
             external_call["PyErr_Clear", NoneType]()
@@ -1241,8 +1248,21 @@ def _fc_clean_pdf_text(
     buf_mod: PyObjectPtr,
     err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
 ) abi("C") -> PyObjectPtr:
+    var _fc_tp_str_tp = types_ptr[unsafe_offset=3]
+    var _ep0 = args_ptr[unsafe_offset=0]
+    if _raw_ob_type_addr(_ep0) == _fc_tp_str_tp and _raw_unicode_is_compact_ascii(_ep0):
+        var _alen0 = _raw_ascii_len(_ep0)
+        try:
+            var text = _ByteSpan(_raw_ascii_bytes(_ep0), 0, _alen0, _alen0)
+            var _hotloop_origin_result = _native_return_origin_clean_pdf_text(text, types_ptr[unsafe_offset=15])
+            if _hotloop_origin_result[1] == -2:
+                var _cp = pool_ptr[unsafe_offset=_hotloop_origin_result[2]]
+                _capi_incref(_cp)
+                return _cp
+            return _hotloop_origin_result[0]
+        except e:
+            return _capi_set_err_out(e, err_out)
     try:
-        var _fc_tp_str_tp = types_ptr[unsafe_offset=3]
         var text = _capi_unbox_utf8_ptr(args_ptr[unsafe_offset=0], _fc_tp_str_tp)
         var _hotloop_origin_result = _native_return_origin_clean_pdf_text(text)
         if _hotloop_origin_result[1] == -2:
@@ -1376,7 +1396,7 @@ def _native_clean_pdf_text(text: _ByteSpan) raises -> String:
     return result.to_string()
 
 @always_inline
-def _native_return_origin_clean_pdf_text(text: _ByteSpan) raises -> Tuple[PyObjectPtr, Int, Int]:
+def _native_return_origin_clean_pdf_text(text: _ByteSpan, _hl_ascii_fn: Int = 0) raises -> Tuple[PyObjectPtr, Int, Int]:
     var _hotloop_origin_0: Int = -1
     var _hotloop_origin_0_item: Int = -1
     var n: Int = text._len
@@ -1531,4 +1551,4 @@ def _native_return_origin_clean_pdf_text(text: _ByteSpan) raises -> Tuple[PyObje
         i += 1
     if _hotloop_origin_0 != -1 and _hotloop_origin_0 != -3:
         return (PyObjectPtr(), _hotloop_origin_0, _hotloop_origin_0_item)
-    return (result.to_pyobject_ptr(), -1, -1)
+    return (result.to_pyobject_ptr(_hl_ascii_fn), -1, -1)

@@ -14,6 +14,7 @@
 #endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <cpuid.h>
+#include <immintrin.h>
 #endif
 
 #if PY_VERSION_HEX < 0x030c0000 || PY_VERSION_HEX >= 0x030d0000
@@ -48,12 +49,18 @@ typedef PyObject *(*hotloop_fast_fn_t)(
 #define HL_SLOW_NATIVE_EXC      4
 #define HL_SLOW_PY_EXCEPTION    5
 
+#define HL_GATE_HAS_GUARDS 0x01
+#define HL_GATE_HAS_COLL   0x02
+#define HL_GATE_UNPREPARED 0x04
+#define HL_GATE_NO_BIND    0x08
+
 typedef struct {
     PyObject_HEAD
     PyObject *dict;
     PyObject *weakreflist;
     vectorcallfunc vectorcall;
 
+    /* Cache-line 0-1: hot vectorcall dispatch metadata */
     PyObject *fn;
     PyObject *code;
     PyObject *defaults;
@@ -61,10 +68,46 @@ typedef struct {
 
     PyObject *compiled;
     PyObject *provenance_entry;
+    hotloop_fast_fn_t fast_fn;
+    PyObject *const *pool_items;
+    PyObject *ctx_tuple;
+    PyObject *buf_mod;
+    PyObject *last_backend;
+    Py_ssize_t call_count_native;
+
+    Py_ssize_t param_count;
+    Py_ssize_t empty_str_arg;
+    uint64_t scalar_tag_mask;
+    int64_t check_interval_ns;
+    int64_t last_check_ns;
+    uint64_t last_tsc;
+    uint64_t tsc_interval;
+    uint64_t validated_epoch;
+
+    uint8_t gate_flags;
+    char strict_flag;
+    char force_native;
+    char can_bind_sig;
+    char returns_list_str;
+    char has_ndarray_type;
+    char prepared;
+    char watchers_armed;
+    char has_guards;
+    char warned_slower;
+
+    Py_ssize_t min_buf_len;
+    Py_ssize_t min_list_len;
+    Py_ssize_t min_ret_str_len;
+    Py_ssize_t call_count_fallback;
+    PyObject **guard_bdicts;
+    PyObject **guard_funcs;
+    Py_ssize_t n_guard_bdicts;
+    int64_t type_ptrs[16];
+
+    /* Cold metadata */
     PyObject *module;
     PyObject *fallback_reason;
     PyObject *cache_check;
-    PyObject *last_backend;
     PyObject *mod_file;
     PyObject *source_hash;
     PyObject *source_stamp;
@@ -77,7 +120,6 @@ typedef struct {
     PyObject *mod_name;
 
     PyObject *pool_tuple;
-    PyObject *ctx_tuple;
     PyObject *cap_obj;
     PyObject *guards_tuple;
     PyObject *bg_tuple;
@@ -86,7 +128,6 @@ typedef struct {
     PyObject *os_mod;
     PyObject *env_obj;
     PyObject *env_dict;
-    PyObject *buf_mod;
     PyObject *array_cls;
     PyObject *nd_cls;
     PyObject *dispatch_mod;
@@ -95,36 +136,6 @@ typedef struct {
     PyObject *stale_checker;
     PyObject *buf_validator;
     PyObject *prep_helper;
-
-    hotloop_fast_fn_t fast_fn;
-    PyObject *const *pool_items;
-    Py_ssize_t param_count;
-    Py_ssize_t min_buf_len;
-    Py_ssize_t min_list_len;
-    Py_ssize_t min_ret_str_len;
-    Py_ssize_t empty_str_arg;
-    uint64_t scalar_tag_mask;
-    Py_ssize_t call_count_native;
-    Py_ssize_t call_count_fallback;
-    int64_t check_interval_ns;
-    int64_t last_check_ns;
-    uint64_t last_tsc;
-    uint64_t tsc_interval;
-    uint64_t validated_epoch;
-    PyObject **guard_bdicts;
-    PyObject **guard_funcs;
-    Py_ssize_t n_guard_bdicts;
-    int64_t type_ptrs[15];
-
-    char strict_flag;
-    char force_native;
-    char can_bind_sig;
-    char returns_list_str;
-    char has_ndarray_type;
-    char prepared;
-    char watchers_armed;
-    char has_guards;
-    char warned_slower;
 } HotloopDispatcherObject;
 
 static int g_dict_wid = -1;
@@ -607,6 +618,129 @@ hl_unicode_raw(PyObject *u, int64_t *out_meta, const void **out_data)
     return (int64_t)PyUnicode_GET_LENGTH(u);
 }
 
+static PyObject *
+hl_new_ascii_str(const uint8_t *p, int64_t len)
+{
+    if (HL_UNLIKELY(len <= 0)) {
+        return PyUnicode_New(0, 0);
+    }
+    if (HL_UNLIKELY(len == 1)) {
+        return PyUnicode_FromKindAndData(PyUnicode_1BYTE_KIND, p, 1);
+    }
+    PyObject *sub = PyUnicode_New((Py_ssize_t)len, 127);
+    if (!sub) {
+        PyErr_Clear();
+        return NULL;
+    }
+    memcpy(PyUnicode_1BYTE_DATA(sub), p, (size_t)len);
+    return sub;
+}
+
+static inline int
+hl_env_no_avx2_disabled(void)
+{
+    const char *disable = getenv("HOTLOOP_NO_AVX2");
+    return (disable && (disable[0] == '1' || disable[0] == 't' || disable[0] == 'T' ||
+                        disable[0] == 'y' || disable[0] == 'Y'));
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2"), noinline))
+static Py_ssize_t
+hl_scan_u4_avx2(const Py_UCS4 *p, Py_ssize_t len, uint32_t *acc_out)
+{
+    __m256i vacc = _mm256_setzero_si256();
+    const __m256i hi16 = _mm256_set1_epi32((int)0xFFFF0000u);
+    Py_ssize_t i = 0;
+    for (; i + 8 <= len; i += 8) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(p + i));
+        if (!_mm256_testz_si256(v, hi16)) {
+            for (Py_ssize_t j = 0; j < 8; j++) {
+                if (p[i + j] >= 65536u) {
+                    return i + j;
+                }
+            }
+        }
+        vacc = _mm256_or_si256(vacc, v);
+    }
+    __m128i lo = _mm256_castsi256_si128(vacc);
+    __m128i hi = _mm256_extracti128_si256(vacc, 1);
+    __m128i r = _mm_or_si128(lo, hi);
+    r = _mm_or_si128(r, _mm_srli_si128(r, 8));
+    r = _mm_or_si128(r, _mm_srli_si128(r, 4));
+    uint32_t acc = (uint32_t)_mm_cvtsi128_si32(r);
+    for (; i < len; i++) {
+        uint32_t c = p[i];
+        acc |= c;
+        if (c >= 65536u) {
+            return i;
+        }
+    }
+    *acc_out = acc;
+    return -1;
+}
+
+__attribute__((target("avx2"), noinline))
+static Py_ssize_t
+hl_scan_u2_avx2(const Py_UCS2 *p, Py_ssize_t len, uint32_t *acc_out)
+{
+    __m256i vacc = _mm256_setzero_si256();
+    const __m256i hi8 = _mm256_set1_epi16((short)0xFF00);
+    Py_ssize_t i = 0;
+    for (; i + 16 <= len; i += 16) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(p + i));
+        if (!_mm256_testz_si256(v, hi8)) {
+            for (Py_ssize_t j = 0; j < 16; j++) {
+                if (p[i + j] >= 256u) {
+                    return i + j;
+                }
+            }
+        }
+        vacc = _mm256_or_si256(vacc, v);
+    }
+    __m128i lo = _mm256_castsi256_si128(vacc);
+    __m128i hi = _mm256_extracti128_si256(vacc, 1);
+    __m128i r = _mm_or_si128(lo, hi);
+    r = _mm_or_si128(r, _mm_srli_si128(r, 8));
+    r = _mm_or_si128(r, _mm_srli_si128(r, 4));
+    r = _mm_or_si128(r, _mm_srli_epi32(r, 16));
+    uint32_t acc = (uint32_t)(uint16_t)_mm_cvtsi128_si32(r);
+    for (; i < len; i++) {
+        uint32_t c = p[i];
+        acc |= c;
+        if (c >= 256u) {
+            return i;
+        }
+    }
+    *acc_out = acc;
+    return -1;
+}
+
+__attribute__((target("avx2"), noinline))
+static Py_ssize_t
+hl_scan_u1_nonascii_avx2(const Py_UCS1 *p, Py_ssize_t len)
+{
+    const __m256i hi7 = _mm256_set1_epi8((char)0x80);
+    Py_ssize_t i = 0;
+    for (; i + 32 <= len; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(p + i));
+        if (!_mm256_testz_si256(v, hi7)) {
+            for (Py_ssize_t j = 0; j < 32; j++) {
+                if (p[i + j] & 0x80u) {
+                    return i + j;
+                }
+            }
+        }
+    }
+    for (; i < len; i++) {
+        if (p[i] & 0x80u) {
+            return i;
+        }
+    }
+    return -1;
+}
+#endif
+
 static inline PyObject *
 hl_fast_unicode_substr_ascii(
     PyObject *src,
@@ -817,6 +951,258 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
         int kind = PyUnicode_KIND(src);
         const void *data = PyUnicode_DATA(src);
         if (HL_LIKELY(data != NULL)) {
+            int use_avx2 = 0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            use_avx2 = g_hl_avx2_hw && !hl_env_no_avx2_disabled();
+#endif
+            if (kind == PyUnicode_4BYTE_KIND) {
+                const Py_UCS4 *base = (const Py_UCS4 *)data;
+                Py_ssize_t w4 = -1;
+                for (Py_ssize_t k = 0; k < (Py_ssize_t)cnt; k++) {
+                    int64_t raw_s = buf[k * 2];
+                    int64_t raw_e = buf[k * 2 + 1];
+                    PyObject *sub = NULL;
+                    if (HL_UNLIKELY(!((uint64_t)raw_s <= (uint64_t)raw_e && (uint64_t)raw_e <= (uint64_t)src_len))) {
+                        sub = PyUnicode_Substring(src, (Py_ssize_t)raw_s, (Py_ssize_t)raw_e);
+                    } else {
+                        Py_ssize_t len = (Py_ssize_t)(raw_e - raw_s);
+                        if (HL_UNLIKELY(len == 0)) {
+                            sub = PyUnicode_New(0, 0);
+                        } else if (HL_UNLIKELY(len == src_len && exact)) {
+                            sub = Py_NewRef(src);
+                        } else if (HL_UNLIKELY(len == 1)) {
+                            sub = PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, base + raw_s, 1);
+                        } else if (w4 >= (Py_ssize_t)raw_s && w4 < (Py_ssize_t)raw_e) {
+                            sub = PyUnicode_New(len, 0x10FFFF);
+                            if (sub) {
+                                memcpy(PyUnicode_4BYTE_DATA(sub), base + raw_s, (size_t)len * 4);
+                            }
+                        } else {
+                            const Py_UCS4 *p = base + raw_s;
+                            uint32_t acc = 0;
+                            Py_ssize_t hit4 = -1;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                            if (use_avx2 && len >= 16) {
+                                hit4 = hl_scan_u4_avx2(p, len, &acc);
+                            } else
+#endif
+                            {
+                                Py_ssize_t i = 0;
+                                for (; i + 4 <= len; i += 4) {
+                                    uint32_t m = (uint32_t)p[i] | (uint32_t)p[i + 1] | (uint32_t)p[i + 2] | (uint32_t)p[i + 3];
+                                    acc |= m;
+                                    if (m >= 65536u) {
+                                        for (Py_ssize_t j = 0; j < 4; j++) {
+                                            if (p[i + j] >= 65536u) {
+                                                hit4 = i + j;
+                                                break;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                                if (hit4 < 0) {
+                                    for (; i < len; i++) {
+                                        uint32_t c = p[i];
+                                        acc |= c;
+                                        if (c >= 65536u) {
+                                            hit4 = i;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (hit4 >= 0) {
+                                w4 = (Py_ssize_t)raw_s + hit4;
+                                sub = PyUnicode_New(len, 0x10FFFF);
+                                if (sub) {
+                                    memcpy(PyUnicode_4BYTE_DATA(sub), p, (size_t)len * 4);
+                                }
+                            } else if (acc < 256u) {
+                                sub = PyUnicode_New(len, acc < 128u ? 127 : 255);
+                                if (sub) {
+                                    Py_UCS1 *dst = PyUnicode_1BYTE_DATA(sub);
+                                    for (Py_ssize_t i = 0; i < len; i++) {
+                                        dst[i] = (Py_UCS1)p[i];
+                                    }
+                                }
+                            } else {
+                                sub = PyUnicode_New(len, 65535);
+                                if (sub) {
+                                    Py_UCS2 *dst = PyUnicode_2BYTE_DATA(sub);
+                                    for (Py_ssize_t i = 0; i < len; i++) {
+                                        dst[i] = (Py_UCS2)p[i];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!sub) {
+                        Py_DECREF(out);
+                        PyErr_Clear();
+                        return NULL;
+                    }
+                    PyList_SET_ITEM(out, k, sub);
+                }
+                return out;
+            }
+            if (kind == PyUnicode_2BYTE_KIND) {
+                const Py_UCS2 *base = (const Py_UCS2 *)data;
+                Py_ssize_t w2 = -1;
+                for (Py_ssize_t k = 0; k < (Py_ssize_t)cnt; k++) {
+                    int64_t raw_s = buf[k * 2];
+                    int64_t raw_e = buf[k * 2 + 1];
+                    PyObject *sub = NULL;
+                    if (HL_UNLIKELY(!((uint64_t)raw_s <= (uint64_t)raw_e && (uint64_t)raw_e <= (uint64_t)src_len))) {
+                        sub = PyUnicode_Substring(src, (Py_ssize_t)raw_s, (Py_ssize_t)raw_e);
+                    } else {
+                        Py_ssize_t len = (Py_ssize_t)(raw_e - raw_s);
+                        if (HL_UNLIKELY(len == 0)) {
+                            sub = PyUnicode_New(0, 0);
+                        } else if (HL_UNLIKELY(len == src_len && exact)) {
+                            sub = Py_NewRef(src);
+                        } else if (HL_UNLIKELY(len == 1)) {
+                            sub = PyUnicode_FromKindAndData(PyUnicode_2BYTE_KIND, base + raw_s, 1);
+                        } else if (w2 >= (Py_ssize_t)raw_s && w2 < (Py_ssize_t)raw_e) {
+                            sub = PyUnicode_New(len, 65535);
+                            if (sub) {
+                                memcpy(PyUnicode_2BYTE_DATA(sub), base + raw_s, (size_t)len * 2);
+                            }
+                        } else {
+                            const Py_UCS2 *p = base + raw_s;
+                            uint32_t acc = 0;
+                            Py_ssize_t hit2 = -1;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                            if (use_avx2 && len >= 32) {
+                                hit2 = hl_scan_u2_avx2(p, len, &acc);
+                            } else
+#endif
+                            {
+                                Py_ssize_t i = 0;
+                                for (; i + 4 <= len; i += 4) {
+                                    uint32_t m = (uint32_t)p[i] | (uint32_t)p[i + 1] | (uint32_t)p[i + 2] | (uint32_t)p[i + 3];
+                                    acc |= m;
+                                    if (m >= 256u) {
+                                        for (Py_ssize_t j = 0; j < 4; j++) {
+                                            if (p[i + j] >= 256u) {
+                                                hit2 = i + j;
+                                                break;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                                if (hit2 < 0) {
+                                    for (; i < len; i++) {
+                                        uint32_t c = p[i];
+                                        acc |= c;
+                                        if (c >= 256u) {
+                                            hit2 = i;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (hit2 >= 0) {
+                                w2 = (Py_ssize_t)raw_s + hit2;
+                                sub = PyUnicode_New(len, 65535);
+                                if (sub) {
+                                    memcpy(PyUnicode_2BYTE_DATA(sub), p, (size_t)len * 2);
+                                }
+                            } else {
+                                sub = PyUnicode_New(len, acc < 128u ? 127 : 255);
+                                if (sub) {
+                                    Py_UCS1 *dst = PyUnicode_1BYTE_DATA(sub);
+                                    for (Py_ssize_t j = 0; j < len; j++) {
+                                        dst[j] = (Py_UCS1)p[j];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!sub) {
+                        Py_DECREF(out);
+                        PyErr_Clear();
+                        return NULL;
+                    }
+                    PyList_SET_ITEM(out, k, sub);
+                }
+                return out;
+            }
+            if (kind == PyUnicode_1BYTE_KIND) {
+                const Py_UCS1 *base = (const Py_UCS1 *)data;
+                Py_ssize_t w1 = -1;
+                for (Py_ssize_t k = 0; k < (Py_ssize_t)cnt; k++) {
+                    int64_t raw_s = buf[k * 2];
+                    int64_t raw_e = buf[k * 2 + 1];
+                    PyObject *sub = NULL;
+                    if (HL_UNLIKELY(!((uint64_t)raw_s <= (uint64_t)raw_e && (uint64_t)raw_e <= (uint64_t)src_len))) {
+                        sub = PyUnicode_Substring(src, (Py_ssize_t)raw_s, (Py_ssize_t)raw_e);
+                    } else {
+                        Py_ssize_t len = (Py_ssize_t)(raw_e - raw_s);
+                        if (HL_UNLIKELY(len == 0)) {
+                            sub = PyUnicode_New(0, 0);
+                        } else if (HL_UNLIKELY(len == src_len && exact)) {
+                            sub = Py_NewRef(src);
+                        } else if (HL_UNLIKELY(len == 1)) {
+                            sub = PyUnicode_FromKindAndData(PyUnicode_1BYTE_KIND, base + raw_s, 1);
+                        } else if (w1 >= (Py_ssize_t)raw_s && w1 < (Py_ssize_t)raw_e) {
+                            sub = PyUnicode_New(len, 255);
+                            if (sub) {
+                                memcpy(PyUnicode_1BYTE_DATA(sub), base + raw_s, (size_t)len);
+                            }
+                        } else {
+                            const Py_UCS1 *p = base + raw_s;
+                            Py_ssize_t hit1 = -1;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                            if (use_avx2 && len >= 64) {
+                                hit1 = hl_scan_u1_nonascii_avx2(p, len);
+                            } else
+#endif
+                            {
+                                Py_ssize_t i = 0;
+                                for (; i + 8 <= len; i += 8) {
+                                    uint64_t w;
+                                    memcpy(&w, p + i, 8);
+                                    if (w & 0x8080808080808080ULL) {
+                                        for (Py_ssize_t j = 0; j < 8; j++) {
+                                            if (p[i + j] & 0x80u) {
+                                                hit1 = i + j;
+                                                break;
+                                            }
+                                        }
+                                        break;
+                                    }
+                                }
+                                if (hit1 < 0) {
+                                    for (; i < len; i++) {
+                                        if (p[i] & 0x80u) {
+                                            hit1 = i;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if (hit1 >= 0) {
+                                w1 = (Py_ssize_t)raw_s + hit1;
+                                sub = PyUnicode_New(len, 255);
+                            } else {
+                                sub = PyUnicode_New(len, 127);
+                            }
+                            if (sub) {
+                                memcpy(PyUnicode_1BYTE_DATA(sub), p, (size_t)len);
+                            }
+                        }
+                    }
+                    if (!sub) {
+                        Py_DECREF(out);
+                        PyErr_Clear();
+                        return NULL;
+                    }
+                    PyList_SET_ITEM(out, k, sub);
+                }
+                return out;
+            }
             for (Py_ssize_t k = 0; k < (Py_ssize_t)cnt; k++) {
                 PyObject *sub = hl_fast_unicode_substr_any(
                     src, kind, data, src_len, exact, buf[k * 2], buf[k * 2 + 1]
@@ -1362,11 +1748,11 @@ HotloopDispatcher_vectorcall(
     HotloopDispatcherObject *d = (HotloopDispatcherObject *)self_obj;
     Py_ssize_t nargs = PyVectorcall_NARGS(nargsf);
 
-    if (HL_UNLIKELY(kwnames != NULL || nargs != d->param_count || !d->can_bind_sig)) {
+    if (HL_UNLIKELY(kwnames != NULL || nargs != d->param_count || (d->gate_flags & HL_GATE_NO_BIND))) {
         return hl_call_slow(d, args, nargs, kwnames, HL_SLOW_GENERIC, NULL);
     }
 
-    if (HL_UNLIKELY(!d->prepared || d->compiled != d->provenance_entry || d->fast_fn == NULL)) {
+    if (HL_UNLIKELY((d->gate_flags & HL_GATE_UNPREPARED) || d->compiled != d->provenance_entry || d->fast_fn == NULL)) {
         if (d->compiled != d->provenance_entry || d->fast_fn == NULL) {
             return hl_handle_unready_slow(d, args, nargs);
         }
@@ -1381,7 +1767,7 @@ HotloopDispatcher_vectorcall(
         return hl_call_slow(d, args, nargs, NULL, HL_SLOW_SEMANTICS, g_str_reason_ownership);
     }
 
-    if (d->has_guards) {
+    if (HL_UNLIKELY(d->gate_flags & HL_GATE_HAS_GUARDS)) {
         int watchers_ok = d->watchers_armed && (g_watcher_interp == PyInterpreterState_Get());
         int need_full_guards = !watchers_ok || (d->validated_epoch != g_guard_epoch);
         if (HL_LIKELY(!need_full_guards && d->n_guard_bdicts > 0)) {
@@ -1405,7 +1791,7 @@ HotloopDispatcher_vectorcall(
         }
     }
 
-    if (d->min_buf_len >= 0 || d->min_list_len >= 0 || d->returns_list_str) {
+    if (d->gate_flags & HL_GATE_HAS_COLL) {
         int is_forced = -1;
         int needs_slower = 0;
         Py_ssize_t max_u = -1;
@@ -1726,6 +2112,11 @@ HotloopDispatcher_set_prepared(PyObject *self_obj, PyObject *const *args, Py_ssi
     d->validated_epoch = 0;
     d->watchers_armed = 0;
     d->has_guards = (d->guards_tuple || d->bg_tuple || d->mg_tuple) ? 1 : 0;
+    d->gate_flags = (uint8_t)(
+        (d->has_guards ? HL_GATE_HAS_GUARDS : 0) |
+        ((d->min_buf_len >= 0 || d->min_list_len >= 0 || d->returns_list_str) ? HL_GATE_HAS_COLL : 0) |
+        (d->can_bind_sig ? 0 : HL_GATE_NO_BIND)
+    );
     hl_clear_guard_bdicts(d);
     if (g_dict_wid >= 0 && g_func_wid >= 0 && g_watcher_interp == PyInterpreterState_Get()) {
         int ok = hl_sync_guard_bdicts(d);
@@ -1992,10 +2383,16 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     d->type_ptrs[12] = (int64_t)(uintptr_t)&hl_materialize_slice_list_n;
     d->type_ptrs[13] = (int64_t)(uintptr_t)&hl_box_numpy_scalar;
     d->type_ptrs[14] = hl_vecmath_table_ptr();
+    d->type_ptrs[15] = (int64_t)(uintptr_t)&hl_new_ascii_str;
     d->has_ndarray_type = d->nd_cls != NULL;
     d->prepared = 0;
     d->watchers_armed = 0;
     d->validated_epoch = 0;
+    d->gate_flags = (uint8_t)(
+        HL_GATE_UNPREPARED |
+        ((d->min_buf_len >= 0 || d->min_list_len >= 0 || d->returns_list_str) ? HL_GATE_HAS_COLL : 0) |
+        (d->can_bind_sig ? 0 : HL_GATE_NO_BIND)
+    );
 
     if (PyErr_Occurred()) {
         Py_DECREF(d);
