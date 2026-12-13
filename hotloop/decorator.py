@@ -359,12 +359,15 @@ def _prove_empty_str_passthrough(fn: Callable) -> Tuple[int, int]:
             if lv is _EMPTY_SENTINEL or rv is _EMPTY_SENTINEL:
                 return _EMPTY_SENTINEL
             op = node.ops[0]
-            if isinstance(op, ast.Eq): return lv == rv
-            if isinstance(op, ast.NotEq): return lv != rv
-            if isinstance(op, ast.Lt): return lv < rv
-            if isinstance(op, ast.LtE): return lv <= rv
-            if isinstance(op, ast.Gt): return lv > rv
-            if isinstance(op, ast.GtE): return lv >= rv
+            try:
+                if isinstance(op, ast.Eq): return lv == rv
+                if isinstance(op, ast.NotEq): return lv != rv
+                if isinstance(op, ast.Lt): return lv < rv
+                if isinstance(op, ast.LtE): return lv <= rv
+                if isinstance(op, ast.Gt): return lv > rv
+                if isinstance(op, ast.GtE): return lv >= rv
+            except Exception:
+                return _EMPTY_SENTINEL
             return _EMPTY_SENTINEL
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id == "len" and len(node.args) == 1 and not node.keywords:

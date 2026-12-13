@@ -12379,11 +12379,13 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             sv_tmp = self._next_tmp("_s_best_v")
             ch_tmp = self._next_tmp("_s_chg")
             lines.append(f"{b_ind}var {sv_tmp} = SIMD[DType.float64, 4]({bv})")
-            if has_idx:
-                si_tmp = self._next_tmp("_s_best_i")
-                st_tmp = self._next_tmp("_s_step")
-                lines.append(f"{b_ind}var {si_tmp} = SIMD[DType.int64, 4](-1)")
-                lines.append(f"{b_ind}var {st_tmp} = SIMD[DType.int64, 4](0, 1, 2, 3)")
+            si_tmp = self._next_tmp("_s_best_i")
+            st_tmp = self._next_tmp("_s_step")
+            lines.append(f"{b_ind}var {si_tmp} = SIMD[DType.int64, 4](-1)")
+            lines.append(f"{b_ind}var {st_tmp} = SIMD[DType.int64, 4](0, 1, 2, 3)")
+            if not has_idx:
+                win_i_v = self._next_tmp("_s_win_i")
+                lines.append(f"{b_ind}var {win_i_v}: Int = -1")
             def _emit_arg_while(use_vmath: bool, w_ind: str) -> None:
                 _se = _make_simd_expr(use_vmath)
                 _emit_simd_prelude(use_vmath, w_ind, _se)
@@ -12393,8 +12395,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 lines.append(f"{w_ind}var {mk_tmp} = {cand_v}.{cmp_m}({sv_tmp})")
                 lines.append(f"{w_ind}if any({mk_tmp}):")
                 lines.append(f"{w_ind}    {sv_tmp} = {mk_tmp}.select({cand_v}, {sv_tmp})")
-                if has_idx:
-                    lines.append(f"{w_ind}    {si_tmp} = {mk_tmp}.select(SIMD[DType.int64, 4]({ivar}) + {st_tmp}, {si_tmp})")
+                lines.append(f"{w_ind}    {si_tmp} = {mk_tmp}.select(SIMD[DType.int64, 4]({ivar}) + {st_tmp}, {si_tmp})")
                 lines.append(f"{w_ind}{ivar} += 4")
             cmp_sym = "<" if is_min else ">"
             if _emit_vm_pre:
@@ -12407,12 +12408,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 
             ln_v = self._next_tmp("_ln")
             dv_v = self._next_tmp("_dv")
+            iv_v = self._next_tmp("_iv")
             lines.append(f"{b_ind}var {ch_tmp}: Bool = False")
             lines.append(f"{b_ind}for {ln_v} in range(4):")
             lines.append(f"{b_ind}    var {dv_v} = {sv_tmp}[{ln_v}]")
+            lines.append(f"{b_ind}    var {iv_v} = Int({si_tmp}[{ln_v}])")
             if has_idx:
-                iv_v = self._next_tmp("_iv")
-                lines.append(f"{b_ind}    var {iv_v} = Int({si_tmp}[{ln_v}])")
                 lines.append(f"{b_ind}    if ({dv_v} {cmp_sym} {bv}) or (({dv_v} == {bv}) and ({iv_v} >= 0) and (({bi} < 0) or ({iv_v} < {bi}))):")
                 lines.append(f"{b_ind}        {bv} = {dv_v}")
                 lines.append(f"{b_ind}        {bi} = {iv_v}")
@@ -12422,8 +12423,9 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     lines.append(f"{b_ind}    {self.origin_plan.tags[bi]} = -1")
                     lines.append(f"{b_ind}    {self.origin_plan.slots[bi]} = -1")
             else:
-                lines.append(f"{b_ind}    if ({dv_v} {cmp_sym} {bv}):")
+                lines.append(f"{b_ind}    if ({iv_v} >= 0) and (({dv_v} {cmp_sym} {bv}) or (({dv_v} == {bv}) and (({win_i_v} < 0) or ({iv_v} < {win_i_v})))):")
                 lines.append(f"{b_ind}        {bv} = {dv_v}")
+                lines.append(f"{b_ind}        {win_i_v} = {iv_v}")
                 lines.append(f"{b_ind}        {ch_tmp} = True")
                 if self.origin_plan is not None and bv in self.origin_plan.tags:
                     lines.append(f"{b_ind}if {ch_tmp}:")
