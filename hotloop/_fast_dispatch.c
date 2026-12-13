@@ -102,6 +102,8 @@ typedef struct {
     Py_ssize_t min_buf_len;
     Py_ssize_t min_list_len;
     Py_ssize_t min_ret_str_len;
+    Py_ssize_t empty_str_arg;
+    uint64_t scalar_tag_mask;
     Py_ssize_t call_count_native;
     Py_ssize_t call_count_fallback;
     int64_t check_interval_ns;
@@ -615,9 +617,9 @@ hl_fast_unicode_substr_ascii(
     int64_t raw_e
 )
 {
-    if ((uint64_t)raw_s <= (uint64_t)raw_e && (uint64_t)raw_e <= (uint64_t)src_len) {
+    if (HL_LIKELY((uint64_t)raw_s <= (uint64_t)raw_e && (uint64_t)raw_e <= (uint64_t)src_len)) {
         Py_ssize_t len = (Py_ssize_t)(raw_e - raw_s);
-        if (len >= 2 && (len != src_len || !exact)) {
+        if (HL_LIKELY(len >= 2 && (len != src_len || !exact))) {
             PyObject *sub = PyUnicode_New(len, 127);
             if (!sub) {
                 return NULL;
@@ -636,6 +638,153 @@ hl_fast_unicode_substr_ascii(
     return PyUnicode_Substring(src, (Py_ssize_t)raw_s, (Py_ssize_t)raw_e);
 }
 
+static inline PyObject *
+hl_fast_unicode_substr_any(
+    PyObject *src,
+    int kind,
+    const void *data,
+    Py_ssize_t src_len,
+    int exact,
+    int64_t raw_s,
+    int64_t raw_e
+)
+{
+    if (HL_UNLIKELY(!((uint64_t)raw_s <= (uint64_t)raw_e && (uint64_t)raw_e <= (uint64_t)src_len))) {
+        return PyUnicode_Substring(src, (Py_ssize_t)raw_s, (Py_ssize_t)raw_e);
+    }
+    Py_ssize_t len = (Py_ssize_t)(raw_e - raw_s);
+    if (HL_UNLIKELY(len == 0)) {
+        return PyUnicode_New(0, 0);
+    }
+    if (HL_UNLIKELY(len == src_len && exact)) {
+        return Py_NewRef(src);
+    }
+    if (kind == PyUnicode_1BYTE_KIND) {
+        const Py_UCS1 *p = (const Py_UCS1 *)data + raw_s;
+        if (HL_UNLIKELY(len == 1)) {
+            return PyUnicode_FromKindAndData(PyUnicode_1BYTE_KIND, p, 1);
+        }
+        int non_ascii = 0;
+        Py_ssize_t i = 0;
+        for (; i + 8 <= len; i += 8) {
+            uint64_t w;
+            memcpy(&w, p + i, 8);
+            if (w & 0x8080808080808080ULL) {
+                non_ascii = 1;
+                break;
+            }
+        }
+        if (!non_ascii) {
+            for (; i < len; i++) {
+                if (p[i] & 0x80u) {
+                    non_ascii = 1;
+                    break;
+                }
+            }
+        }
+        PyObject *sub = PyUnicode_New(len, non_ascii ? 255 : 127);
+        if (!sub) {
+            return NULL;
+        }
+        memcpy(PyUnicode_1BYTE_DATA(sub), p, (size_t)len);
+        return sub;
+    }
+    if (kind == PyUnicode_2BYTE_KIND) {
+        const Py_UCS2 *p = (const Py_UCS2 *)data + raw_s;
+        if (HL_UNLIKELY(len == 1)) {
+            return PyUnicode_FromKindAndData(PyUnicode_2BYTE_KIND, p, 1);
+        }
+        uint32_t acc = 0;
+        Py_ssize_t i = 0;
+        for (; i + 4 <= len; i += 4) {
+            uint32_t m = (uint32_t)p[i] | (uint32_t)p[i + 1] | (uint32_t)p[i + 2] | (uint32_t)p[i + 3];
+            acc |= m;
+            if (m >= 256u) {
+                PyObject *sub = PyUnicode_New(len, 65535);
+                if (!sub) {
+                    return NULL;
+                }
+                memcpy(PyUnicode_2BYTE_DATA(sub), p, (size_t)len * 2);
+                return sub;
+            }
+        }
+        for (; i < len; i++) {
+            uint32_t c = p[i];
+            acc |= c;
+            if (c >= 256u) {
+                PyObject *sub = PyUnicode_New(len, 65535);
+                if (!sub) {
+                    return NULL;
+                }
+                memcpy(PyUnicode_2BYTE_DATA(sub), p, (size_t)len * 2);
+                return sub;
+            }
+        }
+        PyObject *sub = PyUnicode_New(len, acc < 128u ? 127 : 255);
+        if (!sub) {
+            return NULL;
+        }
+        Py_UCS1 *dst = PyUnicode_1BYTE_DATA(sub);
+        for (Py_ssize_t j = 0; j < len; j++) {
+            dst[j] = (Py_UCS1)p[j];
+        }
+        return sub;
+    }
+    if (kind == PyUnicode_4BYTE_KIND) {
+        const Py_UCS4 *p = (const Py_UCS4 *)data + raw_s;
+        if (HL_UNLIKELY(len == 1)) {
+            return PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, p, 1);
+        }
+        uint32_t acc = 0;
+        Py_ssize_t i = 0;
+        for (; i + 4 <= len; i += 4) {
+            uint32_t m = (uint32_t)p[i] | (uint32_t)p[i + 1] | (uint32_t)p[i + 2] | (uint32_t)p[i + 3];
+            acc |= m;
+            if (m >= 65536u) {
+                PyObject *sub = PyUnicode_New(len, 0x10FFFF);
+                if (!sub) {
+                    return NULL;
+                }
+                memcpy(PyUnicode_4BYTE_DATA(sub), p, (size_t)len * 4);
+                return sub;
+            }
+        }
+        for (; i < len; i++) {
+            uint32_t c = p[i];
+            acc |= c;
+            if (c >= 65536u) {
+                PyObject *sub = PyUnicode_New(len, 0x10FFFF);
+                if (!sub) {
+                    return NULL;
+                }
+                memcpy(PyUnicode_4BYTE_DATA(sub), p, (size_t)len * 4);
+                return sub;
+            }
+        }
+        if (acc < 256u) {
+            PyObject *sub = PyUnicode_New(len, acc < 128u ? 127 : 255);
+            if (!sub) {
+                return NULL;
+            }
+            Py_UCS1 *dst = PyUnicode_1BYTE_DATA(sub);
+            for (Py_ssize_t i = 0; i < len; i++) {
+                dst[i] = (Py_UCS1)p[i];
+            }
+            return sub;
+        }
+        PyObject *sub = PyUnicode_New(len, 65535);
+        if (!sub) {
+            return NULL;
+        }
+        Py_UCS2 *dst = PyUnicode_2BYTE_DATA(sub);
+        for (Py_ssize_t i = 0; i < len; i++) {
+            dst[i] = (Py_UCS2)p[i];
+        }
+        return sub;
+    }
+    return PyUnicode_Substring(src, (Py_ssize_t)raw_s, (Py_ssize_t)raw_e);
+}
+
 static PyObject *
 hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
 {
@@ -647,22 +796,40 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
         PyErr_Clear();
         return NULL;
     }
-    if (PyUnicode_Check(src) && PyUnicode_IS_COMPACT_ASCII(src)) {
-        const Py_UCS1 *data = PyUnicode_1BYTE_DATA(src);
+    if (HL_LIKELY(PyUnicode_Check(src))) {
         Py_ssize_t src_len = PyUnicode_GET_LENGTH(src);
         int exact = PyUnicode_CheckExact(src);
-        for (Py_ssize_t k = 0; k < (Py_ssize_t)cnt; k++) {
-            PyObject *sub = hl_fast_unicode_substr_ascii(
-                src, data, src_len, exact, buf[k * 2], buf[k * 2 + 1]
-            );
-            if (!sub) {
-                Py_DECREF(out);
-                PyErr_Clear();
-                return NULL;
+        if (PyUnicode_IS_COMPACT_ASCII(src)) {
+            const Py_UCS1 *data = PyUnicode_1BYTE_DATA(src);
+            for (Py_ssize_t k = 0; k < (Py_ssize_t)cnt; k++) {
+                PyObject *sub = hl_fast_unicode_substr_ascii(
+                    src, data, src_len, exact, buf[k * 2], buf[k * 2 + 1]
+                );
+                if (!sub) {
+                    Py_DECREF(out);
+                    PyErr_Clear();
+                    return NULL;
+                }
+                PyList_SET_ITEM(out, k, sub);
             }
-            PyList_SET_ITEM(out, k, sub);
+            return out;
         }
-        return out;
+        int kind = PyUnicode_KIND(src);
+        const void *data = PyUnicode_DATA(src);
+        if (HL_LIKELY(data != NULL)) {
+            for (Py_ssize_t k = 0; k < (Py_ssize_t)cnt; k++) {
+                PyObject *sub = hl_fast_unicode_substr_any(
+                    src, kind, data, src_len, exact, buf[k * 2], buf[k * 2 + 1]
+                );
+                if (!sub) {
+                    Py_DECREF(out);
+                    PyErr_Clear();
+                    return NULL;
+                }
+                PyList_SET_ITEM(out, k, sub);
+            }
+            return out;
+        }
     }
     for (Py_ssize_t k = 0; k < (Py_ssize_t)cnt; k++) {
         PyObject *sub = PyUnicode_Substring(src, (Py_ssize_t)buf[k * 2], (Py_ssize_t)buf[k * 2 + 1]);
@@ -691,16 +858,31 @@ hl_materialize_slice_list_n(PyObject *const *srcs, int64_t cnt, const int64_t *b
         PyObject *src = srcs[buf[k * 3]];
         int64_t raw_s = buf[k * 3 + 1];
         int64_t raw_e = buf[k * 3 + 2];
-        PyObject *sub = (PyUnicode_Check(src) && PyUnicode_IS_COMPACT_ASCII(src))
-            ? hl_fast_unicode_substr_ascii(
-                src,
-                PyUnicode_1BYTE_DATA(src),
-                PyUnicode_GET_LENGTH(src),
-                PyUnicode_CheckExact(src),
-                raw_s,
-                raw_e
-            )
-            : PyUnicode_Substring(src, (Py_ssize_t)raw_s, (Py_ssize_t)raw_e);
+        PyObject *sub;
+        if (PyUnicode_Check(src)) {
+            if (PyUnicode_IS_COMPACT_ASCII(src)) {
+                sub = hl_fast_unicode_substr_ascii(
+                    src,
+                    PyUnicode_1BYTE_DATA(src),
+                    PyUnicode_GET_LENGTH(src),
+                    PyUnicode_CheckExact(src),
+                    raw_s,
+                    raw_e
+                );
+            } else {
+                sub = hl_fast_unicode_substr_any(
+                    src,
+                    PyUnicode_KIND(src),
+                    PyUnicode_DATA(src),
+                    PyUnicode_GET_LENGTH(src),
+                    PyUnicode_CheckExact(src),
+                    raw_s,
+                    raw_e
+                );
+            }
+        } else {
+            sub = PyUnicode_Substring(src, (Py_ssize_t)raw_s, (Py_ssize_t)raw_e);
+        }
         if (!sub) {
             Py_DECREF(out);
             PyErr_Clear();
@@ -1329,6 +1511,34 @@ HotloopDispatcher_vectorcall(
         }
     }
 
+    if (HL_UNLIKELY(d->empty_str_arg >= 0)) {
+        PyObject *es = args[d->empty_str_arg];
+        if (HL_UNLIKELY(Py_TYPE(es) == &PyUnicode_Type && PyUnicode_GET_LENGTH(es) == 0)) {
+            int types_ok = 1;
+            if (HL_UNLIKELY(nargs > 1)) {
+                uint64_t tags = d->scalar_tag_mask;
+                for (Py_ssize_t i = 0; i < nargs; i++) {
+                    PyTypeObject *vt = Py_TYPE(args[i]);
+                    unsigned tag = (unsigned)((tags >> (2 * i)) & 3u);
+                    if ((tag == 0 && vt != &PyLong_Type) ||
+                        (tag == 1 && vt != &PyFloat_Type) ||
+                        (tag == 2 && vt != &PyBool_Type) ||
+                        (tag == 3 && vt != &PyUnicode_Type)) {
+                        types_ok = 0;
+                        break;
+                    }
+                }
+            }
+            if (HL_LIKELY(types_ok)) {
+                if (HL_UNLIKELY(d->last_backend != g_str_native)) {
+                    Py_SETREF(d->last_backend, Py_NewRef(g_str_native));
+                }
+                d->call_count_native++;
+                return Py_NewRef(es);
+            }
+        }
+    }
+
     PyObject *err_msg = NULL;
     PyObject *res = d->fast_fn(
         d->pool_items,
@@ -1595,8 +1805,8 @@ static PyTypeObject HotloopDispatcherType = {
 static PyObject *
 create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
 {
-    if (nargs != 23 && nargs != 24) {
-        PyErr_SetString(PyExc_TypeError, "create_dispatcher expects 23 or 24 arguments");
+    if (nargs < 23 || nargs > 26) {
+        PyErr_SetString(PyExc_TypeError, "create_dispatcher expects 23 to 26 arguments");
         return NULL;
     }
     PyObject *fn = args[0];
@@ -1707,6 +1917,8 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     d->min_buf_len = PyLong_AsSsize_t(args[13]);
     d->min_list_len = PyLong_AsSsize_t(args[14]);
     d->min_ret_str_len = (nargs >= 24) ? PyLong_AsSsize_t(args[23]) : -1;
+    d->empty_str_arg = (nargs >= 25) ? PyLong_AsSsize_t(args[24]) : -1;
+    d->scalar_tag_mask = (nargs >= 26) ? (uint64_t)PyLong_AsUnsignedLongLong(args[25]) : 0ULL;
     if (d->min_ret_str_len == -1 && PyErr_Occurred()) {
         Py_DECREF(d);
         return NULL;

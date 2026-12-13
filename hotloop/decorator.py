@@ -28,7 +28,7 @@ import threading
 import time
 import types
 import warnings
-from typing import Any, Callable, Dict, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from pathlib import Path
 
@@ -285,6 +285,169 @@ def _is_str_list_ann(ann: Optional[ast.expr]) -> bool:
     return isinstance(ann, ast.Subscript) and isinstance(ann.value, ast.Name) and ann.value.id == "list" and _is_str_ann(ann.slice)
 
 
+def _scalar_ann_tag(ann: Optional[ast.expr]) -> int:
+    nm = ann.id if isinstance(ann, ast.Name) else (ann.value if isinstance(ann, ast.Constant) and isinstance(ann.value, str) else None)
+    if nm == "int":
+        return 0
+    if nm == "float":
+        return 1
+    if nm == "bool":
+        return 2
+    if nm == "str":
+        return 3
+    return -1
+
+
+_EMPTY_SENTINEL = object()
+
+
+def _prove_empty_str_passthrough(fn: Callable) -> Tuple[int, int]:
+    """
+    Conservatively prove whether a fixed-scalar str->str function always returns
+    an empty str without side effects or exceptions when str parameter k has len == 0.
+    Returns (empty_str_arg_idx, scalar_tag_mask). Returns (-1, 0) if unproven.
+    """
+    try:
+        src = textwrap.dedent(inspect.getsource(fn))
+        tree = ast.parse(src)
+        fdef = next((n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)), None)
+    except Exception:
+        return -1, 0
+    if fdef is None or not _is_str_ann(fdef.returns):
+        return -1, 0
+    if fdef.args.vararg is not None or fdef.args.kwarg is not None:
+        return -1, 0
+    params = list(getattr(fdef.args, "posonlyargs", ())) + list(fdef.args.args) + list(fdef.args.kwonlyargs)
+    if not params or len(params) > 16:
+        return -1, 0
+    tags = [_scalar_ann_tag(a.annotation) for a in params]
+    if any(t < 0 for t in tags):
+        return -1, 0
+    str_indices = [i for i, t in enumerate(tags) if t == 3]
+    if not str_indices:
+        return -1, 0
+    mask = 0
+    for i, t in enumerate(tags):
+        mask |= (t & 3) << (2 * i)
+
+    def _eval_expr(node: ast.expr, env: Dict[str, Any]) -> Any:
+        if isinstance(node, ast.Constant):
+            if isinstance(node.value, (int, float, bool, str)):
+                return node.value
+            return _EMPTY_SENTINEL
+        if isinstance(node, ast.Name):
+            return env.get(node.id, _EMPTY_SENTINEL)
+        if isinstance(node, ast.List) and not node.elts:
+            return []
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            v = _eval_expr(node.operand, env)
+            return _EMPTY_SENTINEL if v is _EMPTY_SENTINEL else (not bool(v))
+        if isinstance(node, ast.BoolOp):
+            is_and = isinstance(node.op, ast.And)
+            for v_n in node.values:
+                v = _eval_expr(v_n, env)
+                if v is _EMPTY_SENTINEL:
+                    return _EMPTY_SENTINEL
+                if is_and and not bool(v):
+                    return False
+                if (not is_and) and bool(v):
+                    return True
+            return True if is_and else False
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and len(node.comparators) == 1:
+            lv = _eval_expr(node.left, env)
+            rv = _eval_expr(node.comparators[0], env)
+            if lv is _EMPTY_SENTINEL or rv is _EMPTY_SENTINEL:
+                return _EMPTY_SENTINEL
+            op = node.ops[0]
+            if isinstance(op, ast.Eq): return lv == rv
+            if isinstance(op, ast.NotEq): return lv != rv
+            if isinstance(op, ast.Lt): return lv < rv
+            if isinstance(op, ast.LtE): return lv <= rv
+            if isinstance(op, ast.Gt): return lv > rv
+            if isinstance(op, ast.GtE): return lv >= rv
+            return _EMPTY_SENTINEL
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id == "len" and len(node.args) == 1 and not node.keywords:
+                av = _eval_expr(node.args[0], env)
+                if isinstance(av, (str, list)):
+                    return len(av)
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "join"
+                and len(node.args) == 1
+                and not node.keywords
+            ):
+                sv = _eval_expr(node.func.value, env)
+                av = _eval_expr(node.args[0], env)
+                if sv == "" and av == []:
+                    return ""
+            return _EMPTY_SENTINEL
+        return _EMPTY_SENTINEL
+
+    def _run_stmts(stmts: List[ast.stmt], env: Dict[str, Any]) -> Tuple[bool, Any]:
+        for st in stmts:
+            if isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant) and isinstance(st.value.value, str):
+                continue
+            if isinstance(st, (ast.Assign, ast.AnnAssign)):
+                if isinstance(st, ast.Assign):
+                    if len(st.targets) != 1 or not isinstance(st.targets[0], ast.Name):
+                        return False, None
+                    tname = st.targets[0].id
+                    val_node = st.value
+                else:
+                    if not isinstance(st.target, ast.Name):
+                        return False, None
+                    tname = st.target.id
+                    if st.value is None:
+                        continue
+                    val_node = st.value
+                val = _eval_expr(val_node, env)
+                if val is _EMPTY_SENTINEL:
+                    return False, None
+                env[tname] = val
+            elif isinstance(st, ast.If):
+                tv = _eval_expr(st.test, env)
+                if tv is _EMPTY_SENTINEL:
+                    return False, None
+                branch = st.body if bool(tv) else st.orelse
+                if branch:
+                    done, rv = _run_stmts(branch, env)
+                    if done:
+                        return True, rv
+                    if rv is _EMPTY_SENTINEL:
+                        return False, _EMPTY_SENTINEL
+            elif isinstance(st, ast.While) and not st.orelse:
+                tv = _eval_expr(st.test, env)
+                if tv is _EMPTY_SENTINEL or bool(tv):
+                    return False, _EMPTY_SENTINEL
+            elif isinstance(st, ast.For) and not st.orelse:
+                iv = _eval_expr(st.iter, env)
+                if iv not in ("", []):
+                    if (
+                        isinstance(st.iter, ast.Call)
+                        and isinstance(st.iter.func, ast.Name)
+                        and st.iter.func.id == "range"
+                        and len(st.iter.args) == 1
+                        and not st.iter.keywords
+                        and _eval_expr(st.iter.args[0], env) == 0
+                    ):
+                        continue
+                    return False, _EMPTY_SENTINEL
+            elif isinstance(st, ast.Return) and st.value is not None:
+                rv = _eval_expr(st.value, env)
+                return (rv == ""), rv
+            else:
+                return False, _EMPTY_SENTINEL
+        return False, None
+
+    for k in str_indices:
+        env: Dict[str, Any] = {params[k].arg: ""}
+        done, rv = _run_stmts(fdef.body, env)
+        if done and rv == "":
+            return k, mask
+    return -1, 0
+
+
 def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
     """
     Derive collection admission thresholds statically from the function AST:
@@ -367,10 +530,20 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
     except Exception:
         return False, 16, 1_000_000_000, -1
 
+    multi_op_num_loop = False
+    if not heavy_loop and has_loop and not has_str_list_param and fdef is not None:
+        for _st_m in ast.walk(fdef):
+            if isinstance(_st_m, (ast.For, ast.While)):
+                _bin_ops = sum(1 for _bn in ast.walk(_st_m) if isinstance(_bn, ast.BinOp))
+                _aug_mul = any(isinstance(_bn, ast.AugAssign) and not isinstance(_bn.op, (ast.Add, ast.Sub)) for _bn in ast.walk(_st_m))
+                _subs = sum(1 for _bn in ast.walk(_st_m) if isinstance(_bn, ast.Subscript))
+                if _bin_ops >= 2 or (_bin_ops >= 1 and _subs >= 2) or _aug_mul:
+                    multi_op_num_loop = True
+                    break
     if all_fixed_scalar:
         res = (False, -1, -1, -1)
-    elif heavy_loop:
-        res = (False, 4, 8, -1)
+    elif (heavy_loop or multi_op_num_loop) and not has_str_list_param:
+        res = (False, 4, 4, -1)
     elif has_loop:
         res = (False, 4, 16 if has_str_list_param else 8, -1)
     else:
@@ -809,6 +982,7 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
                 _buffer_mod,
             )
 
+        _empty_str_arg, _scalar_tag_mask = _prove_empty_str_passthrough(fn)
         interval_ns = -1 if check_interval is None else int(check_interval * 1_000_000_000)
         disp = _fast_dispatch_mod.create_dispatcher(
             fn,
@@ -835,6 +1009,8 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
             (_slow_handler, _check_runtime_stale, _is_valid_native_buffer, _prep_helper),
             init_backend,
             _min_ret_str_len,
+            _empty_str_arg,
+            _scalar_tag_mask,
         )
         target = disp
         return disp

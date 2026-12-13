@@ -510,6 +510,37 @@ def _pywrap_accumulate_haversine_distance(_hotloop_origin_context: PythonObject,
                 if _bx_res[1] == -2:
                     return _hotloop_origin_context[_bx_res[2]]
                 return PythonObject(_bx_res[0])
+            elif _plen_lats >= -1 and _plen_lons >= -1:
+                var _mx_st_lats = stack_allocation[256, Float64]()
+                var _mx_hp_lats = List[Float64]()
+                var _mx_dum_lats: Float64 = 0.0
+                var _mx_len_lats: Int = _plen_lats
+                var _mx_ptr_lats: UnsafePointer[Float64, ImmUntrackedOrigin]
+                if _plen_lats == 0:
+                    _mx_ptr_lats = Pointer(to=_mx_dum_lats).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
+                elif _plen_lats > 0:
+                    _mx_ptr_lats = Pointer(to=_pb_lats.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
+                else:
+                    var _mx_ub_lats = _capi_unbox_float_buf_ptr(arg0._obj_ptr, _htp.list_tp, _htp.float_tp, _mx_st_lats.unsafe_origin_cast[MutAnyOrigin](), 256, _mx_hp_lats, _mx_len_lats)
+                    _mx_ptr_lats = _mx_ub_lats.unsafe_origin_cast[ImmUntrackedOrigin]()
+                var _mx_st_lons = stack_allocation[256, Float64]()
+                var _mx_hp_lons = List[Float64]()
+                var _mx_dum_lons: Float64 = 0.0
+                var _mx_len_lons: Int = _plen_lons
+                var _mx_ptr_lons: UnsafePointer[Float64, ImmUntrackedOrigin]
+                if _plen_lons == 0:
+                    _mx_ptr_lons = Pointer(to=_mx_dum_lons).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
+                elif _plen_lons > 0:
+                    _mx_ptr_lons = Pointer(to=_pb_lons.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
+                else:
+                    var _mx_ub_lons = _capi_unbox_float_buf_ptr(arg1._obj_ptr, _htp.list_tp, _htp.float_tp, _mx_st_lons.unsafe_origin_cast[MutAnyOrigin](), 256, _mx_hp_lons, _mx_len_lons)
+                    _mx_ptr_lons = _mx_ub_lons.unsafe_origin_cast[ImmUntrackedOrigin]()
+                var _ptr_res = _ptr_accumulate_haversine_distance(_mx_ptr_lats, _mx_len_lats, _pnp_lats, _mx_ptr_lons, _mx_len_lons, _pnp_lons)
+                _ = _mx_hp_lats
+                _ = _mx_hp_lons
+                if _ptr_res[1] == -2:
+                    return _hotloop_origin_context[_ptr_res[2]]
+                return PythonObject(_ptr_res[0])
             elif (_plen_lats == -2 and (_py_ob_type_addr(arg0) == _htp.array_tp or _py_ob_type_addr(arg0) == _htp.mv_tp or (_htp.ndarray_tp != 0 and _py_ob_type_addr(arg0) == _htp.ndarray_tp))) or (_plen_lons == -2 and (_py_ob_type_addr(arg1) == _htp.array_tp or _py_ob_type_addr(arg1) == _htp.mv_tp or (_htp.ndarray_tp != 0 and _py_ob_type_addr(arg1) == _htp.ndarray_tp))):
                 raise Error("HOTLOOP_INCOMPATIBLE_LAYOUT: incompatible buffer or mixed layout")
             else:
@@ -585,6 +616,44 @@ def _fc_accumulate_haversine_distance(
                 var _dummy_lons: Float64 = 0.0
                 var _ptr_lons: UnsafePointer[Float64, ImmUntrackedOrigin] = Pointer(to=_dummy_lons).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[] if _plen_lons == 0 else Pointer(to=_pb_lons.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
                 var _ptr_res = _ptr_accumulate_haversine_distance(_ptr_lats, _plen_lats, _pnp_lats, _ptr_lons, _plen_lons, _pnp_lons, types_ptr[unsafe_offset=14])
+                if _ptr_res[1] == -2:
+                    var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]
+                    _capi_incref(_cp)
+                    return _cp
+                var _res = _ptr_res[0]
+                var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)
+                if not _fp:
+                    external_call["PyErr_Clear", NoneType]()
+                    raise Error("MemoryError")
+                return _fp
+            elif _plen_lats >= -1 and _plen_lons >= -1:
+                var _mx_st_lats = stack_allocation[256, Float64]()
+                var _mx_hp_lats = List[Float64]()
+                var _mx_dum_lats: Float64 = 0.0
+                var _mx_len_lats: Int = _plen_lats
+                var _mx_ptr_lats: UnsafePointer[Float64, ImmUntrackedOrigin]
+                if _plen_lats == 0:
+                    _mx_ptr_lats = Pointer(to=_mx_dum_lats).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
+                elif _plen_lats > 0:
+                    _mx_ptr_lats = Pointer(to=_pb_lats.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
+                else:
+                    var _mx_ub_lats = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=0], _fc_tp_list_tp, _fc_tp_float_tp, _mx_st_lats.unsafe_origin_cast[MutAnyOrigin](), 256, _mx_hp_lats, _mx_len_lats)
+                    _mx_ptr_lats = _mx_ub_lats.unsafe_origin_cast[ImmUntrackedOrigin]()
+                var _mx_st_lons = stack_allocation[256, Float64]()
+                var _mx_hp_lons = List[Float64]()
+                var _mx_dum_lons: Float64 = 0.0
+                var _mx_len_lons: Int = _plen_lons
+                var _mx_ptr_lons: UnsafePointer[Float64, ImmUntrackedOrigin]
+                if _plen_lons == 0:
+                    _mx_ptr_lons = Pointer(to=_mx_dum_lons).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
+                elif _plen_lons > 0:
+                    _mx_ptr_lons = Pointer(to=_pb_lons.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
+                else:
+                    var _mx_ub_lons = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=1], _fc_tp_list_tp, _fc_tp_float_tp, _mx_st_lons.unsafe_origin_cast[MutAnyOrigin](), 256, _mx_hp_lons, _mx_len_lons)
+                    _mx_ptr_lons = _mx_ub_lons.unsafe_origin_cast[ImmUntrackedOrigin]()
+                var _ptr_res = _ptr_accumulate_haversine_distance(_mx_ptr_lats, _mx_len_lats, _pnp_lats, _mx_ptr_lons, _mx_len_lons, _pnp_lons, types_ptr[unsafe_offset=14])
+                _ = _mx_hp_lats
+                _ = _mx_hp_lons
                 if _ptr_res[1] == -2:
                     var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]
                     _capi_incref(_cp)

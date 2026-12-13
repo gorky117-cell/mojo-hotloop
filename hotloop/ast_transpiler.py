@@ -9202,6 +9202,69 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 fc_capi_boxed_convs = fc_bx_prep
                 capi_boxed_call = "\n".join(bx_ret_lines)
                 fc_boxed_call = "\n".join(fc_bx_ret_lines)
+            _py_mixed_branch = ""
+            _fc_mixed_branch = ""
+            if not ptr_buf_only and len(safe_coll_args) > 1:
+                mixed_ptr_cond = " and ".join(f"_plen_{name} >= -1" for name, *_ in safe_coll_args)
+                mx_prep: List[str] = []
+                fc_mx_prep: List[str] = []
+                mx_keepalive: List[str] = []
+                mx_call_args: List[str] = []
+                if np_ptr_unsafe:
+                    mx_prep.extend([
+                        f"                if {any_np_cond}:",
+                        '                    raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar semantics require Python")',
+                    ])
+                    fc_mx_prep.extend([
+                        f"                if {any_np_cond}:",
+                        '                    raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar semantics require Python")',
+                    ])
+                for j, (name, py_type, mojo_type, elem_type) in enumerate(args):
+                    if name in safe_ptr_names:
+                        inner_mojo = "Int" if elem_type == "int" else "Float64"
+                        dummy_val = "0" if elem_type == "int" else "0.0"
+                        unbox_fn = "_capi_unbox_int_buf_ptr" if elem_type == "int" else "_capi_unbox_float_buf_ptr"
+                        tp_fld = "int_tp" if elem_type == "int" else "float_tp"
+                        for dst_l, arg_expr, list_tp_n, elem_tp_n in (
+                            (mx_prep, f"arg{j}._obj_ptr", "_htp.list_tp", f"_htp.{tp_fld}"),
+                            (fc_mx_prep, f"args_ptr[unsafe_offset={j}]", "_fc_tp_list_tp", f"_fc_tp_{tp_fld}"),
+                        ):
+                            dst_l.extend([
+                                f"                var _mx_st_{name} = stack_allocation[256, {inner_mojo}]()",
+                                f"                var _mx_hp_{name} = List[{inner_mojo}]()",
+                                f"                var _mx_dum_{name}: {inner_mojo} = {dummy_val}",
+                                f"                var _mx_len_{name}: Int = _plen_{name}",
+                                f"                var _mx_ptr_{name}: UnsafePointer[{inner_mojo}, ImmUntrackedOrigin]",
+                                f"                if _plen_{name} == 0:",
+                                f"                    _mx_ptr_{name} = Pointer(to=_mx_dum_{name}).unsafe_bitcast[UnsafePointer[{inner_mojo}, ImmUntrackedOrigin]]()[]",
+                                f"                elif _plen_{name} > 0:",
+                                f"                    _mx_ptr_{name} = Pointer(to=_pb_{name}.buf).unsafe_bitcast[UnsafePointer[{inner_mojo}, ImmUntrackedOrigin]]()[]",
+                                f"                else:",
+                                f"                    var _mx_ub_{name} = {unbox_fn}({arg_expr}, {list_tp_n}, {elem_tp_n}, _mx_st_{name}.unsafe_origin_cast[MutAnyOrigin](), 256, _mx_hp_{name}, _mx_len_{name})",
+                                f"                    _mx_ptr_{name} = _mx_ub_{name}.unsafe_origin_cast[ImmUntrackedOrigin]()",
+                            ])
+                        mx_keepalive.append(f"                _ = _mx_hp_{name}")
+                        mx_call_args.extend([f"_mx_ptr_{name}", f"_mx_len_{name}", f"_pnp_{name}"])
+                    else:
+                        mx_prep.append(_build_capi_unbox_stmt(j, f"_p_{name}", py_type, mojo_type, elem_type, "                "))
+                        fc_mx_prep.append(_build_capi_unbox_stmt(j, f"_p_{name}", py_type, mojo_type, elem_type, "                ", ptr_mode=True))
+                        mx_call_args.append(f"_p_{name}")
+                _fc_mx_call_args = [*mx_call_args, "types_ptr[unsafe_offset=14]"] if self._ptr_uses_vmath else mx_call_args
+                _py_mx_lines = [
+                    *mx_prep,
+                    f"                var _ptr_res = _ptr_{func_def.name}({', '.join(mx_call_args)})",
+                    *mx_keepalive,
+                    *ptr_ret_lines[1:],
+                ]
+                _fc_mx_lines = [
+                    *fc_mx_prep,
+                    f"                var _ptr_res = _ptr_{func_def.name}({', '.join(_fc_mx_call_args)})",
+                    *mx_keepalive,
+                    *fc_ptr_ret_lines[1:],
+                ]
+                _py_mixed_branch = f"            elif {mixed_ptr_cond}:\n" + "\n".join(_py_mx_lines) + "\n"
+                _fc_mixed_branch = f"            elif {mixed_ptr_cond}:\n" + "\n".join(_fc_mx_lines) + "\n"
+
             wrapper_code = f"""def _pywrap_{func_def.name}({wrapper_args_def}) raises -> PythonObject:
     var _htp = _extract_hotloop_types({context_name}, {self.meta_idx})
     if _htp.valid:
@@ -9214,7 +9277,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             elif {boxed_cond}:
 {chr(10).join(capi_boxed_convs)}
 {capi_boxed_call}
-            elif {incompat_cond}:
+{_py_mixed_branch}            elif {incompat_cond}:
                 raise Error("HOTLOOP_INCOMPATIBLE_LAYOUT: incompatible buffer or mixed layout")
             else:
                 raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
@@ -9248,7 +9311,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             _fc_body_str = "\n".join([
                 _fc_fast_list_block,
                 *lease_decl, *fc_lease_acq, ptr_cond, *fc_ptr_prep, *fc_ptr_ret_lines,
-                _fc_boxed_branch, fc_incompat_cond, *finally_rel,
+                _fc_boxed_branch, _fc_mixed_branch, fc_incompat_cond, *finally_rel,
             ])
             fc_code = f"""def _fc_{func_def.name}(
     pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
@@ -9266,7 +9329,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             if {ptr_cond}:
 {chr(10).join(fc_ptr_prep)}
 {chr(10).join(fc_ptr_ret_lines)}
-{_fc_boxed_branch}            elif {fc_incompat_cond}:
+{_fc_boxed_branch}{_fc_mixed_branch}            elif {fc_incompat_cond}:
                 raise Error("HOTLOOP_INCOMPATIBLE_LAYOUT: incompatible buffer or mixed layout")
             else:
                 raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
