@@ -112,6 +112,27 @@ def verify_buffer_owner(value: Any) -> bool:
     return _storage_owner(value, ndarray_type) is not None
 
 
+def verify_strided_extent(value: Any, address: int, length: int, stride_bytes: int) -> bool:
+    """Verify backing-storage bounds for a 1D strided memoryview without trusting subclasses."""
+    ndarray_type = _get_ndarray_type()
+    source_type = type(value)
+    owner = _storage_owner(value.obj if source_type is memoryview else value, ndarray_type)
+    if owner is None or length < 0:
+        return False
+    if length <= 1:
+        return True
+    if stride_bytes == 0 or (stride_bytes % 8) != 0:
+        return False
+    last_addr = address + (length - 1) * stride_bytes
+    lo = address if address <= last_addr else last_addr
+    hi = (last_addr if last_addr >= address else address) + 8
+    if owner is not value:
+        start, capacity = _buffer_extent(owner)
+        if not start or lo < start or hi > start + capacity:
+            return False
+    return True
+
+
 def _buffer_extent(exporter: Any) -> Tuple[int, int]:
     """Extract buffer address and byte length strictly via CPython PyObject_GetBuffer."""
     ctypes_mod, py_buf_cls, get_buffer, release_buffer = _ensure_ctypes_buffer_api()

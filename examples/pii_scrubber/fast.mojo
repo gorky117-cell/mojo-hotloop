@@ -1491,6 +1491,34 @@ def _ptr_check_luhn(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits:
         _hotloop_origin_np_total = (_hotloop_origin_np_total or _hotloop_origin_np_d)
     return (((total % 10) == 0), -1, -1, _hotloop_origin_np_total)
 
+def _sptr_check_luhn(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits: Int, _stride_digits: Int, _np_digits: Bool) -> Tuple[Bool, Int, Int, Bool]:
+    var _hotloop_origin_np_d: Bool = False
+    var _hotloop_origin_np_i: Bool = False
+    var _hotloop_origin_np_n: Bool = False
+    var _hotloop_origin_np_parity: Bool = False
+    var _hotloop_origin_np_total: Bool = False
+    var n: Int = _len_digits
+    _hotloop_origin_np_n = False
+    if ((n < 13) or (n > 19)):
+        return (False, -2, 2, False)
+    var total: Int = 0
+    _hotloop_origin_np_total = False
+    var parity: Int = (n & 1)
+    _hotloop_origin_np_parity = _hotloop_origin_np_n
+    for i in range(n):
+        _hotloop_origin_np_i = False
+        var d: Int = digits[unsafe_offset=(i) * _stride_digits]
+        _hotloop_origin_np_d = _np_digits
+        if ((i & 1) == parity):
+            d = (d * 2)
+            _hotloop_origin_np_d = _hotloop_origin_np_d
+            if (d > 9):
+                d = (d - 9)
+                _hotloop_origin_np_d = _hotloop_origin_np_d
+        total += d
+        _hotloop_origin_np_total = (_hotloop_origin_np_total or _hotloop_origin_np_d)
+    return (((total % 10) == 0), -1, -1, _hotloop_origin_np_total)
+
 @always_inline
 def _native_check_luhn(digits: List[Int]) raises -> Bool:
     var n: Int = _len(digits)
@@ -1550,6 +1578,33 @@ def _ptr_check_verhoeff(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_dig
         _hotloop_origin_np_c = False
     return ((c == 0), -1, -1, _hotloop_origin_np_c)
 
+def _sptr_check_verhoeff(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits: Int, _stride_digits: Int, _np_digits: Bool) -> Tuple[Bool, Int, Int, Bool]:
+    var _hotloop_origin_np_c: Bool = False
+    var _hotloop_origin_np_d_table: Bool = False
+    var _hotloop_origin_np_i: Bool = False
+    var _hotloop_origin_np_n: Bool = False
+    var _hotloop_origin_np_p_table: Bool = False
+    var _hotloop_origin_np_val: Bool = False
+    var n: Int = _len_digits
+    _hotloop_origin_np_n = False
+    if (n != 12):
+        return (False, -2, 12, False)
+    if (digits[unsafe_offset=(0) * _stride_digits] < 2):
+        return (False, -2, 15, False)
+    pass
+    _hotloop_origin_np_d_table = False
+    pass
+    _hotloop_origin_np_p_table = False
+    var c: Int = 0
+    _hotloop_origin_np_c = False
+    for i in range(n):
+        _hotloop_origin_np_i = False
+        var val: Int = digits[unsafe_offset=(((n - 1) - i)) * _stride_digits]
+        _hotloop_origin_np_val = _np_digits
+        c = Int(_ST_U8_0[((c * 10) + Int(_ST_U8_1[(((i & 7) * 10) + val)]))])
+        _hotloop_origin_np_c = False
+    return ((c == 0), -1, -1, _hotloop_origin_np_c)
+
 def _native_check_verhoeff(digits: List[Int]) raises -> Bool:
     var n: Int = _len(digits)
     if (n != 12):
@@ -1589,6 +1644,18 @@ def _ptr_check_phone(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits
         return ((digits[unsafe_offset=1] >= 6), -1, -1, _np_digits)
     elif ((n == 12) and (digits[unsafe_offset=0] == 9) and (digits[unsafe_offset=1] == 1)):
         return ((digits[unsafe_offset=2] >= 6), -1, -1, _np_digits)
+    return (False, -2, 37, False)
+
+def _sptr_check_phone(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits: Int, _stride_digits: Int, _np_digits: Bool) -> Tuple[Bool, Int, Int, Bool]:
+    var _hotloop_origin_np_n: Bool = False
+    var n: Int = _len_digits
+    _hotloop_origin_np_n = False
+    if (n == 10):
+        return ((digits[unsafe_offset=(0) * _stride_digits] >= 6), -1, -1, _np_digits)
+    elif ((n == 11) and (digits[unsafe_offset=(0) * _stride_digits] == 0)):
+        return ((digits[unsafe_offset=(1) * _stride_digits] >= 6), -1, -1, _np_digits)
+    elif ((n == 12) and (digits[unsafe_offset=(0) * _stride_digits] == 9) and (digits[unsafe_offset=(1) * _stride_digits] == 1)):
+        return ((digits[unsafe_offset=(2) * _stride_digits] >= 6), -1, -1, _np_digits)
     return (False, -2, 37, False)
 
 @always_inline

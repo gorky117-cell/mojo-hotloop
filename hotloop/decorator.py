@@ -233,24 +233,36 @@ def _is_valid_native_buffer(value: Any, nd_cls: Any) -> bool:
     t = type(value)
     if nd_cls is not None and t is nd_cls:
         dt = value.dtype
-        return (
+        if not (
             value.ndim == 1
-            and value.flags.c_contiguous
             and value.flags.aligned
             and value.itemsize == 8
             and dt.isnative
             and dt.kind in ("f", "i")
-        )
+        ):
+            return False
+        if value.flags.c_contiguous:
+            return True
+        if not value.flags.writeable and len(value.strides) == 1:
+            st = value.strides[0]
+            return st != 0 and (st % 8) == 0 and abs(st) <= (1 << 43)
+        return False
     if t is array.array:
         return value.itemsize == 8 and value.typecode in ("d", "l", "q")
     if t is memoryview:
         try:
-            return (
+            if not (
                 value.ndim == 1
-                and value.c_contiguous
                 and value.itemsize == 8
                 and value.format in ("d", "q", "l", "@d", "@q", "@l")
-            )
+            ):
+                return False
+            if value.c_contiguous:
+                return True
+            if value.readonly and len(value.strides) == 1:
+                st = value.strides[0]
+                return st != 0 and (st % 8) == 0 and abs(st) <= (1 << 43)
+            return False
         except ValueError:
             return False
     return False

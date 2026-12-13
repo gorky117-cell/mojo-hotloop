@@ -320,15 +320,18 @@ def _capi_try_acquire_buffer_ptr(
     mv_tp: Int,
     mut pb: _PyCBuffer,
     mut is_np_out: Bool,
+    mut stride_elems_out: Int,
 ) raises -> Int:
     var tp = _raw_ob_type_addr(p)
     if tp == list_tp:
+        stride_elems_out = 1
         is_np_out = False
         return -1
     var is_nd = (ndarray_tp != 0) and (tp == ndarray_tp)
     var is_arr = tp == array_tp
     var is_mv = tp == mv_tp
     if not (is_nd or is_arr or is_mv):
+        stride_elems_out = 1
         is_np_out = False
         return -2
     if is_mv:
@@ -336,23 +339,27 @@ def _capi_try_acquire_buffer_ptr(
         var mv_obj = PythonObject(from_owned=p)
         var _bmod = Python.import_module("hotloop._buffer")
         if not Bool(py=_bmod.verify_buffer_owner(mv_obj)):
+            stride_elems_out = 1
             is_np_out = False
             return -2
     var rc = external_call["PyObject_GetBuffer", c_int](p, Pointer(to=pb), c_int(0x011C))
     if rc != 0:
         external_call["PyErr_Clear", NoneType]()
+        stride_elems_out = 1
         is_np_out = False
         return -2
     pb.active = True
     if pb.ndim != 1 or pb.suboffsets != 0 or pb.itemsize != 8 or pb.shape == 0:
         external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
         pb.active = False
+        stride_elems_out = 1
         is_np_out = False
         return -2
     var fmt_ok = _c_str_matches_f64(pb.format) if is_float64 else _c_str_matches_i64(pb.format)
     if not fmt_ok:
         external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
         pb.active = False
+        stride_elems_out = 1
         is_np_out = False
         return -2
     var shape_p = Pointer(to=pb.shape).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
@@ -360,20 +367,53 @@ def _capi_try_acquire_buffer_ptr(
     if length < 0 or pb.length != length * 8:
         external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
         pb.active = False
+        stride_elems_out = 1
         is_np_out = False
         return -2
+    var stride_elems: Int = 1
     if length > 0:
         if pb.strides == 0 or pb.buf == 0 or (pb.buf % 8) != 0:
             external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
             pb.active = False
+            stride_elems_out = 1
             is_np_out = False
             return -2
         var stride_p = Pointer(to=pb.strides).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
-        if stride_p[unsafe_offset=0] != 8:
-            external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
-            pb.active = False
-            is_np_out = False
-            return -2
+        var stride_b = stride_p[unsafe_offset=0]
+        if stride_b != 8:
+            if pb.readonly == 0 or stride_b == 0 or (stride_b & 7) != 0:
+                external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+                pb.active = False
+                stride_elems_out = 1
+                is_np_out = False
+                return -2
+            var s_elems = stride_b >> 3
+            var abs_se = s_elems if s_elems >= 0 else -s_elems
+            if abs_se > 1099511627776 or (length > 1 and (length - 1) > (1099511627776 // abs_se)):
+                external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+                pb.active = False
+                stride_elems_out = 1
+                is_np_out = False
+                return -2
+            var min_byte_off = (length - 1) * stride_b if stride_b < 0 else 0
+            if pb.buf + min_byte_off < 4096:
+                external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+                pb.active = False
+                stride_elems_out = 1
+                is_np_out = False
+                return -2
+            if is_mv:
+                _capi_incref(p)
+                var mv_obj2 = PythonObject(from_owned=p)
+                var _bmod2 = Python.import_module("hotloop._buffer")
+                if not Bool(py=_bmod2.verify_strided_extent(mv_obj2, pb.buf, length, stride_b)):
+                    external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+                    pb.active = False
+                    stride_elems_out = 1
+                    is_np_out = False
+                    return -2
+            stride_elems = s_elems
+    stride_elems_out = stride_elems
     is_np_out = is_nd
     return length
 
@@ -384,9 +424,10 @@ def _capi_try_acquire_buffer(
     htp: _HotloopTypes,
     mut pb: _PyCBuffer,
     mut is_np_out: Bool,
+    mut stride_elems_out: Int,
 ) raises -> Int:
     return _capi_try_acquire_buffer_ptr(
-        arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out
+        arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out, stride_elems_out
     )
 
 @always_inline
@@ -479,19 +520,25 @@ def _pywrap_accumulate_haversine_distance(_hotloop_origin_context: PythonObject,
     if _htp.valid:
         var _pb_lats = _PyCBuffer()
         var _plen_lats: Int = -1
+        var _pstride_lats: Int = 1
         var _pnp_lats: Bool = False
         var _pb_lons = _PyCBuffer()
         var _plen_lons: Int = -1
+        var _pstride_lons: Int = 1
         var _pnp_lons: Bool = False
         try:
-            _plen_lats = _capi_try_acquire_buffer(arg0, True, _htp, _pb_lats, _pnp_lats)
-            _plen_lons = _capi_try_acquire_buffer(arg1, True, _htp, _pb_lons, _pnp_lons)
+            _plen_lats = _capi_try_acquire_buffer(arg0, True, _htp, _pb_lats, _pnp_lats, _pstride_lats)
+            _plen_lons = _capi_try_acquire_buffer(arg1, True, _htp, _pb_lons, _pnp_lons, _pstride_lons)
             if _plen_lats >= 0 and _plen_lons >= 0:
                 var _dummy_lats: Float64 = 0.0
                 var _ptr_lats: UnsafePointer[Float64, ImmUntrackedOrigin] = Pointer(to=_dummy_lats).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[] if _plen_lats == 0 else Pointer(to=_pb_lats.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
                 var _dummy_lons: Float64 = 0.0
                 var _ptr_lons: UnsafePointer[Float64, ImmUntrackedOrigin] = Pointer(to=_dummy_lons).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[] if _plen_lons == 0 else Pointer(to=_pb_lons.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
-                var _ptr_res = _ptr_accumulate_haversine_distance(_ptr_lats, _plen_lats, _pnp_lats, _ptr_lons, _plen_lons, _pnp_lons)
+                var _ptr_res: Tuple[Float64, Int, Int, Bool]
+                if _pstride_lats == 1 and _pstride_lons == 1:
+                    _ptr_res = _ptr_accumulate_haversine_distance(_ptr_lats, _plen_lats, _pnp_lats, _ptr_lons, _plen_lons, _pnp_lons)
+                else:
+                    _ptr_res = _sptr_accumulate_haversine_distance(_ptr_lats, _plen_lats, _pstride_lats, _pnp_lats, _ptr_lons, _plen_lons, _pstride_lons, _pnp_lons)
                 if _ptr_res[1] == -2:
                     return _hotloop_origin_context[_ptr_res[2]]
                 return PythonObject(_ptr_res[0])
@@ -535,7 +582,11 @@ def _pywrap_accumulate_haversine_distance(_hotloop_origin_context: PythonObject,
                 else:
                     var _mx_ub_lons = _capi_unbox_float_buf_ptr(arg1._obj_ptr, _htp.list_tp, _htp.float_tp, _mx_st_lons.unsafe_origin_cast[MutAnyOrigin](), 256, _mx_hp_lons, _mx_len_lons)
                     _mx_ptr_lons = _mx_ub_lons.unsafe_origin_cast[ImmUntrackedOrigin]()
-                var _ptr_res = _ptr_accumulate_haversine_distance(_mx_ptr_lats, _mx_len_lats, _pnp_lats, _mx_ptr_lons, _mx_len_lons, _pnp_lons)
+                var _ptr_res: Tuple[Float64, Int, Int, Bool]
+                if _pstride_lats == 1 and _pstride_lons == 1:
+                    _ptr_res = _ptr_accumulate_haversine_distance(_mx_ptr_lats, _mx_len_lats, _pnp_lats, _mx_ptr_lons, _mx_len_lons, _pnp_lons)
+                else:
+                    _ptr_res = _sptr_accumulate_haversine_distance(_mx_ptr_lats, _mx_len_lats, _pstride_lats, _pnp_lats, _mx_ptr_lons, _mx_len_lons, _pstride_lons, _pnp_lons)
                 _ = _mx_hp_lats
                 _ = _mx_hp_lons
                 if _ptr_res[1] == -2:
@@ -603,19 +654,25 @@ def _fc_accumulate_haversine_distance(
             return _fp
         var _pb_lats = _PyCBuffer()
         var _plen_lats: Int = -1
+        var _pstride_lats: Int = 1
         var _pnp_lats: Bool = False
         var _pb_lons = _PyCBuffer()
         var _plen_lons: Int = -1
+        var _pstride_lons: Int = 1
         var _pnp_lons: Bool = False
         try:
-            _plen_lats = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=0], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_lats, _pnp_lats)
-            _plen_lons = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=1], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_lons, _pnp_lons)
+            _plen_lats = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=0], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_lats, _pnp_lats, _pstride_lats)
+            _plen_lons = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=1], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_lons, _pnp_lons, _pstride_lons)
             if _plen_lats >= 0 and _plen_lons >= 0:
                 var _dummy_lats: Float64 = 0.0
                 var _ptr_lats: UnsafePointer[Float64, ImmUntrackedOrigin] = Pointer(to=_dummy_lats).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[] if _plen_lats == 0 else Pointer(to=_pb_lats.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
                 var _dummy_lons: Float64 = 0.0
                 var _ptr_lons: UnsafePointer[Float64, ImmUntrackedOrigin] = Pointer(to=_dummy_lons).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[] if _plen_lons == 0 else Pointer(to=_pb_lons.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
-                var _ptr_res = _ptr_accumulate_haversine_distance(_ptr_lats, _plen_lats, _pnp_lats, _ptr_lons, _plen_lons, _pnp_lons, types_ptr[unsafe_offset=14])
+                var _ptr_res: Tuple[Float64, Int, Int, Bool]
+                if _pstride_lats == 1 and _pstride_lons == 1:
+                    _ptr_res = _ptr_accumulate_haversine_distance(_ptr_lats, _plen_lats, _pnp_lats, _ptr_lons, _plen_lons, _pnp_lons, types_ptr[unsafe_offset=14])
+                else:
+                    _ptr_res = _sptr_accumulate_haversine_distance(_ptr_lats, _plen_lats, _pstride_lats, _pnp_lats, _ptr_lons, _plen_lons, _pstride_lons, _pnp_lons)
                 if _ptr_res[1] == -2:
                     var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]
                     _capi_incref(_cp)
@@ -651,7 +708,11 @@ def _fc_accumulate_haversine_distance(
                 else:
                     var _mx_ub_lons = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=1], _fc_tp_list_tp, _fc_tp_float_tp, _mx_st_lons.unsafe_origin_cast[MutAnyOrigin](), 256, _mx_hp_lons, _mx_len_lons)
                     _mx_ptr_lons = _mx_ub_lons.unsafe_origin_cast[ImmUntrackedOrigin]()
-                var _ptr_res = _ptr_accumulate_haversine_distance(_mx_ptr_lats, _mx_len_lats, _pnp_lats, _mx_ptr_lons, _mx_len_lons, _pnp_lons, types_ptr[unsafe_offset=14])
+                var _ptr_res: Tuple[Float64, Int, Int, Bool]
+                if _pstride_lats == 1 and _pstride_lons == 1:
+                    _ptr_res = _ptr_accumulate_haversine_distance(_mx_ptr_lats, _mx_len_lats, _pnp_lats, _mx_ptr_lons, _mx_len_lons, _pnp_lons, types_ptr[unsafe_offset=14])
+                else:
+                    _ptr_res = _sptr_accumulate_haversine_distance(_mx_ptr_lats, _mx_len_lats, _pstride_lats, _pnp_lats, _mx_ptr_lons, _mx_len_lons, _pstride_lons, _pnp_lons)
                 _ = _mx_hp_lats
                 _ = _mx_hp_lons
                 if _ptr_res[1] == -2:
@@ -855,6 +916,76 @@ def _ptr_accumulate_haversine_distance(lats: UnsafePointer[Float64, ImmUntracked
             _hotloop_origin_0 = -1
             _hotloop_origin_0_item = -1
             _hotloop_origin_np_total_dist = (_hotloop_origin_np_total_dist or (_hotloop_origin_np_r or _hotloop_origin_np_c))
+    return (total_dist, _hotloop_origin_0, _hotloop_origin_0_item, _hotloop_origin_np_total_dist)
+
+def _sptr_accumulate_haversine_distance(lats: UnsafePointer[Float64, ImmUntrackedOrigin], _len_lats: Int, _stride_lats: Int, _np_lats: Bool, lons: UnsafePointer[Float64, ImmUntrackedOrigin], _len_lons: Int, _stride_lons: Int, _np_lons: Bool) raises -> Tuple[Float64, Int, Int, Bool]:
+    var _hotloop_origin_0: Int = -1
+    var _hotloop_origin_0_item: Int = -1
+    var _hotloop_origin_np_a: Bool = False
+    var _hotloop_origin_np_c: Bool = False
+    var _hotloop_origin_np_dlat: Bool = False
+    var _hotloop_origin_np_dlon: Bool = False
+    var _hotloop_origin_np_half_dlat: Bool = False
+    var _hotloop_origin_np_half_dlon: Bool = False
+    var _hotloop_origin_np_i: Bool = False
+    var _hotloop_origin_np_lat1: Bool = False
+    var _hotloop_origin_np_lat2: Bool = False
+    var _hotloop_origin_np_lon1: Bool = False
+    var _hotloop_origin_np_lon2: Bool = False
+    var _hotloop_origin_np_n: Bool = False
+    var _hotloop_origin_np_r: Bool = False
+    var _hotloop_origin_np_rad_factor: Bool = False
+    var _hotloop_origin_np_sin_dlat: Bool = False
+    var _hotloop_origin_np_sin_dlon: Bool = False
+    var _hotloop_origin_np_total_dist: Bool = False
+    var n: Int = _len_lats
+    _hotloop_origin_np_n = False
+    if (n <= 1):
+        return (0.0, -2, 1, False)
+    var total_dist: Float64 = 0.0
+    _hotloop_origin_0 = -2
+    _hotloop_origin_0_item = 2
+    _hotloop_origin_np_total_dist = False
+    var r: Float64 = 6371.0
+    _hotloop_origin_np_r = False
+    var rad_factor: Float64 = 0.017453292519943295
+    _hotloop_origin_np_rad_factor = False
+    for i in range(1, n):
+        _hotloop_origin_np_i = False
+        var lat1: Float64 = _checked_mul(lats[unsafe_offset=((i - 1)) * _stride_lats], rad_factor)
+        _hotloop_origin_np_lat1 = (_np_lats or _hotloop_origin_np_rad_factor)
+        var lon1: Float64 = _checked_mul(lons[unsafe_offset=(_checked_pos_list_index((i - 1), _len_lons)) * _stride_lons], rad_factor)
+        _hotloop_origin_np_lon1 = (_np_lons or _hotloop_origin_np_rad_factor)
+        var lat2: Float64 = _checked_mul(lats[unsafe_offset=(i) * _stride_lats], rad_factor)
+        _hotloop_origin_np_lat2 = (_np_lats or _hotloop_origin_np_rad_factor)
+        var lon2: Float64 = _checked_mul(lons[unsafe_offset=(_checked_pos_list_index(i, _len_lons)) * _stride_lons], rad_factor)
+        _hotloop_origin_np_lon2 = (_np_lons or _hotloop_origin_np_rad_factor)
+        var dlat: Float64 = _checked_sub(lat2, lat1)
+        _hotloop_origin_np_dlat = (_hotloop_origin_np_lat2 or _hotloop_origin_np_lat1)
+        var dlon: Float64 = _checked_sub(lon2, lon1)
+        _hotloop_origin_np_dlon = (_hotloop_origin_np_lon2 or _hotloop_origin_np_lon1)
+        var half_dlat: Float64 = _checked_mul(dlat, 0.5)
+        _hotloop_origin_np_half_dlat = _hotloop_origin_np_dlat
+        var half_dlon: Float64 = _checked_mul(dlon, 0.5)
+        _hotloop_origin_np_half_dlon = _hotloop_origin_np_dlon
+        var sin_dlat: Float64 = _checked_math_sin(_math_operand(half_dlat))
+        _hotloop_origin_np_sin_dlat = False
+        var sin_dlon: Float64 = _checked_math_sin(_math_operand(half_dlon))
+        _hotloop_origin_np_sin_dlon = False
+        var a: Float64 = _checked_add(_checked_mul(sin_dlat, sin_dlat), _checked_mul(_checked_mul(_checked_mul(_checked_math_cos(_math_operand(lat1)), _checked_math_cos(_math_operand(lat2))), sin_dlon), sin_dlon))
+        _hotloop_origin_np_a = (_hotloop_origin_np_sin_dlat or _hotloop_origin_np_sin_dlon)
+        if (a > 1.0):
+            a = 1.0
+            _hotloop_origin_np_a = False
+        elif (a < 0.0):
+            a = 0.0
+            _hotloop_origin_np_a = False
+        var c: Float64 = _checked_mul(2.0, _checked_math_atan2(_math_operand(_checked_sqrt(_math_operand(a))), _math_operand(_checked_sqrt(_math_operand(_checked_sub(1.0, a))))))
+        _hotloop_origin_np_c = False
+        total_dist = _checked_add(total_dist, _checked_mul(r, c))
+        _hotloop_origin_0 = -1
+        _hotloop_origin_0_item = -1
+        _hotloop_origin_np_total_dist = (_hotloop_origin_np_total_dist or (_hotloop_origin_np_r or _hotloop_origin_np_c))
     return (total_dist, _hotloop_origin_0, _hotloop_origin_0_item, _hotloop_origin_np_total_dist)
 
 def _native_accumulate_haversine_distance(lats: List[Float64], lons: List[Float64]) raises -> Float64:

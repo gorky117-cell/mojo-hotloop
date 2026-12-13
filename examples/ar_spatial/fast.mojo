@@ -323,15 +323,18 @@ def _capi_try_acquire_buffer_ptr(
     mv_tp: Int,
     mut pb: _PyCBuffer,
     mut is_np_out: Bool,
+    mut stride_elems_out: Int,
 ) raises -> Int:
     var tp = _raw_ob_type_addr(p)
     if tp == list_tp:
+        stride_elems_out = 1
         is_np_out = False
         return -1
     var is_nd = (ndarray_tp != 0) and (tp == ndarray_tp)
     var is_arr = tp == array_tp
     var is_mv = tp == mv_tp
     if not (is_nd or is_arr or is_mv):
+        stride_elems_out = 1
         is_np_out = False
         return -2
     if is_mv:
@@ -339,23 +342,27 @@ def _capi_try_acquire_buffer_ptr(
         var mv_obj = PythonObject(from_owned=p)
         var _bmod = Python.import_module("hotloop._buffer")
         if not Bool(py=_bmod.verify_buffer_owner(mv_obj)):
+            stride_elems_out = 1
             is_np_out = False
             return -2
     var rc = external_call["PyObject_GetBuffer", c_int](p, Pointer(to=pb), c_int(0x011C))
     if rc != 0:
         external_call["PyErr_Clear", NoneType]()
+        stride_elems_out = 1
         is_np_out = False
         return -2
     pb.active = True
     if pb.ndim != 1 or pb.suboffsets != 0 or pb.itemsize != 8 or pb.shape == 0:
         external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
         pb.active = False
+        stride_elems_out = 1
         is_np_out = False
         return -2
     var fmt_ok = _c_str_matches_f64(pb.format) if is_float64 else _c_str_matches_i64(pb.format)
     if not fmt_ok:
         external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
         pb.active = False
+        stride_elems_out = 1
         is_np_out = False
         return -2
     var shape_p = Pointer(to=pb.shape).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
@@ -363,20 +370,53 @@ def _capi_try_acquire_buffer_ptr(
     if length < 0 or pb.length != length * 8:
         external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
         pb.active = False
+        stride_elems_out = 1
         is_np_out = False
         return -2
+    var stride_elems: Int = 1
     if length > 0:
         if pb.strides == 0 or pb.buf == 0 or (pb.buf % 8) != 0:
             external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
             pb.active = False
+            stride_elems_out = 1
             is_np_out = False
             return -2
         var stride_p = Pointer(to=pb.strides).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
-        if stride_p[unsafe_offset=0] != 8:
-            external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
-            pb.active = False
-            is_np_out = False
-            return -2
+        var stride_b = stride_p[unsafe_offset=0]
+        if stride_b != 8:
+            if pb.readonly == 0 or stride_b == 0 or (stride_b & 7) != 0:
+                external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+                pb.active = False
+                stride_elems_out = 1
+                is_np_out = False
+                return -2
+            var s_elems = stride_b >> 3
+            var abs_se = s_elems if s_elems >= 0 else -s_elems
+            if abs_se > 1099511627776 or (length > 1 and (length - 1) > (1099511627776 // abs_se)):
+                external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+                pb.active = False
+                stride_elems_out = 1
+                is_np_out = False
+                return -2
+            var min_byte_off = (length - 1) * stride_b if stride_b < 0 else 0
+            if pb.buf + min_byte_off < 4096:
+                external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+                pb.active = False
+                stride_elems_out = 1
+                is_np_out = False
+                return -2
+            if is_mv:
+                _capi_incref(p)
+                var mv_obj2 = PythonObject(from_owned=p)
+                var _bmod2 = Python.import_module("hotloop._buffer")
+                if not Bool(py=_bmod2.verify_strided_extent(mv_obj2, pb.buf, length, stride_b)):
+                    external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+                    pb.active = False
+                    stride_elems_out = 1
+                    is_np_out = False
+                    return -2
+            stride_elems = s_elems
+    stride_elems_out = stride_elems
     is_np_out = is_nd
     return length
 
@@ -387,9 +427,10 @@ def _capi_try_acquire_buffer(
     htp: _HotloopTypes,
     mut pb: _PyCBuffer,
     mut is_np_out: Bool,
+    mut stride_elems_out: Int,
 ) raises -> Int:
     return _capi_try_acquire_buffer_ptr(
-        arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out
+        arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out, stride_elems_out
     )
 
 @always_inline
@@ -492,17 +533,20 @@ def _pywrap_find_closest_point_to_ray(_hotloop_origin_context: PythonObject, arg
     if _htp.valid:
         var _pb_xs = _PyCBuffer()
         var _plen_xs: Int = -1
+        var _pstride_xs: Int = 1
         var _pnp_xs: Bool = False
         var _pb_ys = _PyCBuffer()
         var _plen_ys: Int = -1
+        var _pstride_ys: Int = 1
         var _pnp_ys: Bool = False
         var _pb_zs = _PyCBuffer()
         var _plen_zs: Int = -1
+        var _pstride_zs: Int = 1
         var _pnp_zs: Bool = False
         try:
-            _plen_xs = _capi_try_acquire_buffer(arg0, True, _htp, _pb_xs, _pnp_xs)
-            _plen_ys = _capi_try_acquire_buffer(arg1, True, _htp, _pb_ys, _pnp_ys)
-            _plen_zs = _capi_try_acquire_buffer(arg2, True, _htp, _pb_zs, _pnp_zs)
+            _plen_xs = _capi_try_acquire_buffer(arg0, True, _htp, _pb_xs, _pnp_xs, _pstride_xs)
+            _plen_ys = _capi_try_acquire_buffer(arg1, True, _htp, _pb_ys, _pnp_ys, _pstride_ys)
+            _plen_zs = _capi_try_acquire_buffer(arg2, True, _htp, _pb_zs, _pnp_zs, _pstride_zs)
             if _plen_xs >= 0 and _plen_ys >= 0 and _plen_zs >= 0:
                 var _dummy_xs: Float64 = 0.0
                 var _ptr_xs: UnsafePointer[Float64, ImmUntrackedOrigin] = Pointer(to=_dummy_xs).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[] if _plen_xs == 0 else Pointer(to=_pb_xs.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
@@ -516,7 +560,11 @@ def _pywrap_find_closest_point_to_ray(_hotloop_origin_context: PythonObject, arg
                 var _p_ray_dx = _capi_check_float(arg6, _htp.float_tp)
                 var _p_ray_dy = _capi_check_float(arg7, _htp.float_tp)
                 var _p_ray_dz = _capi_check_float(arg8, _htp.float_tp)
-                var _ptr_res = _ptr_find_closest_point_to_ray(_ptr_xs, _plen_xs, _pnp_xs, _ptr_ys, _plen_ys, _pnp_ys, _ptr_zs, _plen_zs, _pnp_zs, _p_ray_ox, _p_ray_oy, _p_ray_oz, _p_ray_dx, _p_ray_dy, _p_ray_dz)
+                var _ptr_res: Tuple[Int, Int, Int, Bool]
+                if _pstride_xs == 1 and _pstride_ys == 1 and _pstride_zs == 1:
+                    _ptr_res = _ptr_find_closest_point_to_ray(_ptr_xs, _plen_xs, _pnp_xs, _ptr_ys, _plen_ys, _pnp_ys, _ptr_zs, _plen_zs, _pnp_zs, _p_ray_ox, _p_ray_oy, _p_ray_oz, _p_ray_dx, _p_ray_dy, _p_ray_dz)
+                else:
+                    _ptr_res = _sptr_find_closest_point_to_ray(_ptr_xs, _plen_xs, _pstride_xs, _pnp_xs, _ptr_ys, _plen_ys, _pstride_ys, _pnp_ys, _ptr_zs, _plen_zs, _pstride_zs, _pnp_zs, _p_ray_ox, _p_ray_oy, _p_ray_oz, _p_ray_dx, _p_ray_dy, _p_ray_dz)
                 if _ptr_res[1] == -2:
                     return _hotloop_origin_context[_ptr_res[2]]
                 return PythonObject(_ptr_res[0])
@@ -589,7 +637,11 @@ def _pywrap_find_closest_point_to_ray(_hotloop_origin_context: PythonObject, arg
                 var _p_ray_dx = _capi_check_float(arg6, _htp.float_tp)
                 var _p_ray_dy = _capi_check_float(arg7, _htp.float_tp)
                 var _p_ray_dz = _capi_check_float(arg8, _htp.float_tp)
-                var _ptr_res = _ptr_find_closest_point_to_ray(_mx_ptr_xs, _mx_len_xs, _pnp_xs, _mx_ptr_ys, _mx_len_ys, _pnp_ys, _mx_ptr_zs, _mx_len_zs, _pnp_zs, _p_ray_ox, _p_ray_oy, _p_ray_oz, _p_ray_dx, _p_ray_dy, _p_ray_dz)
+                var _ptr_res: Tuple[Int, Int, Int, Bool]
+                if _pstride_xs == 1 and _pstride_ys == 1 and _pstride_zs == 1:
+                    _ptr_res = _ptr_find_closest_point_to_ray(_mx_ptr_xs, _mx_len_xs, _pnp_xs, _mx_ptr_ys, _mx_len_ys, _pnp_ys, _mx_ptr_zs, _mx_len_zs, _pnp_zs, _p_ray_ox, _p_ray_oy, _p_ray_oz, _p_ray_dx, _p_ray_dy, _p_ray_dz)
+                else:
+                    _ptr_res = _sptr_find_closest_point_to_ray(_mx_ptr_xs, _mx_len_xs, _pstride_xs, _pnp_xs, _mx_ptr_ys, _mx_len_ys, _pstride_ys, _pnp_ys, _mx_ptr_zs, _mx_len_zs, _pstride_zs, _pnp_zs, _p_ray_ox, _p_ray_oy, _p_ray_oz, _p_ray_dx, _p_ray_dy, _p_ray_dz)
                 _ = _mx_hp_xs
                 _ = _mx_hp_ys
                 _ = _mx_hp_zs
@@ -687,17 +739,20 @@ def _fc_find_closest_point_to_ray(
             return _lp
         var _pb_xs = _PyCBuffer()
         var _plen_xs: Int = -1
+        var _pstride_xs: Int = 1
         var _pnp_xs: Bool = False
         var _pb_ys = _PyCBuffer()
         var _plen_ys: Int = -1
+        var _pstride_ys: Int = 1
         var _pnp_ys: Bool = False
         var _pb_zs = _PyCBuffer()
         var _plen_zs: Int = -1
+        var _pstride_zs: Int = 1
         var _pnp_zs: Bool = False
         try:
-            _plen_xs = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=0], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_xs, _pnp_xs)
-            _plen_ys = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=1], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_ys, _pnp_ys)
-            _plen_zs = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=2], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_zs, _pnp_zs)
+            _plen_xs = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=0], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_xs, _pnp_xs, _pstride_xs)
+            _plen_ys = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=1], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_ys, _pnp_ys, _pstride_ys)
+            _plen_zs = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=2], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_zs, _pnp_zs, _pstride_zs)
             if _plen_xs >= 0 and _plen_ys >= 0 and _plen_zs >= 0:
                 var _dummy_xs: Float64 = 0.0
                 var _ptr_xs: UnsafePointer[Float64, ImmUntrackedOrigin] = Pointer(to=_dummy_xs).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[] if _plen_xs == 0 else Pointer(to=_pb_xs.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
@@ -711,7 +766,11 @@ def _fc_find_closest_point_to_ray(
                 var _p_ray_dx = _capi_check_float_ptr(args_ptr[unsafe_offset=6], _fc_tp_float_tp)
                 var _p_ray_dy = _capi_check_float_ptr(args_ptr[unsafe_offset=7], _fc_tp_float_tp)
                 var _p_ray_dz = _capi_check_float_ptr(args_ptr[unsafe_offset=8], _fc_tp_float_tp)
-                var _ptr_res = _ptr_find_closest_point_to_ray(_ptr_xs, _plen_xs, _pnp_xs, _ptr_ys, _plen_ys, _pnp_ys, _ptr_zs, _plen_zs, _pnp_zs, _p_ray_ox, _p_ray_oy, _p_ray_oz, _p_ray_dx, _p_ray_dy, _p_ray_dz)
+                var _ptr_res: Tuple[Int, Int, Int, Bool]
+                if _pstride_xs == 1 and _pstride_ys == 1 and _pstride_zs == 1:
+                    _ptr_res = _ptr_find_closest_point_to_ray(_ptr_xs, _plen_xs, _pnp_xs, _ptr_ys, _plen_ys, _pnp_ys, _ptr_zs, _plen_zs, _pnp_zs, _p_ray_ox, _p_ray_oy, _p_ray_oz, _p_ray_dx, _p_ray_dy, _p_ray_dz)
+                else:
+                    _ptr_res = _sptr_find_closest_point_to_ray(_ptr_xs, _plen_xs, _pstride_xs, _pnp_xs, _ptr_ys, _plen_ys, _pstride_ys, _pnp_ys, _ptr_zs, _plen_zs, _pstride_zs, _pnp_zs, _p_ray_ox, _p_ray_oy, _p_ray_oz, _p_ray_dx, _p_ray_dy, _p_ray_dz)
                 if _ptr_res[1] == -2:
                     var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]
                     _capi_incref(_cp)
@@ -765,7 +824,11 @@ def _fc_find_closest_point_to_ray(
                 var _p_ray_dx = _capi_check_float_ptr(args_ptr[unsafe_offset=6], _fc_tp_float_tp)
                 var _p_ray_dy = _capi_check_float_ptr(args_ptr[unsafe_offset=7], _fc_tp_float_tp)
                 var _p_ray_dz = _capi_check_float_ptr(args_ptr[unsafe_offset=8], _fc_tp_float_tp)
-                var _ptr_res = _ptr_find_closest_point_to_ray(_mx_ptr_xs, _mx_len_xs, _pnp_xs, _mx_ptr_ys, _mx_len_ys, _pnp_ys, _mx_ptr_zs, _mx_len_zs, _pnp_zs, _p_ray_ox, _p_ray_oy, _p_ray_oz, _p_ray_dx, _p_ray_dy, _p_ray_dz)
+                var _ptr_res: Tuple[Int, Int, Int, Bool]
+                if _pstride_xs == 1 and _pstride_ys == 1 and _pstride_zs == 1:
+                    _ptr_res = _ptr_find_closest_point_to_ray(_mx_ptr_xs, _mx_len_xs, _pnp_xs, _mx_ptr_ys, _mx_len_ys, _pnp_ys, _mx_ptr_zs, _mx_len_zs, _pnp_zs, _p_ray_ox, _p_ray_oy, _p_ray_oz, _p_ray_dx, _p_ray_dy, _p_ray_dz)
+                else:
+                    _ptr_res = _sptr_find_closest_point_to_ray(_mx_ptr_xs, _mx_len_xs, _pstride_xs, _pnp_xs, _mx_ptr_ys, _mx_len_ys, _pstride_ys, _pnp_ys, _mx_ptr_zs, _mx_len_zs, _pstride_zs, _pnp_zs, _p_ray_ox, _p_ray_oy, _p_ray_oz, _p_ray_dx, _p_ray_dy, _p_ray_dz)
                 _ = _mx_hp_xs
                 _ = _mx_hp_ys
                 _ = _mx_hp_zs
@@ -940,6 +1003,84 @@ def _ptr_find_closest_point_to_ray(xs: UnsafePointer[Float64, ImmUntrackedOrigin
                 _hotloop_origin_0 = -1
                 _hotloop_origin_0_item = -1
                 _hotloop_origin_np_best_idx = _hotloop_origin_np_i
+    return (best_idx, _hotloop_origin_0, _hotloop_origin_0_item, _hotloop_origin_np_best_idx)
+
+def _sptr_find_closest_point_to_ray(xs: UnsafePointer[Float64, ImmUntrackedOrigin], _len_xs: Int, _stride_xs: Int, _np_xs: Bool, ys: UnsafePointer[Float64, ImmUntrackedOrigin], _len_ys: Int, _stride_ys: Int, _np_ys: Bool, zs: UnsafePointer[Float64, ImmUntrackedOrigin], _len_zs: Int, _stride_zs: Int, _np_zs: Bool, ray_ox: Float64, ray_oy: Float64, ray_oz: Float64, ray_dx: Float64, ray_dy: Float64, ray_dz: Float64) raises -> Tuple[Int, Int, Int, Bool]:
+    var _hotloop_origin_0: Int = -1
+    var _hotloop_origin_0_item: Int = -1
+    var _hotloop_origin_np_best_idx: Bool = False
+    var _hotloop_origin_np_dir_len_sq: Bool = False
+    var _hotloop_origin_np_dist_sq: Bool = False
+    var _hotloop_origin_np_dx: Bool = False
+    var _hotloop_origin_np_dy: Bool = False
+    var _hotloop_origin_np_dz: Bool = False
+    var _hotloop_origin_np_i: Bool = False
+    var _hotloop_origin_np_inv_len: Bool = False
+    var _hotloop_origin_np_min_dist_sq: Bool = False
+    var _hotloop_origin_np_n: Bool = False
+    var _hotloop_origin_np_ray_dx: Bool = False
+    var _hotloop_origin_np_ray_dy: Bool = False
+    var _hotloop_origin_np_ray_dz: Bool = False
+    var _hotloop_origin_np_ray_ox: Bool = False
+    var _hotloop_origin_np_ray_oy: Bool = False
+    var _hotloop_origin_np_ray_oz: Bool = False
+    var _hotloop_origin_np_t: Bool = False
+    var _hotloop_origin_np_vx: Bool = False
+    var _hotloop_origin_np_vy: Bool = False
+    var _hotloop_origin_np_vz: Bool = False
+    var _hotloop_origin_np_wx: Bool = False
+    var _hotloop_origin_np_wy: Bool = False
+    var _hotloop_origin_np_wz: Bool = False
+    var n: Int = _len_xs
+    _hotloop_origin_np_n = False
+    if ((n == 0) or (_len_ys != n) or (_len_zs != n)):
+        return (-1, -2, 1, False)
+    var dir_len_sq: Float64 = _checked_add(_checked_add(_checked_mul(ray_dx, ray_dx), _checked_mul(ray_dy, ray_dy)), _checked_mul(ray_dz, ray_dz))
+    _hotloop_origin_np_dir_len_sq = ((_hotloop_origin_np_ray_dx or _hotloop_origin_np_ray_dy) or _hotloop_origin_np_ray_dz)
+    if (dir_len_sq <= 0.0):
+        return (-1, -2, 3, False)
+    var inv_len: Float64 = _checked_div(1.0, _checked_sqrt(_math_operand(dir_len_sq)))
+    _hotloop_origin_np_inv_len = False
+    var dx: Float64 = _checked_mul(ray_dx, inv_len)
+    _hotloop_origin_np_dx = (_hotloop_origin_np_ray_dx or _hotloop_origin_np_inv_len)
+    var dy: Float64 = _checked_mul(ray_dy, inv_len)
+    _hotloop_origin_np_dy = (_hotloop_origin_np_ray_dy or _hotloop_origin_np_inv_len)
+    var dz: Float64 = _checked_mul(ray_dz, inv_len)
+    _hotloop_origin_np_dz = (_hotloop_origin_np_ray_dz or _hotloop_origin_np_inv_len)
+    var best_idx: Int = -1
+    _hotloop_origin_0 = -2
+    _hotloop_origin_0_item = 5
+    _hotloop_origin_np_best_idx = False
+    var min_dist_sq: Float64 = 1e+30
+    _hotloop_origin_np_min_dist_sq = False
+    for i in range(n):
+        _hotloop_origin_np_i = False
+        var vx: Float64 = _checked_sub(xs[unsafe_offset=(i) * _stride_xs], ray_ox)
+        _hotloop_origin_np_vx = (_np_xs or _hotloop_origin_np_ray_ox)
+        var vy: Float64 = _checked_sub(ys[unsafe_offset=(i) * _stride_ys], ray_oy)
+        _hotloop_origin_np_vy = (_np_ys or _hotloop_origin_np_ray_oy)
+        var vz: Float64 = _checked_sub(zs[unsafe_offset=(i) * _stride_zs], ray_oz)
+        _hotloop_origin_np_vz = (_np_zs or _hotloop_origin_np_ray_oz)
+        var t: Float64 = _checked_add(_checked_add(_checked_mul(vx, dx), _checked_mul(vy, dy)), _checked_mul(vz, dz))
+        _hotloop_origin_np_t = (((_hotloop_origin_np_vx or _hotloop_origin_np_dx) or (_hotloop_origin_np_vy or _hotloop_origin_np_dy)) or (_hotloop_origin_np_vz or _hotloop_origin_np_dz))
+        if (t < 0.0):
+            t = 0.0
+            _hotloop_origin_np_t = False
+        var wx: Float64 = _checked_sub(vx, _checked_mul(t, dx))
+        _hotloop_origin_np_wx = (_hotloop_origin_np_vx or (_hotloop_origin_np_t or _hotloop_origin_np_dx))
+        var wy: Float64 = _checked_sub(vy, _checked_mul(t, dy))
+        _hotloop_origin_np_wy = (_hotloop_origin_np_vy or (_hotloop_origin_np_t or _hotloop_origin_np_dy))
+        var wz: Float64 = _checked_sub(vz, _checked_mul(t, dz))
+        _hotloop_origin_np_wz = (_hotloop_origin_np_vz or (_hotloop_origin_np_t or _hotloop_origin_np_dz))
+        var dist_sq: Float64 = _checked_add(_checked_add(_checked_mul(wx, wx), _checked_mul(wy, wy)), _checked_mul(wz, wz))
+        _hotloop_origin_np_dist_sq = ((_hotloop_origin_np_wx or _hotloop_origin_np_wy) or _hotloop_origin_np_wz)
+        if (dist_sq < min_dist_sq):
+            min_dist_sq = dist_sq
+            _hotloop_origin_np_min_dist_sq = _hotloop_origin_np_dist_sq
+            best_idx = i
+            _hotloop_origin_0 = -1
+            _hotloop_origin_0_item = -1
+            _hotloop_origin_np_best_idx = _hotloop_origin_np_i
     return (best_idx, _hotloop_origin_0, _hotloop_origin_0_item, _hotloop_origin_np_best_idx)
 
 def _native_find_closest_point_to_ray(xs: List[Float64], ys: List[Float64], zs: List[Float64], ray_ox: Float64, ray_oy: Float64, ray_oz: Float64, ray_dx: Float64, ray_dy: Float64, ray_dz: Float64) raises -> Int:

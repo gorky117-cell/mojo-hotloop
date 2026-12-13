@@ -1536,15 +1536,18 @@ def _capi_try_acquire_buffer_ptr(
     mv_tp: Int,
     mut pb: _PyCBuffer,
     mut is_np_out: Bool,
+    mut stride_elems_out: Int,
 ) raises -> Int:
     var tp = _raw_ob_type_addr(p)
     if tp == list_tp:
+        stride_elems_out = 1
         is_np_out = False
         return -1
     var is_nd = (ndarray_tp != 0) and (tp == ndarray_tp)
     var is_arr = tp == array_tp
     var is_mv = tp == mv_tp
     if not (is_nd or is_arr or is_mv):
+        stride_elems_out = 1
         is_np_out = False
         return -2
     if is_mv:
@@ -1552,23 +1555,27 @@ def _capi_try_acquire_buffer_ptr(
         var mv_obj = PythonObject(from_owned=p)
         var _bmod = Python.import_module("hotloop._buffer")
         if not Bool(py=_bmod.verify_buffer_owner(mv_obj)):
+            stride_elems_out = 1
             is_np_out = False
             return -2
     var rc = external_call["PyObject_GetBuffer", c_int](p, Pointer(to=pb), c_int(0x011C))
     if rc != 0:
         external_call["PyErr_Clear", NoneType]()
+        stride_elems_out = 1
         is_np_out = False
         return -2
     pb.active = True
     if pb.ndim != 1 or pb.suboffsets != 0 or pb.itemsize != 8 or pb.shape == 0:
         external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
         pb.active = False
+        stride_elems_out = 1
         is_np_out = False
         return -2
     var fmt_ok = _c_str_matches_f64(pb.format) if is_float64 else _c_str_matches_i64(pb.format)
     if not fmt_ok:
         external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
         pb.active = False
+        stride_elems_out = 1
         is_np_out = False
         return -2
     var shape_p = Pointer(to=pb.shape).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
@@ -1576,20 +1583,53 @@ def _capi_try_acquire_buffer_ptr(
     if length < 0 or pb.length != length * 8:
         external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
         pb.active = False
+        stride_elems_out = 1
         is_np_out = False
         return -2
+    var stride_elems: Int = 1
     if length > 0:
         if pb.strides == 0 or pb.buf == 0 or (pb.buf % 8) != 0:
             external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
             pb.active = False
+            stride_elems_out = 1
             is_np_out = False
             return -2
         var stride_p = Pointer(to=pb.strides).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
-        if stride_p[unsafe_offset=0] != 8:
-            external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
-            pb.active = False
-            is_np_out = False
-            return -2
+        var stride_b = stride_p[unsafe_offset=0]
+        if stride_b != 8:
+            if pb.readonly == 0 or stride_b == 0 or (stride_b & 7) != 0:
+                external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+                pb.active = False
+                stride_elems_out = 1
+                is_np_out = False
+                return -2
+            var s_elems = stride_b >> 3
+            var abs_se = s_elems if s_elems >= 0 else -s_elems
+            if abs_se > 1099511627776 or (length > 1 and (length - 1) > (1099511627776 // abs_se)):
+                external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+                pb.active = False
+                stride_elems_out = 1
+                is_np_out = False
+                return -2
+            var min_byte_off = (length - 1) * stride_b if stride_b < 0 else 0
+            if pb.buf + min_byte_off < 4096:
+                external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+                pb.active = False
+                stride_elems_out = 1
+                is_np_out = False
+                return -2
+            if is_mv:
+                _capi_incref(p)
+                var mv_obj2 = PythonObject(from_owned=p)
+                var _bmod2 = Python.import_module("hotloop._buffer")
+                if not Bool(py=_bmod2.verify_strided_extent(mv_obj2, pb.buf, length, stride_b)):
+                    external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+                    pb.active = False
+                    stride_elems_out = 1
+                    is_np_out = False
+                    return -2
+            stride_elems = s_elems
+    stride_elems_out = stride_elems
     is_np_out = is_nd
     return length
 
@@ -1600,9 +1640,10 @@ def _capi_try_acquire_buffer(
     htp: _HotloopTypes,
     mut pb: _PyCBuffer,
     mut is_np_out: Bool,
+    mut stride_elems_out: Int,
 ) raises -> Int:
     return _capi_try_acquire_buffer_ptr(
-        arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out
+        arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out, stride_elems_out
     )
 
 @no_inline
@@ -5269,6 +5310,13 @@ def _py_ptr_contains_int(xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, v: 
     return False
 
 @always_inline
+def _py_sptr_contains_int(xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, stride: Int, v: Int) -> Bool:
+    for k in range(n):
+        if xs[unsafe_offset=k * stride] == v:
+            return True
+    return False
+
+@always_inline
 def _py_list_contains_float_of_int(xs: List[Int], v: Float64) -> Bool:
     if not math.isfinite(v) or math.trunc(v) != v or v < -9223372036854775808.0 or v > 9223372036854774784.0:
         return False
@@ -5289,6 +5337,15 @@ def _py_ptr_contains_float(xs: UnsafePointer[Float64, ImmUntrackedOrigin], n: In
         raise Error("HOTLOOP_PYTHON_SEMANTICS: NaN identity check requires Python")
     for k in range(n):
         if xs[unsafe_offset=k] == v:
+            return True
+    return False
+
+@always_inline
+def _py_sptr_contains_float(xs: UnsafePointer[Float64, ImmUntrackedOrigin], n: Int, stride: Int, v: Float64) raises -> Bool:
+    if v != v:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: NaN identity check requires Python")
+    for k in range(n):
+        if xs[unsafe_offset=k * stride] == v:
             return True
     return False
 
@@ -5704,6 +5761,14 @@ def _py_ptr_count_int(xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, v: Int
     return cnt
 
 @always_inline
+def _py_sptr_count_int(xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, stride: Int, v: Int) -> Int:
+    var cnt: Int = 0
+    for k in range(n):
+        if xs[unsafe_offset=k * stride] == v:
+            cnt += 1
+    return cnt
+
+@always_inline
 def _py_list_count_float(xs: List[Float64], v: Float64) raises -> Int:
     if v != v:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: NaN identity check requires Python")
@@ -5720,6 +5785,16 @@ def _py_ptr_count_float(xs: UnsafePointer[Float64, ImmUntrackedOrigin], n: Int, 
     var cnt: Int = 0
     for k in range(n):
         if xs[unsafe_offset=k] == v:
+            cnt += 1
+    return cnt
+
+@always_inline
+def _py_sptr_count_float(xs: UnsafePointer[Float64, ImmUntrackedOrigin], n: Int, stride: Int, v: Float64) raises -> Int:
+    if v != v:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: NaN identity check requires Python")
+    var cnt: Int = 0
+    for k in range(n):
+        if xs[unsafe_offset=k * stride] == v:
             cnt += 1
     return cnt
 
@@ -5764,6 +5839,14 @@ def _py_ptr_index_int(xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, v: Int
     raise Error("HOTLOOP_VALUE_ERROR: value is not in list")
 
 @always_inline
+def _py_sptr_index_int(xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, stride: Int, v: Int, has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) raises -> Int:
+    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, n)
+    for k in range(b[0], b[1]):
+        if xs[unsafe_offset=k * stride] == v:
+            return k
+    raise Error("HOTLOOP_VALUE_ERROR: value is not in list")
+
+@always_inline
 def _py_list_index_float(xs: List[Float64], v: Float64, has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) raises -> Int:
     if v != v:
         raise Error("HOTLOOP_PYTHON_SEMANTICS: NaN identity check requires Python")
@@ -5780,6 +5863,16 @@ def _py_ptr_index_float(xs: UnsafePointer[Float64, ImmUntrackedOrigin], n: Int, 
     var b = _py_adj_bounds(has_s, s_in, has_e, e_in, n)
     for k in range(b[0], b[1]):
         if xs[unsafe_offset=k] == v:
+            return k
+    raise Error("HOTLOOP_VALUE_ERROR: value is not in list")
+
+@always_inline
+def _py_sptr_index_float(xs: UnsafePointer[Float64, ImmUntrackedOrigin], n: Int, stride: Int, v: Float64, has_s: Bool, s_in: Int, has_e: Bool, e_in: Int) raises -> Int:
+    if v != v:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: NaN identity check requires Python")
+    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, n)
+    for k in range(b[0], b[1]):
+        if xs[unsafe_offset=k * stride] == v:
             return k
     raise Error("HOTLOOP_VALUE_ERROR: value is not in list")
 
@@ -6626,6 +6719,7 @@ class MojoASTTranspiler:
         self.pystr_local_vars: Set[str] = set()
         self.pystr_list_arg_names: Set[str] = set()
         self.active_ptr_lens: Dict[str, str] = {}
+        self.active_ptr_strides: Dict[str, str] = {}
         self.ptr_np_tracking: bool = False
         self.ptr_np_prefix: str = ""
         self.ptr_np_vars: Set[str] = set()
@@ -7988,6 +8082,7 @@ class MojoASTTranspiler:
         subscripted_args: Set[str],
         reassigned_vars: Set[str],
         ptr_coll_names: Optional[Dict[str, str]] = None,
+        ptr_coll_strides: Optional[Dict[str, str]] = None,
         bytespan_param: Optional[str] = None,
         bounded_guard: Optional[Tuple[str, List[str], List[str], Set[Tuple[int, int]], Set[Tuple[int, int]], int]] = None,
         bounded_inbounds: Optional[Set[Tuple[str, int, int]]] = None,
@@ -7998,6 +8093,7 @@ class MojoASTTranspiler:
         self._want_direct_pystr = False
         self._direct_pystr_tmps = set()
         self.active_ptr_lens = dict(ptr_coll_names) if ptr_coll_names else {}
+        self.active_ptr_strides = dict(ptr_coll_strides) if ptr_coll_strides else {}
         self.ptr_np_tracking = bool(ptr_coll_names)
         if self.ptr_np_tracking:
             base_prefix = self.return_origins[func_def.name].prefix if func_def.name in self.return_origins else "_hotloop"
@@ -8253,6 +8349,8 @@ class MojoASTTranspiler:
                 inner_mojo = "Int" if elem_type == "int" else "Float64"
                 sig_args.append(f"{name}: UnsafePointer[{inner_mojo}, ImmUntrackedOrigin]")
                 sig_args.append(f"{ptr_coll_names[name]}: Int")
+                if self.active_ptr_strides and name in self.active_ptr_strides:
+                    sig_args.append(f"{self.active_ptr_strides[name]}: Int")
                 sig_args.append(f"_np_{name}: Bool")
                 self.var_types[name] = f"UnsafePointer[{inner_mojo}, ImmUntrackedOrigin]"
             elif name in self.unicode_ptr_vars:
@@ -8702,6 +8800,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
         if can_use_ptr and len(args) == 1 and len(safe_coll_args) == 1:
             self.ptr_single_arg_funcs[func_def.name] = "Float64" if safe_coll_args[0][3] == "float" else "Int"
         safe_ptr_names = {name: f"_len_{name}" for name, _, _, _, _ in safe_coll_args} if can_use_ptr else {}
+        safe_ptr_strides = {name: f"_stride_{name}" for name, _, _, _, _ in safe_coll_args} if can_use_ptr else {}
         np_ptr_unsafe = _np_ptr_has_unsafe_ops(func_def, set(safe_ptr_names.keys()), self.known_funcs, plan) if can_use_ptr else False
         ptr_native_code = ""
         if can_use_ptr:
@@ -8744,10 +8843,13 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                 self.ptr_np_tracking = False
                 self.ptr_np_prefix = ""
                 self.ptr_np_vars = set()
-            if self._ptr_ret_np_exprs:
+
+            def _compute_ptr_may_np(body_src: str, ret_exprs: List[str]) -> bool:
+                if not ret_exprs:
+                    return False
                 _tainted_np: Set[str] = {f"_np_{bn}" for bn in safe_ptr_names}
                 _np_assigns: List[Tuple[str, str]] = []
-                for _pl in ptr_body_code.splitlines():
+                for _pl in body_src.splitlines():
                     _pls = _pl.strip()
                     if _saved_np_pfx in _pls and " = " in _pls:
                         _lhs_s, _rhs_s = _pls.split(" = ", 1)
@@ -8764,22 +8866,26 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                             if "True" in _toks or (_toks & _tainted_np):
                                 _tainted_np.add(_lnm)
                                 _np_ch = True
-                self._ptr_may_return_np = any(
+                return any(
                     _rnp != "False"
                     and (
                         "True" in set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", _rnp))
                         or bool(set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", _rnp)) & _tainted_np)
                     )
-                    for _rnp in self._ptr_ret_np_exprs
+                    for _rnp in ret_exprs
                 )
-            if self._ptr_uses_vmath:
+
+            _ptr_may_np_1 = _compute_ptr_may_np(ptr_body_code, self._ptr_ret_np_exprs)
+            _ptr_vmath_1 = self._ptr_uses_vmath
+            if _ptr_vmath_1:
                 ptr_args_def.append("_hl_vmath_ptr: Int = 0")
             _RAISE_MARKERS = (
                 "raise ", "_checked_", "_raise_", "_capi_", "_py_int", "_py_ord", "_py_chr",
                 "_str_", "String", "_PyStr", "_ByteBuf", ".get_cp(", ".get_ord(",
                 ".slice_step(", ".to_pyobject_ptr(", "_unqualified_math", "PythonObject", "_hl_mat",
-                "_py_ptr_contains_float", "_py_list_contains_float", "_py_ptr_index_",
-                "_py_list_index_", "_py_dict_", "_py_cps_rindex", "_utf8_index_raw", "_utf8_rindex_raw",
+                "_py_ptr_contains_float", "_py_list_contains_float", "_py_sptr_contains_float",
+                "_py_ptr_index_", "_py_sptr_index_", "_py_list_index_", "_py_dict_",
+                "_py_cps_rindex", "_utf8_index_raw", "_utf8_rindex_raw",
             )
             _no_raise_markers = not any(m in ptr_body_code for m in _RAISE_MARKERS)
             _called_mods = re.findall(r"\b(_(?:ptr|native)_[A-Za-z0-9_]+)\s*\(", ptr_body_code)
@@ -8790,6 +8896,40 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
             _ptr_deco = "@always_inline\n" if is_small_helper else ""
             ptr_native_code = f"""{_ptr_deco}def _ptr_{func_def.name}({", ".join(ptr_args_def)}){_raises_kw} -> Tuple[{ret_mojo_type}, Int, Int, Bool]:
 {ptr_body_code}"""
+
+            if use_origin_on_ptr:
+                self.origin_plan = plan
+            self.ptr_buffer_safe_mode = ptr_buf_only
+            self._ptr_uses_vmath = False
+            self._ptr_ret_np_exprs = []
+            try:
+                sptr_args_def, sptr_body_code = self._transpile_body(
+                    copy.deepcopy(func_def),
+                    args,
+                    subscripted_args,
+                    reassigned_vars,
+                    safe_ptr_names,
+                    ptr_coll_strides=safe_ptr_strides,
+                    bounded_guard=ptr_b_guard,
+                    bounded_inbounds=ptr_ib_arg,
+                )
+            finally:
+                self.origin_plan = None
+                self.ptr_buffer_safe_mode = False
+                self.ptr_np_tracking = False
+                self.ptr_np_prefix = ""
+                self.ptr_np_vars = set()
+            _ptr_may_np_2 = _compute_ptr_may_np(sptr_body_code, self._ptr_ret_np_exprs)
+            self._ptr_may_return_np = _ptr_may_np_1 or _ptr_may_np_2
+            self._ptr_uses_vmath = _ptr_vmath_1
+            _sptr_no_raise_m = not any(m in sptr_body_code for m in _RAISE_MARKERS)
+            _sptr_called = re.findall(r"\b(_(?:ptr|sptr|native)_[A-Za-z0-9_]+)\s*\(", sptr_body_code)
+            _sptr_no_raise_c = all(cm in self.nonraising_ptr_funcs for cm in _sptr_called)
+            _sptr_raises_kw = "" if (_sptr_no_raise_m and _sptr_no_raise_c) else " raises"
+            if _sptr_raises_kw == "":
+                self.nonraising_ptr_funcs.add(f"_sptr_{func_def.name}")
+            ptr_native_code += f"""\n\ndef _sptr_{func_def.name}({", ".join(sptr_args_def)}){_sptr_raises_kw} -> Tuple[{ret_mojo_type}, Int, Int, Bool]:
+{sptr_body_code}"""
 
         context_name = self.return_origins[func_def.name].prefix + "_context"
         wrapper_args_def = ", ".join([f"{context_name}: PythonObject", *[f"arg{i}: PythonObject" for i in range(len(args))]])
@@ -9100,13 +9240,14 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 lease_decl.extend([
                     f"        var _pb_{name} = _PyCBuffer()",
                     f"        var _plen_{name}: Int = -1",
+                    f"        var _pstride_{name}: Int = 1",
                     f"        var _pnp_{name}: Bool = False",
                 ])
                 lease_acq.append(
-                    f"            _plen_{name} = _capi_try_acquire_buffer(arg{idx}, {is_f64}, _htp, _pb_{name}, _pnp_{name})"
+                    f"            _plen_{name} = _capi_try_acquire_buffer(arg{idx}, {is_f64}, _htp, _pb_{name}, _pnp_{name}, _pstride_{name})"
                 )
                 fc_lease_acq.append(
-                    f"            _plen_{name} = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset={idx}], {is_f64}, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_{name}, _pnp_{name})"
+                    f"            _plen_{name} = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset={idx}], {is_f64}, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_{name}, _pnp_{name}, _pstride_{name})"
                 )
                 finally_rel.append(
                     f'            if _pb_{name}.active: external_call["PyBuffer_Release", NoneType](Pointer(to=_pb_{name}))'
@@ -9122,6 +9263,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 )
 
             ptr_cond = " and ".join(ptr_conds)
+            all_unit_stride = " and ".join(f"_pstride_{name} == 1" for name, *_ in safe_coll_args)
             boxed_cond = " and ".join(boxed_conds)
             any_np_cond = " or ".join(any_np_terms)
             incompat_cond = " or ".join(incompat_conds)
@@ -9139,6 +9281,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     '                    raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar semantics require Python")',
                 ])
             ptr_call_args = []
+            sptr_call_args = []
             for j, (name, py_type, mojo_type, elem_type) in enumerate(args):
                 if name in safe_ptr_names:
                     inner_mojo = "Int" if elem_type == "int" else "Float64"
@@ -9148,10 +9291,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     ptr_prep.extend([ptr_line_1, ptr_line_2])
                     fc_ptr_prep.extend([ptr_line_1, ptr_line_2])
                     ptr_call_args.extend([f"_ptr_{name}", f"_plen_{name}", f"_pnp_{name}"])
+                    sptr_call_args.extend([f"_ptr_{name}", f"_plen_{name}", f"_pstride_{name}", f"_pnp_{name}"])
                 else:
                     ptr_prep.append(_build_capi_unbox_stmt(j, f"_p_{name}", py_type, mojo_type, elem_type, "                "))
                     fc_ptr_prep.append(_build_capi_unbox_stmt(j, f"_p_{name}", py_type, mojo_type, elem_type, "                ", ptr_mode=True))
                     ptr_call_args.append(f"_p_{name}")
+                    sptr_call_args.append(f"_p_{name}")
 
             _fc_ptr_call_args = [*ptr_call_args, "types_ptr[unsafe_offset=14]"] if self._ptr_uses_vmath else ptr_call_args
             _ptr_has_canonical = (
@@ -9160,11 +9305,20 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 and any(t <= -2 and t != _return_origin.UNKNOWN for t in plan.returned)
             )
             ptr_ret_lines = [
-                f"                var _ptr_res = _ptr_{func_def.name}({', '.join(ptr_call_args)})",
+                f"                var _ptr_res: Tuple[{ret_mojo_type}, Int, Int, Bool]",
+                f"                if {all_unit_stride}:",
+                f"                    _ptr_res = _ptr_{func_def.name}({', '.join(ptr_call_args)})",
+                "                else:",
+                f"                    _ptr_res = _sptr_{func_def.name}({', '.join(sptr_call_args)})",
             ]
             fc_ptr_ret_lines = [
-                f"                var _ptr_res = _ptr_{func_def.name}({', '.join(_fc_ptr_call_args)})",
+                f"                var _ptr_res: Tuple[{ret_mojo_type}, Int, Int, Bool]",
+                f"                if {all_unit_stride}:",
+                f"                    _ptr_res = _ptr_{func_def.name}({', '.join(_fc_ptr_call_args)})",
+                "                else:",
+                f"                    _ptr_res = _sptr_{func_def.name}({', '.join(sptr_call_args)})",
             ]
+            _ptr_ret_tail_idx = 5
             if _ptr_has_canonical:
                 ptr_ret_lines.extend([
                     "                if _ptr_res[1] == -2:",
@@ -9331,6 +9485,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 fc_mx_prep: List[str] = []
                 mx_keepalive: List[str] = []
                 mx_call_args: List[str] = []
+                sptr_mx_call_args: List[str] = []
                 if np_ptr_unsafe:
                     mx_prep.extend([
                         f"                if {any_np_cond}:",
@@ -9366,22 +9521,32 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             ])
                         mx_keepalive.append(f"                _ = _mx_hp_{name}")
                         mx_call_args.extend([f"_mx_ptr_{name}", f"_mx_len_{name}", f"_pnp_{name}"])
+                        sptr_mx_call_args.extend([f"_mx_ptr_{name}", f"_mx_len_{name}", f"_pstride_{name}", f"_pnp_{name}"])
                     else:
                         mx_prep.append(_build_capi_unbox_stmt(j, f"_p_{name}", py_type, mojo_type, elem_type, "                "))
                         fc_mx_prep.append(_build_capi_unbox_stmt(j, f"_p_{name}", py_type, mojo_type, elem_type, "                ", ptr_mode=True))
                         mx_call_args.append(f"_p_{name}")
+                        sptr_mx_call_args.append(f"_p_{name}")
                 _fc_mx_call_args = [*mx_call_args, "types_ptr[unsafe_offset=14]"] if self._ptr_uses_vmath else mx_call_args
                 _py_mx_lines = [
                     *mx_prep,
-                    f"                var _ptr_res = _ptr_{func_def.name}({', '.join(mx_call_args)})",
+                    f"                var _ptr_res: Tuple[{ret_mojo_type}, Int, Int, Bool]",
+                    f"                if {all_unit_stride}:",
+                    f"                    _ptr_res = _ptr_{func_def.name}({', '.join(mx_call_args)})",
+                    "                else:",
+                    f"                    _ptr_res = _sptr_{func_def.name}({', '.join(sptr_mx_call_args)})",
                     *mx_keepalive,
-                    *ptr_ret_lines[1:],
+                    *ptr_ret_lines[_ptr_ret_tail_idx:],
                 ]
                 _fc_mx_lines = [
                     *fc_mx_prep,
-                    f"                var _ptr_res = _ptr_{func_def.name}({', '.join(_fc_mx_call_args)})",
+                    f"                var _ptr_res: Tuple[{ret_mojo_type}, Int, Int, Bool]",
+                    f"                if {all_unit_stride}:",
+                    f"                    _ptr_res = _ptr_{func_def.name}({', '.join(_fc_mx_call_args)})",
+                    "                else:",
+                    f"                    _ptr_res = _sptr_{func_def.name}({', '.join(sptr_mx_call_args)})",
                     *mx_keepalive,
-                    *fc_ptr_ret_lines[1:],
+                    *fc_ptr_ret_lines[_ptr_ret_tail_idx:],
                 ]
                 _py_mixed_branch = f"            elif {mixed_ptr_cond}:\n" + "\n".join(_py_mx_lines) + "\n"
                 _fc_mixed_branch = f"            elif {mixed_ptr_cond}:\n" + "\n".join(_fc_mx_lines) + "\n"
@@ -9662,7 +9827,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             index=plan.temporary()
             container=source.value.id
             len_expr = self.active_ptr_lens.get(container, f"len({container})")
-            elem_acc = f"{container}[unsafe_offset={index}]" if container in self.active_ptr_lens else f"{container}[{index}]"
+            if container in self.active_ptr_strides:
+                elem_acc = f"{container}[unsafe_offset=({index}) * {self.active_ptr_strides[container]}]"
+            elif container in self.active_ptr_lens:
+                elem_acc = f"{container}[unsafe_offset={index}]"
+            else:
+                elem_acc = f"{container}[{index}]"
             lines=[emit(f"var {index} = _checked_list_index({self.visit_expr(source.slice)}, {len_expr})")]
             if container in self.active_ptr_lens:
                 return lines,elem_acc,"-1","-1"
@@ -10509,7 +10679,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             seq_expr, seq_name = _hold_if_needed(seq_node, "_it_seq")
             if seq_name and seq_name in self.active_ptr_lens:
                 len_expr = self.active_ptr_lens[seq_name]
-                acc_fmt = "{seq}[unsafe_offset={k}]"
+                if seq_name in self.active_ptr_strides:
+                    acc_fmt = "{seq}[unsafe_offset=({k}) * " + self.active_ptr_strides[seq_name] + "]"
+                else:
+                    acc_fmt = "{seq}[unsafe_offset={k}]"
             elif seq_name and seq_name in self.static_tuple_lens:
                 len_expr = str(self.static_tuple_lens[seq_name])
                 acc_fmt = "{seq}[unsafe_offset={k}]" if seq_name in self.dp_ptr_slots else "{seq}[{k}]"
@@ -10647,7 +10820,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             seq_expr, seq_name = _hold_if_needed(seq_node, "_en_seq")
             if seq_name and seq_name in self.active_ptr_lens:
                 len_expr = self.active_ptr_lens[seq_name]
-                acc_fmt = "{seq}[unsafe_offset={k}]"
+                if seq_name in self.active_ptr_strides:
+                    acc_fmt = "{seq}[unsafe_offset=({k}) * " + self.active_ptr_strides[seq_name] + "]"
+                else:
+                    acc_fmt = "{seq}[unsafe_offset={k}]"
             elif seq_name and seq_name in self.static_tuple_lens:
                 len_expr = str(self.static_tuple_lens[seq_name])
                 acc_fmt = "{seq}[unsafe_offset={k}]" if seq_name in self.dp_ptr_slots else "{seq}[{k}]"
@@ -10898,7 +11074,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             k_v = self._next_tmp("_fi")
             elem_t = self._iter_elem_mojo_type(iter_node, iter_t) or "Float64"
             header_line = f"{ind}for {k_v} in range({ptr_len}):"
-            body_prefix.append(f"{ind}    var {t_bind}: {elem_t} = {seq_expr}[unsafe_offset={k_v}]")
+            off_e = f"({k_v} * {self.active_ptr_strides[seq_name]})" if seq_name in self.active_ptr_strides else k_v
+            body_prefix.append(f"{ind}    var {t_bind}: {elem_t} = {seq_expr}[unsafe_offset={off_e}]")
             bound_types.append((t_bind, elem_t))
             return setup_lines, header_line, body_prefix, bound_types, orig_names, remaps, None
 
@@ -11498,6 +11675,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             if (
                 sum_t in ("Float64", "Int")
                 and self.active_ptr_lens
+                and not self.active_ptr_strides
                 and not self.dp_stack_mode
                 and not self._comp_var_map
                 and len(generators) == 1
@@ -14136,7 +14314,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     tsw = self._next_tmp("_dpsw")
                     return f"{ind}var {tsw} = {dst_v}\n{ind}{dst_v} = {src_v}\n{ind}{src_v} = {tsw}"
                 return f"{self.indent()}swap({dst_v}, {src_v})"
-            if self.active_ptr_lens and not self.dp_stack_mode:
+            if self.active_ptr_lens and not self.active_ptr_strides and not self.dp_stack_mode:
                 _p_floats = {k for k, t in self.var_types.items() if t == "UnsafePointer[Float64, ImmUntrackedOrigin]"}
                 _s_floats = {k for k, t in self.var_types.items() if t == "Float64"}
                 _s_ints = {k for k, t in self.var_types.items() if t == "Int"}
@@ -14760,11 +14938,17 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 ptr_len = self.active_ptr_lens[seq_n]
                 safety = self._check_subscript_safety(seq_n, node.slice)
                 idx = self._emit_index_for_safety(node.slice, safety)
+                st_sfx = f" * {self.active_ptr_strides[seq_n]}" if seq_n in self.active_ptr_strides else ""
                 if safety == "inbounds":
-                    return f"{seq_n}[unsafe_offset={idx}]"
-                if safety == "nonneg":
-                    return f"{seq_n}[unsafe_offset=_checked_pos_list_index({idx}, {ptr_len})]"
-                return f"{seq_n}[unsafe_offset=_checked_list_index({idx}, {ptr_len})]"
+                    off_s = idx if not st_sfx else f"({idx}){st_sfx}"
+                    return f"{seq_n}[unsafe_offset={off_s}]"
+                chk_s = (
+                    f"_checked_pos_list_index({idx}, {ptr_len})"
+                    if safety == "nonneg"
+                    else f"_checked_list_index({idx}, {ptr_len})"
+                )
+                off_s = chk_s if not st_sfx else f"({chk_s}){st_sfx}"
+                return f"{seq_n}[unsafe_offset={off_s}]"
             if isinstance(node.value, ast.Name) and node.value.id in self.fixed_stack_lists:
                 if isinstance(node.slice, ast.Slice):
                     raise ASTTranspileError("List slicing is not supported in native AST compilation")
@@ -15278,17 +15462,25 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     lhs_code = self.visit_expr(lhs_n)
                     rhs_code = self.visit_expr(rhs_n)
                     if elem_t == "Int":
+                        _in_st_i = self.active_ptr_strides.get(rhs_name) if is_ptr and rhs_name else None
                         if lhs_t == "Int":
-                            call_s = f"_py_ptr_contains_int({rhs_code}, {self.active_ptr_lens[rhs_name]}, {lhs_code})" if is_ptr else f"_py_list_contains_int({rhs_code}, {lhs_code})"
+                            if is_ptr and _in_st_i:
+                                call_s = f"_py_sptr_contains_int({rhs_code}, {self.active_ptr_lens[rhs_name]}, {_in_st_i}, {lhs_code})"
+                            else:
+                                call_s = f"_py_ptr_contains_int({rhs_code}, {self.active_ptr_lens[rhs_name]}, {lhs_code})" if is_ptr else f"_py_list_contains_int({rhs_code}, {lhs_code})"
                             return _wrap_in_res(call_s)
                         if lhs_t == "Bool":
                             v_c = f"(1 if {lhs_code} else 0)"
-                            call_s = f"_py_ptr_contains_int({rhs_code}, {self.active_ptr_lens[rhs_name]}, {v_c})" if is_ptr else f"_py_list_contains_int({rhs_code}, {v_c})"
+                            if is_ptr and _in_st_i:
+                                call_s = f"_py_sptr_contains_int({rhs_code}, {self.active_ptr_lens[rhs_name]}, {_in_st_i}, {v_c})"
+                            else:
+                                call_s = f"_py_ptr_contains_int({rhs_code}, {self.active_ptr_lens[rhs_name]}, {v_c})" if is_ptr else f"_py_list_contains_int({rhs_code}, {v_c})"
                             return _wrap_in_res(call_s)
                         if lhs_t == "Float64" and not is_ptr:
                             return _wrap_in_res(f"_py_list_contains_float_of_int({rhs_code}, {lhs_code})")
                         raise ASTTranspileError("Incompatible membership operand for list[int]")
                     if elem_t == "Float64":
+                        _in_st_f = self.active_ptr_strides.get(rhs_name) if is_ptr and rhs_name else None
                         if lhs_t == "Float64":
                             v_c = lhs_code
                         elif lhs_t == "Bool":
@@ -15303,7 +15495,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             v_c = f"Float64({iv_t})"
                         else:
                             raise ASTTranspileError("Incompatible membership operand for list[float]")
-                        call_s = f"_py_ptr_contains_float({rhs_code}, {self.active_ptr_lens[rhs_name]}, {v_c})" if is_ptr else f"_py_list_contains_float({rhs_code}, {v_c})"
+                        if is_ptr and _in_st_f:
+                            call_s = f"_py_sptr_contains_float({rhs_code}, {self.active_ptr_lens[rhs_name]}, {_in_st_f}, {v_c})"
+                        else:
+                            call_s = f"_py_ptr_contains_float({rhs_code}, {self.active_ptr_lens[rhs_name]}, {v_c})" if is_ptr else f"_py_list_contains_float({rhs_code}, {v_c})"
                         return _wrap_in_res(call_s)
                     if elem_t == "Bool":
                         if lhs_t not in ("Int", "Bool"):
@@ -16469,6 +16664,11 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         recv_code = self.visit_expr(recv_node)
                         if is_ptr:
                             ptr_len = self.active_ptr_lens[recv_name]  # type: ignore[index]
+                            if recv_name in self.active_ptr_strides:
+                                st_e = self.active_ptr_strides[recv_name]
+                                if attr == "count":
+                                    return f"_py_sptr_count_{tag}({recv_code}, {ptr_len}, {st_e}, {v_code})"
+                                return f"_py_sptr_index_{tag}({recv_code}, {ptr_len}, {st_e}, {v_code}, {hs}, {sv}, {he}, {ev})"
                             if attr == "count":
                                 return f"_py_ptr_count_{tag}({recv_code}, {ptr_len}, {v_code})"
                             return f"_py_ptr_index_{tag}({recv_code}, {ptr_len}, {v_code}, {hs}, {sv}, {he}, {ev})"

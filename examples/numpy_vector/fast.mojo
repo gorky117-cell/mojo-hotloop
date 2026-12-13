@@ -277,15 +277,18 @@ def _capi_try_acquire_buffer_ptr(
     mv_tp: Int,
     mut pb: _PyCBuffer,
     mut is_np_out: Bool,
+    mut stride_elems_out: Int,
 ) raises -> Int:
     var tp = _raw_ob_type_addr(p)
     if tp == list_tp:
+        stride_elems_out = 1
         is_np_out = False
         return -1
     var is_nd = (ndarray_tp != 0) and (tp == ndarray_tp)
     var is_arr = tp == array_tp
     var is_mv = tp == mv_tp
     if not (is_nd or is_arr or is_mv):
+        stride_elems_out = 1
         is_np_out = False
         return -2
     if is_mv:
@@ -293,23 +296,27 @@ def _capi_try_acquire_buffer_ptr(
         var mv_obj = PythonObject(from_owned=p)
         var _bmod = Python.import_module("hotloop._buffer")
         if not Bool(py=_bmod.verify_buffer_owner(mv_obj)):
+            stride_elems_out = 1
             is_np_out = False
             return -2
     var rc = external_call["PyObject_GetBuffer", c_int](p, Pointer(to=pb), c_int(0x011C))
     if rc != 0:
         external_call["PyErr_Clear", NoneType]()
+        stride_elems_out = 1
         is_np_out = False
         return -2
     pb.active = True
     if pb.ndim != 1 or pb.suboffsets != 0 or pb.itemsize != 8 or pb.shape == 0:
         external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
         pb.active = False
+        stride_elems_out = 1
         is_np_out = False
         return -2
     var fmt_ok = _c_str_matches_f64(pb.format) if is_float64 else _c_str_matches_i64(pb.format)
     if not fmt_ok:
         external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
         pb.active = False
+        stride_elems_out = 1
         is_np_out = False
         return -2
     var shape_p = Pointer(to=pb.shape).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
@@ -317,20 +324,53 @@ def _capi_try_acquire_buffer_ptr(
     if length < 0 or pb.length != length * 8:
         external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
         pb.active = False
+        stride_elems_out = 1
         is_np_out = False
         return -2
+    var stride_elems: Int = 1
     if length > 0:
         if pb.strides == 0 or pb.buf == 0 or (pb.buf % 8) != 0:
             external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
             pb.active = False
+            stride_elems_out = 1
             is_np_out = False
             return -2
         var stride_p = Pointer(to=pb.strides).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
-        if stride_p[unsafe_offset=0] != 8:
-            external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
-            pb.active = False
-            is_np_out = False
-            return -2
+        var stride_b = stride_p[unsafe_offset=0]
+        if stride_b != 8:
+            if pb.readonly == 0 or stride_b == 0 or (stride_b & 7) != 0:
+                external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+                pb.active = False
+                stride_elems_out = 1
+                is_np_out = False
+                return -2
+            var s_elems = stride_b >> 3
+            var abs_se = s_elems if s_elems >= 0 else -s_elems
+            if abs_se > 1099511627776 or (length > 1 and (length - 1) > (1099511627776 // abs_se)):
+                external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+                pb.active = False
+                stride_elems_out = 1
+                is_np_out = False
+                return -2
+            var min_byte_off = (length - 1) * stride_b if stride_b < 0 else 0
+            if pb.buf + min_byte_off < 4096:
+                external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+                pb.active = False
+                stride_elems_out = 1
+                is_np_out = False
+                return -2
+            if is_mv:
+                _capi_incref(p)
+                var mv_obj2 = PythonObject(from_owned=p)
+                var _bmod2 = Python.import_module("hotloop._buffer")
+                if not Bool(py=_bmod2.verify_strided_extent(mv_obj2, pb.buf, length, stride_b)):
+                    external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
+                    pb.active = False
+                    stride_elems_out = 1
+                    is_np_out = False
+                    return -2
+            stride_elems = s_elems
+    stride_elems_out = stride_elems
     is_np_out = is_nd
     return length
 
@@ -341,9 +381,10 @@ def _capi_try_acquire_buffer(
     htp: _HotloopTypes,
     mut pb: _PyCBuffer,
     mut is_np_out: Bool,
+    mut stride_elems_out: Int,
 ) raises -> Int:
     return _capi_try_acquire_buffer_ptr(
-        arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out
+        arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out, stride_elems_out
     )
 
 @always_inline
@@ -436,14 +477,19 @@ def _pywrap_exponential_decay_filter(_hotloop_origin_context: PythonObject, arg0
     if _htp.valid:
         var _pb_signal = _PyCBuffer()
         var _plen_signal: Int = -1
+        var _pstride_signal: Int = 1
         var _pnp_signal: Bool = False
         try:
-            _plen_signal = _capi_try_acquire_buffer(arg0, True, _htp, _pb_signal, _pnp_signal)
+            _plen_signal = _capi_try_acquire_buffer(arg0, True, _htp, _pb_signal, _pnp_signal, _pstride_signal)
             if _plen_signal >= 0:
                 var _dummy_signal: Float64 = 0.0
                 var _ptr_signal: UnsafePointer[Float64, ImmUntrackedOrigin] = Pointer(to=_dummy_signal).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[] if _plen_signal == 0 else Pointer(to=_pb_signal.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
                 var _p_decay = _capi_check_float(arg1, _htp.float_tp)
-                var _ptr_res = _ptr_exponential_decay_filter(_ptr_signal, _plen_signal, _pnp_signal, _p_decay)
+                var _ptr_res: Tuple[Float64, Int, Int, Bool]
+                if _pstride_signal == 1:
+                    _ptr_res = _ptr_exponential_decay_filter(_ptr_signal, _plen_signal, _pnp_signal, _p_decay)
+                else:
+                    _ptr_res = _sptr_exponential_decay_filter(_ptr_signal, _plen_signal, _pstride_signal, _pnp_signal, _p_decay)
                 if _ptr_res[1] == -2:
                     return _hotloop_origin_context[_ptr_res[2]]
                 if _ptr_res[3]:
@@ -504,14 +550,19 @@ def _fc_exponential_decay_filter(
         var _fc_tp_ndarray_tp = types_ptr[unsafe_offset=7]
         var _pb_signal = _PyCBuffer()
         var _plen_signal: Int = -1
+        var _pstride_signal: Int = 1
         var _pnp_signal: Bool = False
         try:
-            _plen_signal = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=0], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_signal, _pnp_signal)
+            _plen_signal = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=0], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_signal, _pnp_signal, _pstride_signal)
             if _plen_signal >= 0:
                 var _dummy_signal: Float64 = 0.0
                 var _ptr_signal: UnsafePointer[Float64, ImmUntrackedOrigin] = Pointer(to=_dummy_signal).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[] if _plen_signal == 0 else Pointer(to=_pb_signal.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
                 var _p_decay = _capi_check_float_ptr(args_ptr[unsafe_offset=1], _fc_tp_float_tp)
-                var _ptr_res = _ptr_exponential_decay_filter(_ptr_signal, _plen_signal, _pnp_signal, _p_decay)
+                var _ptr_res: Tuple[Float64, Int, Int, Bool]
+                if _pstride_signal == 1:
+                    _ptr_res = _ptr_exponential_decay_filter(_ptr_signal, _plen_signal, _pnp_signal, _p_decay)
+                else:
+                    _ptr_res = _sptr_exponential_decay_filter(_ptr_signal, _plen_signal, _pstride_signal, _pnp_signal, _p_decay)
                 if _ptr_res[1] == -2:
                     var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]
                     _capi_incref(_cp)
@@ -608,6 +659,35 @@ def _ptr_exponential_decay_filter(signal: UnsafePointer[Float64, ImmUntrackedOri
         _hotloop_origin_np_state = ((_hotloop_origin_np_state or _hotloop_origin_np_decay) or (_np_signal or _hotloop_origin_np_weight))
     return (state, _hotloop_origin_0, _hotloop_origin_0_item, _hotloop_origin_np_state)
 
+def _sptr_exponential_decay_filter(signal: UnsafePointer[Float64, ImmUntrackedOrigin], _len_signal: Int, _stride_signal: Int, _np_signal: Bool, decay: Float64) raises -> Tuple[Float64, Int, Int, Bool]:
+    var _hotloop_origin_0: Int = -1
+    var _hotloop_origin_0_item: Int = -1
+    var _hotloop_origin_np_decay: Bool = False
+    var _hotloop_origin_np_i: Bool = False
+    var _hotloop_origin_np_n: Bool = False
+    var _hotloop_origin_np_state: Bool = False
+    var _hotloop_origin_np_weight: Bool = False
+    '\n    Computes an autoregressive recursive exponential decay filter over a 1D float array.\n    Recursive loops cannot be vectorized in standard NumPy without writing custom C extensions.\n    Mojo Hotloop compiles this to native SIMD-capable machine code with zero copy overhead.\n    '
+    var n: Int = _len_signal
+    _hotloop_origin_np_n = False
+    if (n == 0):
+        return (0.0, -2, 1, False)
+    var _hotloop_origin_index_3 = _checked_list_index(0, _len_signal)
+    var _hotloop_origin_index_4 = signal[unsafe_offset=(_hotloop_origin_index_3) * _stride_signal]
+    var state: Float64 = _hotloop_origin_index_4
+    _hotloop_origin_0 = -1
+    _hotloop_origin_0_item = -1
+    _hotloop_origin_np_state = _np_signal
+    var weight: Float64 = _checked_sub(1.0, decay)
+    _hotloop_origin_np_weight = _hotloop_origin_np_decay
+    for i in range(1, n):
+        _hotloop_origin_np_i = False
+        state = _checked_add(_checked_mul(state, decay), _checked_mul(signal[unsafe_offset=(i) * _stride_signal], weight))
+        _hotloop_origin_0 = -1
+        _hotloop_origin_0_item = -1
+        _hotloop_origin_np_state = ((_hotloop_origin_np_state or _hotloop_origin_np_decay) or (_np_signal or _hotloop_origin_np_weight))
+    return (state, _hotloop_origin_0, _hotloop_origin_0_item, _hotloop_origin_np_state)
+
 def _native_exponential_decay_filter(signal: List[Float64], decay: Float64) raises -> Float64:
     '\n    Computes an autoregressive recursive exponential decay filter over a 1D float array.\n    Recursive loops cannot be vectorized in standard NumPy without writing custom C extensions.\n    Mojo Hotloop compiles this to native SIMD-capable machine code with zero copy overhead.\n    '
     var n: Int = _len(signal)
@@ -627,11 +707,11 @@ def _native_return_origin_exponential_decay_filter(signal: List[Float64], decay:
     var n: Int = _len(signal)
     if (n == 0):
         return (0.0, -2, 1)
-    var _hotloop_origin_index_3 = _checked_list_index(0, len(signal))
-    var _hotloop_origin_index_4 = signal[_hotloop_origin_index_3]
-    var state: Float64 = _hotloop_origin_index_4
+    var _hotloop_origin_index_5 = _checked_list_index(0, len(signal))
+    var _hotloop_origin_index_6 = signal[_hotloop_origin_index_5]
+    var state: Float64 = _hotloop_origin_index_6
     _hotloop_origin_0 = 0
-    _hotloop_origin_0_item = _hotloop_origin_index_3
+    _hotloop_origin_0_item = _hotloop_origin_index_5
     var weight: Float64 = _checked_sub(1.0, decay)
     for i in range(1, n):
         state = _checked_add(_checked_mul(state, decay), _checked_mul(signal.unsafe_ptr()[unsafe_offset=i], weight))
