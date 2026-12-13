@@ -184,12 +184,17 @@ def test_alpha17_numpy_ptr_codegen_and_loops(np_mod):
     assert math.isclose(float(got_py), float(exp_py), rel_tol=1e-12)
     assert np_mod.np_zip_dot._last_backend == "native"
 
+    # Alpha.24: contiguous ndarray + list executes natively with NumPy scalar type parity;
+    # strided or mismatched mixed layouts still fall back safely.
+    got_mix = np_mod.np_zip_dot(a, py_b)
+    exp_mix = np_mod.np_zip_dot._original(a, py_b)
+    assert math.isclose(float(got_mix), float(exp_mix), rel_tol=1e-12)
+    assert type(got_mix) is type(exp_mix)
+    assert np_mod.np_zip_dot._last_backend == "native"
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        got_mix = np_mod.np_zip_dot(a, py_b)
-        exp_mix = np_mod.np_zip_dot._original(a, py_b)
-        assert math.isclose(float(got_mix), float(exp_mix), rel_tol=1e-12)
-        assert np_mod.np_zip_dot._last_backend == "python_fallback_semantics"
+        _ = np_mod.np_zip_dot(a[::2], py_b[:50])
+        assert np_mod.np_zip_dot._last_backend == "python_fallback_incompatible_layout"
 
 
 def test_alpha17_numpy_thresholds_layouts_and_safety(np_mod):
