@@ -613,10 +613,10 @@ def _native_exponential_decay_filter(signal: List[Float64], decay: Float64) rais
     var n: Int = _len(signal)
     if (n == 0):
         return 0.0
-    var state: Float64 = signal[0]
+    var state: Float64 = signal.unsafe_ptr()[unsafe_offset=0]
     var weight: Float64 = _checked_sub(1.0, decay)
     for i in range(1, n):
-        state = _checked_add(_checked_mul(state, decay), _checked_mul(signal[i], weight))
+        state = _checked_add(_checked_mul(state, decay), _checked_mul(signal.unsafe_ptr()[unsafe_offset=i], weight))
     return state
 
 @always_inline
@@ -634,7 +634,7 @@ def _native_return_origin_exponential_decay_filter(signal: List[Float64], decay:
     _hotloop_origin_0_item = _hotloop_origin_index_3
     var weight: Float64 = _checked_sub(1.0, decay)
     for i in range(1, n):
-        state = _checked_add(_checked_mul(state, decay), _checked_mul(signal[i], weight))
+        state = _checked_add(_checked_mul(state, decay), _checked_mul(signal.unsafe_ptr()[unsafe_offset=i], weight))
         _hotloop_origin_0 = -1
         _hotloop_origin_0_item = -1
     return (state, _hotloop_origin_0, _hotloop_origin_0_item)

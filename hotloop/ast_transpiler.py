@@ -14880,6 +14880,13 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 safety = self._check_subscript_safety(node.value.id, node.slice) if isinstance(node.value, ast.Name) else "checked"
                 idx = self._emit_index_for_safety(node.slice, safety)
                 if safety == "inbounds":
+                    if (
+                        isinstance(node.ctx, ast.Load)
+                        and isinstance(node.value, ast.Name)
+                        and node.value.id in self.ro_seqs
+                        and val_t in ("List[Float64]", "List[Int]", "List[Bool]")
+                    ):
+                        return f"{val}.unsafe_ptr()[unsafe_offset={idx}]"
                     return f"{val}[{idx}]"
 
                 helper = "_checked_index"

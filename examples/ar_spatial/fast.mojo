@@ -956,9 +956,9 @@ def _native_find_closest_point_to_ray(xs: List[Float64], ys: List[Float64], zs: 
     var best_idx: Int = -1
     var min_dist_sq: Float64 = 1e+30
     for i in range(n):
-        var vx: Float64 = _checked_sub(xs[i], ray_ox)
-        var vy: Float64 = _checked_sub(ys[i], ray_oy)
-        var vz: Float64 = _checked_sub(zs[i], ray_oz)
+        var vx: Float64 = _checked_sub(xs.unsafe_ptr()[unsafe_offset=i], ray_ox)
+        var vy: Float64 = _checked_sub(ys.unsafe_ptr()[unsafe_offset=i], ray_oy)
+        var vz: Float64 = _checked_sub(zs.unsafe_ptr()[unsafe_offset=i], ray_oz)
         var t: Float64 = _checked_add(_checked_add(_checked_mul(vx, dx), _checked_mul(vy, dy)), _checked_mul(vz, dz))
         if (t < 0.0):
             t = 0.0
@@ -990,9 +990,9 @@ def _native_return_origin_find_closest_point_to_ray(xs: List[Float64], ys: List[
     _hotloop_origin_0_item = 5
     var min_dist_sq: Float64 = 1e+30
     for i in range(n):
-        var vx: Float64 = _checked_sub(xs[i], ray_ox)
-        var vy: Float64 = _checked_sub(ys[i], ray_oy)
-        var vz: Float64 = _checked_sub(zs[i], ray_oz)
+        var vx: Float64 = _checked_sub(xs.unsafe_ptr()[unsafe_offset=i], ray_ox)
+        var vy: Float64 = _checked_sub(ys.unsafe_ptr()[unsafe_offset=i], ray_oy)
+        var vz: Float64 = _checked_sub(zs.unsafe_ptr()[unsafe_offset=i], ray_oz)
         var t: Float64 = _checked_add(_checked_add(_checked_mul(vx, dx), _checked_mul(vy, dy)), _checked_mul(vz, dz))
         if (t < 0.0):
             t = 0.0

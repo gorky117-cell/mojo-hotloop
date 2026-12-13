@@ -1499,7 +1499,7 @@ def _native_check_luhn(digits: List[Int]) raises -> Bool:
     var total: Int = 0
     var parity: Int = (n & 1)
     for i in range(n):
-        var d: Int = digits[i]
+        var d: Int = digits.unsafe_ptr()[unsafe_offset=i]
         if ((i & 1) == parity):
             d = _checked_mul(d, 2)
             if (d > 9):
@@ -1515,7 +1515,7 @@ def _native_return_origin_check_luhn(digits: List[Int]) raises -> Tuple[Bool, In
     var total: Int = 0
     var parity: Int = (n & 1)
     for i in range(n):
-        var d: Int = digits[i]
+        var d: Int = digits.unsafe_ptr()[unsafe_offset=i]
         if ((i & 1) == parity):
             d = _checked_mul(d, 2)
             if (d > 9):
@@ -1554,7 +1554,7 @@ def _native_check_verhoeff(digits: List[Int]) raises -> Bool:
     var n: Int = _len(digits)
     if (n != 12):
         return False
-    if (digits[0] < 2):
+    if (digits.unsafe_ptr()[unsafe_offset=0] < 2):
         return False
     pass
     pass
@@ -1568,7 +1568,7 @@ def _native_return_origin_check_verhoeff(digits: List[Int]) raises -> Tuple[Bool
     var n: Int = _len(digits)
     if (n != 12):
         return (False, -2, 12)
-    if (digits[0] < 2):
+    if (digits.unsafe_ptr()[unsafe_offset=0] < 2):
         return (False, -2, 15)
     pass
     pass
@@ -1595,22 +1595,22 @@ def _ptr_check_phone(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits
 def _native_check_phone(digits: List[Int]) raises -> Bool:
     var n: Int = _len(digits)
     if (n == 10):
-        return (digits[0] >= 6)
-    elif ((n == 11) and (digits[0] == 0)):
-        return (digits[1] >= 6)
-    elif ((n == 12) and (digits[0] == 9) and (digits[1] == 1)):
-        return (digits[2] >= 6)
+        return (digits.unsafe_ptr()[unsafe_offset=0] >= 6)
+    elif ((n == 11) and (digits.unsafe_ptr()[unsafe_offset=0] == 0)):
+        return (digits.unsafe_ptr()[unsafe_offset=1] >= 6)
+    elif ((n == 12) and (digits.unsafe_ptr()[unsafe_offset=0] == 9) and (digits.unsafe_ptr()[unsafe_offset=1] == 1)):
+        return (digits.unsafe_ptr()[unsafe_offset=2] >= 6)
     return False
 
 @always_inline
 def _native_return_origin_check_phone(digits: List[Int]) raises -> Tuple[Bool, Int, Int]:
     var n: Int = _len(digits)
     if (n == 10):
-        return ((digits[0] >= 6), -1, -1)
-    elif ((n == 11) and (digits[0] == 0)):
-        return ((digits[1] >= 6), -1, -1)
-    elif ((n == 12) and (digits[0] == 9) and (digits[1] == 1)):
-        return ((digits[2] >= 6), -1, -1)
+        return ((digits.unsafe_ptr()[unsafe_offset=0] >= 6), -1, -1)
+    elif ((n == 11) and (digits.unsafe_ptr()[unsafe_offset=0] == 0)):
+        return ((digits.unsafe_ptr()[unsafe_offset=1] >= 6), -1, -1)
+    elif ((n == 12) and (digits.unsafe_ptr()[unsafe_offset=0] == 9) and (digits.unsafe_ptr()[unsafe_offset=1] == 1)):
+        return ((digits.unsafe_ptr()[unsafe_offset=2] >= 6), -1, -1)
     return (False, -2, 37)
 
 @always_inline

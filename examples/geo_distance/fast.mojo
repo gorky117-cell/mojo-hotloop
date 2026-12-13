@@ -865,9 +865,9 @@ def _native_accumulate_haversine_distance(lats: List[Float64], lons: List[Float6
     var r: Float64 = 6371.0
     var rad_factor: Float64 = 0.017453292519943295
     for i in range(1, n):
-        var lat1: Float64 = _checked_mul(lats[(i - 1)], rad_factor)
+        var lat1: Float64 = _checked_mul(lats.unsafe_ptr()[unsafe_offset=(i - 1)], rad_factor)
         var lon1: Float64 = _checked_mul(lons[_checked_pos_list_index((i - 1), len(lons))], rad_factor)
-        var lat2: Float64 = _checked_mul(lats[i], rad_factor)
+        var lat2: Float64 = _checked_mul(lats.unsafe_ptr()[unsafe_offset=i], rad_factor)
         var lon2: Float64 = _checked_mul(lons[_checked_pos_list_index(i, len(lons))], rad_factor)
         var dlat: Float64 = _checked_sub(lat2, lat1)
         var dlon: Float64 = _checked_sub(lon2, lon1)
@@ -897,9 +897,9 @@ def _native_return_origin_accumulate_haversine_distance(lats: List[Float64], lon
     var r: Float64 = 6371.0
     var rad_factor: Float64 = 0.017453292519943295
     for i in range(1, n):
-        var lat1: Float64 = _checked_mul(lats[(i - 1)], rad_factor)
+        var lat1: Float64 = _checked_mul(lats.unsafe_ptr()[unsafe_offset=(i - 1)], rad_factor)
         var lon1: Float64 = _checked_mul(lons[_checked_pos_list_index((i - 1), len(lons))], rad_factor)
-        var lat2: Float64 = _checked_mul(lats[i], rad_factor)
+        var lat2: Float64 = _checked_mul(lats.unsafe_ptr()[unsafe_offset=i], rad_factor)
         var lon2: Float64 = _checked_mul(lons[_checked_pos_list_index(i, len(lons))], rad_factor)
         var dlat: Float64 = _checked_sub(lat2, lat1)
         var dlon: Float64 = _checked_sub(lon2, lon1)
