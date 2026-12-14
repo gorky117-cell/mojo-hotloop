@@ -2532,6 +2532,14 @@ struct _ByteSpan(Sized, ImplicitlyCopyable, Copyable, Movable):
         return _ByteSpan(self._ptr, self._start + s_c, slen, self._total_len)
 
     @always_inline
+    def subspan_nonneg(self, start: Int, end: Int) -> _ByteSpan:
+        var n = self._len
+        var s_c = min(n, start)
+        var e_c = min(n, end)
+        var slen = max(0, e_c - s_c)
+        return _ByteSpan(self._ptr, self._start + s_c, slen, self._total_len)
+
+    @always_inline
     def eq_lit(self, start_in: Int, end_in: Int, lptr: UnsafePointer[UInt8, _], llen: Int) -> Bool:
         var n = self._len
         var start = start_in + n if start_in < 0 else start_in
@@ -14504,6 +14512,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     self.var_types[var_name] = norm_mt
                     inferred_annot = ": String"
                     expr_code = self.visit_expr(node.value)
+                    if inferred_mt in ("_PyStr", "_StrView", "_ByteSpan"):
+                        expr_code = f"({expr_code}).to_string()"
+                    elif inferred_mt == "Codepoint":
+                        expr_code = f"String({expr_code})"
                 elif isinstance(node.value, ast.Name) and self.var_types.get(node.value.id) in ("_PyStr", "_StrView", "_ByteSpan"):
                     self.var_types.setdefault(var_name, "String")
                     expr_code = f"{node.value.id}.to_string()"
@@ -14522,6 +14534,11 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             self.var_types[var_name] = norm_mt
                             inferred_annot = f": {self._mojo_decl_type(norm_mt)}"
                     expr_code = self.visit_expr(node.value)
+                    if self.var_types.get(var_name) == "String":
+                        if inferred_mt in ("_PyStr", "_StrView", "_ByteSpan"):
+                            expr_code = f"({expr_code}).to_string()"
+                        elif inferred_mt == "Codepoint":
+                            expr_code = f"String({expr_code})"
                     if expr_code in self._owned_tmps:
                         expr_code = f"{expr_code}^"
 
@@ -15604,6 +15621,23 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         raise ASTTranspileError("Stepped slice is not supported on _ByteSpan")
                     start = self.visit_expr(node.slice.lower) if node.slice.lower else "0"
                     end = self.visit_expr(node.slice.upper) if node.slice.upper else f"{val}._len"
+                    def _is_nonneg_slice_bound(bnd: Optional[ast.expr]) -> bool:
+                        if bnd is None:
+                            return True
+                        iv = _opt_analysis.eval_int_interval(bnd, self.int_intervals, self.pure_int_vars)
+                        if iv is not None and iv[0] >= 0:
+                            return True
+                        dec = _opt_analysis.decompose_affine_index(bnd)
+                        if dec is not None:
+                            bv, dv = dec
+                            if bv is None:
+                                return dv >= 0
+                            rbv = self._resolve_var_name(bv)
+                            bmin = self.var_min_val.get(rbv, 0 if rbv in self.always_nonneg else None)
+                            return bmin is not None and (bmin + dv) >= 0
+                        return False
+                    if _is_nonneg_slice_bound(node.slice.lower) and _is_nonneg_slice_bound(node.slice.upper):
+                        return f"{val}.subspan_nonneg({start}, {end})"
                     return f"{val}.subspan({start}, {end})"
                 safety = self._check_subscript_safety(node.value.id, node.slice)  # type: ignore[arg-type]
                 idx = self._emit_index_for_safety(node.slice, safety)
