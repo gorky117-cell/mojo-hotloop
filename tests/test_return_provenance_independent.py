@@ -342,6 +342,24 @@ def test_ternary_native_and_set_remains_safe_fallback(subject, tmp_path):
     finally:
         sys.modules.pop(bad_path.stem,None)
 
+    for nm, extra_src, args, check_res in [
+        ("setcomp_owner.py", "from hotloop import hotloop\n@hotloop\ndef f(x: str) -> int:\n    return len({c for c in x})\n", ("aab",), lambda r: r == 2),
+        ("set_alias_owner.py", "from hotloop import hotloop\n@hotloop\ndef f(x: str) -> int:\n    a = {x}\n    b = a\n    b.add('z')\n    return len(a)\n", ("a",), lambda r: r == 2),
+        ("set_order_owner.py", "from hotloop import hotloop\n@hotloop\ndef f(x: str, y: str) -> str:\n    out: str = ''\n    for item in {x, y}:\n        out += item\n    return out\n", ("a", "b"), lambda r: set(r) == {"a", "b"}),
+    ]:
+        p_neg = bad_dir / nm
+        p_neg.write_text(extra_src)
+        ok_n, _, _ = MojoBackend().build_ast(p_neg)
+        assert not ok_n
+        m_n = load(p_neg, p_neg.stem)
+        try:
+            assert check_res(m_n.f(*args))
+            assert m_n.f._last_backend == "python_fallback"
+            with pytest.raises(HotloopNativeExecutionError):
+                hotloop(strict=True)(m_n.f._original)(*args)
+        finally:
+            sys.modules.pop(p_neg.stem, None)
+
 
 @pytest.mark.parametrize("x,y",[(1000,2000),(1000,2**32),(2**40,2**41),(-1000,-2000),(-1000,-2**32),(-2**40,-2**41),(1000,-2**32),(-1000,2**32),(2**40+1,2**40+2),(-2**40-1,-2**40-2),(-(2**63),-1),(2**30,2**31),(2**60,2**61)])
 @pytest.mark.parametrize("mode",["default","forced","strict"])

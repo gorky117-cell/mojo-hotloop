@@ -16019,11 +16019,39 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 ):
                     if not rhs_n.elts:
                         return "True" if is_not_in else "False"
+                    def _is_safe_str_const(elt_n: ast.expr) -> bool:
+                        return (
+                            isinstance(elt_n, ast.Constant)
+                            and isinstance(elt_n.value, str)
+                            and not any(0xD800 <= ord(ch_s) <= 0xDFFF for ch_s in elt_n.value)
+                        )
+                    def _is_pure_inline_elt(elt_n: ast.expr, elt_t: Optional[str]) -> bool:
+                        if isinstance(elt_n, ast.Constant):
+                            if isinstance(elt_n.value, str) and any(0xD800 <= ord(ch_s) <= 0xDFFF for ch_s in elt_n.value):
+                                return False
+                            return True
+                        if (
+                            isinstance(elt_n, ast.UnaryOp)
+                            and isinstance(elt_n.op, ast.USub)
+                            and isinstance(elt_n.operand, ast.Constant)
+                            and type(elt_n.operand.value) is int
+                        ):
+                            return True
+                        if isinstance(elt_n, ast.Name) and elt_t in ("Int", "Bool"):
+                            return True
+                        return False
+                    for elt_chk in rhs_n.elts:
+                        if (
+                            isinstance(elt_chk, ast.Constant)
+                            and isinstance(elt_chk.value, str)
+                            and any(0xD800 <= ord(ch_s) <= 0xDFFF for ch_s in elt_chk.value)
+                        ):
+                            raise ASTTranspileError("Lone surrogate in string literal requires Python fallback")
                     _sv_in = self._emit_strview_chain(lhs_n)
                     if (
                         _sv_in is not None
                         and not isinstance(lhs_n, ast.Name)
-                        and all(isinstance(elt, ast.Constant) and isinstance(elt.value, str) for elt in rhs_n.elts)
+                        and all(_is_safe_str_const(elt) for elt in rhs_n.elts)
                     ):
                         ind = self.indent()
                         sv_tmp = self._next_tmp("_in_sv")
@@ -16041,7 +16069,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         self._pre_stmt_lines.append(f"{ind}var {lv_tmp}: String = {lhs_code}.to_string()")
                         lt_m = "String"
                     elif lt_m in ("_ByteSpan", "_StrView"):
-                        if all(isinstance(elt, ast.Constant) and isinstance(elt.value, str) for elt in rhs_n.elts):
+                        if all(_is_safe_str_const(elt) for elt in rhs_n.elts):
                             disj_bs = []
                             self._pre_stmt_lines.append(f"{ind}var {lv_tmp} = {lhs_code}")
                             for elt in rhs_n.elts:
@@ -16067,18 +16095,41 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     for elt in rhs_n.elts:
                         et = self._infer_expr_mojo_type(elt)
                         ec = self.visit_expr(elt)
-                        if lt_m == "String" and et in ("_PyStr", "_ByteSpan", "_StrView"):
-                            disj.append(f"({lv_tmp} == {ec}.to_string())")
-                        elif lt_m == "String" and et == "Codepoint":
-                            disj.append(f"({lv_tmp} == String({ec}))")
-                        elif lt_m == "Float64" or et == "Float64":
+                        if lt_m == "Float64" or et == "Float64":
                             raise ASTTranspileError("Float tuple/list literal membership requires Python NaN identity check")
-                        elif lt_m == "Bool" and et == "Int":
-                            disj.append(f"((1 if {lv_tmp} else 0) == {ec})")
-                        elif lt_m == "Int" and et == "Bool":
-                            disj.append(f"({lv_tmp} == (1 if {ec} else 0))")
-                        elif lt_m == et:
-                            disj.append(f"({lv_tmp} == {ec})")
+                        if not _is_pure_inline_elt(elt, et):
+                            if self._no_pre_stmt_depth != 0:
+                                raise ASTTranspileError("Dynamic container membership inside guarded comparison requires pre-eval context")
+                            ev_tmp = self._next_tmp("_in_e")
+                            if et in ("_PyStr", "_ByteSpan", "_StrView"):
+                                self._pre_stmt_lines.append(f"{ind}var {ev_tmp}: String = ({ec}).to_string()")
+                                et_norm = "String"
+                            elif et == "Codepoint":
+                                self._pre_stmt_lines.append(f"{ind}var {ev_tmp}: String = String({ec})")
+                                et_norm = "String"
+                            elif et == "String":
+                                bind_e = f"{ec}.copy()" if isinstance(elt, ast.Name) else ec
+                                self._pre_stmt_lines.append(f"{ind}var {ev_tmp}: String = {bind_e}")
+                                et_norm = "String"
+                            elif et in ("Int", "Bool"):
+                                self._pre_stmt_lines.append(f"{ind}var {ev_tmp}: {et} = {ec}")
+                                et_norm = et
+                            else:
+                                raise ASTTranspileError("Incompatible element type in literal membership test")
+                            ec_use, et_use = ev_tmp, et_norm
+                        else:
+                            if et in ("_PyStr", "_ByteSpan", "_StrView"):
+                                ec_use, et_use = f"{ec}.to_string()", "String"
+                            elif et == "Codepoint":
+                                ec_use, et_use = f"String({ec})", "String"
+                            else:
+                                ec_use, et_use = ec, et
+                        if lt_m == "Bool" and et_use == "Int":
+                            disj.append(f"((1 if {lv_tmp} else 0) == {ec_use})")
+                        elif lt_m == "Int" and et_use == "Bool":
+                            disj.append(f"({lv_tmp} == (1 if {ec_use} else 0))")
+                        elif lt_m == et_use:
+                            disj.append(f"({lv_tmp} == {ec_use})")
                         else:
                             raise ASTTranspileError("Incompatible element type in literal membership test")
                     return _wrap_in_res(f"({' or '.join(disj)})")
@@ -16409,6 +16460,13 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             sk = self._parse_set_mojo_k(st)
             if sk is None:
                 raise ASTTranspileError("Unsupported element type for set literal (only non-escaping set[int] and set[str] are supported)")
+            for e_n in node.elts:
+                if (
+                    isinstance(e_n, ast.Constant)
+                    and isinstance(e_n.value, str)
+                    and any(0xD800 <= ord(ch_s) <= 0xDFFF for ch_s in e_n.value)
+                ):
+                    raise ASTTranspileError("Lone surrogate in set string literal requires Python fallback")
             ind = self.indent()
             sv = self._next_tmp("_set_lit")
             self._pre_stmt_lines.append(f"{ind}var {sv}: Dict[{sk}, UInt8] = Dict[{sk}, UInt8]()")

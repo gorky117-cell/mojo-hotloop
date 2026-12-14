@@ -90,6 +90,27 @@ def set_lit_ops(xs: list[int], tag: str) -> int:
 @hotloop
 def check_surrogate_in_lit(s: str) -> bool:
     return s in {"a", "b", "c"}
+
+@hotloop
+def set_eager_eval_order(x: int, y: int) -> bool:
+    return x in {1, 10 // y}
+
+@hotloop
+def set_eager_mixed_bool_and_int(x: int, z: int) -> bool:
+    return x in {True, 10 // z}
+
+@hotloop
+def half_and_empty_ranges(x: int) -> int:
+    c: int = 0
+    if -9223372036854775808 <= x <= -1:
+        c += 1
+    if 0 <= x <= 9223372036854775807:
+        c += 2
+    if 10 <= x <= 5:
+        c += 4
+    if 42 <= x <= 42:
+        c += 8
+    return c
 """
 
 A27_NEG_CASES = {
@@ -177,6 +198,18 @@ def test_alpha27_range_folding_and_set_literals_native(a27_mods):
         assert mod_pos.check_surrogate_in_lit("a") is True
         assert mod_pos.check_surrogate_in_lit._last_backend == "native"
         assert mod_pos.check_surrogate_in_lit("\ud800") is False
+
+    # A3 eager set literal element evaluation order & exception semantics
+    assert mod_pos.set_eager_eval_order(1, 2) is True and mod_pos.set_eager_eval_order._last_backend == "native"
+    with pytest.raises(ZeroDivisionError):
+        mod_pos.set_eager_eval_order(1, 0)
+    assert mod_pos.set_eager_mixed_bool_and_int(1, 2) is True and mod_pos.set_eager_mixed_bool_and_int._last_backend == "native"
+    with pytest.raises(ZeroDivisionError):
+        mod_pos.set_eager_mixed_bool_and_int(1, 0)
+
+    for hx in (-9223372036854775808, -1, 0, 5, 10, 42, 9223372036854775807):
+        assert mod_pos.half_and_empty_ranges(hx) == mod_pos.half_and_empty_ranges._original(hx)
+        assert mod_pos.half_and_empty_ranges._last_backend == "native" 
 
 
 def test_alpha27_set_negative_controls_and_hashseed_invariance(a27_mods, tmp_path):
