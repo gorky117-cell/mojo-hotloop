@@ -1982,8 +1982,8 @@ hl_check_stale_tsc_edge_slow(
     return NULL;
 }
 
-static HL_NOINLINE_COLD PyObject *
-hl_check_stale_non_tsc_slow(
+static inline PyObject *
+hl_check_stale_non_tsc_inline(
     HotloopDispatcherObject *d,
     PyObject *const *args,
     Py_ssize_t nargs,
@@ -2022,8 +2022,8 @@ hl_check_empty_str_scalar_tags_slow(
     return 1;
 }
 
-static HL_NOINLINE PyObject *
-hl_dispatch_fast_tail(
+static inline PyObject *
+hl_dispatch_fast_inline(
     HotloopDispatcherObject *d,
     PyObject *const *args,
     Py_ssize_t nargs
@@ -2071,10 +2071,20 @@ hl_vectorcall_empty_str_n_tail(
         d->call_count_native++;
         return Py_NewRef(es);
     }
-    return hl_dispatch_fast_tail(d, args, nargs);
+    return hl_dispatch_fast_inline(d, args, nargs);
 }
 
 static HL_NOINLINE PyObject *
+hl_dispatch_fast_tail(
+    HotloopDispatcherObject *d,
+    PyObject *const *args,
+    Py_ssize_t nargs
+)
+{
+    return hl_dispatch_fast_inline(d, args, nargs);
+}
+
+static inline PyObject *
 hl_vectorcall_finish_after_guards(
     HotloopDispatcherObject *d,
     PyObject *const *args,
@@ -2093,7 +2103,7 @@ hl_vectorcall_finish_after_guards(
             }
         }
     }
-    return hl_dispatch_fast_tail(d, args, nargs);
+    return hl_dispatch_fast_inline(d, args, nargs);
 }
 
 static HL_NOINLINE_COLD PyObject *
@@ -2197,7 +2207,7 @@ hl_vectorcall_full_tail(
         }
     } else if (HL_UNLIKELY(gflags & HL_GATE_STALE_SLOW)) {
         int aborted = 0;
-        PyObject *st_ret = hl_check_stale_non_tsc_slow(d, args, nargs, &aborted);
+        PyObject *st_ret = hl_check_stale_non_tsc_inline(d, args, nargs, &aborted);
         if (aborted) {
             return st_ret;
         }
