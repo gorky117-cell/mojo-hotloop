@@ -192,12 +192,21 @@ def test_alpha23_unfamiliar_buildability_and_unsupported_fallbacks(alpha23_uf_mo
     for idx_neg, bad_src in enumerate([
         "from hotloop import hotloop\n@hotloop\ndef f(d: dict[str, int], k: str) -> int:\n    return d.get(k, 0)\n",
         "from hotloop import hotloop\n@hotloop\ndef f(x: int) -> set[int]:\n    return {x, x + 1}\n",
-        "from hotloop import hotloop\n@hotloop\ndef f(xs: list[int]) -> int:\n    return len({x * 2 for x in xs})\n",
+        "from hotloop import hotloop\n@hotloop\ndef f(xs: list[int]) -> set[int]:\n    return {x * 2 for x in xs}\n",
     ]):
         dp = tmp_path / f"neg_{idx_neg}.py"
         dp.write_text(bad_src, encoding="utf-8")
         proc = subprocess.run([sys.executable, "-m", "hotloop.cli", "build", str(dp), "--no-verify"], capture_output=True, text=True)
         assert (proc.returncode != 0) or ("Python-only entries: f" in (proc.stdout + proc.stderr))
+
+    # Alpha.28 promotion: local non-escaping SetComp now lowers cleanly
+    pos_sc_p = tmp_path / "pos_setcomp.py"
+    pos_sc_p.write_text(
+        "from hotloop import hotloop\n@hotloop\ndef f(xs: list[int]) -> int:\n    return len({x * 2 for x in xs})\n",
+        encoding="utf-8",
+    )
+    proc_sc = subprocess.run([sys.executable, "-m", "hotloop.cli", "build", str(pos_sc_p), "--no-verify"], capture_output=True, text=True)
+    assert proc_sc.returncode == 0 and "Python-only entries: f" not in (proc_sc.stdout + proc_sc.stderr)
 
     # Alpha.26 promotion: local non-escaping set(xs) now lowers cleanly
     pos_set_p = tmp_path / "pos_set.py"

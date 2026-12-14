@@ -323,6 +323,18 @@ def test_ternary_native_and_set_remains_safe_fallback(subject, tmp_path):
         assert pos_mod.local_set_owner("abc")==1
         assert pos_mod.local_set_owner._last_backend=="native"
         assert hotloop(strict=True)(pos_mod.local_set_owner._original)("abc")==1
+        # Alpha.28 promotion: local non-escaping SetComp lowers natively cleanly
+        pos_sc_path = pos_set_dir / "local_setcomp_owner.py"
+        pos_sc_path.write_text("from hotloop import hotloop\n@hotloop\ndef local_setcomp_owner(x: str) -> int:\n    return len({c for c in x})\n")
+        ok_sc, diag_sc, _ = MojoBackend().build_ast(pos_sc_path)
+        assert ok_sc, diag_sc
+        sc_mod = load(pos_sc_path, pos_sc_path.stem)
+        try:
+            assert sc_mod.local_setcomp_owner("aab") == 2
+            assert sc_mod.local_setcomp_owner._last_backend == "native"
+            assert hotloop(strict=True)(sc_mod.local_setcomp_owner._original)("aab") == 2
+        finally:
+            sys.modules.pop(pos_sc_path.stem, None)
     finally:
         sys.modules.pop(pos_set_path.stem,None)
 
@@ -343,7 +355,7 @@ def test_ternary_native_and_set_remains_safe_fallback(subject, tmp_path):
         sys.modules.pop(bad_path.stem,None)
 
     for nm, extra_src, args, check_res in [
-        ("setcomp_owner.py", "from hotloop import hotloop\n@hotloop\ndef f(x: str) -> int:\n    return len({c for c in x})\n", ("aab",), lambda r: r == 2),
+        ("setcomp_escape_owner.py", "from hotloop import hotloop\n@hotloop\ndef f(x: str) -> set[str]:\n    return {c for c in x}\n", ("aab",), lambda r: r == {"a", "b"}),
         ("set_alias_owner.py", "from hotloop import hotloop\n@hotloop\ndef f(x: str) -> int:\n    a = {x}\n    b = a\n    b.add('z')\n    return len(a)\n", ("a",), lambda r: r == 2),
         ("set_order_owner.py", "from hotloop import hotloop\n@hotloop\ndef f(x: str, y: str) -> str:\n    out: str = ''\n    for item in {x, y}:\n        out += item\n    return out\n", ("a", "b"), lambda r: set(r) == {"a", "b"}),
     ]:

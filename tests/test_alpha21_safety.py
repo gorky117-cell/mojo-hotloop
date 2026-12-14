@@ -116,10 +116,13 @@ def test_alpha21_nan_negzero_subnormals_divzero_and_strided_views(saf21_mod):
     assert math.isclose(saf21_mod.short_circuit_sqrt_guard(mixed), saf21_mod.short_circuit_sqrt_guard._original(mixed), rel_tol=1e-12)
     assert saf21_mod.short_circuit_sqrt_guard._last_backend == "native"
 
-    # Non-contiguous strided slice and overlapping buffer views fall back cleanly to Python
+    # Valid writable 1D strided executes natively on proven read-only kernels; broadcast falls back safely
     base = np.arange(200, dtype=np.float64)
     strided = base[::2]
+    assert math.isclose(saf21_mod.ifexp_threshold_sum(strided, 50.0), saf21_mod.ifexp_threshold_sum._original(strided, 50.0), rel_tol=1e-12)
+    assert saf21_mod.ifexp_threshold_sum._last_backend == "native"
+    bcast = np.broadcast_to(base[:1], (100,))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        assert math.isclose(saf21_mod.ifexp_threshold_sum(strided, 50.0), saf21_mod.ifexp_threshold_sum._original(strided, 50.0), rel_tol=1e-12)
+        assert math.isclose(saf21_mod.ifexp_threshold_sum(bcast, 50.0), saf21_mod.ifexp_threshold_sum._original(bcast, 50.0), rel_tol=1e-12)
         assert "python_fallback" in saf21_mod.ifexp_threshold_sum._last_backend
