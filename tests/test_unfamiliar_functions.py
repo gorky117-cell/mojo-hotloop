@@ -596,7 +596,7 @@ class TestUnfamiliarFunctions(unittest.TestCase):
             ("dict_type", "from hotloop import hotloop\n@hotloop\ndef f(d: dict[str, int]) -> int:\n    return 0\n"),
             ("try_except", "from hotloop import hotloop\n@hotloop\ndef f(x: int) -> int:\n    try:\n        return 10 // x\n    except ZeroDivisionError:\n        return 0\n"),
             ("yield_gen", "from hotloop import hotloop\n@hotloop\ndef f(n: int) -> int:\n    yield n\n"),
-            ("list_slice", "from hotloop import hotloop\n@hotloop\ndef f(xs: list[int]) -> list[int]:\n    return xs[1:3]\n"),
+            ("list_slice_assign", "from hotloop import hotloop\n@hotloop\ndef f(n: int) -> int:\n    xs = [1, 2, 3, 4]\n    xs[1:3] = [9, 8]\n    return len(xs)\n"),
             ("mojo_keyword_var", "from hotloop import hotloop\n@hotloop\ndef f(x: int) -> int:\n    var: int = x + 1\n    return var\n"),
         ]
         for label, src in unsupported_cases:

@@ -9906,14 +9906,14 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
         _nat_deco = "@always_inline\n" if (is_str_kernel or is_small_helper or fn_slice_list_str is not None or (use_direct_pystr_native and bounded_info is None)) else ""
         native_code = f"""{slow_native_code}{_nat_deco}def _native_{func_def.name}({", ".join(native_args)}) raises -> {native_ret_type}:
 {body_code}"""
-        if is_helper:
-            return "", "", (ptr_native_code + "\n\n" + native_code if can_use_ptr else native_code)
 
         if plan is not None and plan.reason and not can_use_ptr:
-            wrapper_code = f"""def _pywrap_{func_def.name}({wrapper_args_def}) raises -> PythonObject:
-    raise Error("HOTLOOP_PYTHON_SEMANTICS: return-object provenance is unproven")"""
             native_code = (f"def _native_{func_def.name}({', '.join(native_args)}) raises -> {ret_mojo_type}:\n"
                            '    raise Error("HOTLOOP_PYTHON_SEMANTICS: return-object provenance is unproven")')
+            if is_helper:
+                return "", "", native_code
+            wrapper_code = f"""def _pywrap_{func_def.name}({wrapper_args_def}) raises -> PythonObject:
+    raise Error("HOTLOOP_PYTHON_SEMANTICS: return-object provenance is unproven")"""
             export_reg = f'        m.def_function[_pywrap_{func_def.name}]("{func_def.name}")'
             return export_reg, wrapper_code, native_code
 
@@ -9921,6 +9921,8 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
         if plan is not None and plan.reason and can_use_ptr:
             native_code = (f"def _native_{func_def.name}({', '.join(native_args)}) raises -> {ret_mojo_type}:\n"
                            '    raise Error("HOTLOOP_PYTHON_SEMANTICS: return-object provenance is unproven")')
+            if is_helper:
+                return "", "", (ptr_native_code + "\n\n" + native_code)
             capi_call_block = '        raise Error("HOTLOOP_PYTHON_SEMANTICS: return-object provenance is unproven")'
             legacy_call_block = '    raise Error("HOTLOOP_PYTHON_SEMANTICS: return-object provenance is unproven")'
             fc_call_block = '        raise Error("HOTLOOP_PYTHON_SEMANTICS: return-object provenance is unproven")'
@@ -9969,6 +9971,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 
 {_tag_deco}def {tagged_name}({", ".join(tagged_args)}) raises -> Tuple[{tagged_ret_t}, Int, Int]:
 {tagged_body}"""
+            if is_helper:
+                return "", "", (ptr_native_code + "\n\n" + native_code if can_use_ptr else native_code)
             result = plan.prefix + "_result"
 
             def _make_tagged_call_block(indent: str, use_capi_list_idx: bool, ptr_mode: bool = False, extra_call_args: Tuple[str, ...] = ()) -> str:
@@ -10062,6 +10066,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 else fc_call_block
             )
         else:
+            if is_helper:
+                return "", "", (ptr_native_code + "\n\n" + native_code if can_use_ptr else native_code)
             _fc_u_args = [*call_args, "types_ptr[unsafe_offset=10]"] if fn_unicode_ptr_names else call_args
             capi_call_block = self._box_return_block(f"_native_{func_def.name}({', '.join(call_args)})", "        ", has_builtins=False)
             legacy_call_block = self._box_return_block(f"_native_{func_def.name}({', '.join(call_args)})", "    ", has_builtins=False)
@@ -14787,6 +14793,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     return _bind_seq_unpack(elts_src, setup_u)
                 raise ASTTranspileError("Unsupported tuple unpacking expression")
             if isinstance(target, ast.Subscript):
+                if isinstance(target.slice, ast.Slice):
+                    raise ASTTranspileError("Slice assignment is not supported")
                 arr_t = self._infer_expr_mojo_type(target.value)
                 kv = self._parse_dict_mojo_kv(arr_t)
                 if kv is not None:

@@ -102,9 +102,13 @@ def sorted_identity_default(xs: list[float]) -> list[float]:
             assert out[0] is orig[1] and out[1] is orig[0]
             assert mod.sorted_identity_default._last_backend != "native"
 
-        # 6. Custom key= and unsupported types/comparison exceptions fall back cleanly
-        for bad_src in [
+        # 6. Alpha.29 promoted sorted(xs, key=abs) to native; unsupported key= and unsupported types still fall back cleanly
+        assert "def _pywrap_f(" in transpile_python_to_mojo(
             "from hotloop import hotloop\n@hotloop\ndef f(xs: list[int]) -> list[int]:\n    return sorted(xs, key=abs)\n",
+            "a8_sorted_key_abs",
+        )
+        for bad_src in [
+            "from hotloop import hotloop\n@hotloop\ndef f(xs: list[int]) -> list[int]:\n    return sorted(xs, key=str)\n",
             "from hotloop import hotloop\n@hotloop\ndef f(d: dict[str, int]) -> list[str]:\n    return sorted(d)\n",
         ]:
             with pytest.raises(ASTTranspileError):
@@ -113,7 +117,7 @@ def sorted_identity_default(xs: list[float]) -> list[float]:
         ns = {}
         exec(
             compile(
-                "from hotloop import hotloop\n@hotloop\ndef sort_custom(xs: list[int]) -> list[int]:\n    return sorted(xs, key=abs)\n",
+                "from hotloop import hotloop\n@hotloop\ndef sort_custom(xs: list[int]) -> list[int]:\n    return sorted(xs, key=str)\n",
                 "a8_sort_custom.py",
                 "exec",
             ),
@@ -121,7 +125,7 @@ def sorted_identity_default(xs: list[float]) -> list[float]:
         )
         with warnings.catch_warnings(record=True):
             warnings.simplefilter("always")
-            assert ns["sort_custom"]([-5, 2, -1]) == [-1, 2, -5]
+            assert ns["sort_custom"]([-5, 2, -1]) == [-1, -5, 2]
             assert ns["sort_custom"]._last_backend != "native"
 
         class BadCmp:
