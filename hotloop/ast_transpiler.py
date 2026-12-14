@@ -7758,6 +7758,101 @@ class MojoASTTranspiler:
         return None
 
     @staticmethod
+    def _const_int_or_char_ord(node: ast.expr, allow_char: bool) -> Optional[int]:
+        if isinstance(node, ast.Constant):
+            if type(node.value) is int and -9223372036854775808 <= node.value <= 9223372036854775807:
+                return node.value
+            if allow_char and isinstance(node.value, str) and len(node.value) == 1:
+                return ord(node.value)
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
+            if type(node.operand.value) is int:
+                neg = -node.operand.value
+                if -9223372036854775808 <= neg <= 9223372036854775807:
+                    return neg
+        elif (
+            allow_char
+            and isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == "ord"
+            and len(node.args) == 1
+            and not node.keywords
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and len(node.args[0].value) == 1
+        ):
+            return ord(node.args[0].value)
+        return None
+
+    @staticmethod
+    def _emit_uint64_range_check(var_name: str, lo: int, hi: int) -> str:
+        lo_s = f"UInt64({lo})" if lo >= 0 else f"UInt64(Int({lo}))"
+        diff_u = hi - lo
+        return f"((UInt64({var_name}) - {lo_s}) <= UInt64({diff_u}))"
+
+    def _extract_pure_int_range_bound(self, node: ast.expr) -> Optional[Tuple[str, str, int]]:
+        if not isinstance(node, ast.Compare) or len(node.ops) != 1:
+            return None
+        op = node.ops[0]
+        lhs, rhs = node.left, node.comparators[0]
+        if isinstance(lhs, ast.Name) and isinstance(op, (ast.GtE, ast.LtE)):
+            rn = self._resolve_var_name(lhs.id)
+            vt = self.var_types.get(rn)
+            is_ord = rn in self.cse_ord_map or vt in ("_ByteOrd", "_UnicodeOrd")
+            if is_ord or vt == "Int":
+                c = self._const_int_or_char_ord(rhs, is_ord)
+                if c is not None:
+                    return rn, ("ge" if isinstance(op, ast.GtE) else "le"), c
+        if isinstance(rhs, ast.Name) and isinstance(op, (ast.GtE, ast.LtE)):
+            rn = self._resolve_var_name(rhs.id)
+            vt = self.var_types.get(rn)
+            is_ord = rn in self.cse_ord_map or vt in ("_ByteOrd", "_UnicodeOrd")
+            if is_ord or vt == "Int":
+                c = self._const_int_or_char_ord(lhs, is_ord)
+                if c is not None:
+                    return rn, ("le" if isinstance(op, ast.GtE) else "ge"), c
+        return None
+
+    def _same_pure_compare_subject(self, exprs: List[ast.expr]) -> bool:
+        names: Set[str] = set()
+        for e in exprs:
+            for nd in ast.walk(e):
+                if isinstance(nd, ast.Name):
+                    names.add(self._resolve_var_name(nd.id))
+        return len(names) == 1
+
+    def _is_pure_scalar_cmp_or_bool(self, node: ast.expr) -> bool:
+        if isinstance(node, ast.Name):
+            vt = self.var_types.get(self._resolve_var_name(node.id))
+            return vt == "Bool"
+        if isinstance(node, ast.Constant):
+            return type(node.value) is bool
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            return self._is_pure_scalar_cmp_or_bool(node.operand)
+        if isinstance(node, ast.BoolOp):
+            return all(self._is_pure_scalar_cmp_or_bool(v) for v in node.values)
+        if isinstance(node, ast.Compare):
+            if any(not isinstance(op, (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in node.ops):
+                return False
+            all_ops = [node.left] + list(node.comparators)
+            has_ord = any(
+                isinstance(o, ast.Name) and (
+                    self._resolve_var_name(o.id) in self.cse_ord_map
+                    or self.var_types.get(self._resolve_var_name(o.id)) in ("_ByteOrd", "_UnicodeOrd")
+                )
+                for o in all_ops
+            )
+            for o in all_ops:
+                if isinstance(o, ast.Name):
+                    rn = self._resolve_var_name(o.id)
+                    vt = self.var_types.get(rn)
+                    if vt not in ("Int", "_ByteOrd", "_UnicodeOrd", "Bool") and rn not in self.cse_ord_map:
+                        return False
+                elif self._const_int_or_char_ord(o, allow_char=has_ord) is None and not (isinstance(o, ast.Constant) and type(o.value) is bool):
+                    return False
+            return True
+        return False
+
+    @staticmethod
     def _mojo_decl_type(mojo_t: str) -> str:
         if mojo_t == "Set[Int]":
             return "Dict[Int, UInt8]"
@@ -8030,6 +8125,15 @@ class MojoASTTranspiler:
             vt = self._normalize_list_elem_type(self._infer_expr_mojo_type(node.values[0]))
             if kt in ("Int", "String") and vt in ("Int", "Float64", "Bool", "String"):
                 return f"Dict[{kt}, {vt}]"
+            return None
+        if isinstance(node, ast.Set):
+            if not node.elts:
+                return None
+            ets = [self._infer_expr_mojo_type(e) for e in node.elts]
+            if all(t in ("Int", "Bool") for t in ets):
+                return "Set[Int]"
+            if all(t in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint") for t in ets):
+                return "Set[String]"
             return None
         if isinstance(node, ast.DictComp):
             kt = self._with_comp_type_bindings(
@@ -15872,10 +15976,29 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         return _wrap_in_res(f"_py_range_contains_float({lhs_code}, {r_s}, {r_e}, {r_st})")
                     raise ASTTranspileError(f"Unsupported range membership operand type '{lhs_t}'")
 
-                # 3. Inline tuple / list literal containment: v in (a, b) / v in [a, b]
-                if isinstance(rhs_n, (ast.Tuple, ast.List)):
+                # 3. Inline tuple / list / small set literal containment: v in (a, b) / [a, b] / {a, b}
+                if isinstance(rhs_n, (ast.Tuple, ast.List)) or (
+                    isinstance(rhs_n, ast.Set)
+                    and len(rhs_n.elts) <= 8
+                    and self._no_pre_stmt_depth == 0
+                    and self._parse_set_mojo_k(rhs_t) is not None
+                ):
                     if not rhs_n.elts:
                         return "True" if is_not_in else "False"
+                    _sv_in = self._emit_strview_chain(lhs_n)
+                    if (
+                        _sv_in is not None
+                        and not isinstance(lhs_n, ast.Name)
+                        and all(isinstance(elt, ast.Constant) and isinstance(elt.value, str) for elt in rhs_n.elts)
+                    ):
+                        ind = self.indent()
+                        sv_tmp = self._next_tmp("_in_sv")
+                        self._pre_stmt_lines.append(f"{ind}var {sv_tmp} = {_sv_in}")
+                        disj_sv = [
+                            f"({sv_tmp}).eq_lit({repr(elt.value)}.as_bytes().unsafe_ptr(), {len(elt.value.encode('utf-8'))})"  # type: ignore[union-attr]
+                            for elt in rhs_n.elts
+                        ]
+                        return _wrap_in_res(f"({' or '.join(disj_sv)})")
                     lhs_code = self.visit_expr(lhs_n)
                     ind = self.indent()
                     lv_tmp = self._next_tmp("_in_v")
@@ -15884,14 +16007,28 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         self._pre_stmt_lines.append(f"{ind}var {lv_tmp}: String = {lhs_code}.to_string()")
                         lt_m = "String"
                     elif lt_m in ("_ByteSpan", "_StrView"):
+                        if all(isinstance(elt, ast.Constant) and isinstance(elt.value, str) for elt in rhs_n.elts):
+                            disj_bs = []
+                            self._pre_stmt_lines.append(f"{ind}var {lv_tmp} = {lhs_code}")
+                            for elt in rhs_n.elts:
+                                s_v = elt.value  # type: ignore[union-attr]
+                                _lptr = f"{repr(s_v)}.as_bytes().unsafe_ptr()"
+                                _llen = len(s_v.encode("utf-8"))
+                                if lt_m == "_StrView":
+                                    disj_bs.append(f"({lv_tmp}).eq_lit({_lptr}, {_llen})")
+                                else:
+                                    disj_bs.append(f"({lv_tmp}).eq_lit(0, {lv_tmp}._len, {_lptr}, {_llen})")
+                            return _wrap_in_res(f"({' or '.join(disj_bs)})")
                         self._pre_stmt_lines.append(f"{ind}var {lv_tmp}: String = {lhs_code}.to_string()")
                         lt_m = "String"
                     elif lt_m == "Codepoint":
                         self._pre_stmt_lines.append(f"{ind}var {lv_tmp}: String = String({lhs_code})")
                         lt_m = "String"
-                    else:
+                    elif lt_m in ("Int", "Bool", "String"):
                         bind_l = f"{lhs_code}.copy()" if lt_m == "String" and isinstance(lhs_n, ast.Name) else lhs_code
                         self._pre_stmt_lines.append(f"{ind}var {lv_tmp}: {lt_m} = {bind_l}")
+                    else:
+                        raise ASTTranspileError("Incompatible subject type in literal membership test")
                     disj = []
                     for elt in rhs_n.elts:
                         et = self._infer_expr_mojo_type(elt)
@@ -16056,6 +16193,26 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     eq_s = f"_py_dict_eq({sc_l}, {sc_r})"
                     return f"(not {eq_s})" if isinstance(node.ops[0], ast.NotEq) else eq_s
 
+            if (
+                len(node.ops) == 2
+                and isinstance(node.comparators[0], ast.Name)
+                and (
+                    (isinstance(node.ops[0], ast.LtE) and isinstance(node.ops[1], ast.LtE))
+                    or (isinstance(node.ops[0], ast.GtE) and isinstance(node.ops[1], ast.GtE))
+                )
+            ):
+                _mid = node.comparators[0]
+                _mid_r = self._resolve_var_name(_mid.id)
+                _mid_t = self.var_types.get(_mid_r)
+                if _mid_t in ("Int", "_ByteOrd", "_UnicodeOrd") or _mid_r in self.cse_ord_map:
+                    _allow_c = _mid_r in self.cse_ord_map or _mid_t in ("_ByteOrd", "_UnicodeOrd")
+                    _c0 = self._const_int_or_char_ord(node.left, _allow_c)
+                    _c1 = self._const_int_or_char_ord(node.comparators[1], _allow_c)
+                    if _c0 is not None and _c1 is not None:
+                        _lo, _hi = (_c0, _c1) if isinstance(node.ops[0], ast.LtE) else (_c1, _c0)
+                        if 0 <= (_hi - _lo) <= 9223372036854775807:
+                            return self._emit_uint64_range_check(_mid_r, _lo, _hi)
+
             def _cmp_expr(n: ast.expr) -> str:
                 if isinstance(n, ast.Name) and self.var_types.get(n.id) in ("_PyStr", "_StrView", "_ByteSpan"):
                     return f"{n.id}.to_string()"
@@ -16094,8 +16251,39 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             finally:
                 self._restore_bounds(snap)
             if not any(pre_chunks):
-                op_kw = " and " if is_and else " or "
-                return f"({op_kw.join(values)})"
+                if is_and:
+                    folded_nodes: List[ast.expr] = []
+                    folded_vals: List[str] = []
+                    idx_f = 0
+                    nv = len(node.values)
+                    while idx_f < nv:
+                        if idx_f + 1 < nv:
+                            b1 = self._extract_pure_int_range_bound(node.values[idx_f])
+                            b2 = self._extract_pure_int_range_bound(node.values[idx_f + 1])
+                            if b1 is not None and b2 is not None and b1[0] == b2[0] and b1[1] != b2[1]:
+                                lo = b1[2] if b1[1] == "ge" else b2[2]
+                                hi = b2[2] if b1[1] == "ge" else b1[2]
+                                if 0 <= (hi - lo) <= 9223372036854775807:
+                                    folded_vals.append(self._emit_uint64_range_check(b1[0], lo, hi))
+                                    folded_nodes.append(ast.Compare(left=ast.Name(id=b1[0], ctx=ast.Load()), ops=[ast.LtE()], comparators=[ast.Constant(value=hi)]))
+                                    idx_f += 2
+                                    continue
+                        folded_vals.append(values[idx_f])
+                        folded_nodes.append(node.values[idx_f])
+                        idx_f += 1
+                    values = folded_vals
+                    if len(values) == 1:
+                        return values[0]
+                    return f"({' and '.join(values)})"
+                use_bitwise_or = (
+                    len(values) >= 2
+                    and all(self._infer_expr_mojo_type(vn) == "Bool" and self._is_pure_scalar_cmp_or_bool(vn) for vn in node.values)
+                    and self._same_pure_compare_subject(node.values)
+                )
+                if use_bitwise_or:
+                    wrapped = [v if (v.startswith("(") and v.endswith(")")) else f"({v})" for v in values]
+                    return f"({' | '.join(wrapped)})"
+                return f"({' or '.join(values)})"
             all_bool = all(self._infer_expr_mojo_type(v) == "Bool" for v in node.values)
             bo_v = self._next_tmp("_bo")
             ind = self.indent()
@@ -16181,6 +16369,21 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 raise ASTTranspileError("Unable to infer typed element representation for list comprehension")
             elt_t = lc_mt[5:-1]
             return self._emit_iter_lowered("listcomp", node.generators, node.elt, acc_type=elt_t)
+
+        elif isinstance(node, ast.Set):
+            st = self._infer_expr_mojo_type(node)
+            sk = self._parse_set_mojo_k(st)
+            if sk is None:
+                raise ASTTranspileError("Unsupported element type for set literal (only non-escaping set[int] and set[str] are supported)")
+            ind = self.indent()
+            sv = self._next_tmp("_set_lit")
+            self._pre_stmt_lines.append(f"{ind}var {sv}: Dict[{sk}, UInt8] = Dict[{sk}, UInt8]()")
+            for e_n in node.elts:
+                kc = self._coerce_dict_key(e_n, sk)
+                self._pre_stmt_lines.append(f"{ind}{sv}[{kc}] = 1")
+            self._owned_tmps.add(sv)
+            self.var_types[sv] = f"Set[{sk}]"
+            return sv
 
         elif isinstance(node, ast.Dict):
             dt = self._infer_expr_mojo_type(node)

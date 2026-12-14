@@ -698,6 +698,15 @@ class ReturnOrigin:
             et = self.expression_type(node.elts[0])
             if et:
                 return f"list[{et}]"
+        if isinstance(node, ast.Set) and node.elts:
+            et = self.expression_type(node.elts[0])
+            if et == "bool":
+                et = "int"
+            if et in ("int", "str") and all(
+                self.expression_type(e) in (("int", "bool") if et == "int" else ("str",))
+                for e in node.elts
+            ):
+                return f"set[{et}]"
         if isinstance(node, ast.Dict) and node.keys and node.values:
             kt = self.expression_type(node.keys[0])
             vt = self.expression_type(node.values[0])
@@ -856,7 +865,7 @@ class ReturnOrigin:
             return set().union(*(self.origins(v) for v in node.values))
         if isinstance(node, ast.DictComp):
             return self._with_comp_generators(node.generators, lambda: self.origins(node.value))
-        if isinstance(node, (ast.BoolOp, ast.List, ast.Tuple)):
+        if isinstance(node, (ast.BoolOp, ast.List, ast.Tuple, ast.Set)):
             children = node.values if isinstance(node, ast.BoolOp) else node.elts
             return set().union(*(self.origins(n) for n in children))
         if isinstance(node, ast.IfExp):
