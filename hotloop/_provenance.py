@@ -188,7 +188,7 @@ _FUNC_TYPE = types.FunctionType
 class Entry:
     """All owner proof precedes the native body, including private direct calls."""
     __slots__ = (
-        "fn", "raw", "spec", "code", "defaults", "kwdefaults",
+        "fn", "raw", "spec", "code", "defaults", "kwdefaults", "closure",
         "context", "guards", "builtin_guards", "math_guards",
         "owners", "_pool", "_pool_len", "_has_ndarray_type", "_types_tuple",
         "_bg_fast", "_mg_fast", "fast_capsule",
@@ -197,6 +197,7 @@ class Entry:
     def __init__(self, fn, raw, spec):
         self.fn,self.raw,self.spec = fn,raw,spec
         self.code,self.defaults,self.kwdefaults = fn.__code__,fn.__defaults__,fn.__kwdefaults__
+        self.closure = fn.__closure__
         self.context = None
         self.guards = ()
         self.builtin_guards=()
@@ -212,7 +213,7 @@ class Entry:
     def root_valid(self):
         fn=self.fn
         return (fn.__code__ is self.code and fn.__defaults__ is self.defaults
-                and fn.__kwdefaults__ is self.kwdefaults)
+                and fn.__kwdefaults__ is self.kwdefaults and fn.__closure__ is self.closure)
     def _prepare(self):
         if not self.root_valid():
             raise ValueError(ERROR)

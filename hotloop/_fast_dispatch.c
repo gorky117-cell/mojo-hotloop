@@ -65,6 +65,7 @@ typedef struct {
     PyObject *code;
     PyObject *defaults;
     PyObject *kwdefaults;
+    PyObject *closure;
 
     PyObject *compiled;
     PyObject *provenance_entry;
@@ -1418,7 +1419,8 @@ hl_check_root_valid(HotloopDispatcherObject *d)
     return (
         PyFunction_GET_CODE(fn) == d->code &&
         PyFunction_GET_DEFAULTS(fn) == d->defaults &&
-        PyFunction_GET_KW_DEFAULTS(fn) == d->kwdefaults
+        PyFunction_GET_KW_DEFAULTS(fn) == d->kwdefaults &&
+        PyFunction_GET_CLOSURE(fn) == d->closure
     );
 }
 
@@ -1999,6 +2001,7 @@ HotloopDispatcher_traverse(HotloopDispatcherObject *self, visitproc visit, void 
     Py_VISIT(self->code);
     Py_VISIT(self->defaults);
     Py_VISIT(self->kwdefaults);
+    Py_VISIT(self->closure);
     Py_VISIT(self->compiled);
     Py_VISIT(self->provenance_entry);
     Py_VISIT(self->module);
@@ -2052,6 +2055,7 @@ HotloopDispatcher_clear(HotloopDispatcherObject *self)
     Py_CLEAR(self->code);
     Py_CLEAR(self->defaults);
     Py_CLEAR(self->kwdefaults);
+    Py_CLEAR(self->closure);
     Py_CLEAR(self->compiled);
     Py_CLEAR(self->provenance_entry);
     Py_CLEAR(self->module);
@@ -2314,6 +2318,7 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     d->code = NULL;
     d->defaults = NULL;
     d->kwdefaults = NULL;
+    d->closure = NULL;
     d->compiled = NULL;
     d->provenance_entry = NULL;
     d->module = NULL;
@@ -2361,6 +2366,8 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     d->defaults = defs ? Py_NewRef(defs) : NULL;
     PyObject *kwdefs = PyFunction_GET_KW_DEFAULTS(fn);
     d->kwdefaults = kwdefs ? Py_NewRef(kwdefs) : NULL;
+    PyObject *clos = PyFunction_GET_CLOSURE(fn);
+    d->closure = clos ? Py_NewRef(clos) : NULL;
 
     d->compiled = Py_NewRef(args[1]);
     d->provenance_entry = Py_NewRef(args[2]);
@@ -2527,9 +2534,13 @@ fastdispatch_free(void *m)
             g_func_wid = -1;
         }
         g_watcher_interp = NULL;
+        g_guard_epoch++;
+        g_root_epoch++;
     }
     Py_CLEAR(g_str_native);
     Py_CLEAR(g_str_environ);
+    Py_CLEAR(g_str_data);
+    Py_CLEAR(g_str_empty);
     Py_CLEAR(g_str_get);
     Py_CLEAR(g_str_strip);
     Py_CLEAR(g_str_lower);

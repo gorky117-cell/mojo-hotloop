@@ -873,7 +873,7 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
         nonlocal last_check_time, _warned_slower, _nd_cls_local
         comp = target._compiled
         if comp is not None:
-            if provenance_entry is not None and comp is not provenance_entry and not provenance_entry.root_valid():
+            if target._original is not fn or (provenance_entry is not None and not provenance_entry.root_valid()):
                 return python_semantics(args, kwargs, "callable code/default ownership changed")
             if not _can_bind_sig:
                 return python_semantics(args, kwargs, "callable signature requires Python execution")

@@ -10749,6 +10749,89 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         self.case_strview_vars[vn] = (val.func.attr == "upper")
         return sv_vars - root_sv
 
+    def _is_set_iter_target(self, expr_node: Optional[ast.AST]) -> Optional[str]:
+        if isinstance(expr_node, ast.Name):
+            vt = self.var_types.get(self._resolve_var_name(expr_node.id))
+            if self._parse_set_mojo_k(vt) is not None:
+                return expr_node.id
+        elif isinstance(expr_node, ast.expr) and self._parse_set_mojo_k(self._infer_expr_mojo_type(expr_node)) is not None:
+            return ""
+        return None
+
+    @staticmethod
+    def _ast_has_set_mutation_or_order_hazard(nodes: List[ast.AST], set_var: str) -> bool:
+        for root in nodes:
+            for nd in ast.walk(root):
+                if set_var:
+                    if isinstance(nd, ast.Call) and isinstance(nd.func, ast.Attribute):
+                        if isinstance(nd.func.value, ast.Name) and nd.func.value.id == set_var:
+                            if nd.func.attr in ("add", "discard", "remove", "clear", "update"):
+                                return True
+                    if isinstance(nd, (ast.Assign, ast.AnnAssign)):
+                        for nm in _return_origin._targets(nd):
+                            if nm == set_var:
+                                return True
+                if isinstance(nd, ast.BinOp) and isinstance(nd.op, (ast.Div, ast.FloorDiv, ast.Mod)):
+                    return True
+                if isinstance(nd, ast.Subscript):
+                    return True
+                if isinstance(nd, ast.Call):
+                    if isinstance(nd.func, ast.Name) and nd.func.id in ("abs", "min", "max", "len", "int", "float", "bool", "str"):
+                        continue
+                    return True
+        return False
+
+    def _set_for_body_is_order_independent(self, loop: ast.For, set_var: str) -> bool:
+        if loop.orelse or not isinstance(loop.target, ast.Name):
+            return False
+        if self._ast_has_set_mutation_or_order_hazard(loop.body, set_var):
+            # Allow a single target_set.add(x) if target_set != set_var; check below cleanly
+            pass
+
+        def _pure_expr_ok(e: ast.AST) -> bool:
+            for nd in ast.walk(e):
+                if isinstance(nd, (ast.Subscript, ast.Call, ast.ListComp, ast.GeneratorExp, ast.DictComp)):
+                    return False
+                if isinstance(nd, ast.BinOp) and isinstance(nd.op, (ast.Div, ast.FloorDiv, ast.Mod, ast.Pow)):
+                    return False
+            return True
+
+        def _stmts_ok(stmts: List[ast.stmt]) -> bool:
+            for st in stmts:
+                if isinstance(st, ast.If):
+                    if not _pure_expr_ok(st.test):
+                        return False
+                    if not _stmts_ok(st.body) or not _stmts_ok(st.orelse):
+                        return False
+                elif isinstance(st, ast.AugAssign) and isinstance(st.target, ast.Name):
+                    if st.target.id == set_var:
+                        return False
+                    if not isinstance(st.op, (ast.Add, ast.BitXor, ast.BitOr, ast.BitAnd)):
+                        return False
+                    tgt_t = self.var_types.get(st.target.id)
+                    if tgt_t != "Int":
+                        return False
+                    if not _pure_expr_ok(st.value):
+                        return False
+                elif (
+                    isinstance(st, ast.Expr)
+                    and isinstance(st.value, ast.Call)
+                    and isinstance(st.value.func, ast.Attribute)
+                    and st.value.func.attr in ("add", "discard")
+                    and isinstance(st.value.func.value, ast.Name)
+                    and st.value.func.value.id != set_var
+                    and self._parse_set_mojo_k(self.var_types.get(st.value.func.value.id)) is not None
+                    and len(st.value.args) == 1
+                    and not st.value.keywords
+                    and _pure_expr_ok(st.value.args[0])
+                ):
+                    continue
+                else:
+                    return False
+            return True
+
+        return _stmts_ok(loop.body)
+
     def _prepare_for_iter(
         self,
         target: ast.expr,
@@ -11123,6 +11206,9 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 
         if d_iter_direct is not None and d_iter_direct[0] in ("keys", "values"):
             dkind, d_node, k_t, v_t = d_iter_direct
+            if self._is_set_iter_target(d_node) is not None:
+                if use_comp_temps:
+                    pass  # validated by caller _emit_iter_lowered
             d_expr, _ = _hold_if_needed(d_node, "_it_d")
             el_t = k_t if dkind == "keys" else v_t
             t_bind = _emit_name(t_orig)
@@ -11851,6 +11937,24 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
         sum_np_cond = ""
         sum_np_hit_v = ""
         sum_np_hit_expr = ""
+        for comp_chk in generators:
+            _sv_nm = self._is_set_iter_target(comp_chk.iter)
+            if _sv_nm is not None:
+                if kind in ("listcomp", "dictcomp", "join"):
+                    raise ASTTranspileError("Set iteration order requires Python execution")
+                _haz_nodes: List[ast.AST] = [elt_node, *comp_chk.ifs]
+                if default_arg is not None:
+                    _haz_nodes.append(default_arg)
+                if key_arg is not None:
+                    _haz_nodes.append(key_arg)
+                if self._ast_has_set_mutation_or_order_hazard(_haz_nodes, _sv_nm):
+                    raise ASTTranspileError("Mutating or order-sensitive set iteration requires Python execution")
+            else:
+                for _sub_nd in ast.walk(comp_chk.iter):
+                    if isinstance(_sub_nd, ast.Call) and isinstance(_sub_nd.func, ast.Name) and _sub_nd.func.id in ("enumerate", "zip", "reversed"):
+                        for _sa in _sub_nd.args:
+                            if self._is_set_iter_target(_sa) is not None:
+                                raise ASTTranspileError("Set iteration order requires Python execution")
         if kind == "listcomp":
             elt_t = acc_type or "Int"
             self._pre_stmt_lines.append(f"{ind}var {res_v}: List[{elt_t}] = List[{elt_t}]()")
@@ -13866,6 +13970,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     raise ASTTranspileError("Unsupported chained assignment target")
                 ind = self.indent()
                 rhs_mt = self._infer_expr_mojo_type(node.value)
+                if (
+                    (rhs_mt and (rhs_mt.startswith("List[") or rhs_mt.startswith("Dict[") or rhs_mt.startswith("Set[") or rhs_mt == "_PyListStrView"))
+                    or isinstance(node.value, (ast.List, ast.Dict, ast.ListComp, ast.DictComp))
+                    or (isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) and node.value.func.id in ("list", "dict", "set"))
+                ):
+                    raise ASTTranspileError("Mutable local container aliasing requires Python execution")
                 expr_code = self.visit_expr(node.value)
                 if expr_code in self._owned_tmps:
                     expr_code = f"{expr_code}^"
@@ -14295,6 +14405,13 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     expr_code = f"{node.value.id}.to_string()"
                 else:
                     inferred_mt = self._infer_expr_mojo_type(node.value)
+                    if (
+                        isinstance(node.value, ast.Name)
+                        and node.value.id != var_name
+                        and inferred_mt is not None
+                        and (inferred_mt.startswith("List[") or inferred_mt.startswith("Dict[") or inferred_mt.startswith("Set[") or inferred_mt == "_PyListStrView")
+                    ):
+                        raise ASTTranspileError("Mutable local container aliasing requires Python execution")
                     if not is_declared and inferred_mt:
                         norm_mt = "String" if inferred_mt in ("_PyStr", "_StrView", "_ByteSpan") else inferred_mt
                         if var_name not in self.var_types:
@@ -14653,6 +14770,16 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             return "\n".join(lines)
 
         elif isinstance(node, ast.For):
+            _set_for_nm = self._is_set_iter_target(node.iter)
+            if _set_for_nm is not None:
+                if not self._set_for_body_is_order_independent(node, _set_for_nm):
+                    raise ASTTranspileError("Set iteration order or mutation requires Python execution")
+            else:
+                for _sub_nd in ast.walk(node.iter):
+                    if isinstance(_sub_nd, ast.Call) and isinstance(_sub_nd.func, ast.Name) and _sub_nd.func.id in ("enumerate", "zip", "reversed"):
+                        for _sa in _sub_nd.args:
+                            if self._is_set_iter_target(_sa) is not None:
+                                raise ASTTranspileError("Set iteration order requires Python execution")
             if id(node) in self.dp_swap_loops:
                 dst_v, src_v = self.dp_swap_loops[id(node)]
                 if self.dp_ptr_base is not None and dst_v in self.dp_ptr_slots and src_v in self.dp_ptr_slots:
@@ -16587,7 +16714,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         return f"_py_set_remove({s_expr}, {kc})"
                     if recv_t and recv_t.startswith("List[") and recv_t.endswith("]"):
                         elt_t = recv_t[5:-1]
-                        if elt_t not in ("Int", "Float64", "Bool", "String", "_PyStr"):
+                        if elt_t not in ("Int", "Float64", "Bool", "String"):
                             raise ASTTranspileError(f"list.remove() unsupported element type '{elt_t}'")
                         vt = self._infer_expr_mojo_type(node.args[0])
                         vc = self.visit_expr(node.args[0])
