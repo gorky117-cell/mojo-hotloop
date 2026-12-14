@@ -311,15 +311,31 @@ def test_ternary_native_and_set_remains_safe_fallback(subject, tmp_path):
     finally:
         sys.modules.pop(path.stem,None)
 
+    # Alpha.27 promotion: local non-escaping set literals lower cleanly
+    pos_set_dir=tmp_path/"set_pos_sub"
+    pos_set_dir.mkdir()
+    pos_set_path=pos_set_dir/"local_set_owner.py"
+    pos_set_path.write_text("from hotloop import hotloop\n@hotloop\ndef local_set_owner(x: str) -> int:\n    return len({x})\n")
+    ok_pos,diag_pos,_=MojoBackend().build_ast(pos_set_path)
+    assert ok_pos,diag_pos
+    pos_mod=load(pos_set_path,pos_set_path.stem)
+    try:
+        assert pos_mod.local_set_owner("abc")==1
+        assert pos_mod.local_set_owner._last_backend=="native"
+        assert hotloop(strict=True)(pos_mod.local_set_owner._original)("abc")==1
+    finally:
+        sys.modules.pop(pos_set_path.stem,None)
+
+    # Escaping/returned set literals and comprehensions remain safe fallbacks
     bad_dir=tmp_path/"set_sub"
     bad_dir.mkdir()
     bad_path=bad_dir/"unsupported_set_owner.py"
-    bad_path.write_text("from hotloop import hotloop\n@hotloop\ndef set_owner(x: str) -> int:\n    return len({x})\n")
+    bad_path.write_text("from hotloop import hotloop\n@hotloop\ndef set_owner(x: str) -> set[str]:\n    return {x}\n")
     ok_bad,_,_=MojoBackend().build_ast(bad_path)
     assert not ok_bad
     bad_mod=load(bad_path,bad_path.stem)
     try:
-        assert bad_mod.set_owner("abc")==1
+        assert bad_mod.set_owner("abc")=={"abc"}
         assert bad_mod.set_owner._last_backend=="python_fallback"
         with pytest.raises(HotloopNativeExecutionError):
             hotloop(strict=True)(bad_mod.set_owner._original)("abc")
