@@ -8079,6 +8079,26 @@ class MojoASTTranspiler:
             return -v if isinstance(expr.op, ast.USub) else v
         return None
 
+    def _expr_mixes_numeric_types(self, expr: Optional[ast.expr]) -> bool:
+        if expr is None:
+            return False
+        for sub in _opt_analysis.fast_walk(expr):
+            if isinstance(sub, ast.IfExp):
+                bt = self._normalize_list_elem_type(self._infer_expr_mojo_type(sub.body))
+                et = self._normalize_list_elem_type(self._infer_expr_mojo_type(sub.orelse))
+                if bt != et and {bt, et} <= {"Int", "Bool", "Float64"}:
+                    return True
+        return False
+
+    def _dict_val_expr_f64_safe(self, expr: ast.expr) -> bool:
+        t_v = self._normalize_list_elem_type(self._infer_expr_mojo_type(expr))
+        if t_v in ("Int", "Bool"):
+            cval = self._const_int_for_dict(expr)
+            return cval is not None and abs(cval) <= (1 << 53)
+        if isinstance(expr, ast.IfExp):
+            return self._dict_val_expr_f64_safe(expr.body) and self._dict_val_expr_f64_safe(expr.orelse)
+        return t_v == "Float64" and not self._expr_mixes_numeric_types(expr)
+
     def _is_dict_cross_type_safe(
         self,
         dict_node: ast.Dict,
@@ -8093,9 +8113,8 @@ class MojoASTTranspiler:
         # Value promotion into Float64 must never lose precision (>2**53) or accept non-constant ints
         if vt == "Float64":
             for v_n, t_v in zip(dict_node.values, vts):
-                if t_v in ("Int", "Bool"):
-                    cval = self._const_int_for_dict(v_n)
-                    if cval is None or abs(cval) > (1 << 53):
+                if t_v in ("Int", "Bool") or self._expr_mixes_numeric_types(v_n):
+                    if not self._dict_val_expr_f64_safe(v_n):
                         return False
         pmap = self._cur_func_parents or _opt_analysis.fast_walk_with_parents(fn_def)[1]
         d_par = pmap.get(id(dict_node))
@@ -8105,9 +8124,11 @@ class MojoASTTranspiler:
         elif isinstance(d_par, ast.AnnAssign) and isinstance(d_par.target, ast.Name):
             d_var = d_par.target.id
 
-        k_mixed = any(t == "Bool" for t in kts)
-        v_mixed = (vt == "Int" and any(t == "Bool" for t in vts)) or (
-            vt == "Float64" and any(t in ("Int", "Bool") for t in vts)
+        k_mixed = any(t == "Bool" for t in kts) or any(self._expr_mixes_numeric_types(k_n) for k_n in dict_node.keys)
+        v_mixed = (
+            (vt == "Int" and any(t == "Bool" for t in vts))
+            or (vt == "Float64" and any(t in ("Int", "Bool") for t in vts))
+            or any(self._expr_mixes_numeric_types(v_n) for v_n in dict_node.values)
         )
         if k_mixed:
             if any(self._const_int_for_dict(k_n) is None for k_n in dict_node.keys):
@@ -8130,10 +8151,14 @@ class MojoASTTranspiler:
         def _val_read_safe(read_node: ast.AST) -> bool:
             rp = pmap.get(id(read_node))
             if isinstance(rp, ast.AugAssign) and rp.value is read_node and isinstance(rp.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
-                if vt == "Float64" and isinstance(rp.target, ast.Name) and _is_f64_var(rp.target.id):
-                    return True
-                if vt == "Int" and isinstance(rp.target, ast.Name) and _is_int_or_f64_var(rp.target.id):
-                    return True
+                if isinstance(rp.target, ast.Name):
+                    if isinstance(rp.op, ast.Div):
+                        if _is_f64_var(rp.target.id):
+                            return True
+                    elif vt == "Float64" and _is_f64_var(rp.target.id):
+                        return True
+                    elif vt == "Int" and _is_int_or_f64_var(rp.target.id):
+                        return True
             if isinstance(rp, ast.BinOp) and isinstance(rp.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
                 other = rp.right if rp.left is read_node else rp.left
                 ot = self._normalize_list_elem_type(self._infer_expr_mojo_type(other))
@@ -8170,7 +8195,17 @@ class MojoASTTranspiler:
                     sub_par = pmap.get(id(par))
                     if isinstance(sub_par, ast.Delete):
                         continue
-                    if isinstance(sub_par, ast.Assign) and par in sub_par.targets:
+                    if isinstance(sub_par, ast.Assign) and len(sub_par.targets) == 1 and sub_par.targets[0] is par:
+                        if v_mixed:
+                            sv_t = self._normalize_list_elem_type(self._infer_expr_mojo_type(sub_par.value))
+                            if vt == "Int":
+                                if sv_t not in ("Int", "Bool") or self._expr_mixes_numeric_types(sub_par.value):
+                                    return False
+                            elif vt == "Float64":
+                                if not self._dict_val_expr_f64_safe(sub_par.value):
+                                    return False
+                            elif sv_t != vt:
+                                return False
                         continue
                     if v_mixed and not _val_read_safe(par):
                         return False
@@ -8311,9 +8346,13 @@ class MojoASTTranspiler:
                 vt = "String"
             else:
                 return None
-            k_mixed = any(t == "Bool" for t in kts)
-            v_mixed = (vt == "Int" and any(t == "Bool" for t in vts)) or (
-                vt == "Float64" and any(t in ("Int", "Bool") for t in vts)
+            k_mixed = any(t == "Bool" for t in kts) or any(
+                self._expr_mixes_numeric_types(k) for k in node.keys if k is not None
+            )
+            v_mixed = (
+                (vt == "Int" and any(t == "Bool" for t in vts))
+                or (vt == "Float64" and any(t in ("Int", "Bool") for t in vts))
+                or any(self._expr_mixes_numeric_types(v) for v in node.values)
             )
             if (k_mixed or v_mixed) and not self._is_dict_cross_type_safe(node, kt, kts, vt, vts):
                 return None
@@ -8338,14 +8377,15 @@ class MojoASTTranspiler:
                 return "Set[String]"
             return None
         if isinstance(node, ast.DictComp):
-            kt = self._with_comp_type_bindings(
-                node.generators,
-                lambda: self._normalize_list_elem_type(self._infer_expr_mojo_type(node.key)),
-            )
-            vt = self._with_comp_type_bindings(
-                node.generators,
-                lambda: self._normalize_list_elem_type(self._infer_expr_mojo_type(node.value)),
-            )
+            def _dc_info():
+                k_t = self._normalize_list_elem_type(self._infer_expr_mojo_type(node.key))
+                v_t = self._normalize_list_elem_type(self._infer_expr_mojo_type(node.value))
+                k_mix = self._expr_mixes_numeric_types(node.key)
+                v_mix = self._expr_mixes_numeric_types(node.value)
+                return k_t, v_t, k_mix, v_mix
+            kt, vt, dc_kmix, dc_vmix = self._with_comp_type_bindings(node.generators, _dc_info)
+            if dc_kmix or dc_vmix:
+                return None
             if kt in ("Int", "String") and vt in ("Int", "Float64", "Bool", "String"):
                 return f"Dict[{kt}, {vt}]"
             return None
@@ -14495,6 +14535,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     arr_expr = self.visit_expr(target.value)
                     kc = self._coerce_dict_key(target.slice, d_km)
                     vt = self._infer_expr_mojo_type(node.value)
+                    if d_vm == "Int" and vt == "Float64":
+                        raise ASTTranspileError("Storing float into dict[K, int] requires Python fallback")
                     val_code = self.visit_expr(node.value)
                     v_bind = self._coerce_typed_val(val_code, vt, d_vm)
                     if val_code in self._owned_tmps and v_bind == val_code:
@@ -14778,6 +14820,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 if kv is not None:
                     d_km, d_vm = kv
                     arr_expr = self.visit_expr(node.target.value)
+                    if d_vm == "Int" and (isinstance(node.op, ast.Div) or self._infer_expr_mojo_type(node.value) == "Float64"):
+                        raise ASTTranspileError("Division or float update on dict[K, int] requires Python fallback")
                     if d_vm == "Int" and isinstance(node.op, (ast.Add, ast.Sub)) and self._infer_expr_mojo_type(node.value) in ("Int", "Bool"):
                         kc_r = self._coerce_dict_key(node.target.slice, d_km, own=False)
                         vt_r = self._infer_expr_mojo_type(node.value)
