@@ -244,7 +244,7 @@ class ReturnOrigin:
                     if self.types.get(dn, "").startswith("dict[") or self.types.get(dn, "").startswith("Dict["):
                         self.sources.setdefault(dn, set()).update(self.origins(node.value))
                 if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                        and node.func.attr == "append" and isinstance(node.func.value, ast.Name)):
+                        and node.func.attr in ("append", "add", "insert", "extend", "update") and isinstance(node.func.value, ast.Name)):
                     self.sources.setdefault(node.func.value.id, set()).update(
                         set().union(*(self.origins(arg) for arg in node.args)))
                 if (isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name)
@@ -615,6 +615,8 @@ class ReturnOrigin:
                 elem_t = it_t[5:-1]
             elif it_t and it_t.startswith(("dict[", "Dict[")) and it_t.endswith("]") and "," in it_t:
                 elem_t = it_t[5:-1].split(",", 1)[0].strip()
+            elif it_t and it_t.startswith(("set[", "Set[")) and it_t.endswith("]"):
+                elem_t = it_t[4:-1].strip()
             else:
                 elem_t = None
             return ("scalar", self.origins(it), elem_t)
@@ -707,6 +709,24 @@ class ReturnOrigin:
             if kt and vt:
                 return f"dict[{kt}, {vt}]"
         if isinstance(node,ast.Call) and isinstance(node.func,ast.Name):
+            if node.func.id == "set" and len(node.args) == 1 and not node.keywords:
+                arg0 = node.args[0]
+                if isinstance(arg0, ast.GeneratorExp):
+                    et = self._with_comp_generators(arg0.generators, lambda: self.expression_type(arg0.elt))
+                else:
+                    at = self.expression_type(arg0)
+                    if at == "str":
+                        et = "str"
+                    elif at and at.startswith("list[") and at.endswith("]"):
+                        et = at[5:-1].strip()
+                    elif at and at.startswith(("set[", "Set[")) and at.endswith("]"):
+                        et = at[4:-1].strip()
+                    elif isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Name) and arg0.func.id == "range":
+                        et = "int"
+                    else:
+                        et = None
+                if et in ("int", "str"):
+                    return f"set[{et}]"
             if node.func.id in ("str","int","float","bool"): return node.func.id
             if node.func.id in ("len","ord"): return "int"
             if node.func.id in ("any","all"): return "bool"
@@ -1196,6 +1216,10 @@ class ReturnOrigin:
             return "dict returns require Python execution"
         if any(ast.unparse(a.annotation).startswith(("dict[", "Dict[")) for a in self.fn.args.args if a.annotation):
             return "dict arguments require Python execution"
+        if ast.unparse(self.fn.returns).startswith(("set[", "Set[")):
+            return "set returns require Python execution"
+        if any(ast.unparse(a.annotation).startswith(("set[", "Set[")) for a in self.fn.args.args if a.annotation):
+            return "set arguments require Python execution"
         if ast.unparse(self.fn.returns).startswith("list["):
             canonical = self.layout.canonical_tokens
             if any(token not in canonical for token in self.returned):

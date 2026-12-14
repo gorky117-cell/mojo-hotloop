@@ -141,6 +141,18 @@ def parse_local_dict_type(node: Optional[ast.AST]) -> Optional[Tuple[str, str, s
                 return f"Dict[{k_mj}, {v_mj}]", k_mj, v_mj
     return None
 
+
+def parse_local_set_type(node: Optional[ast.AST]) -> Optional[Tuple[str, str, str]]:
+    """Parse local-only typed set annotation (`set[int|str]`)."""
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in ("set", "Set"):
+        try:
+            k_py, k_mj, k_el = parse_type_annotation(node.slice)
+        except ASTTranspileError:
+            return None
+        if k_el is None and k_py in ("int", "str"):
+            return f"Set[{k_mj}]", k_mj, f"Dict[{k_mj}, UInt8]"
+    return None
+
 CHECKED_HELPERS_MOJO = """# Checked Arithmetic and Error Signaling Helpers (Mojo 1.2.0)
 @no_inline
 def _raise_int_err(msg: StringLiteral) raises -> Int:
@@ -5595,6 +5607,73 @@ def _py_list_extend[T: Copyable & Movable](mut xs: List[T], other: List[T]):
     xs.extend(other.copy())
 
 @always_inline
+def _py_set_add[K: KeyElement & Copyable & Deinitable](mut s: Dict[K, UInt8], k: K):
+    s[k.copy()] = 1
+
+@always_inline
+def _py_set_discard[K: KeyElement & Deinitable](mut s: Dict[K, UInt8], k: K):
+    try:
+        _ = s.pop(k)
+    except:
+        pass
+
+@always_inline
+def _py_set_remove[K: KeyElement & Deinitable](mut s: Dict[K, UInt8], k: K) raises:
+    try:
+        _ = s.pop(k)
+    except:
+        _raise_key_err("HOTLOOP_KEY_ERROR: key not found in set")
+
+@always_inline
+def _py_set_update[K: KeyElement & Copyable & Deinitable](mut s: Dict[K, UInt8], other: Dict[K, UInt8]):
+    for e in other.keys():
+        s[e.copy()] = 1
+
+@always_inline
+def _py_set_to_list[K: KeyElement & Copyable & Deinitable](s: Dict[K, UInt8]) -> List[K]:
+    var out = List[K](capacity=len(s))
+    for e in s.keys():
+        out.append(e.copy())
+    return out^
+
+@always_inline
+def _py_list_insert[T: Copyable & Movable & Deinitable](mut xs: List[T], idx_in: Int, val: T):
+    var n = len(xs)
+    var idx = idx_in
+    if idx < 0:
+        idx += n
+    if idx < 0:
+        idx = 0
+    elif idx > n:
+        idx = n
+    xs.append(val.copy())
+    var k = n
+    while k > idx:
+        xs[k] = xs[k - 1].copy()
+        k -= 1
+    xs[idx] = val.copy()
+
+@always_inline
+def _py_list_remove_eq[T: Equatable & Copyable & Movable & Deinitable](mut xs: List[T], val: T) raises:
+    var n = len(xs)
+    for i in range(n):
+        if xs[i] == val:
+            _ = xs.pop(i)
+            return
+    raise Error("HOTLOOP_VALUE_ERROR: list.remove(x): x not in list")
+
+@always_inline
+def _py_list_remove_float(mut xs: List[Float64], val: Float64) raises:
+    if val != val:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: NaN identity check requires Python")
+    var n = len(xs)
+    for i in range(n):
+        if xs[i] == val:
+            _ = xs.pop(i)
+            return
+    raise Error("HOTLOOP_VALUE_ERROR: list.remove(x): x not in list")
+
+@always_inline
 def _py_list_pop[T: Copyable & Movable](mut xs: List[T], has_idx: Bool, idx_in: Int) raises -> T:
     var n = len(xs)
     if n == 0:
@@ -6489,6 +6568,8 @@ def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> boo
                     if parent.func.id == "sum" and len(parent.args) <= 2 and not parent.keywords:
                         continue
                     if parent.func.id == "sorted" and len(parent.args) == 1 and all(kw.arg == "reverse" or (kw.arg == "key" and isinstance(kw.value, ast.Constant) and kw.value.value is None) for kw in parent.keywords):
+                        continue
+                    if parent.func.id == "set" and len(parent.args) == 1 and not parent.keywords:
                         continue
                     if (
                         parent.func.id in ("min", "max")
@@ -7668,6 +7749,22 @@ class MojoASTTranspiler:
             return k_t, v_t
         return None
 
+    @staticmethod
+    def _parse_set_mojo_k(mojo_t: Optional[str]) -> Optional[str]:
+        if mojo_t == "Set[Int]":
+            return "Int"
+        if mojo_t == "Set[String]":
+            return "String"
+        return None
+
+    @staticmethod
+    def _mojo_decl_type(mojo_t: str) -> str:
+        if mojo_t == "Set[Int]":
+            return "Dict[Int, UInt8]"
+        if mojo_t == "Set[String]":
+            return "Dict[String, UInt8]"
+        return mojo_t
+
     def _coerce_dict_key(self, key_node: ast.expr, k_mj: str, own: bool = True) -> str:
         kt = self._infer_expr_mojo_type(key_node)
         kc = self.visit_expr(key_node)
@@ -7699,6 +7796,9 @@ class MojoASTTranspiler:
             kv = self._parse_dict_mojo_kv(dt)
             if kv is not None:
                 return "keys", iter_node, kv[0], kv[1]
+            sk = self._parse_set_mojo_k(dt)
+            if sk is not None:
+                return "keys", iter_node, sk, "UInt8"
         return None
 
     @staticmethod
@@ -7812,6 +7912,9 @@ class MojoASTTranspiler:
             return "_StrView"
         if iter_t and iter_t.startswith("List[") and iter_t.endswith("]"):
             return iter_t[5:-1]
+        sk_t = self._parse_set_mojo_k(iter_t)
+        if sk_t is not None:
+            return sk_t
         d_iter = self._analyze_dict_iter(iter_node)
         if d_iter is not None:
             dkind, _, k_t, v_t = d_iter
@@ -7953,6 +8056,15 @@ class MojoASTTranspiler:
                     return "Float64"
                 if fn_id in ("str", "chr", "hex", "bin", "oct"):
                     return "String"
+                if fn_id == "set" and len(node.args) == 1 and not node.keywords:
+                    a0 = node.args[0]
+                    if isinstance(a0, ast.GeneratorExp):
+                        et = self._with_comp_type_bindings(a0.generators, lambda: self._normalize_list_elem_type(self._infer_expr_mojo_type(a0.elt)))
+                    else:
+                        et = self._normalize_list_elem_type(self._iter_elem_mojo_type(a0, self._infer_expr_mojo_type(a0)))
+                    if et in ("Int", "String"):
+                        return f"Set[{et}]"
+                    return None
                 if fn_id == "divmod":
                     return "Tuple[Int, Int]"
                 if fn_id == "pow" and len(node.args) == 2 and not node.keywords:
@@ -8000,8 +8112,10 @@ class MojoASTTranspiler:
                     if isinstance(a0, ast.GeneratorExp):
                         et = self._normalize_list_elem_type(st)
                         return f"List[{et}]" if et else None
-                    if st in ("String", "_PyStr", "_ByteSpan", "_StrView", "List[_PyStr]", "_PyListStrView"):
+                    if st in ("String", "_PyStr", "_ByteSpan", "_StrView", "List[_PyStr]", "_PyListStrView", "Set[String]"):
                         return "List[String]"
+                    if st == "Set[Int]":
+                        return "List[Int]"
                     return st
                 if fn_id in self.return_origins and self.return_origins[fn_id].fn.returns is not None:
                     return parse_type_annotation(self.return_origins[fn_id].fn.returns)[1]
@@ -10423,7 +10537,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     if isinstance(tgt, ast.Name) and val is not None:
                         vn = tgt.id
                         if isinstance(node, ast.AnnAssign):
-                            if parse_local_dict_type(node.annotation) is not None:
+                            if parse_local_dict_type(node.annotation) is not None or parse_local_set_type(node.annotation) is not None:
                                 continue
                             _, mt, _ = parse_type_annotation(node.annotation)
                             if mt != "String":
@@ -10450,7 +10564,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
                         tgt_n, val_ex = st.targets[0].id, st.value
                     elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
-                        if parse_local_dict_type(st.annotation) is None and parse_type_annotation(st.annotation)[1] == "List[String]":
+                        if parse_local_dict_type(st.annotation) is None and parse_local_set_type(st.annotation) is None and parse_type_annotation(st.annotation)[1] == "List[String]":
                             tgt_n, val_ex = st.target.id, st.value
                     if (
                         tgt_n is None
@@ -10605,7 +10719,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 if vn in sv_vars or vn in self.strview_split_lists or def_count.get(vn, 0) != 1:
                     continue
                 if isinstance(node, ast.AnnAssign):
-                    if parse_local_dict_type(node.annotation) is not None or parse_type_annotation(node.annotation)[1] != "String":
+                    if parse_local_dict_type(node.annotation) is not None or parse_local_set_type(node.annotation) is not None or parse_type_annotation(node.annotation)[1] != "String":
                         continue
                 if (
                     isinstance(val, ast.Call)
@@ -11747,6 +11861,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             self._pre_stmt_lines.append(f"{ind}var {res_v}: {dt_str} = {dt_str}()")
             self._owned_tmps.add(res_v)
             self.var_types[res_v] = dt_str
+        elif kind == "set_from_iter":
+            st_str = acc_type or "Set[Int]"
+            decl_s = self._mojo_decl_type(st_str)
+            self._pre_stmt_lines.append(f"{ind}var {res_v}: {decl_s} = {decl_s}()")
+            self._owned_tmps.add(res_v)
+            self.var_types[res_v] = st_str
         elif kind in ("any", "all"):
             init_b = "False" if kind == "any" else "True"
             self._pre_stmt_lines.append(f"{ind}var {res_v}: Bool = {init_b}")
@@ -12042,6 +12162,17 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         else:
                             v_bind = v_coerced
                         self._pre_stmt_lines.append(f"{cur_ind}{res_v}[{k_bind}] = {v_bind}")
+                    elif kind == "set_from_iter":
+                        k_mj = self._parse_set_mojo_k(acc_type) or "Int"
+                        k_mt = self._infer_expr_mojo_type(elt_node)
+                        k_coerced = self._coerce_typed_val(elt_code, k_mt, k_mj)
+                        if elt_code in self._owned_tmps and k_coerced == elt_code:
+                            k_bind = f"{k_coerced}^"
+                        elif k_mj == "String" and isinstance(elt_node, ast.Name) and k_mt == "String":
+                            k_bind = f"{k_coerced}.copy()"
+                        else:
+                            k_bind = k_coerced
+                        self._pre_stmt_lines.append(f"{cur_ind}{res_v}[{k_bind}] = 1")
                     elif kind == "any":
                         self._pre_stmt_lines.append(f"{cur_ind}if _py_bool({elt_code}):")
                         self._pre_stmt_lines.append(f"{cur_ind}    {res_v} = True")
@@ -12434,7 +12565,16 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 self.var_types[temp]=typ or "String"
                 replacement.value=ast.Name(id=temp,ctx=ast.Load())
             return "\n".join([*lines,self._visit_stmt(replacement)])
-        if isinstance(node,ast.Return) or (tracked and not isinstance(node,ast.AugAssign)):
+        _is_ann_empty_coll = (
+            isinstance(node, ast.AnnAssign)
+            and (parse_local_dict_type(node.annotation) is not None or parse_local_set_type(node.annotation) is not None)
+            and (
+                node.value is None
+                or (isinstance(node.value, ast.Dict) and not node.value.keys)
+                or (isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) and node.value.func.id == "set" and not node.value.args and not node.value.keywords)
+            )
+        )
+        if isinstance(node,ast.Return) or (tracked and not isinstance(node,ast.AugAssign) and not _is_ann_empty_coll):
             value=node.value
             if value is None:
                 raise ASTTranspileError("Unproven annotation-only/empty return")
@@ -13418,6 +13558,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     ind = self.indent()
                     return f"{ind}var {rv} = {pval}\n{ind}_ = {self.dp_ptr_pool}\n{ind}return {rv}"
                 return f"{self.indent()}return {pval}"
+            if self._parse_set_mojo_k(self._infer_expr_mojo_type(node.value)) is not None:
+                raise ASTTranspileError("Local sets cannot escape via return")
             if val in self._owned_tmps:
                 return f"{self.indent()}return {val}^"
             if self.ret_mojo_type == "String" and isinstance(node.value, ast.Name) and self.var_types.get(node.value.id) == "_ByteBuf":
@@ -13468,6 +13610,35 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             v_bind = f"{v_bind}.copy()"
                         lines_d.append(f"{ind}{var_name}[{kc}] = {v_bind}")
                     return "\n".join(lines_d)
+                expr_code = self.visit_expr(node.value)
+                mv = "^" if expr_code in self._owned_tmps else ".copy()"
+                return f"{decl_pfx}{expr_code}{mv}"
+            local_set = parse_local_set_type(node.annotation)
+            if local_set is not None:
+                set_vt, _, decl_set_t = local_set
+                self.var_types[var_name] = set_vt
+                is_declared = any(var_name in s for s in self.scopes)
+                ind = self.indent()
+                if not is_declared:
+                    self.scopes[-1].add(var_name)
+                    decl_pfx = f"{ind}var {var_name}: {decl_set_t} = "
+                else:
+                    decl_pfx = f"{ind}{var_name} = "
+                if node.value is None:
+                    if not is_declared:
+                        return f"{ind}var {var_name}: {decl_set_t}"
+                    return f"{ind}{var_name} = {decl_set_t}()"
+                if (
+                    isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)
+                    and node.value.func.id == "set"
+                    and not node.value.args
+                    and not node.value.keywords
+                ):
+                    return f"{decl_pfx}{decl_set_t}()"
+                val_t = self._infer_expr_mojo_type(node.value)
+                if val_t != set_vt:
+                    raise ASTTranspileError(f"Set assignment type mismatch: expected {set_vt}, got {val_t}")
                 expr_code = self.visit_expr(node.value)
                 mv = "^" if expr_code in self._owned_tmps else ".copy()"
                 return f"{decl_pfx}{expr_code}{mv}"
@@ -14066,6 +14237,16 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     if not is_declared:
                         self.var_types[var_name] = dt
                         inferred_annot = f": {dt}"
+                elif isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) and node.value.func.id == "set":
+                    st_vt = self._infer_expr_mojo_type(node.value)
+                    if not st_vt:
+                        raise ASTTranspileError("Empty set() requires type annotation (e.g. s: set[int] = set())")
+                    expr_code = self.visit_expr(node.value)
+                    if expr_code in self._owned_tmps:
+                        expr_code = f"{expr_code}^"
+                    if not is_declared:
+                        self.var_types[var_name] = st_vt
+                        inferred_annot = f": {self._mojo_decl_type(st_vt)}"
                 elif isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                     self.var_types.setdefault(var_name, "String")
                     if node.value.value == "":
@@ -14118,7 +14299,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         norm_mt = "String" if inferred_mt in ("_PyStr", "_StrView", "_ByteSpan") else inferred_mt
                         if var_name not in self.var_types:
                             self.var_types[var_name] = norm_mt
-                            inferred_annot = f": {norm_mt}"
+                            inferred_annot = f": {self._mojo_decl_type(norm_mt)}"
                     expr_code = self.visit_expr(node.value)
                     if expr_code in self._owned_tmps:
                         expr_code = f"{expr_code}^"
@@ -15604,7 +15785,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             raise ASTTranspileError("Incompatible element type in literal membership test")
                     return _wrap_in_res(f"({' or '.join(disj)})")
 
-                # 4a. Typed dict key membership: k in d / k in d.keys()
+                # 4a. Typed dict/set key membership: k in d / k in d.keys() / k in s
+                sk_m = self._parse_set_mojo_k(rhs_t)
+                if sk_m is not None:
+                    kc = self._coerce_dict_key(lhs_n, sk_m, own=False)
+                    rhs_code = self.visit_expr(rhs_n)
+                    return _wrap_in_res(f"({kc} in {rhs_code})")
                 kv_d = self._parse_dict_mojo_kv(rhs_t)
                 if kv_d is not None:
                     d_km, _ = kv_d
@@ -15732,6 +15918,15 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     dc_l = self.visit_expr(node.left)
                     dc_r = self.visit_expr(node.comparators[0])
                     eq_s = f"_py_dict_eq({dc_l}, {dc_r})"
+                    return f"(not {eq_s})" if isinstance(node.ops[0], ast.NotEq) else eq_s
+                sk_l = self._parse_set_mojo_k(lt_cmp)
+                sk_r = self._parse_set_mojo_k(rt_cmp)
+                if sk_l is not None or sk_r is not None:
+                    if sk_l != sk_r:
+                        raise ASTTranspileError("Cross-type set comparison requires Python")
+                    sc_l = self.visit_expr(node.left)
+                    sc_r = self.visit_expr(node.comparators[0])
+                    eq_s = f"_py_dict_eq({sc_l}, {sc_r})"
                     return f"(not {eq_s})" if isinstance(node.ops[0], ast.NotEq) else eq_s
 
             def _cmp_expr(n: ast.expr) -> str:
@@ -16034,7 +16229,24 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         return f"_py_sorted_pystr({src_c}, {rev_expr})"
                     if src_t == "_PyListStrView":
                         return f"_py_sorted_strview({src_c}, {rev_expr})"
+                    if src_t == "Set[Int]":
+                        return f"_py_sorted_int(_py_set_to_list({src_c}), {rev_expr})"
+                    if src_t == "Set[String]":
+                        return f"_py_sorted_str(_py_set_to_list({src_c}), {rev_expr})"
                     raise ASTTranspileError(f"Unsupported iterable type '{src_t}' in sorted()")
+                if fn_name == "set":
+                    if node.keywords or len(node.args) != 1:
+                        raise ASTTranspileError("set() call outside annotation requires 1 positional iterable argument")
+                    s_vt = self._infer_expr_mojo_type(node)
+                    sk_it = self._parse_set_mojo_k(s_vt)
+                    if sk_it is None:
+                        raise ASTTranspileError("Unsupported iterable element type for set()")
+                    src_s = node.args[0]
+                    if isinstance(src_s, ast.GeneratorExp):
+                        return self._emit_iter_lowered("set_from_iter", src_s.generators, src_s.elt, acc_type=s_vt)
+                    v_el = self._next_tmp("_set_el")
+                    comp_s = ast.comprehension(target=ast.Name(id=v_el, ctx=ast.Store()), iter=src_s, ifs=[], is_async=0)
+                    return self._emit_iter_lowered("set_from_iter", [comp_s], ast.Name(id=v_el, ctx=ast.Load()), acc_type=s_vt)
                 args = [self.visit_expr(a) for a in node.args]
                 if fn_name == "len":
                     if len(node.args) == 1:
@@ -16327,9 +16539,78 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     dc = self.visit_expr(node.args[1])
                     db = self._coerce_typed_val(dc, dt, d_vm)
                     return f"_py_dict_setdefault({d_expr}, {kc}, {db})"
+                elif node.func.attr == "add":
+                    _reject_param_mutation("add")
+                    recv_t = self._infer_expr_mojo_type(node.func.value)
+                    sk = self._parse_set_mojo_k(recv_t)
+                    if sk is None or node.keywords or len(node.args) != 1:
+                        raise ASTTranspileError("set.add() expects local typed set and 1 positional argument")
+                    s_expr = self.visit_expr(node.func.value)
+                    kc = self._coerce_dict_key(node.args[0], sk, own=False)
+                    return f"_py_set_add({s_expr}, {kc})"
+                elif node.func.attr == "discard":
+                    _reject_param_mutation("discard")
+                    recv_t = self._infer_expr_mojo_type(node.func.value)
+                    sk = self._parse_set_mojo_k(recv_t)
+                    if sk is None or node.keywords or len(node.args) != 1:
+                        raise ASTTranspileError("set.discard() expects local typed set and 1 positional argument")
+                    s_expr = self.visit_expr(node.func.value)
+                    kc = self._coerce_dict_key(node.args[0], sk, own=False)
+                    return f"_py_set_discard({s_expr}, {kc})"
+                elif node.func.attr == "insert":
+                    _reject_param_mutation("insert")
+                    recv_t = self._infer_expr_mojo_type(node.func.value)
+                    if not (recv_t and recv_t.startswith("List[") and recv_t.endswith("]")):
+                        raise ASTTranspileError("list.insert() requires local typed list")
+                    if node.keywords or len(node.args) != 2:
+                        raise ASTTranspileError("list.insert() expects 2 positional arguments (index, object)")
+                    idx_t = self._infer_expr_mojo_type(node.args[0])
+                    if idx_t not in ("Int", "Bool"):
+                        raise ASTTranspileError("list.insert() index must be int")
+                    idx_c = self.visit_expr(node.args[0])
+                    idx_v = f"(1 if {idx_c} else 0)" if idx_t == "Bool" else idx_c
+                    elt_t = recv_t[5:-1]
+                    vt = self._infer_expr_mojo_type(node.args[1])
+                    vc = self.visit_expr(node.args[1])
+                    vb = self._coerce_typed_val(vc, vt, elt_t)
+                    obj = self.visit_expr(node.func.value)
+                    return f"_py_list_insert({obj}, {idx_v}, {vb})"
+                elif node.func.attr == "remove":
+                    _reject_param_mutation("remove")
+                    recv_t = self._infer_expr_mojo_type(node.func.value)
+                    if node.keywords or len(node.args) != 1:
+                        raise ASTTranspileError("remove() expects 1 positional argument")
+                    sk = self._parse_set_mojo_k(recv_t)
+                    if sk is not None:
+                        s_expr = self.visit_expr(node.func.value)
+                        kc = self._coerce_dict_key(node.args[0], sk, own=False)
+                        return f"_py_set_remove({s_expr}, {kc})"
+                    if recv_t and recv_t.startswith("List[") and recv_t.endswith("]"):
+                        elt_t = recv_t[5:-1]
+                        if elt_t not in ("Int", "Float64", "Bool", "String", "_PyStr"):
+                            raise ASTTranspileError(f"list.remove() unsupported element type '{elt_t}'")
+                        vt = self._infer_expr_mojo_type(node.args[0])
+                        vc = self.visit_expr(node.args[0])
+                        obj = self.visit_expr(node.func.value)
+                        if elt_t == "Float64":
+                            vb = self._coerce_typed_val(vc, vt, "Float64")
+                            return f"_py_list_remove_float({obj}, {vb})"
+                        vb = self._coerce_typed_val(vc, vt, elt_t)
+                        return f"_py_list_remove_eq({obj}, {vb})"
+                    raise ASTTranspileError(f"Unsupported .remove() receiver type '{recv_t}'")
                 elif node.func.attr == "update":
                     _reject_param_mutation("update")
                     recv_t = self._infer_expr_mojo_type(node.func.value)
+                    sk = self._parse_set_mojo_k(recv_t)
+                    if sk is not None:
+                        if node.keywords or len(node.args) != 1:
+                            raise ASTTranspileError("set.update() expects 1 positional set argument")
+                        other_t = self._infer_expr_mojo_type(node.args[0])
+                        if other_t != recv_t:
+                            raise ASTTranspileError("set.update() requires matching typed set")
+                        s_expr = self.visit_expr(node.func.value)
+                        other_expr = self.visit_expr(node.args[0])
+                        return f"_py_set_update({s_expr}, {other_expr})"
                     kv = self._parse_dict_mojo_kv(recv_t)
                     if kv is None or node.keywords or len(node.args) != 1:
                         raise ASTTranspileError("dict.update() expects 1 positional typed dict argument")
