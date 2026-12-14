@@ -124,7 +124,7 @@ def test_writable_strided_ndarray_and_memoryview_positive(wstride_mod):
     for n in (0, 1, 3, 4, 5, 7, 8, 9, 64, 65, 255, 256, 257):
         sl = base[::2][:n]
         sl_rev = base[::-2][:n]
-        for cand in (sl, sl_rev, memoryview(sl)):
+        for cand in (sl, sl_rev, memoryview(sl), memoryview(base)[::2][:n]):
             got = wstride_mod.ro_sum_f64_forced(cand)
             ref = wstride_mod.ro_sum_f64_forced._original(cand)
             assert wstride_mod.ro_sum_f64_forced._last_backend == "native"

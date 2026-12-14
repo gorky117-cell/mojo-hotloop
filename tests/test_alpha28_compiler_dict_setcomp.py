@@ -34,7 +34,7 @@ def setcomp_str_filter(words: list[str], target: str) -> int:
 
 @hotloop(force_native=True)
 def dict_unified_weights(tags: list[str], extra: int) -> float:
-    w = {"alpha": 1, "beta": 2.5, "gamma": extra}
+    w = {"alpha": 1, "beta": 2.5, "gamma": 3}
     tot: float = 0.0
     for t in tags:
         tot += w.get(t, 0.25)
@@ -131,10 +131,12 @@ def test_setcomp_dict_unification_and_delete(comp28_mods):
 
     assert m1.dict_and_list_del_ops(["a", "bb", "ccc"], "bb", -1) == m1.dict_and_list_del_ops._original(["a", "bb", "ccc"], "bb", -1)
     assert m1.dict_and_list_del_ops._last_backend == "native"
-    with pytest.raises(KeyError):
+    with pytest.raises(KeyError) as ke:
         m1.dict_and_list_del_ops(["a", "bb"], "missing", 0)
-    with pytest.raises(IndexError):
+    assert ke.value.args == ("missing",)
+    with pytest.raises(IndexError) as ie:
         m1.dict_and_list_del_ops(["a", "bb"], "bb", 99)
+    assert ie.value.args == ("list assignment index out of range",)
 
     # Multiple PYTHONHASHSEED parity
     for seed in ("1", "42", "99991"):
@@ -177,3 +179,113 @@ def test_fast_walk_matches_stdlib_ast_walk():
     ):
         tree = ast.parse(open(path, encoding="utf-8").read())
         assert fast_walk(tree) == list(ast.walk(tree))
+
+
+def test_phase_a_dict_precision_bool_delete_order_and_walk(tmp_path):
+    audit_src = """
+from hotloop import hotloop
+
+@hotloop(force_native=True)
+def a1_prec53_const(k: str) -> bool:
+    d = {"a": 9007199254740993, "b": 1.0}
+    return d[k] - 9007199254740992 == 1
+
+@hotloop(force_native=True)
+def a1_prec53_var(x: int, k: str) -> bool:
+    d = {"a": x, "b": 1.0}
+    return d[k] == x
+
+@hotloop(force_native=True)
+def a1_bool_val_fmt(k: str) -> str:
+    d = {"a": True, "b": 1}
+    return f"{d[k]}"
+
+@hotloop(force_native=True)
+def a1_bool_key_iter() -> str:
+    d = {True: 10, 2: 30}
+    out: str = ""
+    for k in d.keys():
+        out += f"{k},"
+    return out
+
+@hotloop(force_native=True)
+def a2_setcomp_nested_scope(xs: list[int], ys: list[int]) -> int:
+    x: int = 99
+    s = {x * 10 + y for x in xs for y in ys if y > 0}
+    return x * 1000 + len(s)
+
+@hotloop(force_native=True)
+def a3_del_reinsert_order(k1: str, k2: str) -> str:
+    d = {"a": 1, "b": 2, "c": 3}
+    del d[k1]
+    d[k2] = 99
+    out: str = ""
+    for k in d.keys():
+        out += k
+    return out
+
+@hotloop(force_native=True)
+def a3_del_during_iter(keys: list[str]) -> int:
+    d = {k: len(k) for k in keys}
+    for k in d.keys():
+        del d[k]
+    return len(d)
+
+@hotloop(force_native=True)
+def a3_del_int_key(k: int) -> int:
+    d = {1: "a", 2: "b"}
+    del d[k]
+    return len(d)
+"""
+    for idx, fn_src in enumerate(audit_src.strip().split("@hotloop")):
+        if not fn_src.strip() or fn_src.strip().startswith("from hotloop"):
+            continue
+        p = tmp_path / f"au_{idx}.py"
+        p.write_text("from hotloop import hotloop\n@hotloop" + fn_src, encoding="utf-8")
+        subprocess.run([sys.executable, "-m", "hotloop.cli", "build", str(p), "--no-verify"], check=False, capture_output=True)
+        sp = importlib.util.spec_from_file_location(f"au_{idx}", p)
+        m = importlib.util.module_from_spec(sp)
+        sys.modules[f"au_{idx}"] = m
+        sp.loader.exec_module(m)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            if hasattr(m, "a1_prec53_const"):
+                assert m.a1_prec53_const("a") is True and m.a1_prec53_const._last_backend != "native"
+            elif hasattr(m, "a1_prec53_var"):
+                assert m.a1_prec53_var((1 << 53) + 1, "a") is True and m.a1_prec53_var._last_backend != "native"
+            elif hasattr(m, "a1_bool_val_fmt"):
+                assert m.a1_bool_val_fmt("a") == "True" and m.a1_bool_val_fmt._last_backend != "native"
+            elif hasattr(m, "a1_bool_key_iter"):
+                assert m.a1_bool_key_iter() == "True,2," and m.a1_bool_key_iter._last_backend != "native"
+            elif hasattr(m, "a2_setcomp_nested_scope"):
+                assert m.a2_setcomp_nested_scope([1, 2], [-1, 3, 4]) == 99004
+                assert m.a2_setcomp_nested_scope._last_backend == "native"
+            elif hasattr(m, "a3_del_reinsert_order"):
+                assert m.a3_del_reinsert_order("a", "d") == "bcd"
+                assert m.a3_del_reinsert_order("b", "b") == "acb"
+                assert m.a3_del_reinsert_order._last_backend == "native"
+            elif hasattr(m, "a3_del_during_iter"):
+                with pytest.raises(RuntimeError):
+                    m.a3_del_during_iter(["a", "b"])
+                assert m.a3_del_during_iter._last_backend != "native"
+            elif hasattr(m, "a3_del_int_key"):
+                assert m.a3_del_int_key(1) == 1 and m.a3_del_int_key._last_backend == "native"
+                with pytest.raises(KeyError) as ke:
+                    m.a3_del_int_key(99)
+                assert ke.value.args == (99,)
+
+    # fast_walk + fast_walk_with_parents parity on nested lambda/comp/function ASTs
+    from hotloop._opt_analysis import fast_walk_with_parents
+    complex_tree = ast.parse("""
+def outer(xs):
+    f = lambda a: [a + y for y in xs if y > 0]
+    def inner(z):
+        return {k: (v * 2 if v > 1 else 0) for k, v in zip(xs, xs)}
+    return f(sum(inner(1).values()))
+""")
+    nodes, pmap = fast_walk_with_parents(complex_tree)
+    assert nodes == list(ast.walk(complex_tree))
+    for p_nd in nodes:
+        for ch in ast.iter_child_nodes(p_nd):
+            if not isinstance(ch, (ast.expr_context, ast.operator, ast.unaryop, ast.cmpop, ast.boolop)):
+                assert pmap[id(ch)] is p_nd

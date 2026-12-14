@@ -866,6 +866,16 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
             msg = err_str.split("HOTLOOP_INDEX_ERROR: ", 1)[-1]
             raise IndexError(msg) from None
 
+        if "HOTLOOP_KEY_ERROR_INT: " in err_str:
+            target._call_count_native += 1
+            msg = err_str.split("HOTLOOP_KEY_ERROR_INT: ", 1)[-1]
+            raise KeyError(int(msg)) from None
+
+        if "HOTLOOP_KEY_ERROR_STR: " in err_str:
+            target._call_count_native += 1
+            msg = err_str.split("HOTLOOP_KEY_ERROR_STR: ", 1)[-1]
+            raise KeyError(msg) from None
+
         if "HOTLOOP_KEY_ERROR" in err_str:
             target._call_count_native += 1
             msg = err_str.split("HOTLOOP_KEY_ERROR: ", 1)[-1]

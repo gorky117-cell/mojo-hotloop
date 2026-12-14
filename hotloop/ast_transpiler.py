@@ -5535,6 +5535,18 @@ def _py_dict_pop_req[K: KeyElement & Deinitable, V: Copyable](mut d: Dict[K, V],
     return d.pop(k)
 
 @always_inline
+def _py_dict_pop_req_str[V: Copyable](mut d: Dict[String, V], k: String) raises -> V:
+    if k not in d:
+        raise Error("HOTLOOP_KEY_ERROR_STR: " + k)
+    return d.pop(k)
+
+@always_inline
+def _py_dict_pop_req_int[V: Copyable](mut d: Dict[Int, V], k: Int) raises -> V:
+    if k not in d:
+        raise Error("HOTLOOP_KEY_ERROR_INT: " + String(k))
+    return d.pop(k)
+
+@always_inline
 def _py_dict_pop_def[K: KeyElement & Deinitable, V: Copyable](mut d: Dict[K, V], k: K, default_v: V) -> V:
     if k in d:
         try:
@@ -5682,6 +5694,18 @@ def _py_list_remove_float(mut xs: List[Float64], val: Float64) raises:
             _ = xs.pop(i)
             return
     raise Error("HOTLOOP_VALUE_ERROR: list.remove(x): x not in list")
+
+@always_inline
+def _py_list_del[T: Copyable & Deinitable](mut xs: List[T], idx_in: Int) raises:
+    var n = len(xs)
+    if n == 0:
+        raise Error("HOTLOOP_INDEX_ERROR: list assignment index out of range")
+    var idx = idx_in
+    if idx < 0:
+        idx += n
+    if idx < 0 or idx >= n:
+        raise Error("HOTLOOP_INDEX_ERROR: list assignment index out of range")
+    _ = xs.pop(idx)
 
 @always_inline
 def _py_list_pop[T: Copyable & Movable](mut xs: List[T], has_idx: Bool, idx_in: Int) raises -> T:
@@ -6941,6 +6965,8 @@ class MojoASTTranspiler:
         self.slice_list_ret_var: Optional[str] = None
         self.fc_funcs: Dict[str, str] = {}
         self.writable_strided_funcs: Set[str] = set()
+        self._cur_func_def: Optional[ast.FunctionDef] = None
+        self._cur_func_parents: Dict[int, ast.AST] = {}
         self.unicode_ptr_vars: Set[str] = set()
         self.unicode_ord_vars: Set[str] = set()
         self.byte_builder_var: Optional[str] = None
@@ -8039,6 +8065,129 @@ class MojoASTTranspiler:
             return iter_t[8:iter_t.index(",")].strip()
         return None
 
+    @staticmethod
+    def _const_int_for_dict(expr: Optional[ast.expr]) -> Optional[int]:
+        if isinstance(expr, ast.Constant) and isinstance(expr.value, int):
+            return int(expr.value)
+        if (
+            isinstance(expr, ast.UnaryOp)
+            and isinstance(expr.op, (ast.USub, ast.UAdd))
+            and isinstance(expr.operand, ast.Constant)
+            and isinstance(expr.operand.value, int)
+        ):
+            v = int(expr.operand.value)
+            return -v if isinstance(expr.op, ast.USub) else v
+        return None
+
+    def _is_dict_cross_type_safe(
+        self,
+        dict_node: ast.Dict,
+        kt: str,
+        kts: List[Optional[str]],
+        vt: str,
+        vts: List[Optional[str]],
+    ) -> bool:
+        fn_def = self._cur_func_def
+        if fn_def is None:
+            return False
+        # Value promotion into Float64 must never lose precision (>2**53) or accept non-constant ints
+        if vt == "Float64":
+            for v_n, t_v in zip(dict_node.values, vts):
+                if t_v in ("Int", "Bool"):
+                    cval = self._const_int_for_dict(v_n)
+                    if cval is None or abs(cval) > (1 << 53):
+                        return False
+        pmap = self._cur_func_parents or _opt_analysis.fast_walk_with_parents(fn_def)[1]
+        d_par = pmap.get(id(dict_node))
+        d_var: Optional[str] = None
+        if isinstance(d_par, ast.Assign) and len(d_par.targets) == 1 and isinstance(d_par.targets[0], ast.Name):
+            d_var = d_par.targets[0].id
+        elif isinstance(d_par, ast.AnnAssign) and isinstance(d_par.target, ast.Name):
+            d_var = d_par.target.id
+
+        k_mixed = any(t == "Bool" for t in kts)
+        v_mixed = (vt == "Int" and any(t == "Bool" for t in vts)) or (
+            vt == "Float64" and any(t in ("Int", "Bool") for t in vts)
+        )
+        if k_mixed:
+            if any(self._const_int_for_dict(k_n) is None for k_n in dict_node.keys):
+                return False
+
+        local_ann: Dict[str, str] = {}
+        for a in fn_def.args.args:
+            if a.annotation is not None:
+                local_ann[a.arg] = ast.unparse(a.annotation)
+        for st in _opt_analysis.fast_walk(fn_def):
+            if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+                local_ann[st.target.id] = ast.unparse(st.annotation)
+
+        def _is_f64_var(nm: str) -> bool:
+            return self.var_types.get(nm) == "Float64" or local_ann.get(nm) == "float"
+
+        def _is_int_or_f64_var(nm: str) -> bool:
+            return self.var_types.get(nm) in ("Int", "Float64") or local_ann.get(nm) in ("int", "float")
+
+        def _val_read_safe(read_node: ast.AST) -> bool:
+            rp = pmap.get(id(read_node))
+            if isinstance(rp, ast.AugAssign) and rp.value is read_node and isinstance(rp.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+                if vt == "Float64" and isinstance(rp.target, ast.Name) and _is_f64_var(rp.target.id):
+                    return True
+                if vt == "Int" and isinstance(rp.target, ast.Name) and _is_int_or_f64_var(rp.target.id):
+                    return True
+            if isinstance(rp, ast.BinOp) and isinstance(rp.op, (ast.Add, ast.Sub, ast.Mult, ast.Div)):
+                other = rp.right if rp.left is read_node else rp.left
+                ot = self._normalize_list_elem_type(self._infer_expr_mojo_type(other))
+                if vt == "Float64" and ot == "Float64":
+                    return True
+                if vt == "Int" and ot == "Int":
+                    return True
+            if isinstance(rp, ast.Call) and isinstance(rp.func, ast.Name) and rp.func.id == "float" and len(rp.args) == 1 and rp.args[0] is read_node:
+                return True
+            return False
+
+        if d_var is None:
+            if k_mixed and isinstance(d_par, ast.Subscript) and d_par.value is dict_node:
+                pass
+            elif k_mixed:
+                return False
+            if v_mixed:
+                if isinstance(d_par, ast.Subscript) and d_par.value is dict_node:
+                    return _val_read_safe(d_par)
+                if isinstance(d_par, ast.Attribute) and d_par.value is dict_node and d_par.attr == "get":
+                    gc = pmap.get(id(d_par))
+                    if isinstance(gc, ast.Call) and _val_read_safe(gc):
+                        return True
+                return False
+            return True
+
+        # Variable d_var: verify EVERY occurrence in function body
+        for nd in _opt_analysis.fast_walk(fn_def):
+            if isinstance(nd, ast.Name) and nd.id == d_var:
+                if nd is (d_par.targets[0] if isinstance(d_par, ast.Assign) else d_par.target):
+                    continue
+                par = pmap.get(id(nd))
+                if isinstance(par, ast.Subscript) and par.value is nd and not isinstance(par.slice, ast.Slice):
+                    sub_par = pmap.get(id(par))
+                    if isinstance(sub_par, ast.Delete):
+                        continue
+                    if isinstance(sub_par, ast.Assign) and par in sub_par.targets:
+                        continue
+                    if v_mixed and not _val_read_safe(par):
+                        return False
+                    continue
+                if isinstance(par, ast.Attribute) and par.value is nd and par.attr == "get":
+                    call_p = pmap.get(id(par))
+                    if isinstance(call_p, ast.Call) and call_p.func is par:
+                        if v_mixed and not _val_read_safe(call_p):
+                            return False
+                        continue
+                if isinstance(par, ast.Compare) and nd in par.comparators and all(isinstance(op, (ast.In, ast.NotIn)) for op in par.ops):
+                    continue
+                if not k_mixed and isinstance(par, ast.Call) and isinstance(par.func, ast.Name) and par.func.id == "len" and par.args == [nd]:
+                    continue
+                return False
+        return True
+
     def _infer_expr_mojo_type(self, node: ast.expr) -> Optional[str]:
         if isinstance(node, ast.Constant):
             if isinstance(node.value, bool):
@@ -8140,7 +8289,9 @@ class MojoASTTranspiler:
                 self._normalize_list_elem_type(self._infer_expr_mojo_type(v))
                 for v in node.values
             ]
-            if all(t in ("Int", "Bool") for t in kts):
+            if all(t == "Int" for t in kts):
+                kt = "Int"
+            elif all(t in ("Int", "Bool") for t in kts):
                 kt = "Int"
             elif all(t == "String" for t in kts):
                 kt = "String"
@@ -8148,13 +8299,23 @@ class MojoASTTranspiler:
                 return None
             if all(t == "Bool" for t in vts):
                 vt = "Bool"
+            elif all(t == "Int" for t in vts):
+                vt = "Int"
             elif all(t in ("Int", "Bool") for t in vts):
                 vt = "Int"
+            elif all(t == "Float64" for t in vts):
+                vt = "Float64"
             elif all(t in ("Int", "Bool", "Float64") for t in vts):
                 vt = "Float64"
             elif all(t == "String" for t in vts):
                 vt = "String"
             else:
+                return None
+            k_mixed = any(t == "Bool" for t in kts)
+            v_mixed = (vt == "Int" and any(t == "Bool" for t in vts)) or (
+                vt == "Float64" and any(t in ("Int", "Bool") for t in vts)
+            )
+            if (k_mixed or v_mixed) and not self._is_dict_cross_type_safe(node, kt, kts, vt, vts):
                 return None
             return f"Dict[{kt}, {vt}]"
         if isinstance(node, ast.Set):
@@ -8451,6 +8612,8 @@ class MojoASTTranspiler:
     ) -> Tuple[List[str], str]:
         self.scopes = [set()]
         self.var_types.clear()
+        self._cur_func_def = func_def
+        _, self._cur_func_parents = _opt_analysis.fast_walk_with_parents(func_def)
         self._want_direct_pystr = False
         self._direct_pystr_tmps = set()
         self.active_ptr_lens = dict(ptr_coll_names) if ptr_coll_names else {}
@@ -14931,6 +15094,39 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             return "\n".join(lines)
 
         elif isinstance(node, ast.For):
+            def _extract_iterated_containers(it_expr: ast.expr) -> Set[str]:
+                names: Set[str] = set()
+                for sub in _opt_analysis.fast_walk(it_expr):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                        vt = self.var_types.get(sub.id, "")
+                        if vt.startswith(("Dict[", "List[", "Set[")):
+                            names.add(sub.id)
+                return names
+            _iter_conts = _extract_iterated_containers(node.iter)
+            if _iter_conts:
+                for _b_st in node.body:
+                    for _sub_nd in _opt_analysis.fast_walk(_b_st):
+                        if isinstance(_sub_nd, ast.Delete):
+                            for _dt in _sub_nd.targets:
+                                if isinstance(_dt, ast.Subscript) and isinstance(_dt.value, ast.Name) and _dt.value.id in _iter_conts:
+                                    raise ASTTranspileError("Container deletion during iteration requires Python execution")
+                        elif (
+                            isinstance(_sub_nd, ast.Call)
+                            and isinstance(_sub_nd.func, ast.Attribute)
+                            and isinstance(_sub_nd.func.value, ast.Name)
+                            and _sub_nd.func.value.id in _iter_conts
+                            and _sub_nd.func.attr in ("pop", "clear", "setdefault", "update", "append", "insert", "remove", "extend")
+                        ):
+                            raise ASTTranspileError("Container size mutation during iteration requires Python execution")
+                        elif isinstance(_sub_nd, ast.Assign):
+                            for _at in _sub_nd.targets:
+                                if (
+                                    isinstance(_at, ast.Subscript)
+                                    and isinstance(_at.value, ast.Name)
+                                    and _at.value.id in _iter_conts
+                                    and self.var_types.get(_at.value.id, "").startswith("Dict[")
+                                ):
+                                    raise ASTTranspileError("Dictionary subscript mutation during iteration requires Python execution")
             _set_for_nm = self._is_set_iter_target(node.iter)
             if _set_for_nm is not None:
                 if not self._set_for_body_is_order_independent(node, _set_for_nm):
@@ -15556,7 +15752,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 if kv is not None:
                     d_expr = self.visit_expr(recv_n)
                     kc = self._coerce_dict_key(tgt.slice, kv[0], own=False)
-                    out_del.append(f"{ind}_ = _py_dict_pop_req({d_expr}, {kc})")
+                    pop_fn = "_py_dict_pop_req_str" if kv[0] == "String" else ("_py_dict_pop_req_int" if kv[0] == "Int" else "_py_dict_pop_req")
+                    out_del.append(f"{ind}_ = {pop_fn}({d_expr}, {kc})")
                     continue
                 if recv_t and recv_t.startswith("List["):
                     idx_t = self._infer_expr_mojo_type(tgt.slice)
@@ -15565,7 +15762,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     obj_e = self.visit_expr(recv_n)
                     idx_c = self.visit_expr(tgt.slice)
                     idx_v = f"(1 if {idx_c} else 0)" if idx_t == "Bool" else idx_c
-                    out_del.append(f"{ind}_ = _py_list_pop({obj_e}, True, {idx_v})")
+                    out_del.append(f"{ind}_ = _py_list_del({obj_e}, {idx_v})")
                     continue
                 raise ASTTranspileError(f"Unsupported del target type '{recv_t}'")
             return "\n".join(out_del)
@@ -17147,7 +17344,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         d_expr = self.visit_expr(node.func.value)
                         kc = self._coerce_dict_key(node.args[0], d_km, own=False)
                         if len(node.args) == 1:
-                            return f"_py_dict_pop_req({d_expr}, {kc})"
+                            pop_fn = "_py_dict_pop_req_str" if d_km == "String" else ("_py_dict_pop_req_int" if d_km == "Int" else "_py_dict_pop_req")
+                            return f"{pop_fn}({d_expr}, {kc})"
                         dt = self._infer_expr_mojo_type(node.args[1])
                         dc = self.visit_expr(node.args[1])
                         db = self._coerce_typed_val(dc, dt, d_vm)

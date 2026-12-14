@@ -259,3 +259,17 @@ def test_alpha28_unfamiliar_native_and_fallbacks(unf28_mod):
         assert unf28_mod._neg.neg_escape_setcomp_return._last_backend.startswith("python_fallback")
         assert unf28_mod._neg.neg_dictcomp_from_set([1, 2, 2, 3]) == 12
         assert unf28_mod._neg.neg_dictcomp_from_set._last_backend.startswith("python_fallback")
+
+    # 12. Phase A5 non-repeating permutation boundaries across u4->u1/u2 and u2->u1
+    for n_nr in (0, 1, 15, 16, 17, 31, 32, 33, 64, 65, 97):
+        s_u4_asc = "".join(chr(32 + (i % 95)) for i in range(n_nr)) + "\U00010ffff"
+        s_u4_l1 = "".join(chr(0x80 + (i % 128)) for i in range(n_nr)) + "\U0001f680"
+        s_u4_u2 = "".join(chr(0x100 + ((i * 131) % 0xD000)) for i in range(n_nr)) + "\U0001f680"
+        s_u2_u1 = "".join(chr(0x80 + (i % 128)) for i in range(n_nr)) + "\uffff"
+        s_u4_nul = ("\x00a" * ((n_nr + 1) // 2))[:n_nr] + "\U0001f680"
+        for src_nr in (s_u4_asc, s_u4_l1, s_u4_u2, s_u2_u1, s_u4_nul):
+            got_nr = unf28_mod.slice_narrow_chunks(src_nr, n_nr)
+            ref_nr = unf28_mod.slice_narrow_chunks._original(src_nr, n_nr)
+            assert got_nr == ref_nr
+            assert unf28_mod.slice_narrow_chunks._last_backend == "native"
+            assert sys.getsizeof(got_nr[0]) == sys.getsizeof(ref_nr[0])
