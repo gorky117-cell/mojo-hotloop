@@ -187,6 +187,16 @@ def _checked_math_atan2(y: Float64, x: Float64) raises -> Float64:
     return external_call["atan2", c_double](c_double(y), c_double(x))
 
 @always_inline
+def _hl_gather4_f64(ptr: UnsafePointer[Float64, ImmUntrackedOrigin], idx: Int, stride: Int) -> SIMD[DType.float64, 4]:
+    var base = idx * stride
+    return SIMD[DType.float64, 4](
+        ptr[unsafe_offset=base],
+        ptr[unsafe_offset=base + stride],
+        ptr[unsafe_offset=base + 2 * stride],
+        ptr[unsafe_offset=base + 3 * stride],
+    )
+
+@always_inline
 def _py_ob_type_addr(obj: PythonObject) -> Int:
     var p = Pointer(to=obj).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
     return p[unsafe_offset=1]
@@ -672,7 +682,7 @@ def _fc_accumulate_haversine_distance(
                 if _pstride_lats == 1 and _pstride_lons == 1:
                     _ptr_res = _ptr_accumulate_haversine_distance(_ptr_lats, _plen_lats, _pnp_lats, _ptr_lons, _plen_lons, _pnp_lons, types_ptr[unsafe_offset=14])
                 else:
-                    _ptr_res = _sptr_accumulate_haversine_distance(_ptr_lats, _plen_lats, _pstride_lats, _pnp_lats, _ptr_lons, _plen_lons, _pstride_lons, _pnp_lons)
+                    _ptr_res = _sptr_accumulate_haversine_distance(_ptr_lats, _plen_lats, _pstride_lats, _pnp_lats, _ptr_lons, _plen_lons, _pstride_lons, _pnp_lons, types_ptr[unsafe_offset=14])
                 if _ptr_res[1] == -2:
                     var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]
                     _capi_incref(_cp)
@@ -712,7 +722,7 @@ def _fc_accumulate_haversine_distance(
                 if _pstride_lats == 1 and _pstride_lons == 1:
                     _ptr_res = _ptr_accumulate_haversine_distance(_mx_ptr_lats, _mx_len_lats, _pnp_lats, _mx_ptr_lons, _mx_len_lons, _pnp_lons, types_ptr[unsafe_offset=14])
                 else:
-                    _ptr_res = _sptr_accumulate_haversine_distance(_mx_ptr_lats, _mx_len_lats, _pstride_lats, _pnp_lats, _mx_ptr_lons, _mx_len_lons, _pstride_lons, _pnp_lons)
+                    _ptr_res = _sptr_accumulate_haversine_distance(_mx_ptr_lats, _mx_len_lats, _pstride_lats, _pnp_lats, _mx_ptr_lons, _mx_len_lons, _pstride_lons, _pnp_lons, types_ptr[unsafe_offset=14])
                 _ = _mx_hp_lats
                 _ = _mx_hp_lons
                 if _ptr_res[1] == -2:
@@ -918,7 +928,7 @@ def _ptr_accumulate_haversine_distance(lats: UnsafePointer[Float64, ImmUntracked
             _hotloop_origin_np_total_dist = (_hotloop_origin_np_total_dist or (_hotloop_origin_np_r or _hotloop_origin_np_c))
     return (total_dist, _hotloop_origin_0, _hotloop_origin_0_item, _hotloop_origin_np_total_dist)
 
-def _sptr_accumulate_haversine_distance(lats: UnsafePointer[Float64, ImmUntrackedOrigin], _len_lats: Int, _stride_lats: Int, _np_lats: Bool, lons: UnsafePointer[Float64, ImmUntrackedOrigin], _len_lons: Int, _stride_lons: Int, _np_lons: Bool) raises -> Tuple[Float64, Int, Int, Bool]:
+def _sptr_accumulate_haversine_distance(lats: UnsafePointer[Float64, ImmUntrackedOrigin], _len_lats: Int, _stride_lats: Int, _np_lats: Bool, lons: UnsafePointer[Float64, ImmUntrackedOrigin], _len_lons: Int, _stride_lons: Int, _np_lons: Bool, _hl_vmath_ptr: Int = 0) raises -> Tuple[Float64, Int, Int, Bool]:
     var _hotloop_origin_0: Int = -1
     var _hotloop_origin_0_item: Int = -1
     var _hotloop_origin_np_a: Bool = False
@@ -950,42 +960,146 @@ def _sptr_accumulate_haversine_distance(lats: UnsafePointer[Float64, ImmUntracke
     _hotloop_origin_np_r = False
     var rad_factor: Float64 = 0.017453292519943295
     _hotloop_origin_np_rad_factor = False
-    for i in range(1, n):
-        _hotloop_origin_np_i = False
-        var lat1: Float64 = _checked_mul(lats[unsafe_offset=((i - 1)) * _stride_lats], rad_factor)
-        _hotloop_origin_np_lat1 = (_np_lats or _hotloop_origin_np_rad_factor)
-        var lon1: Float64 = _checked_mul(lons[unsafe_offset=(_checked_pos_list_index((i - 1), _len_lons)) * _stride_lons], rad_factor)
-        _hotloop_origin_np_lon1 = (_np_lons or _hotloop_origin_np_rad_factor)
-        var lat2: Float64 = _checked_mul(lats[unsafe_offset=(i) * _stride_lats], rad_factor)
-        _hotloop_origin_np_lat2 = (_np_lats or _hotloop_origin_np_rad_factor)
-        var lon2: Float64 = _checked_mul(lons[unsafe_offset=(_checked_pos_list_index(i, _len_lons)) * _stride_lons], rad_factor)
-        _hotloop_origin_np_lon2 = (_np_lons or _hotloop_origin_np_rad_factor)
-        var dlat: Float64 = _checked_sub(lat2, lat1)
-        _hotloop_origin_np_dlat = (_hotloop_origin_np_lat2 or _hotloop_origin_np_lat1)
-        var dlon: Float64 = _checked_sub(lon2, lon1)
-        _hotloop_origin_np_dlon = (_hotloop_origin_np_lon2 or _hotloop_origin_np_lon1)
-        var half_dlat: Float64 = _checked_mul(dlat, 0.5)
-        _hotloop_origin_np_half_dlat = _hotloop_origin_np_dlat
-        var half_dlon: Float64 = _checked_mul(dlon, 0.5)
-        _hotloop_origin_np_half_dlon = _hotloop_origin_np_dlon
-        var sin_dlat: Float64 = _checked_math_sin(_math_operand(half_dlat))
-        _hotloop_origin_np_sin_dlat = False
-        var sin_dlon: Float64 = _checked_math_sin(_math_operand(half_dlon))
-        _hotloop_origin_np_sin_dlon = False
-        var a: Float64 = _checked_add(_checked_mul(sin_dlat, sin_dlat), _checked_mul(_checked_mul(_checked_mul(_checked_math_cos(_math_operand(lat1)), _checked_math_cos(_math_operand(lat2))), sin_dlon), sin_dlon))
-        _hotloop_origin_np_a = (_hotloop_origin_np_sin_dlat or _hotloop_origin_np_sin_dlon)
-        if (a > 1.0):
-            a = 1.0
-            _hotloop_origin_np_a = False
-        elif (a < 0.0):
-            a = 0.0
-            _hotloop_origin_np_a = False
-        var c: Float64 = _checked_mul(2.0, _checked_math_atan2(_math_operand(_checked_sqrt(_math_operand(a))), _math_operand(_checked_sqrt(_math_operand(_checked_sub(1.0, a))))))
-        _hotloop_origin_np_c = False
-        total_dist = _checked_add(total_dist, _checked_mul(r, c))
+    var _s_start_1: Int = 1
+    var _s_stop_2: Int = n
+    var _s_safe_3: Bool = (_s_start_1 >= 0)
+    _s_safe_3 = _s_safe_3 and ((_s_start_1 + (-1)) >= 0)
+    _s_safe_3 = _s_safe_3 and (_s_stop_2 <= _len_lats)
+    _s_safe_3 = _s_safe_3 and ((_s_start_1 + (-1)) >= 0)
+    _s_safe_3 = _s_safe_3 and (_s_stop_2 <= _len_lons)
+    if _s_safe_3 and ((_s_stop_2 - _s_start_1) >= 4):
+        var i: Int = _s_start_1
+        var _vm_atan2: Int = 0
+        var _vm_cos: Int = 0
+        var _vm_sin: Int = 0
+        var _vm_ok: Bool = False
+        if _hl_vmath_ptr != 0:
+            var _vm_tbl = Pointer(to=_hl_vmath_ptr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
+            _vm_atan2 = _vm_tbl[unsafe_offset=2]
+            _vm_cos = _vm_tbl[unsafe_offset=1]
+            _vm_sin = _vm_tbl[unsafe_offset=0]
+            _vm_ok = (_vm_atan2 != 0) and (_vm_cos != 0) and (_vm_sin != 0)
+        if _vm_ok:
+            var _vfn_atan2 = Pointer(to=_vm_atan2).unsafe_bitcast[def(SIMD[DType.float64, 4], SIMD[DType.float64, 4]) thin abi("C") -> SIMD[DType.float64, 4]]()[]
+            var _vfn_cos = Pointer(to=_vm_cos).unsafe_bitcast[def(SIMD[DType.float64, 4]) thin abi("C") -> SIMD[DType.float64, 4]]()[]
+            var _vfn_sin = Pointer(to=_vm_sin).unsafe_bitcast[def(SIMD[DType.float64, 4]) thin abi("C") -> SIMD[DType.float64, 4]]()[]
+            while (i + 4) <= _s_stop_2:
+                var lat1 = (_hl_gather4_f64(lats, (i + (-1)), _stride_lats) * rad_factor)
+                var lon1 = (_hl_gather4_f64(lons, (i + (-1)), _stride_lons) * rad_factor)
+                var lat2 = (_hl_gather4_f64(lats, i, _stride_lats) * rad_factor)
+                var lon2 = (_hl_gather4_f64(lons, i, _stride_lons) * rad_factor)
+                var dlat = (lat2 - lat1)
+                var dlon = (lon2 - lon1)
+                var half_dlat = (dlat * SIMD[DType.float64, 4](0.5))
+                var half_dlon = (dlon * SIMD[DType.float64, 4](0.5))
+                var sin_dlat = _vfn_sin(half_dlat)
+                var sin_dlon = _vfn_sin(half_dlon)
+                var a = ((sin_dlat * sin_dlat) + (((_vfn_cos(lat1) * _vfn_cos(lat2)) * sin_dlon) * sin_dlon))
+                a = a.gt(SIMD[DType.float64, 4](1.0)).select(SIMD[DType.float64, 4](1.0), a)
+                a = a.lt(SIMD[DType.float64, 4](0.0)).select(SIMD[DType.float64, 4](0.0), a)
+                var c = (SIMD[DType.float64, 4](2.0) * _vfn_atan2(math.sqrt(a), math.sqrt((SIMD[DType.float64, 4](1.0) - a))))
+                var _term_v_4 = (r * c)
+                total_dist = _checked_add(total_dist, _term_v_4[0])
+                total_dist = _checked_add(total_dist, _term_v_4[1])
+                total_dist = _checked_add(total_dist, _term_v_4[2])
+                total_dist = _checked_add(total_dist, _term_v_4[3])
+                i += 4
+        else:
+            while (i + 4) <= _s_stop_2:
+                var lat1 = (_hl_gather4_f64(lats, (i + (-1)), _stride_lats) * rad_factor)
+                var lon1 = (_hl_gather4_f64(lons, (i + (-1)), _stride_lons) * rad_factor)
+                var lat2 = (_hl_gather4_f64(lats, i, _stride_lats) * rad_factor)
+                var lon2 = (_hl_gather4_f64(lons, i, _stride_lons) * rad_factor)
+                var dlat = (lat2 - lat1)
+                var dlon = (lon2 - lon1)
+                var half_dlat = (dlat * SIMD[DType.float64, 4](0.5))
+                var half_dlon = (dlon * SIMD[DType.float64, 4](0.5))
+                var sin_dlat = math.sin(half_dlat)
+                var sin_dlon = math.sin(half_dlon)
+                var a = ((sin_dlat * sin_dlat) + (((math.cos(lat1) * math.cos(lat2)) * sin_dlon) * sin_dlon))
+                a = a.gt(SIMD[DType.float64, 4](1.0)).select(SIMD[DType.float64, 4](1.0), a)
+                a = a.lt(SIMD[DType.float64, 4](0.0)).select(SIMD[DType.float64, 4](0.0), a)
+                var c = (SIMD[DType.float64, 4](2.0) * math.atan2(math.sqrt(a), math.sqrt((SIMD[DType.float64, 4](1.0) - a))))
+                var _term_v_5 = (r * c)
+                total_dist = _checked_add(total_dist, _term_v_5[0])
+                total_dist = _checked_add(total_dist, _term_v_5[1])
+                total_dist = _checked_add(total_dist, _term_v_5[2])
+                total_dist = _checked_add(total_dist, _term_v_5[3])
+                i += 4
         _hotloop_origin_0 = -1
         _hotloop_origin_0_item = -1
-        _hotloop_origin_np_total_dist = (_hotloop_origin_np_total_dist or (_hotloop_origin_np_r or _hotloop_origin_np_c))
+        while i < _s_stop_2:
+            var lat1: Float64 = _checked_mul(lats[unsafe_offset=((i - 1)) * _stride_lats], rad_factor)
+            _hotloop_origin_np_lat1 = (_np_lats or _hotloop_origin_np_rad_factor)
+            var lon1: Float64 = _checked_mul(lons[unsafe_offset=((i - 1)) * _stride_lons], rad_factor)
+            _hotloop_origin_np_lon1 = (_np_lons or _hotloop_origin_np_rad_factor)
+            var lat2: Float64 = _checked_mul(lats[unsafe_offset=(i) * _stride_lats], rad_factor)
+            _hotloop_origin_np_lat2 = (_np_lats or _hotloop_origin_np_rad_factor)
+            var lon2: Float64 = _checked_mul(lons[unsafe_offset=(i) * _stride_lons], rad_factor)
+            _hotloop_origin_np_lon2 = (_np_lons or _hotloop_origin_np_rad_factor)
+            var dlat: Float64 = _checked_sub(lat2, lat1)
+            _hotloop_origin_np_dlat = (_hotloop_origin_np_lat2 or _hotloop_origin_np_lat1)
+            var dlon: Float64 = _checked_sub(lon2, lon1)
+            _hotloop_origin_np_dlon = (_hotloop_origin_np_lon2 or _hotloop_origin_np_lon1)
+            var half_dlat: Float64 = _checked_mul(dlat, 0.5)
+            _hotloop_origin_np_half_dlat = _hotloop_origin_np_dlat
+            var half_dlon: Float64 = _checked_mul(dlon, 0.5)
+            _hotloop_origin_np_half_dlon = _hotloop_origin_np_dlon
+            var sin_dlat: Float64 = _checked_math_sin(_math_operand(half_dlat))
+            _hotloop_origin_np_sin_dlat = False
+            var sin_dlon: Float64 = _checked_math_sin(_math_operand(half_dlon))
+            _hotloop_origin_np_sin_dlon = False
+            var a: Float64 = _checked_add(_checked_mul(sin_dlat, sin_dlat), _checked_mul(_checked_mul(_checked_mul(_checked_math_cos(_math_operand(lat1)), _checked_math_cos(_math_operand(lat2))), sin_dlon), sin_dlon))
+            _hotloop_origin_np_a = (_hotloop_origin_np_sin_dlat or _hotloop_origin_np_sin_dlon)
+            if (a > 1.0):
+                a = 1.0
+                _hotloop_origin_np_a = False
+            elif (a < 0.0):
+                a = 0.0
+                _hotloop_origin_np_a = False
+            var c: Float64 = _checked_mul(2.0, _checked_math_atan2(_math_operand(_checked_sqrt(_math_operand(a))), _math_operand(_checked_sqrt(_math_operand(_checked_sub(1.0, a))))))
+            _hotloop_origin_np_c = False
+            total_dist = _checked_add(total_dist, _checked_mul(r, c))
+            _hotloop_origin_0 = -1
+            _hotloop_origin_0_item = -1
+            _hotloop_origin_np_total_dist = (_hotloop_origin_np_total_dist or (_hotloop_origin_np_r or _hotloop_origin_np_c))
+            i += 1
+    else:
+        for i in range(_s_start_1, _s_stop_2):
+            var lat1: Float64 = _checked_mul(lats[unsafe_offset=(_checked_list_index((i - 1), _len_lats)) * _stride_lats], rad_factor)
+            _hotloop_origin_np_lat1 = (_np_lats or _hotloop_origin_np_rad_factor)
+            var lon1: Float64 = _checked_mul(lons[unsafe_offset=(_checked_list_index((i - 1), _len_lons)) * _stride_lons], rad_factor)
+            _hotloop_origin_np_lon1 = (_np_lons or _hotloop_origin_np_rad_factor)
+            var lat2: Float64 = _checked_mul(lats[unsafe_offset=(_checked_pos_list_index(i, _len_lats)) * _stride_lats], rad_factor)
+            _hotloop_origin_np_lat2 = (_np_lats or _hotloop_origin_np_rad_factor)
+            var lon2: Float64 = _checked_mul(lons[unsafe_offset=(_checked_pos_list_index(i, _len_lons)) * _stride_lons], rad_factor)
+            _hotloop_origin_np_lon2 = (_np_lons or _hotloop_origin_np_rad_factor)
+            var dlat: Float64 = _checked_sub(lat2, lat1)
+            _hotloop_origin_np_dlat = (_hotloop_origin_np_lat2 or _hotloop_origin_np_lat1)
+            var dlon: Float64 = _checked_sub(lon2, lon1)
+            _hotloop_origin_np_dlon = (_hotloop_origin_np_lon2 or _hotloop_origin_np_lon1)
+            var half_dlat: Float64 = _checked_mul(dlat, 0.5)
+            _hotloop_origin_np_half_dlat = _hotloop_origin_np_dlat
+            var half_dlon: Float64 = _checked_mul(dlon, 0.5)
+            _hotloop_origin_np_half_dlon = _hotloop_origin_np_dlon
+            var sin_dlat: Float64 = _checked_math_sin(_math_operand(half_dlat))
+            _hotloop_origin_np_sin_dlat = False
+            var sin_dlon: Float64 = _checked_math_sin(_math_operand(half_dlon))
+            _hotloop_origin_np_sin_dlon = False
+            var a: Float64 = _checked_add(_checked_mul(sin_dlat, sin_dlat), _checked_mul(_checked_mul(_checked_mul(_checked_math_cos(_math_operand(lat1)), _checked_math_cos(_math_operand(lat2))), sin_dlon), sin_dlon))
+            _hotloop_origin_np_a = (_hotloop_origin_np_sin_dlat or _hotloop_origin_np_sin_dlon)
+            if (a > 1.0):
+                a = 1.0
+                _hotloop_origin_np_a = False
+            elif (a < 0.0):
+                a = 0.0
+                _hotloop_origin_np_a = False
+            var c: Float64 = _checked_mul(2.0, _checked_math_atan2(_math_operand(_checked_sqrt(_math_operand(a))), _math_operand(_checked_sqrt(_math_operand(_checked_sub(1.0, a))))))
+            _hotloop_origin_np_c = False
+            total_dist = _checked_add(total_dist, _checked_mul(r, c))
+            _hotloop_origin_0 = -1
+            _hotloop_origin_0_item = -1
+            _hotloop_origin_np_total_dist = (_hotloop_origin_np_total_dist or (_hotloop_origin_np_r or _hotloop_origin_np_c))
     return (total_dist, _hotloop_origin_0, _hotloop_origin_0_item, _hotloop_origin_np_total_dist)
 
 def _native_accumulate_haversine_distance(lats: List[Float64], lons: List[Float64]) raises -> Float64:

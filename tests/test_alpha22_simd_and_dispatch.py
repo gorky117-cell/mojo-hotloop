@@ -8,6 +8,7 @@ import math
 import os
 import subprocess
 import sys
+import sysconfig
 from unittest import mock
 
 import numpy as np
@@ -82,11 +83,11 @@ def alpha22_mod(tmp_path_factory):
 def test_host_abi_includes_refcount_and_gil_flags():
     _native_cache.host_abi.cache_clear()
     base = _native_cache.host_abi()
-    orig_get_cv = _native_cache.sysconfig.get_config_var
+    orig_get_cv = sysconfig.get_config_var
     for key in ("Py_TRACE_REFS", "Py_GIL_DISABLED"):
         _native_cache.host_abi.cache_clear()
         with mock.patch.object(
-            _native_cache.sysconfig,
+            sysconfig,
             "get_config_var",
             side_effect=lambda k, _t=key: 1 if k == _t else orig_get_cv(k),
         ):

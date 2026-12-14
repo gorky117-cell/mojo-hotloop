@@ -188,16 +188,25 @@ def test_alpha23_unfamiliar_buildability_and_unsupported_fallbacks(alpha23_uf_mo
         assert out_id is inp
         assert alpha23_uf_mod.uf_unsupported_identity_passthrough._last_backend.startswith("python_fallback")
 
-    # Unsupported dict param / set() / SetComp fail closed cleanly at build time
+    # Unsupported dict param / set literal return / SetComp fail closed cleanly at build time
     for idx_neg, bad_src in enumerate([
         "from hotloop import hotloop\n@hotloop\ndef f(d: dict[str, int], k: str) -> int:\n    return d.get(k, 0)\n",
-        "from hotloop import hotloop\n@hotloop\ndef f(xs: list[str]) -> int:\n    return len(set(xs))\n",
+        "from hotloop import hotloop\n@hotloop\ndef f(x: int) -> set[int]:\n    return {x, x + 1}\n",
         "from hotloop import hotloop\n@hotloop\ndef f(xs: list[int]) -> int:\n    return len({x * 2 for x in xs})\n",
     ]):
         dp = tmp_path / f"neg_{idx_neg}.py"
         dp.write_text(bad_src, encoding="utf-8")
         proc = subprocess.run([sys.executable, "-m", "hotloop.cli", "build", str(dp), "--no-verify"], capture_output=True, text=True)
         assert (proc.returncode != 0) or ("Python-only entries: f" in (proc.stdout + proc.stderr))
+
+    # Alpha.26 promotion: local non-escaping set(xs) now lowers cleanly
+    pos_set_p = tmp_path / "pos_set.py"
+    pos_set_p.write_text(
+        "from hotloop import hotloop\n@hotloop\ndef f(xs: list[str]) -> int:\n    return len(set(xs))\n",
+        encoding="utf-8",
+    )
+    proc_set = subprocess.run([sys.executable, "-m", "hotloop.cli", "build", str(pos_set_p), "--no-verify"], capture_output=True, text=True)
+    assert proc_set.returncode == 0 and "Python-only entries: f" not in (proc_set.stdout + proc_set.stderr)
 
 
 def test_alpha23_unfamiliar_native_parity_and_boundaries(alpha23_uf_mod):

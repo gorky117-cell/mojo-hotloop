@@ -78,7 +78,7 @@ def test_alpha23_4wide_unbox_ir_markers(alpha23_unbox_mod):
     src = alpha23_unbox_mod._mojo_src
     assert "_capi_unbox_int_items_into" in src
     assert "_capi_unbox_float_items_into" in src
-    assert "((t0 ^ 8) | (t1 ^ 8) | (t2 ^ 8) | (t3 ^ 8)) == 0" in src
+    assert "((t0 == 1) | (((t0 ^ 8) & ~2) == 0))" in src
 
 
 def test_alpha23_4wide_int_unboxing_boundaries_and_tags(alpha23_unbox_mod):
