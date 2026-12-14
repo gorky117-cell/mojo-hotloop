@@ -501,7 +501,7 @@ def _native_chunk_document_slow(text: PyObjectPtr, chunk_size: Int, chunk_overla
         var idx: Int = ideal_end
         while (idx > lookback_limit):
             var ch: Int = _capi_read_char_uptr(text, idx, _ukind_text, _udata_text)
-            if ((ch == 32) or (ch == 10) or (ch == 9)):
+            if ((ch == 32) | (ch == 10) | (ch == 9)):
                 boundary = idx
                 break
             idx -= 1
@@ -587,28 +587,28 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
         if _ukind_text == 1:
             while (idx > lookback_limit):
                 var ch: Int = Int(_udata_text[unsafe_offset=idx])
-                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                if ((ch == 32) | (ch == 10) | (ch == 9)):
                     boundary = idx
                     break
                 idx -= 1
         elif _ukind_text == 2:
             while (idx > lookback_limit):
                 var ch: Int = Int(_udata_text.unsafe_bitcast[UInt16]()[unsafe_offset=idx])
-                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                if ((ch == 32) | (ch == 10) | (ch == 9)):
                     boundary = idx
                     break
                 idx -= 1
         elif _ukind_text == 4:
             while (idx > lookback_limit):
                 var ch: Int = Int(_udata_text.unsafe_bitcast[UInt32]()[unsafe_offset=idx])
-                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                if ((ch == 32) | (ch == 10) | (ch == 9)):
                     boundary = idx
                     break
                 idx -= 1
         else:
             while (idx > lookback_limit):
                 var ch: Int = _capi_read_char_uptr(text, idx, _ukind_text, _udata_text)
-                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                if ((ch == 32) | (ch == 10) | (ch == 9)):
                     boundary = idx
                     break
                 idx -= 1
@@ -671,7 +671,7 @@ def _native_chunk_document_offsets_slow(text: PyObjectPtr, chunk_size: Int, chun
         var idx: Int = ideal_end
         while (idx > lookback_limit):
             var ch: Int = _capi_read_char_uptr(text, idx, _ukind_text, _udata_text)
-            if ((ch == 32) or (ch == 10) or (ch == 9)):
+            if ((ch == 32) | (ch == 10) | (ch == 9)):
                 boundary = idx
                 break
             idx -= 1
@@ -718,28 +718,28 @@ def _native_chunk_document_offsets(text: PyObjectPtr, chunk_size: Int, chunk_ove
         if _ukind_text == 1:
             while (idx > lookback_limit):
                 var ch: Int = Int(_udata_text[unsafe_offset=idx])
-                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                if ((ch == 32) | (ch == 10) | (ch == 9)):
                     boundary = idx
                     break
                 idx -= 1
         elif _ukind_text == 2:
             while (idx > lookback_limit):
                 var ch: Int = Int(_udata_text.unsafe_bitcast[UInt16]()[unsafe_offset=idx])
-                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                if ((ch == 32) | (ch == 10) | (ch == 9)):
                     boundary = idx
                     break
                 idx -= 1
         elif _ukind_text == 4:
             while (idx > lookback_limit):
                 var ch: Int = Int(_udata_text.unsafe_bitcast[UInt32]()[unsafe_offset=idx])
-                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                if ((ch == 32) | (ch == 10) | (ch == 9)):
                     boundary = idx
                     break
                 idx -= 1
         else:
             while (idx > lookback_limit):
                 var ch: Int = _capi_read_char_uptr(text, idx, _ukind_text, _udata_text)
-                if ((ch == 32) or (ch == 10) or (ch == 9)):
+                if ((ch == 32) | (ch == 10) | (ch == 9)):
                     boundary = idx
                     break
                 idx -= 1

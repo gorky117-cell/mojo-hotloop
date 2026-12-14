@@ -796,6 +796,14 @@ struct _ByteSpan(Sized, ImplicitlyCopyable, Copyable, Movable):
         return _ByteSpan(self._ptr, self._start + s_c, slen, self._total_len)
 
     @always_inline
+    def subspan_nonneg(self, start: Int, end: Int) -> _ByteSpan:
+        var n = self._len
+        var s_c = min(n, start)
+        var e_c = min(n, end)
+        var slen = max(0, e_c - s_c)
+        return _ByteSpan(self._ptr, self._start + s_c, slen, self._total_len)
+
+    @always_inline
     def eq_lit(self, start_in: Int, end_in: Int, lptr: UnsafePointer[UInt8, _], llen: Int) -> Bool:
         var n = self._len
         var start = start_in + n if start_in < 0 else start_in
@@ -1471,7 +1479,7 @@ def _ptr_check_luhn(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits:
     var _hotloop_origin_np_total: Bool = False
     var n: Int = _len_digits
     _hotloop_origin_np_n = False
-    if ((n < 13) or (n > 19)):
+    if ((n < 13) | (n > 19)):
         return (False, -2, 2, False)
     var total: Int = 0
     _hotloop_origin_np_total = False
@@ -1499,7 +1507,7 @@ def _sptr_check_luhn(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits
     var _hotloop_origin_np_total: Bool = False
     var n: Int = _len_digits
     _hotloop_origin_np_n = False
-    if ((n < 13) or (n > 19)):
+    if ((n < 13) | (n > 19)):
         return (False, -2, 2, False)
     var total: Int = 0
     _hotloop_origin_np_total = False
@@ -1522,7 +1530,7 @@ def _sptr_check_luhn(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits
 @always_inline
 def _native_check_luhn(digits: List[Int]) raises -> Bool:
     var n: Int = _len(digits)
-    if ((n < 13) or (n > 19)):
+    if ((n < 13) | (n > 19)):
         return False
     var total: Int = 0
     var parity: Int = (n & 1)
@@ -1538,7 +1546,7 @@ def _native_check_luhn(digits: List[Int]) raises -> Bool:
 @always_inline
 def _native_return_origin_check_luhn(digits: List[Int]) raises -> Tuple[Bool, Int, Int]:
     var n: Int = _len(digits)
-    if ((n < 13) or (n > 19)):
+    if ((n < 13) | (n > 19)):
         return (False, -2, 2)
     var total: Int = 0
     var parity: Int = (n & 1)
@@ -1716,14 +1724,14 @@ def _bs_check_pan(s: _ByteSpan) raises -> Bool:
         return False
     for i in range(5):
         var ch: Int = Int(s._ptr[unsafe_offset=s._start + i])
-        if ((ch < 65) or (ch > 90)):
+        if ((ch < 65) | (ch > 90)):
             return False
     for i in range(5, 9):
         var ch: Int = Int(s._ptr[unsafe_offset=s._start + i])
-        if ((ch < 48) or (ch > 57)):
+        if ((ch < 48) | (ch > 57)):
             return False
     var ch_last: Int = Int(s._ptr[unsafe_offset=s._start + 9])
-    return ((ch_last >= 65) and (ch_last <= 90))
+    return ((UInt64(ch_last) - UInt64(65)) <= UInt64(25))
 
 @always_inline
 def _native_scrub_pii(text: _ByteSpan) raises -> String:
@@ -1782,22 +1790,22 @@ def _native_scrub_pii(text: _ByteSpan) raises -> String:
                         if i >= n:
                             break
         var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
-        if ((ch >= 65) and (ch <= 90) and ((i == 0) or (not (((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 65) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 90)) or ((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 57)))))):
+        if (((UInt64(ch) - UInt64(65)) <= UInt64(25)) and ((i == 0) or (not (((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 65) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 90)) or ((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 57)))))):
             if ((i + 10) <= n):
-                var candidate: _ByteSpan = text.subspan(i, (i + 10))
+                var candidate: _ByteSpan = text.subspan_nonneg(i, (i + 10))
                 var boundary_after: Bool = True
                 if not (((i + 10) == n)):
                     var _cse_ord_9: Int = text.get_ord_unchecked((i + 10))
-                    boundary_after = (not (((_cse_ord_9 >= 65) and (_cse_ord_9 <= 90)) or ((_cse_ord_9 >= 48) and (_cse_ord_9 <= 57))))
+                    boundary_after = (not (((UInt64(_cse_ord_9) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_9) - UInt64(48)) <= UInt64(9))))
                 if (boundary_after and _py_bool(_bs_check_pan(candidate))):
                     result.write_lit('[REDACTED_PAN]'.as_bytes().unsafe_ptr(), 14)
                     i += 10
                     continue
-        var is_num_start: Bool = (((ch >= 48) and (ch <= 57)) or ((ch == 43) and ((i + 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57)))
+        var is_num_start: Bool = (((UInt64(ch) - UInt64(48)) <= UInt64(9)) or ((ch == 43) and ((i + 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57)))
         var boundary_before: Bool = True
         if not ((i == 0)):
             var _cse_ord_10: Int = text.get_ord_unchecked((i - 1))
-            boundary_before = (not (((_cse_ord_10 >= 65) and (_cse_ord_10 <= 90)) or ((_cse_ord_10 >= 97) and (_cse_ord_10 <= 122)) or ((_cse_ord_10 >= 48) and (_cse_ord_10 <= 57))))
+            boundary_before = (not (((UInt64(_cse_ord_10) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_10) - UInt64(97)) <= UInt64(25)) | ((UInt64(_cse_ord_10) - UInt64(48)) <= UInt64(9))))
         if (is_num_start and boundary_before):
             var start_idx: Int = i
             _rl_cnt_digits = 0
@@ -1805,20 +1813,20 @@ def _native_scrub_pii(text: _ByteSpan) raises -> String:
                 _rl_hp_digits.clear()
             while (i < n):
                 var curr: Int = Int(text._ptr[unsafe_offset=text._start + i])
-                if ((curr >= 48) and (curr <= 57)):
+                if ((UInt64(curr) - UInt64(48)) <= UInt64(9)):
                     _rl_append(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits, (curr - 48))
                     i += 1
                 elif ((curr == 43) and (i == start_idx)):
                     i += 1
-                elif (((curr == 32) or (curr == 45)) and (((i + 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57))):
+                elif (((curr == 32) | (curr == 45)) and (((i + 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57))):
                     i += 1
                 else:
                     break
-            var candidate_num: _ByteSpan = text.subspan(start_idx, i)
+            var candidate_num: _ByteSpan = text.subspan_nonneg(start_idx, i)
             var boundary_after_num: Bool = True
             if not ((i == n)):
                 var _cse_ord_11: Int = text.get_ord_unchecked(i)
-                boundary_after_num = (not (((_cse_ord_11 >= 65) and (_cse_ord_11 <= 90)) or ((_cse_ord_11 >= 97) and (_cse_ord_11 <= 122)) or ((_cse_ord_11 >= 48) and (_cse_ord_11 <= 57))))
+                boundary_after_num = (not (((UInt64(_cse_ord_11) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_11) - UInt64(97)) <= UInt64(25)) | ((UInt64(_cse_ord_11) - UInt64(48)) <= UInt64(9))))
             if (boundary_after_num and _py_bool(_ptr_check_luhn(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
                 result.write_lit('[REDACTED_CC]'.as_bytes().unsafe_ptr(), 13)
             elif (boundary_after_num and _py_bool(_ptr_check_verhoeff(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
@@ -1907,13 +1915,13 @@ def _native_return_origin_scrub_pii(text: _ByteSpan, _hl_ascii_fn: Int = 0) rais
                         if i >= n:
                             break
         var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
-        if ((ch >= 65) and (ch <= 90) and ((i == 0) or (not (((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 65) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 90)) or ((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 57)))))):
+        if (((UInt64(ch) - UInt64(65)) <= UInt64(25)) and ((i == 0) or (not (((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 65) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 90)) or ((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 57)))))):
             if ((i + 10) <= n):
-                var candidate: _ByteSpan = text.subspan(i, (i + 10))
+                var candidate: _ByteSpan = text.subspan_nonneg(i, (i + 10))
                 var boundary_after: Bool = True
                 if not (((i + 10) == n)):
                     var _cse_ord_9: Int = text.get_ord_unchecked((i + 10))
-                    boundary_after = (not (((_cse_ord_9 >= 65) and (_cse_ord_9 <= 90)) or ((_cse_ord_9 >= 48) and (_cse_ord_9 <= 57))))
+                    boundary_after = (not (((UInt64(_cse_ord_9) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_9) - UInt64(48)) <= UInt64(9))))
                 if (boundary_after and _py_bool(_bs_check_pan(candidate))):
                     if result.is_empty():
                         _hotloop_origin_1 = -2
@@ -1924,11 +1932,11 @@ def _native_return_origin_scrub_pii(text: _ByteSpan, _hl_ascii_fn: Int = 0) rais
                     result.write_lit('[REDACTED_PAN]'.as_bytes().unsafe_ptr(), 14)
                     i += 10
                     continue
-        var is_num_start: Bool = (((ch >= 48) and (ch <= 57)) or ((ch == 43) and ((i + 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57)))
+        var is_num_start: Bool = (((UInt64(ch) - UInt64(48)) <= UInt64(9)) or ((ch == 43) and ((i + 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57)))
         var boundary_before: Bool = True
         if not ((i == 0)):
             var _cse_ord_10: Int = text.get_ord_unchecked((i - 1))
-            boundary_before = (not (((_cse_ord_10 >= 65) and (_cse_ord_10 <= 90)) or ((_cse_ord_10 >= 97) and (_cse_ord_10 <= 122)) or ((_cse_ord_10 >= 48) and (_cse_ord_10 <= 57))))
+            boundary_before = (not (((UInt64(_cse_ord_10) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_10) - UInt64(97)) <= UInt64(25)) | ((UInt64(_cse_ord_10) - UInt64(48)) <= UInt64(9))))
         if (is_num_start and boundary_before):
             var start_idx: Int = i
             _rl_cnt_digits = 0
@@ -1936,12 +1944,12 @@ def _native_return_origin_scrub_pii(text: _ByteSpan, _hl_ascii_fn: Int = 0) rais
                 _rl_hp_digits.clear()
             while (i < n):
                 var curr: Int = Int(text._ptr[unsafe_offset=text._start + i])
-                if ((curr >= 48) and (curr <= 57)):
+                if ((UInt64(curr) - UInt64(48)) <= UInt64(9)):
                     _rl_append(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits, (curr - 48))
                     i += 1
                 elif ((curr == 43) and (i == start_idx)):
                     i += 1
-                elif (((curr == 32) or (curr == 45)) and (((i + 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57))):
+                elif (((curr == 32) | (curr == 45)) and (((i + 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57))):
                     i += 1
                 else:
                     break
@@ -1961,7 +1969,7 @@ def _native_return_origin_scrub_pii(text: _ByteSpan, _hl_ascii_fn: Int = 0) rais
             var boundary_after_num: Bool = True
             if not ((i == n)):
                 var _cse_ord_11: Int = text.get_ord_unchecked(i)
-                boundary_after_num = (not (((_cse_ord_11 >= 65) and (_cse_ord_11 <= 90)) or ((_cse_ord_11 >= 97) and (_cse_ord_11 <= 122)) or ((_cse_ord_11 >= 48) and (_cse_ord_11 <= 57))))
+                boundary_after_num = (not (((UInt64(_cse_ord_11) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_11) - UInt64(97)) <= UInt64(25)) | ((UInt64(_cse_ord_11) - UInt64(48)) <= UInt64(9))))
             if (boundary_after_num and _py_bool(_ptr_check_luhn(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
                 if result.is_empty():
                     _hotloop_origin_1 = -2

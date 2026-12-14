@@ -824,6 +824,14 @@ struct _ByteSpan(Sized, ImplicitlyCopyable, Copyable, Movable):
         return _ByteSpan(self._ptr, self._start + s_c, slen, self._total_len)
 
     @always_inline
+    def subspan_nonneg(self, start: Int, end: Int) -> _ByteSpan:
+        var n = self._len
+        var s_c = min(n, start)
+        var e_c = min(n, end)
+        var slen = max(0, e_c - s_c)
+        return _ByteSpan(self._ptr, self._start + s_c, slen, self._total_len)
+
+    @always_inline
     def eq_lit(self, start_in: Int, end_in: Int, lptr: UnsafePointer[UInt8, _], llen: Int) -> Bool:
         var n = self._len
         var start = start_in + n if start_in < 0 else start_in
