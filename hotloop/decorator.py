@@ -13,22 +13,25 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import array
-import ast
 import functools
-import hashlib
 import importlib.machinery
 import importlib.util
-import inspect
 import math as _math_mod
 import os
 import sys
-import textwrap
 import threading
 import time
 import types
 import warnings
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+
+ast = None  # lazy-loaded on first @hotloop use
+
+if False:
+    import ast
+    from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from pathlib import Path
 
@@ -88,6 +91,7 @@ def _load_native_module(so_path: str, export_symbol: str, digest: str):
                 if binary.read(4) != b"\x7fELF":
                     return None, "Native artifact is not ELF"
                 binary.seek(0)
+                import hashlib
                 if hashlib.file_digest(binary, "sha256").hexdigest() != digest:
                     return None, "Native artifact changed before import"
                 # Keep a distinct descriptor path alive for each resident extension.
@@ -319,6 +323,12 @@ def _prove_empty_str_passthrough(fn: Callable) -> Tuple[int, int]:
     an empty str without side effects or exceptions when str parameter k has len == 0.
     Returns (empty_str_arg_idx, scalar_tag_mask). Returns (-1, 0) if unproven.
     """
+    global ast
+    if ast is None:
+        import ast as _ast
+        ast = _ast
+    import inspect
+    import textwrap
     try:
         src = textwrap.dedent(inspect.getsource(fn))
         tree = ast.parse(src)
@@ -486,6 +496,12 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
     heavy_loop = False
     all_fixed_scalar = False
     has_str_list_param = False
+    global ast
+    if ast is None:
+        import ast as _ast
+        ast = _ast
+    import inspect
+    import textwrap
     try:
         src = textwrap.dedent(inspect.getsource(fn))
         tree = ast.parse(src)
@@ -697,6 +713,7 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
         # Default runtime mode: throttled to 20ms
         check_interval = 0.02
 
+    import inspect
     try:
         _sig = inspect.signature(fn)
         _params = list(_sig.parameters.values())

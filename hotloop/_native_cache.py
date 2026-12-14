@@ -3,14 +3,10 @@
 """Shared identity and validation for locally built native artifacts."""
 
 from functools import cache, lru_cache
-import hashlib
-import json
 import os
 from pathlib import Path
 import stat
-import struct
 import sys
-import sysconfig
 
 CACHE_SCHEMA = 4
 BUILD_FLAGS = ("build", "-O3", "--fp-mode", "contract=off", "--emit", "shared-lib")
@@ -51,6 +47,7 @@ def file_stamp(path):
 
 
 def file_hash(path):
+    import hashlib
     try:
         with open(path, "rb") as stream:
             return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -59,6 +56,8 @@ def file_hash(path):
 
 
 def _json_hash(value):
+    import hashlib
+    import json
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
@@ -78,6 +77,8 @@ def implementation_revision():
 @cache
 def host_abi():
     import platform
+    import struct
+    import sysconfig
     cpu = {}
     try:
         for line in Path("/proc/cpuinfo").read_text().splitlines():
@@ -241,6 +242,7 @@ def binary_path(directory, identity, digest):
 
 
 def read_manifest(path):
+    import json
     verify_cache_file(path)
     with path.open(encoding="utf-8") as stream:
         data = json.load(stream)

@@ -5,9 +5,13 @@ Acquire pinned, validated, read-only native views of supported CPython buffers
 and box NumPy scalar outputs matching CPython's exact scalar class.
 """
 
+from __future__ import annotations
+
 from array import array
 import sys
-from typing import Any, Optional, Tuple
+
+if False:
+    from typing import Any, Optional, Tuple
 
 _PyBUF_SIMPLE = 0x0000
 _PyBUF_FULL_RO = 0x011C
