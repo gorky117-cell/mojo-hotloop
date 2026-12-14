@@ -550,6 +550,28 @@ def _fc_exponential_decay_filter(
         var _fc_tp_array_tp = types_ptr[unsafe_offset=5]
         var _fc_tp_mv_tp = types_ptr[unsafe_offset=6]
         var _fc_tp_ndarray_tp = types_ptr[unsafe_offset=7]
+        if _raw_ob_type_addr(args_ptr[unsafe_offset=0]) == _fc_tp_list_tp:
+            var signal = _capi_unbox_float_list_ptr(args_ptr[unsafe_offset=0], _fc_tp_list_tp, _fc_tp_float_tp)
+            var decay = _capi_check_float_ptr(args_ptr[unsafe_offset=1], _fc_tp_float_tp)
+            var _hotloop_origin_result = _native_return_origin_exponential_decay_filter(signal, decay)
+            if _hotloop_origin_result[1] == -2:
+                var _cp = pool_ptr[unsafe_offset=_hotloop_origin_result[2]]
+                _capi_incref(_cp)
+                return _cp
+            if _hotloop_origin_result[1] == 0:
+                if _hotloop_origin_result[2] >= 0:
+                    var _el_p = external_call["PyList_GetItem", PyObjectPtr](args_ptr[unsafe_offset=0], _hotloop_origin_result[2])
+                    _capi_incref(_el_p)
+                    return _el_p
+                var _ap = args_ptr[unsafe_offset=0]
+                _capi_incref(_ap)
+                return _ap
+            var _res = _hotloop_origin_result[0]
+            var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)
+            if not _fp:
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("MemoryError")
+            return _fp
         var _pb_signal = _PyCBuffer()
         var _plen_signal: Int = -1
         var _pstride_signal: Int = 1
@@ -587,28 +609,6 @@ def _fc_exponential_decay_filter(
                     _ = _bx^
                     return _bxp
                 var _res = _ptr_res[0]
-                var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)
-                if not _fp:
-                    external_call["PyErr_Clear", NoneType]()
-                    raise Error("MemoryError")
-                return _fp
-            elif _plen_signal == -1:
-                var signal = _capi_unbox_float_list_ptr(args_ptr[unsafe_offset=0], _fc_tp_list_tp, _fc_tp_float_tp)
-                var decay = _capi_check_float_ptr(args_ptr[unsafe_offset=1], _fc_tp_float_tp)
-                var _hotloop_origin_result = _native_return_origin_exponential_decay_filter(signal, decay)
-                if _hotloop_origin_result[1] == -2:
-                    var _cp = pool_ptr[unsafe_offset=_hotloop_origin_result[2]]
-                    _capi_incref(_cp)
-                    return _cp
-                if _hotloop_origin_result[1] == 0:
-                    if _hotloop_origin_result[2] >= 0:
-                        var _el_p = external_call["PyList_GetItem", PyObjectPtr](args_ptr[unsafe_offset=0], _hotloop_origin_result[2])
-                        _capi_incref(_el_p)
-                        return _el_p
-                    var _ap = args_ptr[unsafe_offset=0]
-                    _capi_incref(_ap)
-                    return _ap
-                var _res = _hotloop_origin_result[0]
                 var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)
                 if not _fp:
                     external_call["PyErr_Clear", NoneType]()

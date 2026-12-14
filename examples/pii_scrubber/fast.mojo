@@ -1466,8 +1466,8 @@ def _hotloop_context_spec_impl() raises -> PythonObject:
 
 def _hotloop_capsules_v1_impl() raises -> PythonObject:
     var caps = Python.dict()
-    var _fv_4 = _fc_scrub_pii
-    caps['scrub_pii'] = _capi_make_capsule(Pointer(to=_fv_4).unsafe_bitcast[UnsafePointer[NoneType, MutAnyOrigin]]()[])
+    var _fv_0 = _fc_scrub_pii
+    caps['scrub_pii'] = _capi_make_capsule(Pointer(to=_fv_0).unsafe_bitcast[UnsafePointer[NoneType, MutAnyOrigin]]()[])
     return caps^
 
 @always_inline
@@ -1543,22 +1543,6 @@ def _native_check_luhn(digits: List[Int]) raises -> Bool:
         total = _checked_add(total, d)
     return (_checked_mod(total, 10) == 0)
 
-@always_inline
-def _native_return_origin_check_luhn(digits: List[Int]) raises -> Tuple[Bool, Int, Int]:
-    var n: Int = _len(digits)
-    if ((n < 13) | (n > 19)):
-        return (False, -2, 2)
-    var total: Int = 0
-    var parity: Int = (n & 1)
-    for i in range(n):
-        var d: Int = digits.unsafe_ptr()[unsafe_offset=i]
-        if ((i & 1) == parity):
-            d = _checked_mul(d, 2)
-            if (d > 9):
-                d = _checked_sub(d, 9)
-        total = _checked_add(total, d)
-    return ((_checked_mod(total, 10) == 0), -1, -1)
-
 def _ptr_check_verhoeff(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits: Int, _np_digits: Bool) -> Tuple[Bool, Int, Int, Bool]:
     var _hotloop_origin_np_c: Bool = False
     var _hotloop_origin_np_d_table: Bool = False
@@ -1627,20 +1611,6 @@ def _native_check_verhoeff(digits: List[Int]) raises -> Bool:
         c = Int(_ST_U8_0[_checked_list_index(_checked_add(_checked_mul(c, 10), Int(_ST_U8_1[_checked_list_index(_checked_add(((i & 7) * 10), val), 80)])), 100)])
     return (c == 0)
 
-def _native_return_origin_check_verhoeff(digits: List[Int]) raises -> Tuple[Bool, Int, Int]:
-    var n: Int = _len(digits)
-    if (n != 12):
-        return (False, -2, 12)
-    if (digits.unsafe_ptr()[unsafe_offset=0] < 2):
-        return (False, -2, 15)
-    pass
-    pass
-    var c: Int = 0
-    for i in range(n):
-        var val: Int = digits[_checked_list_index(((n - 1) - i), len(digits))]
-        c = Int(_ST_U8_0[_checked_list_index(_checked_add(_checked_mul(c, 10), Int(_ST_U8_1[_checked_list_index(_checked_add(((i & 7) * 10), val), 80)])), 100)])
-    return ((c == 0), -1, -1)
-
 @always_inline
 def _ptr_check_phone(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits: Int, _np_digits: Bool) -> Tuple[Bool, Int, Int, Bool]:
     var _hotloop_origin_np_n: Bool = False
@@ -1678,17 +1648,6 @@ def _native_check_phone(digits: List[Int]) raises -> Bool:
     return False
 
 @always_inline
-def _native_return_origin_check_phone(digits: List[Int]) raises -> Tuple[Bool, Int, Int]:
-    var n: Int = _len(digits)
-    if (n == 10):
-        return ((digits.unsafe_ptr()[unsafe_offset=0] >= 6), -1, -1)
-    elif ((n == 11) and (digits.unsafe_ptr()[unsafe_offset=0] == 0)):
-        return ((digits.unsafe_ptr()[unsafe_offset=1] >= 6), -1, -1)
-    elif ((n == 12) and (digits.unsafe_ptr()[unsafe_offset=0] == 9) and (digits.unsafe_ptr()[unsafe_offset=1] == 1)):
-        return ((digits.unsafe_ptr()[unsafe_offset=2] >= 6), -1, -1)
-    return (False, -2, 37)
-
-@always_inline
 def _native_check_pan(s: _PyStr) raises -> Bool:
     if (_len(s) != 10):
         return False
@@ -1702,21 +1661,6 @@ def _native_check_pan(s: _PyStr) raises -> Bool:
             return False
     var ch_last: Codepoint = s.get_cp_unchecked(9)
     return ((Int(ch_last) >= 65) and (Int(ch_last) <= 90))
-
-@always_inline
-def _native_return_origin_check_pan(s: _PyStr) raises -> Tuple[Bool, Int, Int]:
-    if (_len(s) != 10):
-        return (False, -2, 39)
-    for i in range(5):
-        var ch: Codepoint = s.get_cp_unchecked(i)
-        if ((Int(ch) < 65) or (Int(ch) > 90)):
-            return (False, -2, 43)
-    for i in range(5, 9):
-        var ch: Codepoint = s.get_cp_unchecked(i)
-        if ((Int(ch) < 48) or (Int(ch) > 57)):
-            return (False, -2, 48)
-    var ch_last: Codepoint = s.get_cp_unchecked(9)
-    return (((Int(ch_last) >= 65) and (Int(ch_last) <= 90)), -1, -1)
 
 @always_inline
 def _bs_check_pan(s: _ByteSpan) raises -> Bool:
