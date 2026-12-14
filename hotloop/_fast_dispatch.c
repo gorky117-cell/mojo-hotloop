@@ -2144,50 +2144,32 @@ hl_vectorcall_unready_tail(
     return d->vectorcall((PyObject *)d, args, (size_t)nargs, NULL);
 }
 
+static HL_NOINLINE_COLD PyObject *
+hl_recheck_root_watched_slow(
+    HotloopDispatcherObject *d,
+    PyObject *const *args,
+    Py_ssize_t nargs,
+    int same_interp
+)
+{
+    uint64_t snap_re = g_root_epoch;
+    if (HL_UNLIKELY(!hl_check_root_valid(d))) {
+        return hl_invalidate_root_slow(d, args, nargs);
+    }
+    if (d->root_watched && same_interp && snap_re == g_root_epoch) {
+        d->root_epoch = snap_re;
+    }
+    return NULL;
+}
+
 static HL_NOINLINE PyObject *
-hl_vectorcall_full_tail(
+hl_vectorcall_coll_stale_tail(
     HotloopDispatcherObject *d,
     PyObject *const *args,
     Py_ssize_t nargs
 )
 {
     uint8_t gflags = d->gate_flags;
-    if (gflags & HL_GATE_HAS_GUARDS) {
-        int same_interp = (g_watcher_interp == PyInterpreterState_Get());
-        if (HL_UNLIKELY(!d->root_watched || !same_interp || d->root_epoch != g_root_epoch)) {
-            uint64_t snap_re = g_root_epoch;
-            if (HL_UNLIKELY(!hl_check_root_valid(d))) {
-                return hl_invalidate_root_slow(d, args, nargs);
-            }
-            if (d->root_watched && same_interp && snap_re == g_root_epoch) {
-                d->root_epoch = snap_re;
-            }
-        }
-        int watchers_ok = d->watchers_armed && same_interp;
-        int need_full_guards = !watchers_ok || (d->validated_epoch != g_guard_epoch);
-        if (HL_LIKELY(!need_full_guards && d->n_guard_bdicts > 0)) {
-#if PY_VERSION_HEX >= 0x030c0000 && PY_VERSION_HEX < 0x030d0000
-            Py_ssize_t ng = d->n_guard_bdicts;
-            for (Py_ssize_t i = 0; i < ng; i++) {
-                if (HL_UNLIKELY(((PyFunctionObject *)d->guard_funcs[i])->func_dict != d->guard_bdicts[i])) {
-                    need_full_guards = 1;
-                    break;
-                }
-            }
-#else
-            need_full_guards = 1;
-#endif
-        }
-        if (HL_UNLIKELY(need_full_guards)) {
-            PyObject *g_fail = hl_revalidate_guards_slow(d, args, nargs, watchers_ok);
-            if (g_fail != NULL) {
-                return g_fail;
-            }
-        }
-    } else if (HL_UNLIKELY(!hl_check_root_valid(d))) {
-        return hl_invalidate_root_slow(d, args, nargs);
-    }
-
     if (gflags & HL_GATE_HAS_COLL) {
         int coll_abort = 0;
         PyObject *coll_ret = hl_dispatch_check_coll(d, args, nargs, &coll_abort);
@@ -2238,12 +2220,43 @@ HotloopDispatcher_vectorcall(
         return hl_vectorcall_unready_tail(d, args, nargs, kwnames);
     }
 
-    if (HL_UNLIKELY(gflags & (HL_GATE_HAS_GUARDS | HL_GATE_HAS_COLL | HL_GATE_STALE_SLOW))) {
-        return hl_vectorcall_full_tail(d, args, nargs);
+    if (gflags & HL_GATE_HAS_GUARDS) {
+        int same_interp = (g_watcher_interp == PyInterpreterState_Get());
+        if (HL_UNLIKELY(!d->root_watched || !same_interp || d->root_epoch != g_root_epoch)) {
+            PyObject *r_fail = hl_recheck_root_watched_slow(d, args, nargs, same_interp);
+            if (r_fail != NULL) {
+                return r_fail;
+            }
+        }
+        int watchers_ok = d->watchers_armed && same_interp;
+        int need_full_guards = !watchers_ok || (d->validated_epoch != g_guard_epoch);
+        if (HL_LIKELY(!need_full_guards && d->n_guard_bdicts > 0)) {
+#if PY_VERSION_HEX >= 0x030c0000 && PY_VERSION_HEX < 0x030d0000
+            Py_ssize_t ng = d->n_guard_bdicts;
+            PyObject **gf = d->guard_funcs;
+            PyObject **gb = d->guard_bdicts;
+            for (Py_ssize_t i = 0; i < ng; i++) {
+                if (HL_UNLIKELY(((PyFunctionObject *)gf[i])->func_dict != gb[i])) {
+                    need_full_guards = 1;
+                    break;
+                }
+            }
+#else
+            need_full_guards = 1;
+#endif
+        }
+        if (HL_UNLIKELY(need_full_guards)) {
+            PyObject *g_fail = hl_revalidate_guards_slow(d, args, nargs, watchers_ok);
+            if (g_fail != NULL) {
+                return g_fail;
+            }
+        }
+    } else if (HL_UNLIKELY(!hl_check_root_valid(d))) {
+        return hl_invalidate_root_slow(d, args, nargs);
     }
 
-    if (HL_UNLIKELY(!hl_check_root_valid(d))) {
-        return hl_invalidate_root_slow(d, args, nargs);
+    if (HL_UNLIKELY(gflags & (HL_GATE_HAS_COLL | HL_GATE_STALE_SLOW))) {
+        return hl_vectorcall_coll_stale_tail(d, args, nargs);
     }
 
     if (HL_LIKELY(gflags & HL_GATE_STALE_TSC)) {

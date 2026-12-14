@@ -142,6 +142,34 @@ def parse_local_dict_type(node: Optional[ast.AST]) -> Optional[Tuple[str, str, s
     return None
 
 
+def parse_local_tuple_type(node: Optional[ast.AST]) -> Optional[Tuple[str, str, Optional[str]]]:
+    """Parse helper/local fixed tuple type annotation (`tuple[int, float, ...]`)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        try:
+            return parse_local_tuple_type(ast.parse(node.value, mode="eval").body)
+        except Exception:
+            return None
+    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in ("tuple", "Tuple"):
+        elts = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
+        if not elts:
+            return None
+        py_parts: List[str] = []
+        mj_parts: List[str] = []
+        for el in elts:
+            if isinstance(el, ast.Constant) and el.value is Ellipsis:
+                return None
+            try:
+                ep, em, eel = parse_type_annotation(el)
+            except ASTTranspileError:
+                return None
+            if eel is not None or em not in ("Int", "Float64", "Bool", "String"):
+                return None
+            py_parts.append(ep)
+            mj_parts.append(em)
+        return f"tuple[{', '.join(py_parts)}]", f"Tuple[{', '.join(mj_parts)}]", None
+    return None
+
+
 def parse_local_set_type(node: Optional[ast.AST]) -> Optional[Tuple[str, str, str]]:
     """Parse local-only typed set annotation (`set[int|str]`)."""
     if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in ("set", "Set"):
@@ -5879,6 +5907,191 @@ def _py_sorted_str(xs: List[String], rev: Bool) -> List[String]:
     return out^
 
 @always_inline
+def _py_noop():
+    pass
+
+@always_inline
+def _py_slice_bounds(
+    n: Int,
+    has_s: Bool,
+    raw_s: Int,
+    has_e: Bool,
+    raw_e: Int,
+    has_st: Bool,
+    raw_st: Int,
+) raises -> Tuple[Int, Int, Int]:
+    var step: Int = raw_st if has_st else 1
+    if step == 0:
+        raise Error("HOTLOOP_VALUE_ERROR: slice step cannot be zero")
+    var start: Int
+    if not has_s:
+        start = (n - 1) if step < 0 else 0
+    else:
+        start = raw_s
+        if start < 0:
+            if start < -n:
+                start = -1 if step < 0 else 0
+            else:
+                start += n
+        elif start >= n:
+            start = (n - 1) if step < 0 else n
+    var stop: Int
+    if not has_e:
+        stop = -1 if step < 0 else n
+    else:
+        stop = raw_e
+        if stop < 0:
+            if stop < -n:
+                stop = -1 if step < 0 else 0
+            else:
+                stop += n
+        elif stop >= n:
+            stop = (n - 1) if step < 0 else n
+    var cnt: Int = 0
+    if step < 0:
+        if stop < start:
+            cnt = Int((Int128(start) - Int128(stop) - Int128(1)) // (-Int128(step)) + Int128(1))
+    else:
+        if start < stop:
+            cnt = Int((Int128(stop) - Int128(start) - Int128(1)) // Int128(step) + Int128(1))
+    return (start, step, cnt)
+
+@always_inline
+def _py_stable_sort_perm_int(keys: List[Int], rev: Bool) -> List[Int]:
+    var n = len(keys)
+    var out = List[Int](capacity=n)
+    var tmp = List[Int](capacity=n)
+    for k in range(n):
+        out.append(k)
+        tmp.append(k)
+    if n <= 1:
+        return out^
+    var w: Int = 1
+    while w < n:
+        var lo: Int = 0
+        while lo < n:
+            var mid = min(lo + w, n)
+            var hi = min(lo + 2 * w, n)
+            var i = lo
+            var j = mid
+            var k = lo
+            while i < mid and j < hi:
+                var ki = keys[out[i]]
+                var kj = keys[out[j]]
+                var take_left = (ki >= kj) if rev else (ki <= kj)
+                if take_left:
+                    tmp[k] = out[i]
+                    i += 1
+                else:
+                    tmp[k] = out[j]
+                    j += 1
+                k += 1
+            while i < mid:
+                tmp[k] = out[i]
+                i += 1
+                k += 1
+            while j < hi:
+                tmp[k] = out[j]
+                j += 1
+                k += 1
+            for m_i in range(lo, hi):
+                out[m_i] = tmp[m_i]
+            lo += 2 * w
+        w *= 2
+    return out^
+
+@always_inline
+def _py_stable_sort_perm_float(keys: List[Float64], rev: Bool) raises -> List[Int]:
+    var n = len(keys)
+    var out = List[Int](capacity=n)
+    var tmp = List[Int](capacity=n)
+    for k in range(n):
+        var kv = keys[k]
+        if kv != kv:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: NaN ordering in sorted() requires Python")
+        out.append(k)
+        tmp.append(k)
+    if n <= 1:
+        return out^
+    var w: Int = 1
+    while w < n:
+        var lo: Int = 0
+        while lo < n:
+            var mid = min(lo + w, n)
+            var hi = min(lo + 2 * w, n)
+            var i = lo
+            var j = mid
+            var k = lo
+            while i < mid and j < hi:
+                var ki = keys[out[i]]
+                var kj = keys[out[j]]
+                var take_left = (ki >= kj) if rev else (ki <= kj)
+                if take_left:
+                    tmp[k] = out[i]
+                    i += 1
+                else:
+                    tmp[k] = out[j]
+                    j += 1
+                k += 1
+            while i < mid:
+                tmp[k] = out[i]
+                i += 1
+                k += 1
+            while j < hi:
+                tmp[k] = out[j]
+                j += 1
+                k += 1
+            for m_i in range(lo, hi):
+                out[m_i] = tmp[m_i]
+            lo += 2 * w
+        w *= 2
+    return out^
+
+@always_inline
+def _py_stable_sort_perm_str(keys: List[String], rev: Bool) -> List[Int]:
+    var n = len(keys)
+    var out = List[Int](capacity=n)
+    var tmp = List[Int](capacity=n)
+    for k in range(n):
+        out.append(k)
+        tmp.append(k)
+    if n <= 1:
+        return out^
+    var w: Int = 1
+    while w < n:
+        var lo: Int = 0
+        while lo < n:
+            var mid = min(lo + w, n)
+            var hi = min(lo + 2 * w, n)
+            var i = lo
+            var j = mid
+            var k = lo
+            while i < mid and j < hi:
+                var ki = keys[out[i]]
+                var kj = keys[out[j]]
+                var take_left = (ki >= kj) if rev else (ki <= kj)
+                if take_left:
+                    tmp[k] = out[i]
+                    i += 1
+                else:
+                    tmp[k] = out[j]
+                    j += 1
+                k += 1
+            while i < mid:
+                tmp[k] = out[i]
+                i += 1
+                k += 1
+            while j < hi:
+                tmp[k] = out[j]
+                j += 1
+                k += 1
+            for m_i in range(lo, hi):
+                out[m_i] = tmp[m_i]
+            lo += 2 * w
+        w *= 2
+    return out^
+
+@always_inline
 def _py_sorted_pystr(xs: List[_PyStr], rev: Bool) -> List[String]:
     var ss = List[String](capacity=len(xs))
     for k in range(len(xs)):
@@ -6356,7 +6569,27 @@ def _is_ro_seq_iter_consumer(
             return True
         if cid == "sum" and 1 <= len(consumer.args) <= 2 and consumer.args[0] is iter_expr and not consumer.keywords:
             return True
-        if allow_sorted_and_minmax and cid == "sorted" and len(consumer.args) == 1 and consumer.args[0] is iter_expr and all(kw.arg == "reverse" or (kw.arg == "key" and isinstance(kw.value, ast.Constant) and kw.value.value is None) for kw in consumer.keywords):
+        if (
+            allow_sorted_and_minmax
+            and cid == "sorted"
+            and len(consumer.args) == 1
+            and consumer.args[0] is iter_expr
+            and all(
+                kw.arg == "reverse"
+                or (
+                    kw.arg == "key"
+                    and (
+                        isinstance(kw.value, ast.Name)
+                        or (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+                        or (
+                            isinstance(kw.value, ast.Lambda)
+                            and not any(isinstance(sub, ast.Name) and sub.id == arg_name for sub in _opt_analysis.fast_walk(kw.value.body))
+                        )
+                    )
+                )
+                for kw in consumer.keywords
+            )
+        ):
             return True
         if (
             allow_sorted_and_minmax
@@ -6424,7 +6657,6 @@ def _is_ptr_safe_arg(func_def: ast.FunctionDef, arg_name: str) -> bool:
                 isinstance(parent, ast.Subscript)
                 and parent.value is node
                 and isinstance(parent.ctx, ast.Load)
-                and not isinstance(parent.slice, ast.Slice)
             ):
                 continue
             if (
@@ -6601,7 +6833,25 @@ def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> boo
                         continue
                     if parent.func.id == "sum" and len(parent.args) <= 2 and not parent.keywords:
                         continue
-                    if parent.func.id == "sorted" and len(parent.args) == 1 and all(kw.arg == "reverse" or (kw.arg == "key" and isinstance(kw.value, ast.Constant) and kw.value.value is None) for kw in parent.keywords):
+                    if (
+                        parent.func.id == "sorted"
+                        and len(parent.args) == 1
+                        and all(
+                            kw.arg == "reverse"
+                            or (
+                                kw.arg == "key"
+                                and (
+                                    isinstance(kw.value, ast.Name)
+                                    or (isinstance(kw.value, ast.Constant) and kw.value.value is None)
+                                    or (
+                                        isinstance(kw.value, ast.Lambda)
+                                        and not any(isinstance(sub, ast.Name) and sub.id == arg_name for sub in _opt_analysis.fast_walk(kw.value.body))
+                                    )
+                                )
+                            )
+                            for kw in parent.keywords
+                        )
+                    ):
                         continue
                     if parent.func.id == "set" and len(parent.args) == 1 and not parent.keywords:
                         continue
@@ -6644,7 +6894,6 @@ def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> boo
                 isinstance(parent, ast.Subscript)
                 and parent.value is node
                 and isinstance(parent.ctx, ast.Load)
-                and not isinstance(parent.slice, ast.Slice)
             ):
                 continue
             if (
@@ -6891,9 +7140,11 @@ class MojoASTTranspiler:
         called_funcs: Optional[Set[str]] = None,
         helper_list_bounds: Optional[Dict[str, Dict[str, Tuple[int, int]]]] = None,
         restricted_funcs: Optional[Set[str]] = None,
+        helper_names: Optional[Set[str]] = None,
     ):
         self.mod_name = mod_name
         self.restricted_funcs: Set[str] = restricted_funcs or set()
+        self.helper_names: Set[str] = helper_names or set()
         self._in_restricted_fn: bool = False
         self.return_origins = return_origins or {}
         self.meta_idx = meta_idx
@@ -7141,9 +7392,12 @@ class MojoASTTranspiler:
                         continue
                     hf = self.func_map.get(fn.id)
                     if hf is not None and hf.returns is not None:
-                        _, hm, he = parse_type_annotation(hf.returns)
-                        if he is None and hm in ("Bool", "Int", "Float64"):
-                            continue
+                        try:
+                            _, hm, he = parse_type_annotation(hf.returns)
+                            if he is None and hm in ("Bool", "Int", "Float64"):
+                                continue
+                        except ASTTranspileError:
+                            pass
                     return False
                 elif isinstance(fn, ast.Attribute):
                     if fn.attr in (
@@ -8296,10 +8550,28 @@ class MojoASTTranspiler:
                         return parts_t[k_idx]
                 return parts_t[0] if parts_t else None
             if isinstance(node.slice, ast.Slice):
-                return "String" if vt in ("String", "_PyStr", "_ByteSpan", "_StrView") else vt
+                if vt in ("String", "_PyStr", "_ByteSpan", "_StrView"):
+                    return "String"
+                if vt in ("_PyListStrView", "List[_PyStr]"):
+                    return "List[String]"
+                if vt == "UnsafePointer[Float64, ImmUntrackedOrigin]":
+                    return "List[Float64]"
+                if vt == "UnsafePointer[Int, ImmUntrackedOrigin]":
+                    return "List[Int]"
+                return vt
             if vt in ("String", "_PyStr", "_ByteSpan", "_StrView"):
                 return "Codepoint" if isinstance(node.value, ast.Name) and node.value.id in self.codepoint_vars else "String"
             return self._iter_elem_mojo_type(node.value, vt)
+        if isinstance(node, ast.Tuple):
+            if node.elts:
+                t_parts: List[str] = []
+                for e in node.elts:
+                    et = self._normalize_list_elem_type(self._infer_expr_mojo_type(e))
+                    if et not in ("Int", "Float64", "Bool", "String"):
+                        return None
+                    t_parts.append(et)
+                return f"Tuple[{', '.join(t_parts)}]"
+            return None
         if isinstance(node, ast.JoinedStr):
             return "String"
         if isinstance(node, ast.List):
@@ -8464,7 +8736,12 @@ class MojoASTTranspiler:
                         return "List[Int]"
                     return st
                 if fn_id in self.return_origins and self.return_origins[fn_id].fn.returns is not None:
-                    return parse_type_annotation(self.return_origins[fn_id].fn.returns)[1]
+                    rnode = self.return_origins[fn_id].fn.returns
+                    if fn_id in self.helper_names:
+                        lt = parse_local_tuple_type(rnode)
+                        if lt is not None:
+                            return lt[1]
+                    return parse_type_annotation(rnode)[1]
             elif isinstance(node.func, ast.Attribute):
                 if isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
                     if node.func.attr in ("isnan", "isinf"):
@@ -9222,7 +9499,7 @@ class MojoASTTranspiler:
             sig_args.append("_hl_ascii_fn: Int = 0")
         return sig_args, "\n".join(body_lines)
 
-    def transpile_function_components(self, func_def: ast.FunctionDef) -> Tuple[str, str, str]:
+    def transpile_function_components(self, func_def: ast.FunctionDef, is_helper: bool = False) -> Tuple[str, str, str]:
         """
         Transpiles a single FunctionDef.
         Returns:
@@ -9248,7 +9525,14 @@ class MojoASTTranspiler:
         # 2. Validate return type
         if not func_def.returns:
             raise ASTTranspileError(f"Function '{func_def.name}' must have explicit return type annotation")
-        ret_py_type, ret_mojo_type, ret_elem_type = parse_type_annotation(func_def.returns)
+        if is_helper:
+            _hlt = parse_local_tuple_type(func_def.returns)
+            if _hlt is not None:
+                ret_py_type, ret_mojo_type, ret_elem_type = _hlt
+            else:
+                ret_py_type, ret_mojo_type, ret_elem_type = parse_type_annotation(func_def.returns)
+        else:
+            ret_py_type, ret_mojo_type, ret_elem_type = parse_type_annotation(func_def.returns)
         self.ret_mojo_type = ret_mojo_type
         self.ret_elem_type = ret_elem_type
 
@@ -9622,6 +9906,8 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
         _nat_deco = "@always_inline\n" if (is_str_kernel or is_small_helper or fn_slice_list_str is not None or (use_direct_pystr_native and bounded_info is None)) else ""
         native_code = f"""{slow_native_code}{_nat_deco}def _native_{func_def.name}({", ".join(native_args)}) raises -> {native_ret_type}:
 {body_code}"""
+        if is_helper:
+            return "", "", (ptr_native_code + "\n\n" + native_code if can_use_ptr else native_code)
 
         if plan is not None and plan.reason and not can_use_ptr:
             wrapper_code = f"""def _pywrap_{func_def.name}({wrapper_args_def}) raises -> PythonObject:
@@ -10150,7 +10436,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 {legacy_call_block}"""
             _fc_fast_list_block = ""
             _fc_list_fast_cond = ""
-            if not ptr_buf_only and not returns_coll and safe_coll_args:
+            if not ptr_buf_only and safe_coll_args:
                 _fc_list_fast_cond = " and ".join(
                     f"_raw_ob_type_addr(args_ptr[unsafe_offset={idx}]) == _fc_tp_list_tp"
                     for _, _, _, _, idx in safe_coll_args
@@ -10506,7 +10792,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             for index,(owner,item) in enumerate(owners):
                 lines += [emit(f"if {result}[1] == {index}:"),emit(f"    {tag} = {owner}"),emit(f"    {slot} = {item}")]
             lines.append(emit(f"var {value} = {result}[0]"))
-            self.var_types[value]=parse_type_annotation(callee_plan.fn.returns)[1]
+            _hlt_c = parse_local_tuple_type(callee_plan.fn.returns) if callee in self.helper_names else None
+            self.var_types[value] = _hlt_c[1] if _hlt_c is not None else parse_type_annotation(callee_plan.fn.returns)[1]
             return lines,value,tag,slot
         if (
             self.ptr_buffer_safe_mode
@@ -11780,7 +12067,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 return [], f"_len({cand_var})", "Int"
             if kname in self.known_funcs:
                 ro_k = self.return_origins.get(kname)
-                fn_ret = parse_type_annotation(ro_k.fn.returns)[1] if (ro_k is not None and ro_k.fn.returns is not None) else "Int"
+                _kh = parse_local_tuple_type(ro_k.fn.returns) if (ro_k is not None and kname in self.helper_names and ro_k.fn.returns is not None) else None
+                fn_ret = _kh[1] if _kh is not None else (parse_type_annotation(ro_k.fn.returns)[1] if (ro_k is not None and ro_k.fn.returns is not None) else "Int")
                 fn_ps = self.func_pystr_params.get(kname, set())
                 arg_s = f"_PyStr({cand_var})" if (0 in fn_ps and cand_t == "String") else cand_var
                 return [], f"_native_{kname}({arg_s})", fn_ret
@@ -14019,6 +14307,19 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 return f"{self.indent()}return {pval}"
             if self._parse_set_mojo_k(self._infer_expr_mojo_type(node.value)) is not None:
                 raise ASTTranspileError("Local sets cannot escape via return")
+            if self.ret_mojo_type.startswith("Tuple[") and self.ret_mojo_type.endswith("]") and isinstance(node.value, ast.Tuple):
+                _rt_parts = [p.strip() for p in self.ret_mojo_type[6:-1].split(",")]
+                if len(_rt_parts) == len(node.value.elts):
+                    _r_tmp = self._next_tmp("_rt")
+                    _ind = self.indent()
+                    _coerced_elts = []
+                    for _ri, (_re, _rmt) in enumerate(zip(node.value.elts, _rt_parts)):
+                        _ret_et = self._infer_expr_mojo_type(_re)
+                        _rc_e = self._coerce_typed_val(f"{_r_tmp}[{_ri}]", _ret_et if _ret_et in ("Int", "Float64", "Bool", "String") else _rmt, _rmt)
+                        if _rmt == "String":
+                            _rc_e = f"{_rc_e}.copy()"
+                        _coerced_elts.append(_rc_e)
+                    return f"{_ind}var {_r_tmp} = {val}\n{_ind}return ({', '.join(_coerced_elts)})"
             if val in self._owned_tmps:
                 return f"{self.indent()}return {val}^"
             if self.ret_mojo_type == "String" and isinstance(node.value, ast.Name) and self.var_types.get(node.value.id) == "_ByteBuf":
@@ -14101,7 +14402,11 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 expr_code = self.visit_expr(node.value)
                 mv = "^" if expr_code in self._owned_tmps else ".copy()"
                 return f"{decl_pfx}{expr_code}{mv}"
-            py_type, mojo_type, elem_type = parse_type_annotation(node.annotation)
+            local_tuple = parse_local_tuple_type(node.annotation)
+            if local_tuple is not None:
+                py_type, mojo_type, elem_type = local_tuple
+            else:
+                py_type, mojo_type, elem_type = parse_type_annotation(node.annotation)
             if var_name in self.strview_split_lists and node.value is not None:
                 split_call_c = self._emit_split_into_expr(var_name, node.value)
                 if split_call_c is not None:
@@ -15842,7 +16147,32 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
         elif isinstance(node, ast.Subscript):
             if isinstance(node.value, ast.Name) and node.value.id in self.active_ptr_lens:
                 if isinstance(node.slice, ast.Slice):
-                    raise ASTTranspileError("Pointer buffer slicing is not supported in native AST compilation")
+                    seq_n = node.value.id
+                    ptr_len = self.active_ptr_lens[seq_n]
+                    elem_mt = "Float64" if self.var_types.get(seq_n) in ("List[Float64]", "UnsafePointer[Float64, ImmUntrackedOrigin]") else "Int"
+                    ind = self.indent()
+                    sl = node.slice
+                    has_s = "True" if sl.lower is not None else "False"
+                    raw_s = self.visit_expr(sl.lower) if sl.lower is not None else "0"
+                    has_e = "True" if sl.upper is not None else "False"
+                    raw_e = self.visit_expr(sl.upper) if sl.upper is not None else "0"
+                    has_st = "True" if sl.step is not None else "False"
+                    raw_st = self.visit_expr(sl.step) if sl.step is not None else "1"
+                    bnd_v = self._next_tmp("_slb")
+                    out_v = self._next_tmp("_slout")
+                    k_v = self._next_tmp("_slk")
+                    stride_e = self.active_ptr_strides.get(seq_n)
+                    idx_expr = f"({bnd_v}[0] + {k_v} * {bnd_v}[1])"
+                    off_expr = f"({idx_expr}) * {stride_e}" if stride_e else idx_expr
+                    self._pre_stmt_lines.extend([
+                        f"{ind}var {bnd_v} = _py_slice_bounds({ptr_len}, {has_s}, {raw_s}, {has_e}, {raw_e}, {has_st}, {raw_st})",
+                        f"{ind}var {out_v} = List[{elem_mt}](capacity={bnd_v}[2])",
+                        f"{ind}for {k_v} in range({bnd_v}[2]):",
+                        f"{ind}    {out_v}.append({seq_n}[unsafe_offset={off_expr}])",
+                    ])
+                    self._owned_tmps.add(out_v)
+                    self.var_types[out_v] = f"List[{elem_mt}]"
+                    return out_v
                 seq_n = node.value.id
                 ptr_len = self.active_ptr_lens[seq_n]
                 safety = self._check_subscript_safety(seq_n, node.slice)
@@ -15992,7 +16322,41 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 return f"{val}[{k_idx}]"
             else:
                 if isinstance(node.slice, ast.Slice):
-                    raise ASTTranspileError("List slicing is not supported in native AST compilation")
+                    if not (val_t == "_PyListStrView" or (val_t and val_t.startswith("List[") and val_t.endswith("]"))):
+                        raise ASTTranspileError("List slicing requires typed list")
+                    sl = node.slice
+                    has_s = "True" if sl.lower is not None else "False"
+                    raw_s = self.visit_expr(sl.lower) if sl.lower is not None else "0"
+                    has_e = "True" if sl.upper is not None else "False"
+                    raw_e = self.visit_expr(sl.upper) if sl.upper is not None else "0"
+                    has_st = "True" if sl.step is not None else "False"
+                    raw_st = self.visit_expr(sl.step) if sl.step is not None else "1"
+                    ind = self.indent()
+                    seq_hold = self._next_tmp("_slseq")
+                    bnd_v = self._next_tmp("_slb")
+                    out_v = self._next_tmp("_slout")
+                    k_v = self._next_tmp("_slk")
+                    out_mt = "List[String]" if val_t in ("_PyListStrView", "List[_PyStr]") else val_t
+                    raw_elem = "String" if val_t in ("_PyListStrView", "List[_PyStr]") else val_t[5:-1]
+                    bind_seq = f"{val}^" if val in self._owned_tmps else (f"{val}.copy()" if val_t != "_PyListStrView" else val)
+                    src_ref = val if (isinstance(node.value, ast.Name) and val_t == "_PyListStrView") else seq_hold
+                    pre_bind = [] if src_ref == val else [f"{ind}var {seq_hold} = {bind_seq}"]
+                    if val_t in ("_PyListStrView", "List[_PyStr]"):
+                        item_expr = f"{src_ref}[{bnd_v}[0] + {k_v} * {bnd_v}[1]].to_string()"
+                    elif raw_elem == "String" or raw_elem.startswith("List["):
+                        item_expr = f"{src_ref}[{bnd_v}[0] + {k_v} * {bnd_v}[1]].copy()"
+                    else:
+                        item_expr = f"{src_ref}[{bnd_v}[0] + {k_v} * {bnd_v}[1]]"
+                    self._pre_stmt_lines.extend([
+                        *pre_bind,
+                        f"{ind}var {bnd_v} = _py_slice_bounds(len({src_ref}), {has_s}, {raw_s}, {has_e}, {raw_e}, {has_st}, {raw_st})",
+                        f"{ind}var {out_v} = {out_mt}(capacity={bnd_v}[2])",
+                        f"{ind}for {k_v} in range({bnd_v}[2]):",
+                        f"{ind}    {out_v}.append({item_expr})",
+                    ])
+                    self._owned_tmps.add(out_v)
+                    self.var_types[out_v] = out_mt
+                    return out_v
                 safety = self._check_subscript_safety(node.value.id, node.slice) if isinstance(node.value, ast.Name) else "checked"
                 idx = self._emit_index_for_safety(node.slice, safety)
                 if safety == "inbounds":
@@ -16805,6 +17169,29 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     raise ASTTranspileError("Lone surrogate in set comprehension string requires Python fallback")
             return self._emit_iter_lowered("set_from_iter", node.generators, node.elt, acc_type=st_t)
 
+        elif isinstance(node, ast.Tuple):
+            if not node.elts:
+                raise ASTTranspileError("Empty tuple literal is not supported in native AST compilation")
+            tp_parts: List[str] = []
+            tp_types: List[str] = []
+            for el in node.elts:
+                emt = self._infer_expr_mojo_type(el)
+                ec = self.visit_expr(el)
+                nmt = self._normalize_list_elem_type(emt)
+                if nmt not in ("Int", "Float64", "Bool", "String"):
+                    raise ASTTranspileError(f"Unsupported tuple element type '{emt}'")
+                cb = self._coerce_typed_val(ec, emt, nmt)
+                if ec in self._owned_tmps and cb == ec:
+                    cb = f"{cb}^"
+                elif nmt == "String" and isinstance(el, ast.Name) and emt == "String":
+                    cb = f"{cb}.copy()"
+                tp_parts.append(cb)
+                tp_types.append(nmt)
+            tp_v = self._next_tmp("_tup")
+            self._pre_stmt_lines.append(f"{self.indent()}var {tp_v}: Tuple[{', '.join(tp_types)}] = ({', '.join(tp_parts)})")
+            self.var_types[tp_v] = f"Tuple[{', '.join(tp_types)}]"
+            return tp_v
+
         elif isinstance(node, ast.Dict):
             dt = self._infer_expr_mojo_type(node)
             kv = self._parse_dict_mojo_kv(dt)
@@ -16953,44 +17340,147 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     if len(node.args) != 1:
                         raise ASTTranspileError("sorted() expects exactly 1 positional iterable argument")
                     rev_expr = "False"
+                    s_key_node: Optional[ast.expr] = None
                     for kw in node.keywords:
                         if kw.arg == "reverse":
                             rt_kw = self._infer_expr_mojo_type(kw.value)
                             rc_kw = self.visit_expr(kw.value)
                             rev_expr = rc_kw if rt_kw == "Bool" else f"_py_bool({rc_kw})"
-                        elif kw.arg == "key" and isinstance(kw.value, ast.Constant) and kw.value.value is None:
-                            continue
+                        elif kw.arg == "key":
+                            if isinstance(kw.value, ast.Constant) and kw.value.value is None:
+                                continue
+                            if s_key_node is not None:
+                                raise ASTTranspileError("Duplicate keyword argument 'key' in sorted()")
+                            s_key_node = kw.value
                         else:
                             raise ASTTranspileError(f"Unsupported sorted() keyword argument '{kw.arg}'")
                     src_n = node.args[0]
                     if isinstance(src_n, ast.GeneratorExp):
                         src_n = ast.ListComp(elt=src_n.elt, generators=src_n.generators)
                     if isinstance(src_n, ast.Name) and self._resolve_var_name(src_n.id) in self.active_ptr_lens:
-                        raise ASTTranspileError("sorted() on pointer buffer requires Python execution")
+                        if s_key_node is None:
+                            raise ASTTranspileError("sorted() on pointer buffer requires Python execution")
                     if isinstance(src_n, ast.Name) and self._resolve_var_name(src_n.id) in self.stack_reused_lists:
                         raise ASTTranspileError("sorted() on internal buffer requires Python execution")
                     src_t = self._infer_expr_mojo_type(src_n)
-                    if src_t in ("String", "_PyStr", "_ByteSpan", "_StrView"):
+                    if s_key_node is None:
+                        if src_t in ("String", "_PyStr", "_ByteSpan", "_StrView"):
+                            s_sl = self._emit_utf8_slice_expr(src_n)
+                            return f"_py_sorted_utf8({s_sl}, {rev_expr})"
+                        src_c = self.visit_expr(src_n)
+                        if src_t == "List[Int]":
+                            return f"_py_sorted_int({src_c}, {rev_expr})"
+                        if src_t == "List[Float64]":
+                            return f"_py_sorted_float({src_c}, {rev_expr})"
+                        if src_t == "List[Bool]":
+                            return f"_py_sorted_bool({src_c}, {rev_expr})"
+                        if src_t == "List[String]":
+                            return f"_py_sorted_str({src_c}, {rev_expr})"
+                        if src_t == "List[_PyStr]":
+                            return f"_py_sorted_pystr({src_c}, {rev_expr})"
+                        if src_t == "_PyListStrView":
+                            return f"_py_sorted_strview({src_c}, {rev_expr})"
+                        if src_t == "Set[Int]":
+                            return f"_py_sorted_int(_py_set_to_list({src_c}), {rev_expr})"
+                        if src_t == "Set[String]":
+                            return f"_py_sorted_str(_py_set_to_list({src_c}), {rev_expr})"
+                        raise ASTTranspileError(f"Unsupported iterable type '{src_t}' in sorted()")
+                    ind = self.indent()
+                    arr_v = self._next_tmp("_ks_arr")
+                    if isinstance(src_n, ast.Name) and self._resolve_var_name(src_n.id) in self.active_ptr_lens:
+                        p_nm = self._resolve_var_name(src_n.id)
+                        p_len = self.active_ptr_lens[p_nm]
+                        p_et = "Float64" if self.var_types.get(p_nm) == "List[Float64]" else "Int"
+                        elem_t = p_et
+                        out_mt = f"List[{elem_t}]"
+                        st_e = self.active_ptr_strides.get(p_nm)
+                        pk_v = self._next_tmp("_kspk")
+                        off_e = f"({pk_v}) * {st_e}" if st_e else pk_v
+                        self._pre_stmt_lines.extend([
+                            f"{ind}var {arr_v} = {out_mt}(capacity={p_len})",
+                            f"{ind}for {pk_v} in range({p_len}):",
+                            f"{ind}    {arr_v}.append({p_nm}[unsafe_offset={off_e}])",
+                        ])
+                    elif src_t in ("String", "_PyStr", "_ByteSpan", "_StrView"):
                         s_sl = self._emit_utf8_slice_expr(src_n)
-                        return f"_py_sorted_utf8({s_sl}, {rev_expr})"
-                    src_c = self.visit_expr(src_n)
-                    if src_t == "List[Int]":
-                        return f"_py_sorted_int({src_c}, {rev_expr})"
-                    if src_t == "List[Float64]":
-                        return f"_py_sorted_float({src_c}, {rev_expr})"
-                    if src_t == "List[Bool]":
-                        return f"_py_sorted_bool({src_c}, {rev_expr})"
-                    if src_t == "List[String]":
-                        return f"_py_sorted_str({src_c}, {rev_expr})"
-                    if src_t == "List[_PyStr]":
-                        return f"_py_sorted_pystr({src_c}, {rev_expr})"
-                    if src_t == "_PyListStrView":
-                        return f"_py_sorted_strview({src_c}, {rev_expr})"
-                    if src_t == "Set[Int]":
-                        return f"_py_sorted_int(_py_set_to_list({src_c}), {rev_expr})"
-                    if src_t == "Set[String]":
-                        return f"_py_sorted_str(_py_set_to_list({src_c}), {rev_expr})"
-                    raise ASTTranspileError(f"Unsupported iterable type '{src_t}' in sorted()")
+                        elem_t = "String"
+                        out_mt = "List[String]"
+                        _sk_c = self._next_tmp("_skch")
+                        self._pre_stmt_lines.extend([
+                            f"{ind}var {arr_v} = List[String]()",
+                            f"{ind}for {_sk_c} in {s_sl}.codepoints():",
+                            f"{ind}    {arr_v}.append(String({_sk_c}))",
+                        ])
+                    else:
+                        src_c = self.visit_expr(src_n)
+                        if src_t == "List[Int]":
+                            elem_t, out_mt = "Int", "List[Int]"
+                            self._pre_stmt_lines.append(f"{ind}var {arr_v} = {src_c}.copy()")
+                        elif src_t == "List[Float64]":
+                            elem_t, out_mt = "Float64", "List[Float64]"
+                            self._pre_stmt_lines.append(f"{ind}var {arr_v} = {src_c}.copy()")
+                        elif src_t == "List[Bool]":
+                            elem_t, out_mt = "Bool", "List[Bool]"
+                            self._pre_stmt_lines.append(f"{ind}var {arr_v} = {src_c}.copy()")
+                        elif src_t == "List[String]":
+                            elem_t, out_mt = "String", "List[String]"
+                            self._pre_stmt_lines.append(f"{ind}var {arr_v} = {src_c}.copy()")
+                        elif src_t in ("List[_PyStr]", "_PyListStrView"):
+                            elem_t, out_mt = "String", "List[String]"
+                            _ski = self._next_tmp("_ski")
+                            self._pre_stmt_lines.extend([
+                                f"{ind}var {arr_v} = List[String](capacity=len({src_c}))",
+                                f"{ind}for {_ski} in range(len({src_c})):",
+                                f"{ind}    {arr_v}.append({src_c}[{_ski}].to_string())",
+                            ])
+                        elif src_t == "Set[Int]":
+                            elem_t, out_mt = "Int", "List[Int]"
+                            self._pre_stmt_lines.append(f"{ind}var {arr_v} = _py_set_to_list({src_c})")
+                        elif src_t == "Set[String]":
+                            elem_t, out_mt = "String", "List[String]"
+                            self._pre_stmt_lines.append(f"{ind}var {arr_v} = _py_set_to_list({src_c})")
+                        else:
+                            raise ASTTranspileError(f"Unsupported iterable type '{src_t}' in sorted(key=...)")
+                    _n_v = self._next_tmp("_ksn")
+                    _i_v = self._next_tmp("_ksi")
+                    _cand_v = self._next_tmp("_ksc")
+                    self.indent_level += 1
+                    try:
+                        k_pre, k_expr, key_t = self._eval_minmax_key(s_key_node, _cand_v, elem_t)
+                    finally:
+                        self.indent_level -= 1
+                    key_mj = self._normalize_list_elem_type(key_t)
+                    if key_mj == "Bool":
+                        key_mj = "Int"
+                        k_expr = f"(1 if {k_expr} else 0)"
+                    if key_mj not in ("Int", "Float64", "String"):
+                        raise ASTTranspileError(f"Unsupported sorted() key result type '{key_t}'")
+                    perm_fn = {
+                        "Int": "_py_stable_sort_perm_int",
+                        "Float64": "_py_stable_sort_perm_float",
+                        "String": "_py_stable_sort_perm_str",
+                    }[key_mj]
+                    _keys_v = self._next_tmp("_ksks")
+                    _perm_v = self._next_tmp("_ksp")
+                    _out_v = self._next_tmp("_kso")
+                    _j_v = self._next_tmp("_ksj")
+                    item_cp = f"{arr_v}[{_cand_v}].copy()" if elem_t == "String" else f"{arr_v}[{_cand_v}]"
+                    self._pre_stmt_lines.extend([
+                        f"{ind}var {_n_v} = len({arr_v})",
+                        f"{ind}var {_keys_v} = List[{key_mj}](capacity={_n_v})",
+                        f"{ind}for {_i_v} in range({_n_v}):",
+                        f"{ind}    var {_cand_v} = {arr_v}[{_i_v}].copy()" if elem_t == "String" else f"{ind}    var {_cand_v} = {arr_v}[{_i_v}]",
+                        *k_pre,
+                        f"{ind}    {_keys_v}.append({k_expr})",
+                        f"{ind}var {_perm_v} = {perm_fn}({_keys_v}, {rev_expr})",
+                        f"{ind}var {_out_v} = {out_mt}(capacity={_n_v})",
+                        f"{ind}for {_j_v} in range({_n_v}):",
+                        f"{ind}    var {_cand_v} = {_perm_v}[{_j_v}]",
+                        f"{ind}    {_out_v}.append({item_cp})",
+                    ])
+                    self._owned_tmps.add(_out_v)
+                    self.var_types[_out_v] = out_mt
+                    return _out_v
                 if fn_name == "set":
                     if node.keywords or len(node.args) != 1:
                         raise ASTTranspileError("set() call outside annotation requires 1 positional iterable argument")
@@ -17253,12 +17743,39 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     if node.keywords or len(node.args) != 1:
                         raise ASTTranspileError("list.extend() expects 1 positional iterable argument")
                     recv_t = self._infer_expr_mojo_type(node.func.value)
-                    other_t = self._infer_expr_mojo_type(node.args[0])
-                    if not (recv_t and recv_t.startswith("List[") and other_t == recv_t):
+                    if not (recv_t and recv_t.startswith("List[") and recv_t.endswith("]")):
                         raise ASTTranspileError("list.extend() requires matching local list type")
+                    elt_t = recv_t[5:-1]
+                    arg0 = node.args[0]
                     obj = self.visit_expr(node.func.value)
-                    other = self.visit_expr(node.args[0])
-                    return f"_py_list_extend({obj}, {other})"
+                    other_t = self._infer_expr_mojo_type(arg0)
+                    if other_t == recv_t:
+                        other = self.visit_expr(arg0)
+                        return f"_py_list_extend({obj}, {other})"
+                    if isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Name) and arg0.func.id == "range" and not arg0.keywords and elt_t in ("Int", "Float64"):
+                        r_args = ", ".join(self.visit_expr(a) for a in arg0.args)
+                        ind = self.indent()
+                        rv_v = self._next_tmp("_exv")
+                        val_e = f"Float64({rv_v})" if elt_t == "Float64" else rv_v
+                        self._pre_stmt_lines.extend([
+                            f"{ind}for {rv_v} in range({r_args}):",
+                            f"{ind}    {obj}.append({val_e})",
+                        ])
+                        return "_py_noop()"
+                    if isinstance(arg0, ast.GeneratorExp):
+                        lc_c = self._emit_iter_lowered("listcomp", arg0.generators, arg0.elt, acc_type=elt_t)
+                        return f"_py_list_extend({obj}, {lc_c})"
+                    if other_t and other_t.startswith("Tuple[") and other_t.endswith("]"):
+                        t_parts = [p.strip() for p in other_t[6:-1].split(",")]
+                        if all(tp == elt_t for tp in t_parts):
+                            tup_v = self._next_tmp("_extp")
+                            ind = self.indent()
+                            self._pre_stmt_lines.append(f"{ind}var {tup_v} = {self.visit_expr(arg0)}")
+                            for ti in range(len(t_parts)):
+                                it_e = f"{tup_v}[{ti}].copy()" if elt_t == "String" else f"{tup_v}[{ti}]"
+                                self._pre_stmt_lines.append(f"{ind}{obj}.append({it_e})")
+                            return "_py_noop()"
+                    raise ASTTranspileError("list.extend() requires matching local list type")
                 elif node.func.attr == "reverse":
                     _reject_param_mutation("reverse")
                     if node.keywords or node.args:
@@ -18460,6 +18977,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         called_funcs={c for targets in calls.values() for c in targets},
         helper_list_bounds=helper_list_bounds,
         restricted_funcs=restricted,
+        helper_names=helper_names_set,
     )
     export_regs = []
     wrappers = []
@@ -18482,7 +19000,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         _visit_helper_order(hnode.name, set())
 
     for node in ordered_helpers:
-        _, _, nat = transpiler.transpile_function_components(node)
+        _, _, nat = transpiler.transpile_function_components(node, is_helper=True)
         if node.name not in restricted:
             native_funcs.append(nat)
             if node.name in bytespan_helpers_called:

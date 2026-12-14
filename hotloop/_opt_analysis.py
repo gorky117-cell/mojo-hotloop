@@ -3792,7 +3792,10 @@ def analyze_byte_builder_var(
     """
     if not func_def.returns:
         return None
-    ret_py, _, _ = parse_type_annotation(func_def.returns)
+    try:
+        ret_py, _, _ = parse_type_annotation(func_def.returns)
+    except Exception:
+        return None
     if ret_py != "str":
         return None
 
@@ -4046,8 +4049,11 @@ def collect_bytespan_bool_helpers(
     for fn in all_nodes:
         if len(fn.args.args) != 1 or not fn.args.args[0].annotation or not fn.returns:
             continue
-        p_py, _, _ = parse_type_annotation(fn.args.args[0].annotation)
-        r_py, _, _ = parse_type_annotation(fn.returns)
+        try:
+            p_py, _, _ = parse_type_annotation(fn.args.args[0].annotation)
+            r_py, _, _ = parse_type_annotation(fn.returns)
+        except Exception:
+            continue
         if p_py != "str" or r_py != "bool":
             continue
         pname = fn.args.args[0].arg
