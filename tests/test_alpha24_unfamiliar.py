@@ -194,7 +194,10 @@ def test_alpha24_mixed_contiguous_containers(tgt):
         else:
             assert type(got) is float, tag
 
-    _ = tgt.weighted_sensor_mix(x_np[::2], yl[:4], 2.5)
+    got_smix = tgt.weighted_sensor_mix(x_np[::2], yl[:4], 2.5)
+    assert tgt.weighted_sensor_mix._last_backend == "native"
+    assert math.isclose(float(got_smix), float(tgt.weighted_sensor_mix._original(x_np[::2], yl[:4], 2.5)), rel_tol=1e-12)
+    _ = tgt.weighted_sensor_mix(np.broadcast_to(x_np[:1], (8,)), yl, 2.5)
     assert tgt.weighted_sensor_mix._last_backend == "python_fallback_incompatible_layout"
     _ = tgt.weighted_sensor_mix(np.array(xl, dtype=np.float32), yl, 2.5)
     assert tgt.weighted_sensor_mix._last_backend == "python_fallback_incompatible_layout"

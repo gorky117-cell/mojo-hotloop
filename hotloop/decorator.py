@@ -233,7 +233,7 @@ def _get_allowed_types():
     return _CACHED_ALLOWED_TUPLE, _CACHED_BUF_TYPES, _CACHED_ND_CLS
 
 
-def _is_valid_native_buffer(value: Any, nd_cls: Any) -> bool:
+def _is_valid_native_buffer(value: Any, nd_cls: Any, allow_writable_strided: bool = False) -> bool:
     t = type(value)
     if nd_cls is not None and t is nd_cls:
         dt = value.dtype
@@ -247,9 +247,13 @@ def _is_valid_native_buffer(value: Any, nd_cls: Any) -> bool:
             return False
         if value.flags.c_contiguous:
             return True
-        if not value.flags.writeable and len(value.strides) == 1:
+        if (allow_writable_strided or not value.flags.writeable) and len(value.strides) == 1:
             st = value.strides[0]
-            return st != 0 and (st % 8) == 0 and abs(st) <= (1 << 43)
+            if not (st != 0 and (st % 8) == 0 and abs(st) <= (1 << 43)):
+                return False
+            if value.flags.writeable and not _buffer_mod.verify_buffer_owner(value):
+                return False
+            return True
         return False
     if t is array.array:
         return value.itemsize == 8 and value.typecode in ("d", "l", "q")
@@ -263,9 +267,13 @@ def _is_valid_native_buffer(value: Any, nd_cls: Any) -> bool:
                 return False
             if value.c_contiguous:
                 return True
-            if value.readonly and len(value.strides) == 1:
+            if (allow_writable_strided or value.readonly) and len(value.strides) == 1:
                 st = value.strides[0]
-                return st != 0 and (st % 8) == 0 and abs(st) <= (1 << 43)
+                if not (st != 0 and (st % 8) == 0 and abs(st) <= (1 << 43)):
+                    return False
+                if not value.readonly and not _buffer_mod.verify_buffer_owner(value):
+                    return False
+                return True
             return False
         except ValueError:
             return False
@@ -930,7 +938,7 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
                         if is_forced is None:
                             is_forced = _compute_is_forced()
                         if not is_forced:
-                            if not _is_valid_native_buffer(value, nd_cls):
+                            if not _is_valid_native_buffer(value, nd_cls, _allow_writable_strided):
                                 return python_semantics(args, kwargs, "buffer layout requires Python semantics")
                             needs_slower = True
                     continue
@@ -981,6 +989,12 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
         return target._original(*args, **kwargs)
 
     fast_capsule = getattr(provenance_entry, "fast_capsule", None) if provenance_entry is not None else None
+    _allow_writable_strided = bool(getattr(provenance_entry, "allow_writable_strided", False)) if provenance_entry is not None else False
+    _buf_validator_fn = (
+        (lambda value, nd_cls: _is_valid_native_buffer(value, nd_cls, True))
+        if _allow_writable_strided
+        else _is_valid_native_buffer
+    )
     init_backend = "native" if compiled_fn is not None else ("python_fallback_stale_cache" if ("Stale" in (init_error or "")) else "python_fallback")
 
     if _fast_dispatch_mod is not None and fast_capsule is not None and _can_bind_sig:
@@ -1038,7 +1052,7 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
             os,
             _arr_cls,
             _nd_cls_local,
-            (_slow_handler, _check_runtime_stale, _is_valid_native_buffer, _prep_helper),
+            (_slow_handler, _check_runtime_stale, _buf_validator_fn, _prep_helper),
             init_backend,
             _min_ret_str_len,
             _empty_str_arg,

@@ -193,8 +193,12 @@ def test_alpha18_small_numpy_threshold_and_layouts(np18_mod):
     assert np18_mod.np_ema_accum._last_backend == "native"
 
     strided = np.arange(20, dtype=np.float64)[::2]
+    got_s = np18_mod.kadane_max_subarray(strided)
+    assert np18_mod.kadane_max_subarray._last_backend == "native"
+    assert math.isclose(float(got_s), float(np18_mod.kadane_max_subarray._original(strided)), rel_tol=1e-12)
+    bcast = np.broadcast_to(a4[:1], (16,))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        got_s = np18_mod.kadane_max_subarray(strided)
+        got_b = np18_mod.kadane_max_subarray(bcast)
         assert np18_mod.kadane_max_subarray._last_backend == "python_fallback_incompatible_layout"
-        assert math.isclose(float(got_s), float(np18_mod.kadane_max_subarray._original(strided)), rel_tol=1e-12)
+        assert math.isclose(float(got_b), float(np18_mod.kadane_max_subarray._original(bcast)), rel_tol=1e-12)

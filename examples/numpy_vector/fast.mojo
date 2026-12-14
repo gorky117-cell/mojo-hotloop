@@ -278,6 +278,7 @@ def _capi_try_acquire_buffer_ptr(
     mut pb: _PyCBuffer,
     mut is_np_out: Bool,
     mut stride_elems_out: Int,
+    allow_writable_strided: Bool = False,
 ) raises -> Int:
     var tp = _raw_ob_type_addr(p)
     if tp == list_tp:
@@ -338,7 +339,7 @@ def _capi_try_acquire_buffer_ptr(
         var stride_p = Pointer(to=pb.strides).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
         var stride_b = stride_p[unsafe_offset=0]
         if stride_b != 8:
-            if pb.readonly == 0 or stride_b == 0 or (stride_b & 7) != 0:
+            if ((not allow_writable_strided) and pb.readonly == 0) or stride_b == 0 or (stride_b & 7) != 0:
                 external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
                 pb.active = False
                 stride_elems_out = 1
@@ -359,7 +360,7 @@ def _capi_try_acquire_buffer_ptr(
                 stride_elems_out = 1
                 is_np_out = False
                 return -2
-            if is_mv:
+            if is_mv or pb.readonly == 0:
                 _capi_incref(p)
                 var mv_obj2 = PythonObject(from_owned=p)
                 var _bmod2 = Python.import_module("hotloop._buffer")
@@ -382,9 +383,10 @@ def _capi_try_acquire_buffer(
     mut pb: _PyCBuffer,
     mut is_np_out: Bool,
     mut stride_elems_out: Int,
+    allow_writable_strided: Bool = False,
 ) raises -> Int:
     return _capi_try_acquire_buffer_ptr(
-        arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out, stride_elems_out
+        arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out, stride_elems_out, allow_writable_strided
     )
 
 @always_inline
@@ -480,7 +482,7 @@ def _pywrap_exponential_decay_filter(_hotloop_origin_context: PythonObject, arg0
         var _pstride_signal: Int = 1
         var _pnp_signal: Bool = False
         try:
-            _plen_signal = _capi_try_acquire_buffer(arg0, True, _htp, _pb_signal, _pnp_signal, _pstride_signal)
+            _plen_signal = _capi_try_acquire_buffer(arg0, True, _htp, _pb_signal, _pnp_signal, _pstride_signal, True)
             if _plen_signal >= 0:
                 var _dummy_signal: Float64 = 0.0
                 var _ptr_signal: UnsafePointer[Float64, ImmUntrackedOrigin] = Pointer(to=_dummy_signal).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[] if _plen_signal == 0 else Pointer(to=_pb_signal.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
@@ -553,7 +555,7 @@ def _fc_exponential_decay_filter(
         var _pstride_signal: Int = 1
         var _pnp_signal: Bool = False
         try:
-            _plen_signal = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=0], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_signal, _pnp_signal, _pstride_signal)
+            _plen_signal = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=0], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_signal, _pnp_signal, _pstride_signal, True)
             if _plen_signal >= 0:
                 var _dummy_signal: Float64 = 0.0
                 var _ptr_signal: UnsafePointer[Float64, ImmUntrackedOrigin] = Pointer(to=_dummy_signal).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[] if _plen_signal == 0 else Pointer(to=_pb_signal.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
@@ -622,7 +624,7 @@ def _fc_exponential_decay_filter(
         return _capi_set_err_out(e, err_out)
 
 def _hotloop_context_spec_impl() raises -> PythonObject:
-    return PythonObject(String('{"builtins":{"exponential_decay_filter":["len","range"]},"calls":{"exponential_decay_filter":[]},"canonical":[0,2,4],"codes":{"exponential_decay_filter":"1e3c4b9a100e1d6a779fbea9a83c295902d84eca73d027dabc20a445f503c964"},"constants":[["exponential_decay_filter",1],["exponential_decay_filter",2],["exponential_decay_filter",1],["exponential_decay_filter",3],["exponential_decay_filter",4]],"math":{"exponential_decay_filter":[]},"profile":"cpython-3.12.16-pylong30-linux-x86_64-gil","version":1}'))
+    return PythonObject(String('{"builtins":{"exponential_decay_filter":["len","range"]},"calls":{"exponential_decay_filter":[]},"canonical":[0,2,4],"codes":{"exponential_decay_filter":"1e3c4b9a100e1d6a779fbea9a83c295902d84eca73d027dabc20a445f503c964"},"constants":[["exponential_decay_filter",1],["exponential_decay_filter",2],["exponential_decay_filter",1],["exponential_decay_filter",3],["exponential_decay_filter",4]],"math":{"exponential_decay_filter":[]},"profile":"cpython-3.12.16-pylong30-linux-x86_64-gil","version":1,"writable_strided":["exponential_decay_filter"]}'))
 
 def _hotloop_capsules_v1_impl() raises -> PythonObject:
     var caps = Python.dict()

@@ -1638,6 +1638,7 @@ def _capi_try_acquire_buffer_ptr(
     mut pb: _PyCBuffer,
     mut is_np_out: Bool,
     mut stride_elems_out: Int,
+    allow_writable_strided: Bool = False,
 ) raises -> Int:
     var tp = _raw_ob_type_addr(p)
     if tp == list_tp:
@@ -1698,7 +1699,7 @@ def _capi_try_acquire_buffer_ptr(
         var stride_p = Pointer(to=pb.strides).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
         var stride_b = stride_p[unsafe_offset=0]
         if stride_b != 8:
-            if pb.readonly == 0 or stride_b == 0 or (stride_b & 7) != 0:
+            if ((not allow_writable_strided) and pb.readonly == 0) or stride_b == 0 or (stride_b & 7) != 0:
                 external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
                 pb.active = False
                 stride_elems_out = 1
@@ -1719,7 +1720,7 @@ def _capi_try_acquire_buffer_ptr(
                 stride_elems_out = 1
                 is_np_out = False
                 return -2
-            if is_mv:
+            if is_mv or pb.readonly == 0:
                 _capi_incref(p)
                 var mv_obj2 = PythonObject(from_owned=p)
                 var _bmod2 = Python.import_module("hotloop._buffer")
@@ -1742,9 +1743,10 @@ def _capi_try_acquire_buffer(
     mut pb: _PyCBuffer,
     mut is_np_out: Bool,
     mut stride_elems_out: Int,
+    allow_writable_strided: Bool = False,
 ) raises -> Int:
     return _capi_try_acquire_buffer_ptr(
-        arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out, stride_elems_out
+        arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out, stride_elems_out, allow_writable_strided
     )
 
 @no_inline
@@ -6293,7 +6295,7 @@ def _is_proven_empty_str_bb_passthrough(
 
 def _collect_reassigned_vars(func_def: ast.FunctionDef) -> Set[str]:
     reassigned: Set[str] = set()
-    for node in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+    for node in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[])):
         if isinstance(node, ast.Assign):
             for t in node.targets:
                 if isinstance(t, ast.Name):
@@ -6345,7 +6347,7 @@ def _is_ro_seq_iter_consumer(
                         isinstance(kw.value, ast.Name)
                         or (
                             isinstance(kw.value, ast.Lambda)
-                            and not any(isinstance(sub, ast.Name) and sub.id == arg_name for sub in ast.walk(kw.value.body))
+                            and not any(isinstance(sub, ast.Name) and sub.id == arg_name for sub in _opt_analysis.fast_walk(kw.value.body))
                         )
                     )
                 )
@@ -6377,12 +6379,12 @@ def _is_ro_seq_iter_consumer(
 def _is_ptr_safe_arg(func_def: ast.FunctionDef, arg_name: str) -> bool:
     """Returns True iff every occurrence of arg_name in func_def.body is read-only len/sub/in/iter."""
     parent_map: Dict[int, ast.AST] = {}
-    for parent in ast.walk(func_def):
+    for parent in _opt_analysis.fast_walk(func_def):
         for child in ast.iter_child_nodes(parent):
             parent_map[id(child)] = parent
 
     body_nodes = ast.Module(body=func_def.body, type_ignores=[])
-    for node in ast.walk(body_nodes):
+    for node in _opt_analysis.fast_walk(body_nodes):
         if isinstance(node, ast.Name) and node.id == arg_name:
             parent = parent_map.get(id(node))
             if (
@@ -6418,7 +6420,7 @@ def _collect_ptr_scalar_targets(func_def: ast.FunctionDef, exclude: Set[str]) ->
     """Collect local scalar variable names assigned inside func_def.body."""
     targets: Set[str] = set()
     body = ast.Module(body=func_def.body, type_ignores=[])
-    for node in ast.walk(body):
+    for node in _opt_analysis.fast_walk(body):
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             for name in _return_origin._targets(node):
                 if name not in exclude:
@@ -6463,7 +6465,7 @@ def _np_ptr_has_unsafe_ops(
                 tainted.add(nm)
 
     body_root = ast.Module(body=func_def.body, type_ignores=[])
-    for node in ast.walk(body_root):
+    for node in _opt_analysis.fast_walk(body_root):
         if isinstance(node, (ast.For, ast.comprehension)):
             _seed_iter_taint(node.target, node.iter)
 
@@ -6492,7 +6494,7 @@ def _np_ptr_has_unsafe_ops(
             return False
         return False
 
-    stmts = [n for n in ast.walk(ast.Module(body=func_def.body, type_ignores=[]))
+    stmts = [n for n in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[]))
              if isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign))]
     changed = True
     while changed:
@@ -6505,7 +6507,7 @@ def _np_ptr_has_unsafe_ops(
                         changed = True
 
     unsafe_binops = (ast.FloorDiv, ast.Mod, ast.Pow, ast.LShift, ast.RShift, ast.BitAnd, ast.BitOr, ast.BitXor)
-    for node in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+    for node in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[])):
         if isinstance(node, ast.BinOp):
             t_any = expr_tainted(node.left) or expr_tainted(node.right)
             if t_any and isinstance(node.op, unsafe_binops):
@@ -6546,7 +6548,7 @@ def _np_ptr_has_unsafe_ops(
 def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> bool:
     """Only admit uses that cannot mutate, retain, alias or return the input list."""
     parent_map: Dict[int, ast.AST] = {}
-    for parent in ast.walk(func_def):
+    for parent in _opt_analysis.fast_walk(func_def):
         for child in ast.iter_child_nodes(parent):
             parent_map[id(child)] = parent
 
@@ -6554,7 +6556,7 @@ def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> boo
         return _is_ro_seq_iter_consumer(iter_expr, parent_map, arg_name, allow_sorted_and_minmax=True)
 
     body_nodes = ast.Module(body=func_def.body, type_ignores=[])
-    for node in ast.walk(body_nodes):
+    for node in _opt_analysis.fast_walk(body_nodes):
         if isinstance(node, ast.Name) and node.id == arg_name:
             parent = parent_map.get(id(node))
             if isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.Not):
@@ -6592,7 +6594,7 @@ def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> boo
                                         isinstance(kw.value, ast.Name)
                                         or (
                                             isinstance(kw.value, ast.Lambda)
-                                            and not any(isinstance(sub, ast.Name) and sub.id == arg_name for sub in ast.walk(kw.value.body))
+                                            and not any(isinstance(sub, ast.Name) and sub.id == arg_name for sub in _opt_analysis.fast_walk(kw.value.body))
                                         )
                                     )
                                 )
@@ -6666,7 +6668,7 @@ def _infer_list_mojo_type(elts: List[ast.expr]) -> Optional[str]:
         elif isinstance(e, (ast.BinOp, ast.UnaryOp)):
             all_bool = False
             all_str = False
-            if any(isinstance(c, ast.Constant) and isinstance(c.value, float) for c in ast.walk(e)):
+            if any(isinstance(c, ast.Constant) and isinstance(c.value, float) for c in _opt_analysis.fast_walk(e)):
                 has_float = True
             if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Div):
                 has_float = True
@@ -6689,7 +6691,7 @@ def _collect_codepoint_vars(func_def: ast.FunctionDef, pystr_vars: Set[str]) -> 
     param_names = {a.arg for a in func_def.args.args}
     parent_map: Dict[int, ast.AST] = {}
     body_mod = ast.Module(body=func_def.body, type_ignores=[])
-    for parent in ast.walk(body_mod):
+    for parent in _opt_analysis.fast_walk(body_mod):
         for child in ast.iter_child_nodes(parent):
             parent_map[id(child)] = parent
 
@@ -6704,7 +6706,7 @@ def _collect_codepoint_vars(func_def: ast.FunctionDef, pystr_vars: Set[str]) -> 
     candidates: Set[str] = set()
     disqualified: Set[str] = set(param_names)
 
-    for node in ast.walk(body_mod):
+    for node in _opt_analysis.fast_walk(body_mod):
         if isinstance(node, ast.AnnAssign):
             if isinstance(node.target, ast.Name):
                 v = node.target.id
@@ -6739,7 +6741,7 @@ def _collect_codepoint_vars(func_def: ast.FunctionDef, pystr_vars: Set[str]) -> 
     changed = True
     while changed and candidates:
         changed = False
-        for node in ast.walk(body_mod):
+        for node in _opt_analysis.fast_walk(body_mod):
             if isinstance(node, ast.Name) and node.id in candidates and isinstance(node.ctx, ast.Load):
                 parent = parent_map.get(id(node))
                 ok = False
@@ -6938,6 +6940,7 @@ class MojoASTTranspiler:
         self.cse_ord_map: Dict[Tuple[str, str], str] = {}
         self.slice_list_ret_var: Optional[str] = None
         self.fc_funcs: Dict[str, str] = {}
+        self.writable_strided_funcs: Set[str] = set()
         self.unicode_ptr_vars: Set[str] = set()
         self.unicode_ord_vars: Set[str] = set()
         self.byte_builder_var: Optional[str] = None
@@ -7096,7 +7099,7 @@ class MojoASTTranspiler:
     def _is_ascii_only_bytebuf_fn(self, func_def: ast.FunctionDef) -> bool:
         """Return True when every output byte produced from compact-ASCII input is proven ASCII."""
         _SAFE_CALLS = {"len", "ord", "int", "float", "bool", "min", "max", "abs", "range"}
-        for node in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+        for node in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[])):
             if isinstance(node, ast.JoinedStr):
                 return False
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -7133,7 +7136,7 @@ class MojoASTTranspiler:
         """Return True if a -> str function returns a _ByteBuf, multi-part f-string, or literal str.join."""
         if _opt_analysis.analyze_byte_builder_var(func_def, parse_type_annotation) is not None:
             return True
-        for node in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+        for node in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[])):
             if isinstance(node, ast.Return) and cls._is_direct_bytebuf_expr(node.value):
                 return True
         return False
@@ -7320,7 +7323,7 @@ class MojoASTTranspiler:
                 if isinstance(s_arg, (ast.GeneratorExp, ast.ListComp)) and len(s_arg.generators) == 1 and not s_arg.generators[0].ifs:
                     g0 = s_arg.generators[0]
                     t_np_map = self._iter_target_np_map(g0.target, g0.iter)
-                    elt_names = {n.id for n in ast.walk(s_arg.elt) if isinstance(n, ast.Name)}
+                    elt_names = {n.id for n in _opt_analysis.fast_walk(s_arg.elt) if isinstance(n, ast.Name)}
                     used_np_vars = list(dict.fromkeys(t_np_map[nm] for nm in sorted(elt_names) if nm in t_np_map))
                     if t_np_map and used_np_vars:
                         if isinstance(g0.iter, ast.Name) and g0.iter.id in self.active_ptr_lens:
@@ -7502,7 +7505,7 @@ class MojoASTTranspiler:
             self.var_min_val[var_name] = 0
 
     def _is_nonfloat_cmp_expr(self, expr: ast.expr) -> bool:
-        for node in ast.walk(expr):
+        for node in _opt_analysis.fast_walk(expr):
             if isinstance(node, ast.Constant) and isinstance(node.value, (float, complex)):
                 return False
             if isinstance(node, ast.Name) and self.var_types.get(node.id) in ("Float64", "Float32"):
@@ -7823,7 +7826,7 @@ class MojoASTTranspiler:
     def _same_pure_compare_subject(self, exprs: List[ast.expr]) -> bool:
         names: Set[str] = set()
         for e in exprs:
-            for nd in ast.walk(e):
+            for nd in _opt_analysis.fast_walk(e):
                 if isinstance(nd, ast.Name):
                     names.add(self._resolve_var_name(nd.id))
         return len(names) == 1
@@ -8127,13 +8130,33 @@ class MojoASTTranspiler:
             )
             return f"List[{elt_t}]" if elt_t else None
         if isinstance(node, ast.Dict):
-            if not node.keys or not node.values:
+            if not node.keys or not node.values or len(node.keys) != len(node.values):
                 return None
-            kt = self._normalize_list_elem_type(self._infer_expr_mojo_type(node.keys[0]))
-            vt = self._normalize_list_elem_type(self._infer_expr_mojo_type(node.values[0]))
-            if kt in ("Int", "String") and vt in ("Int", "Float64", "Bool", "String"):
-                return f"Dict[{kt}, {vt}]"
-            return None
+            kts = [
+                self._normalize_list_elem_type(self._infer_expr_mojo_type(k)) if k is not None else None
+                for k in node.keys
+            ]
+            vts = [
+                self._normalize_list_elem_type(self._infer_expr_mojo_type(v))
+                for v in node.values
+            ]
+            if all(t in ("Int", "Bool") for t in kts):
+                kt = "Int"
+            elif all(t == "String" for t in kts):
+                kt = "String"
+            else:
+                return None
+            if all(t == "Bool" for t in vts):
+                vt = "Bool"
+            elif all(t in ("Int", "Bool") for t in vts):
+                vt = "Int"
+            elif all(t in ("Int", "Bool", "Float64") for t in vts):
+                vt = "Float64"
+            elif all(t == "String" for t in vts):
+                vt = "String"
+            else:
+                return None
+            return f"Dict[{kt}, {vt}]"
         if isinstance(node, ast.Set):
             if not node.elts:
                 return None
@@ -8141,6 +8164,16 @@ class MojoASTTranspiler:
             if all(t in ("Int", "Bool") for t in ets):
                 return "Set[Int]"
             if all(t in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint") for t in ets):
+                return "Set[String]"
+            return None
+        if isinstance(node, ast.SetComp):
+            et = self._with_comp_type_bindings(
+                node.generators,
+                lambda: self._normalize_list_elem_type(self._infer_expr_mojo_type(node.elt)),
+            )
+            if et in ("Int", "Bool"):
+                return "Set[Int]"
+            if et in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
                 return "Set[String]"
             return None
         if isinstance(node, ast.DictComp):
@@ -8288,7 +8321,7 @@ class MojoASTTranspiler:
                 if (
                     self._expr_is_float64(node)
                     and _is_safe_licm_subexpr(node)
-                    and any(isinstance(sub, ast.Name) for sub in ast.walk(node))
+                    and any(isinstance(sub, ast.Name) for sub in _opt_analysis.fast_walk(node))
                     and (not self.ptr_np_tracking or self._emit_is_np(node) == "False")
                 ):
                     dk = ast.dump(node)
@@ -8325,14 +8358,14 @@ class MojoASTTranspiler:
         args: List[Tuple[str, str, str, Optional[str]]],
         exclude_vars: Set[str],
     ) -> Set[str]:
-        if not any(isinstance(n, (ast.For, ast.While)) for n in ast.walk(func_def)):
+        if not any(isinstance(n, (ast.For, ast.While)) for n in _opt_analysis.fast_walk(func_def)):
             return set()
         str_names = {nm for nm, py_t, mojo_t, elem_t in args if py_t == "str" and elem_t is None and nm not in exclude_vars}
         if not str_names:
             return set()
         body_mod = ast.Module(body=func_def.body, type_ignores=[])
         parent_map: Dict[int, ast.AST] = {}
-        for par in ast.walk(body_mod):
+        for par in _opt_analysis.fast_walk(body_mod):
             for ch in ast.iter_child_nodes(par):
                 parent_map[id(ch)] = par
         def _is_1char_str(node: ast.expr) -> bool:
@@ -8350,7 +8383,7 @@ class MojoASTTranspiler:
         for nm in str_names:
             cp_vars = _collect_codepoint_vars(func_def, {nm})
             bad_cp: Set[str] = set()
-            for n in ast.walk(body_mod):
+            for n in _opt_analysis.fast_walk(body_mod):
                 if isinstance(n, ast.Name) and n.id in cp_vars and isinstance(n.ctx, ast.Load):
                     par = parent_map.get(id(n))
                     if isinstance(par, ast.Compare):
@@ -8364,7 +8397,7 @@ class MojoASTTranspiler:
 
             used_sub = False
             ok = True
-            for n in ast.walk(body_mod):
+            for n in _opt_analysis.fast_walk(body_mod):
                 if isinstance(n, ast.Name) and n.id == nm:
                     if not isinstance(n.ctx, ast.Load):
                         ok = False
@@ -8491,7 +8524,7 @@ class MojoASTTranspiler:
                 if _rt in ("List[Int]", "List[Float64]"):
                     _el_t = "Int" if _rt == "List[Int]" else "Float64"
                     _all_ptr_ok = True
-                    for _cn in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+                    for _cn in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[])):
                         if (
                             isinstance(_cn, ast.Call)
                             and isinstance(_cn.func, ast.Name)
@@ -8519,10 +8552,10 @@ class MojoASTTranspiler:
             bad_ord: Set[str] = set()
             body_mod_ord = ast.Module(body=func_def.body, type_ignores=[])
             parent_map_ord: Dict[int, ast.AST] = {}
-            for _p in ast.walk(body_mod_ord):
+            for _p in _opt_analysis.fast_walk(body_mod_ord):
                 for _c in ast.iter_child_nodes(_p):
                     parent_map_ord[id(_c)] = _p
-            for _n in ast.walk(body_mod_ord):
+            for _n in _opt_analysis.fast_walk(body_mod_ord):
                 if isinstance(_n, ast.Name) and _n.id in self.unicode_ord_vars and isinstance(_n.ctx, ast.Load):
                     _par = parent_map_ord.get(id(_n))
                     if isinstance(_par, ast.Compare):
@@ -8535,7 +8568,7 @@ class MojoASTTranspiler:
         self.pystr_unmutated_locals = set()
         if self.pystr_list_arg_names:
             _pystr_assign_counts: Dict[str, int] = {}
-            for _st in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+            for _st in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[])):
                 if isinstance(_st, (ast.AnnAssign, ast.Assign)):
                     _tlist = [_st.target] if isinstance(_st, ast.AnnAssign) else _st.targets
                     for _t in _tlist:
@@ -8646,7 +8679,7 @@ class MojoASTTranspiler:
             _walk_elem_loops(_bs, set())
         self.safe_elem_for_ids = {
             id(nd)
-            for nd in ast.walk(ast.Module(body=func_def.body, type_ignores=[]))
+            for nd in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[]))
             if isinstance(nd, ast.For)
             and id(nd) in _for_cands
             and (
@@ -8758,7 +8791,7 @@ class MojoASTTranspiler:
             # Detect immutable _PyStr parameters used solely for len() and ord/char compares in body[min_decl:]
             tail_mod = ast.Module(body=func_def.body[min_decl:], type_ignores=[])
             tail_parents: Dict[int, ast.AST] = {}
-            for _p in ast.walk(tail_mod):
+            for _p in _opt_analysis.fast_walk(tail_mod):
                 for _c in ast.iter_child_nodes(_p):
                     tail_parents[id(_c)] = _p
             mutated_tail = set()
@@ -8770,7 +8803,7 @@ class MojoASTTranspiler:
                     continue
                 _p_ok = True
                 _has_sub = False
-                for _n in ast.walk(tail_mod):
+                for _n in _opt_analysis.fast_walk(tail_mod):
                     if isinstance(_n, ast.Name) and _n.id == _pname and isinstance(_n.ctx, ast.Load):
                         _par = tail_parents.get(id(_n))
                         if isinstance(_par, ast.Call) and isinstance(_par.func, ast.Name) and _par.func.id == "len" and _par.args == [_n]:
@@ -8791,7 +8824,7 @@ class MojoASTTranspiler:
                             ):
                                 _tgt_name = _spar.target.id if isinstance(_spar, ast.AnnAssign) else _spar.targets[0].id
                                 # Ensure _tgt_name in tail_mod is only used in Compare or ord/int (never += String concat)
-                                for _cn in ast.walk(tail_mod):
+                                for _cn in _opt_analysis.fast_walk(tail_mod):
                                     if isinstance(_cn, ast.Name) and _cn.id == _tgt_name and isinstance(_cn.ctx, ast.Load):
                                         _cpar = tail_parents.get(id(_cn))
                                         if not (
@@ -8837,7 +8870,7 @@ class MojoASTTranspiler:
                             isinstance(pst, (ast.Assign, ast.AnnAssign))
                             and not any(
                                 isinstance(n, ast.Name) and n.id in dp_lv_set and isinstance(n.ctx, ast.Load)
-                                for n in ast.walk(pst)
+                                for n in _opt_analysis.fast_walk(pst)
                             )
                             for pst in func_def.body[min_decl:dp_init_idx]
                         )
@@ -8862,7 +8895,7 @@ class MojoASTTranspiler:
                                     and b_st.value.func.value.id in dp_lv_set
                                     and not any(
                                         isinstance(n, ast.Name) and n.id in dp_lv_set
-                                        for n in ast.walk(b_st.value.args[0])
+                                        for n in _opt_analysis.fast_walk(b_st.value.args[0])
                                     )
                                 ):
                                     app_lvs.add(b_st.value.func.value.id)
@@ -9005,7 +9038,7 @@ class MojoASTTranspiler:
                 raise ASTTranspileError(f"Argument '{arg_name}' must have explicit type annotation (e.g. int, float, list[float])")
             py_type, mojo_type, elem_type = parse_type_annotation(arg.annotation)
             args.append((arg_name, py_type, mojo_type, elem_type))
-        for n in ast.walk(func_def):
+        for n in _opt_analysis.fast_walk(func_def):
             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id in MOJO_RESERVED_IDENTIFIERS:
                 raise ASTTranspileError(f"Variable name '{n.id}' conflicts with a Mojo reserved keyword")
 
@@ -9020,7 +9053,7 @@ class MojoASTTranspiler:
         subscripted_args = set()
         for arg in func_def.args.args:
             arg_name = arg.arg
-            if any(isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == arg_name for n in ast.walk(func_def)):
+            if any(isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == arg_name for n in _opt_analysis.fast_walk(func_def)):
                 subscripted_args.add(arg_name)
         reassigned_vars = _collect_reassigned_vars(func_def)
 
@@ -9055,10 +9088,10 @@ class MojoASTTranspiler:
         )
         _ascii_bb_safe = bool(has_bb_ret and _has_compact_ascii_str0 and self._is_ascii_only_bytebuf_fn(func_def))
         is_str_kernel = bool(self.byte_stream_plans.get(func_def.name) is not None)
-        _st_list_nodes = sum(sum(1 for _ in ast.walk(lst)) for _, _, lst in fn_st_lists.values())
+        _st_list_nodes = sum(sum(1 for _ in _opt_analysis.fast_walk(lst)) for _, _, lst in fn_st_lists.values())
         is_small_helper = (
             func_def.name in self.called_funcs
-            and (sum(1 for _ in ast.walk(func_def)) - _st_list_nodes) <= 120
+            and (sum(1 for _ in _opt_analysis.fast_walk(func_def)) - _st_list_nodes) <= 120
         )
         slow_native_code = ""
         self.direct_pystr_ret = use_direct_pystr_native
@@ -9102,14 +9135,14 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
         returns_coll = plan is not None and bool(plan.returned & coll_indices)
         safe_coll_set = {nm for nm, _, _, _, _ in safe_coll_args}
         has_loop_for_ptr = (
-            any(isinstance(n, (ast.For, ast.While, ast.comprehension)) for n in ast.walk(func_def))
+            any(isinstance(n, (ast.For, ast.While, ast.comprehension)) for n in _opt_analysis.fast_walk(func_def))
             or any(
                 isinstance(n, ast.Call)
                 and isinstance(n.func, ast.Name)
                 and n.func.id in ("sum", "any", "all")
                 and not n.keywords
                 and any(isinstance(a, ast.Name) and a.id in safe_coll_set for a in n.args)
-                for n in ast.walk(func_def)
+                for n in _opt_analysis.fast_walk(func_def)
             )
         )
         ptr_buf_only = bool(
@@ -9129,6 +9162,12 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
             self.ptr_single_arg_funcs[func_def.name] = "Float64" if safe_coll_args[0][3] == "float" else "Int"
         safe_ptr_names = {name: f"_len_{name}" for name, _, _, _, _ in safe_coll_args} if can_use_ptr else {}
         safe_ptr_strides = {name: f"_stride_{name}" for name, _, _, _, _ in safe_coll_args} if can_use_ptr else {}
+        can_allow_writable_strided = bool(
+            can_use_ptr
+            and all(elem_type is None or name in safe_ptr_names for name, _, _, elem_type in args)
+        )
+        if can_allow_writable_strided:
+            self.writable_strided_funcs.add(func_def.name)
         np_ptr_unsafe = _np_ptr_has_unsafe_ops(func_def, set(safe_ptr_names.keys()), self.known_funcs, plan) if can_use_ptr else False
         ptr_native_code = ""
         if can_use_ptr:
@@ -9575,11 +9614,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     f"        var _pstride_{name}: Int = 1",
                     f"        var _pnp_{name}: Bool = False",
                 ])
+                ws_flag = "True" if can_allow_writable_strided else "False"
                 lease_acq.append(
-                    f"            _plen_{name} = _capi_try_acquire_buffer(arg{idx}, {is_f64}, _htp, _pb_{name}, _pnp_{name}, _pstride_{name})"
+                    f"            _plen_{name} = _capi_try_acquire_buffer(arg{idx}, {is_f64}, _htp, _pb_{name}, _pnp_{name}, _pstride_{name}, {ws_flag})"
                 )
                 fc_lease_acq.append(
-                    f"            _plen_{name} = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset={idx}], {is_f64}, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_{name}, _pnp_{name}, _pstride_{name})"
+                    f"            _plen_{name} = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset={idx}], {is_f64}, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_{name}, _pnp_{name}, _pstride_{name}, {ws_flag})"
                 )
                 finally_rel.append(
                     f'            if _pb_{name}.active: external_call["PyBuffer_Release", NoneType](Pointer(to=_pb_{name}))'
@@ -10403,12 +10443,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
         def_count: Dict[str, int] = {}
         bad_vars: Set[str] = set()
         parent_map: Dict[int, ast.AST] = {}
-        for parent in ast.walk(func_def):
+        for parent in _opt_analysis.fast_walk(func_def):
             for child in ast.iter_child_nodes(parent):
                 parent_map[id(child)] = parent
 
         load_names = {
-            n.id for n in ast.walk(ast.Module(body=func_def.body, type_ignores=[]))
+            n.id for n in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[]))
             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
         }
         discard_ok = "_" not in load_names
@@ -10468,7 +10508,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 return _is_str_chain_base(call.func.value, cur_sv, cur_split_lists)
             return False
 
-        for node in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+        for node in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[])):
             if isinstance(node, ast.Assign):
                 if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
                     vn = node.targets[0].id
@@ -10490,7 +10530,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             def_count[vn] = def_count.get(vn, 0) + 1
                 else:
                     for t in node.targets:
-                        for sub in ast.walk(t):
+                        for sub in _opt_analysis.fast_walk(t):
                             if isinstance(sub, ast.Name):
                                 bad_vars.add(sub.id)
             elif isinstance(node, ast.AnnAssign):
@@ -10498,9 +10538,9 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     vn = node.target.id
                     def_count[vn] = def_count.get(vn, 0) + 1
                 else:
-                    bad_vars.update(n.id for n in ast.walk(node.target) if isinstance(n, ast.Name))
+                    bad_vars.update(n.id for n in _opt_analysis.fast_walk(node.target) if isinstance(n, ast.Name))
             elif isinstance(node, ast.AugAssign):
-                for sub in ast.walk(node.target):
+                for sub in _opt_analysis.fast_walk(node.target):
                     if isinstance(sub, ast.Name):
                         bad_vars.add(sub.id)
             elif isinstance(node, ast.For):
@@ -10521,7 +10561,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     vn_el = node.target.elts[1].id  # type: ignore[union-attr]
                     def_count[vn_el] = def_count.get(vn_el, 0) + 1
                 else:
-                    for sub in ast.walk(node.target):
+                    for sub in _opt_analysis.fast_walk(node.target):
                         if isinstance(sub, ast.Name):
                             bad_vars.add(sub.id)
             elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
@@ -10534,19 +10574,19 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     bad_vars.add(node.id)
 
         # Ensure For targets are not read outside their For loop body
-        for node in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+        for node in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[])):
             if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
                 vn = node.target.id
                 if def_count.get(vn, 0) == 1 and vn not in bad_vars:
-                    in_body_ids = {id(x) for x in ast.walk(ast.Module(body=node.body, type_ignores=[]))} | {id(node.target)}
-                    for other in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+                    in_body_ids = {id(x) for x in _opt_analysis.fast_walk(ast.Module(body=node.body, type_ignores=[]))} | {id(node.target)}
+                    for other in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[])):
                         if isinstance(other, ast.Name) and other.id == vn and id(other) not in in_body_ids:
                             bad_vars.add(vn)
                             break
 
         fused_split_aliases: Set[str] = set()
         for blk_parent in [ast.Module(body=func_def.body, type_ignores=[])] + [
-            n for n in ast.walk(ast.Module(body=func_def.body, type_ignores=[]))
+            n for n in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[]))
             if isinstance(n, (ast.For, ast.While, ast.If))
         ]:
             for blk in (
@@ -10571,8 +10611,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             and v_cl.func.attr in ("split", "splitlines")
                             and isinstance(v_cl.func.value, ast.Name)
                             and v_cl.func.value.id in root_sv
-                            and not any(isinstance(nd, ast.Name) and nd.id == t_nm for nd in ast.walk(ast.Module(body=sb2.body, type_ignores=[])))
-                            and not any(isinstance(nd, ast.Name) and nd.id == t_nm for rem in blk[idx_b + 2:] for nd in ast.walk(rem))
+                            and not any(isinstance(nd, ast.Name) and nd.id == t_nm for nd in _opt_analysis.fast_walk(ast.Module(body=sb2.body, type_ignores=[])))
+                            and not any(isinstance(nd, ast.Name) and nd.id == t_nm for rem in blk[idx_b + 2:] for nd in _opt_analysis.fast_walk(rem))
                         ):
                             fused_split_aliases.add(t_nm)
 
@@ -10581,7 +10621,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
         # 2) v = src.strip/lstrip/rstrip(...) (v single-def, not bad, str annotation if AnnAssign)
         sv_vars = set(root_sv)
         changed = True
-        for node in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+        for node in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[])):
             if (
                 isinstance(node, ast.For)
                 and isinstance(node.target, (ast.Tuple, ast.List))
@@ -10596,13 +10636,13 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             ):
                 vn_el = node.target.elts[1].id  # type: ignore[union-attr]
                 if def_count.get(vn_el, 0) == 1 and vn_el not in bad_vars:
-                    in_body_ids = {id(x) for x in ast.walk(ast.Module(body=node.body, type_ignores=[]))} | {id(x) for x in ast.walk(node.target)}
-                    if not any(isinstance(other, ast.Name) and other.id == vn_el and id(other) not in in_body_ids for other in ast.walk(ast.Module(body=func_def.body, type_ignores=[]))):
+                    in_body_ids = {id(x) for x in _opt_analysis.fast_walk(ast.Module(body=node.body, type_ignores=[]))} | {id(x) for x in _opt_analysis.fast_walk(node.target)}
+                    if not any(isinstance(other, ast.Name) and other.id == vn_el and id(other) not in in_body_ids for other in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[]))):
                         sv_vars.add(vn_el)
 
         while changed:
             changed = False
-            for node in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+            for node in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[])):
                 if isinstance(node, ast.For) and isinstance(node.target, ast.Name):
                     vn = node.target.id
                     if def_count.get(vn, 0) == 1 and vn not in bad_vars and vn not in sv_vars:
@@ -10692,18 +10732,18 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         or any(kw.arg not in ("sep", "maxsplit") for kw in val_ex.keywords)
                     ):
                         continue
-                    prior_ids = {id(x) for prev in stmts_blk[:st_i] for x in ast.walk(prev)}
+                    prior_ids = {id(x) for prev in stmts_blk[:st_i] for x in _opt_analysis.fast_walk(prev)}
                     outside_bad = any(
                         isinstance(nd, ast.Name)
                         and nd.id == tgt_n
                         and ((scope_ids is not None and id(nd) not in scope_ids) or id(nd) in prior_ids)
-                        for nd in ast.walk(ast.Module(body=func_def.body, type_ignores=[]))
+                        for nd in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[]))
                     )
                     if outside_bad:
                         continue
                     reads_ok = True
                     for post_st in stmts_blk[st_i + 1:]:
-                        for nd in ast.walk(post_st):
+                        for nd in _opt_analysis.fast_walk(post_st):
                             if isinstance(nd, ast.Name) and nd.id == tgt_n:
                                 if not isinstance(nd.ctx, ast.Load):
                                     reads_ok = False
@@ -10779,11 +10819,11 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             and not any(
                                 isinstance(nd, ast.Name) and nd.id == p_tgt
                                 for rem_st in stmts_blk[st_i + 1:]
-                                for nd in ast.walk(rem_st)
+                                for nd in _opt_analysis.fast_walk(rem_st)
                             )
                             and not any(
                                 isinstance(nd, ast.Name) and nd.id == p_tgt and (scope_ids is not None and id(nd) not in scope_ids)
-                                for nd in ast.walk(ast.Module(body=func_def.body, type_ignores=[]))
+                                for nd in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[]))
                             )
                         ):
                             split_ok = True
@@ -10799,14 +10839,14 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             outer_loops = [st for st in func_def.body if isinstance(st, (ast.For, ast.While))]
             for outer_lp in outer_loops:
                 inner_loops = [outer_lp] + [
-                    nd for nd in ast.walk(ast.Module(body=outer_lp.body, type_ignores=[]))
+                    nd for nd in _opt_analysis.fast_walk(ast.Module(body=outer_lp.body, type_ignores=[]))
                     if isinstance(nd, (ast.For, ast.While))
                 ]
                 for lp in inner_loops:
-                    lp_body_ids = {id(x) for x in ast.walk(ast.Module(body=lp.body, type_ignores=[]))}
+                    lp_body_ids = {id(x) for x in _opt_analysis.fast_walk(ast.Module(body=lp.body, type_ignores=[]))}
                     if _scan_split_block(lp.body, lp_body_ids, id(outer_lp)):
                         changed = True
-                    for nd in ast.walk(ast.Module(body=lp.body, type_ignores=[])):
+                    for nd in _opt_analysis.fast_walk(ast.Module(body=lp.body, type_ignores=[])):
                         if (
                             isinstance(nd, ast.For)
                             and isinstance(nd.target, ast.Name)
@@ -10816,12 +10856,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             and nd.target.id not in bad_vars
                             and nd.target.id not in sv_vars
                         ):
-                            in_lp_ids = {id(x) for x in ast.walk(ast.Module(body=nd.body, type_ignores=[]))} | {id(nd.target)}
-                            if not any(isinstance(o, ast.Name) and o.id == nd.target.id and id(o) not in in_lp_ids for o in ast.walk(ast.Module(body=func_def.body, type_ignores=[]))):
+                            in_lp_ids = {id(x) for x in _opt_analysis.fast_walk(ast.Module(body=nd.body, type_ignores=[]))} | {id(nd.target)}
+                            if not any(isinstance(o, ast.Name) and o.id == nd.target.id and id(o) not in in_lp_ids for o in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[]))):
                                 sv_vars.add(nd.target.id)
                                 changed = True
         # Collect single-def `.upper()`/`.lower()` local strings used strictly in ==/!= str-literal checks
-        for node in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+        for node in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[])):
             if isinstance(node, (ast.Assign, ast.AnnAssign)):
                 tgt = node.targets[0] if (isinstance(node, ast.Assign) and len(node.targets) == 1) else (node.target if isinstance(node, ast.AnnAssign) else None)
                 val = node.value
@@ -10843,7 +10883,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 ):
                     cmps_ok = True
                     saw_read = False
-                    for nd in ast.walk(ast.Module(body=func_def.body, type_ignores=[])):
+                    for nd in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[])):
                         if isinstance(nd, ast.Name) and nd.id == vn and isinstance(nd.ctx, ast.Load):
                             saw_read = True
                             p = parent_map.get(id(nd))
@@ -10873,7 +10913,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
     @staticmethod
     def _ast_has_set_mutation_or_order_hazard(nodes: List[ast.AST], set_var: str) -> bool:
         for root in nodes:
-            for nd in ast.walk(root):
+            for nd in _opt_analysis.fast_walk(root):
                 if set_var:
                     if isinstance(nd, ast.Call) and isinstance(nd.func, ast.Attribute):
                         if isinstance(nd.func.value, ast.Name) and nd.func.value.id == set_var:
@@ -10901,8 +10941,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             pass
 
         def _pure_expr_ok(e: ast.AST) -> bool:
-            for nd in ast.walk(e):
-                if isinstance(nd, (ast.Subscript, ast.Call, ast.ListComp, ast.GeneratorExp, ast.DictComp)):
+            for nd in _opt_analysis.fast_walk(e):
+                if isinstance(nd, (ast.Subscript, ast.Call, ast.ListComp, ast.GeneratorExp, ast.DictComp, ast.SetComp)):
                     return False
                 if isinstance(nd, ast.BinOp) and isinstance(nd.op, (ast.Div, ast.FloorDiv, ast.Mod, ast.Pow)):
                     return False
@@ -10976,9 +11016,9 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 src_t = self._infer_expr_mojo_type(src_node)
                 is_rvalue = isinstance(
                     src_node,
-                    (ast.Call, ast.List, ast.ListComp, ast.Dict, ast.DictComp, ast.BinOp, ast.JoinedStr),
+                    (ast.Call, ast.List, ast.ListComp, ast.Dict, ast.DictComp, ast.Set, ast.SetComp, ast.BinOp, ast.JoinedStr),
                 ) or (isinstance(src_node, ast.Subscript) and isinstance(src_node.slice, ast.Slice))
-                is_non_ic = src_t in ("String", "_PyStr") or (src_t is not None and src_t.startswith(("List[", "Dict[")))
+                is_non_ic = src_t in ("String", "_PyStr") or (src_t is not None and src_t.startswith(("List[", "Dict[", "Set[")))
                 mv = "^" if expr_s in self._owned_tmps else ("" if is_rvalue else (".copy()" if is_non_ic else ""))
                 setup_lines.append(f"{ind}var {hvar} = {expr_s}{mv}")
                 return hvar, None
@@ -12062,7 +12102,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 if self._ast_has_set_mutation_or_order_hazard(_haz_nodes, _sv_nm):
                     raise ASTTranspileError("Mutating or order-sensitive set iteration requires Python execution")
             else:
-                for _sub_nd in ast.walk(comp_chk.iter):
+                for _sub_nd in _opt_analysis.fast_walk(comp_chk.iter):
                     if isinstance(_sub_nd, ast.Call) and isinstance(_sub_nd.func, ast.Name) and _sub_nd.func.id in ("enumerate", "zip", "reversed"):
                         for _sa in _sub_nd.args:
                             if self._is_set_iter_target(_sa) is not None:
@@ -12100,7 +12140,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             if self.active_ptr_lens and len(generators) == 1:
                 _sg0 = generators[0]
                 _st_np_map = self._iter_target_np_map(_sg0.target, _sg0.iter)
-                _s_elt_names = {n.id for n in ast.walk(elt_node) if isinstance(n, ast.Name)}
+                _s_elt_names = {n.id for n in _opt_analysis.fast_walk(elt_node) if isinstance(n, ast.Name)}
                 _s_used_np = list(dict.fromkeys(_st_np_map[nm] for nm in sorted(_s_elt_names) if nm in _st_np_map))
                 if not _s_used_np and _st_np_map:
                     _s_used_np = list(dict.fromkeys(_st_np_map.values()))
@@ -12162,7 +12202,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 and (not generators[0].ifs or start_arg is None or sum_np_hit_v != "" or not self.ptr_np_tracking)
             ):
                 _sc = generators[0]
-                _t_names = {n.id for n in ast.walk(_sc.target) if isinstance(n, ast.Name)}
+                _t_names = {n.id for n in _opt_analysis.fast_walk(_sc.target) if isinstance(n, ast.Name)}
                 _scope_names = {nm for sc_s in self.scopes for nm in sc_s}
                 if _t_names and not (_t_names & _scope_names):
                     _zero_if_e: ast.expr = (
@@ -12285,7 +12325,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 _sub_hit = any(
                     isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == _ct_nm
                     for rn in _rem_nodes
-                    for n in ast.walk(rn)
+                    for n in _opt_analysis.fast_walk(rn)
                 )
                 _can_sv_comp = not _sub_hit
             setup_l, hdr_l, pfx_l, b_types, _, _, strict_info = self._prepare_for_iter(
@@ -12491,7 +12531,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
     @staticmethod
     def _name_used_in_stmts(var_name: str, stmts: List[ast.stmt]) -> bool:
         for st in stmts:
-            for nd in ast.walk(st):
+            for nd in _opt_analysis.fast_walk(st):
                 if isinstance(nd, ast.Name) and nd.id == var_name:
                     return True
         return False
@@ -12522,7 +12562,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         and not self._name_used_in_stmts(tgt_n, stmts[i + 2:])
                         and isinstance(val_call.func, ast.Attribute)
                         and val_call.func.attr in ("split", "splitlines")
-                        and not any(isinstance(nd, ast.Name) and nd.id == tgt_n for nd in ast.walk(ast.Module(body=s2.body, type_ignores=[])))
+                        and not any(isinstance(nd, ast.Name) and nd.id == tgt_n for nd in _opt_analysis.fast_walk(ast.Module(body=s2.body, type_ignores=[])))
                     ):
                         # Only safe if tgt_n wasn't previously bound in an outer scope that reads it later
                         if not any(tgt_n in sc for sc in self.scopes):
@@ -12959,7 +12999,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             lines.append(f'{b_ind}    raise Error("HOTLOOP_ZERO_DIVISION_ERROR: float division by zero")')
         _used_mvec: Dict[str, Tuple[int, int]] = {}
         def _scan_mvec(e: ast.AST) -> None:
-            for nd in ast.walk(e):
+            for nd in _opt_analysis.fast_walk(e):
                 if (
                     isinstance(nd, ast.Call)
                     and isinstance(nd.func, ast.Attribute)
@@ -14084,7 +14124,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 rhs_mt = self._infer_expr_mojo_type(node.value)
                 if (
                     (rhs_mt and (rhs_mt.startswith("List[") or rhs_mt.startswith("Dict[") or rhs_mt.startswith("Set[") or rhs_mt == "_PyListStrView"))
-                    or isinstance(node.value, (ast.List, ast.Dict, ast.ListComp, ast.DictComp))
+                    or isinstance(node.value, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp))
                     or (isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) and node.value.func.id in ("list", "dict", "set"))
                 ):
                     raise ASTTranspileError("Mutable local container aliasing requires Python execution")
@@ -14896,7 +14936,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 if not self._set_for_body_is_order_independent(node, _set_for_nm):
                     raise ASTTranspileError("Set iteration order or mutation requires Python execution")
             else:
-                for _sub_nd in ast.walk(node.iter):
+                for _sub_nd in _opt_analysis.fast_walk(node.iter):
                     if isinstance(_sub_nd, ast.Call) and isinstance(_sub_nd.func, ast.Name) and _sub_nd.func.id in ("enumerate", "zip", "reversed"):
                         for _sa in _sub_nd.args:
                             if self._is_set_iter_target(_sa) is not None:
@@ -15143,13 +15183,13 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 and bs_simd is None
                 and not self._in_slow_clone
                 and not self.pinned_unicode_kinds
-                and not any(isinstance(n, (ast.For, ast.While)) for s in node.body for n in ast.walk(s))
-                and sum(1 for _ in ast.walk(node)) <= _unswitch_limit
+                and not any(isinstance(n, (ast.For, ast.While)) for s in node.body for n in _opt_analysis.fast_walk(s))
+                and sum(1 for _ in _opt_analysis.fast_walk(node)) <= _unswitch_limit
             ):
                 _u_subs = {
                     n.value.id
                     for s in node.body
-                    for n in ast.walk(s)
+                    for n in _opt_analysis.fast_walk(s)
                     if isinstance(n, ast.Subscript)
                     and isinstance(n.value, ast.Name)
                     and n.value.id in self.unicode_ptr_vars
@@ -15171,13 +15211,13 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         )
                     )
                     for s in node.body
-                    for n in ast.walk(s)
+                    for n in _opt_analysis.fast_walk(s)
                 )
                 _test_uses_u = any(
                     isinstance(n, ast.Subscript)
                     and isinstance(n.value, ast.Name)
                     and n.value.id in self.unicode_ptr_vars
-                    for n in ast.walk(node.test)
+                    for n in _opt_analysis.fast_walk(node.test)
                 )
                 if len(_u_subs) == 1 and not _has_bad_call and not _test_uses_u:
                     unswitch_uvar = next(iter(_u_subs))
@@ -15495,6 +15535,40 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     return f"{self.indent()}{expr_code}"
                 return f"{self.indent()}_ = {expr_code}"
             return f"{self.indent()}{expr_code}"
+
+        elif isinstance(node, ast.Delete):
+            out_del: List[str] = []
+            ind = self.indent()
+            for tgt in node.targets:
+                if not isinstance(tgt, ast.Subscript) or isinstance(tgt.slice, ast.Slice):
+                    raise ASTTranspileError("del is only supported for dict[k] or list[i] subscript deletion")
+                recv_n = tgt.value
+                recv_name = self._resolve_var_name(recv_n.id) if isinstance(recv_n, ast.Name) else None
+                if recv_name and (
+                    recv_name in self.param_names
+                    or recv_name in self.fixed_stack_lists
+                    or recv_name in self.stack_reused_lists
+                    or recv_name in self.active_ptr_lens
+                ):
+                    raise ASTTranspileError("Cannot delete element from parameter or fixed native buffer")
+                recv_t = self._infer_expr_mojo_type(recv_n)
+                kv = self._parse_dict_mojo_kv(recv_t)
+                if kv is not None:
+                    d_expr = self.visit_expr(recv_n)
+                    kc = self._coerce_dict_key(tgt.slice, kv[0], own=False)
+                    out_del.append(f"{ind}_ = _py_dict_pop_req({d_expr}, {kc})")
+                    continue
+                if recv_t and recv_t.startswith("List["):
+                    idx_t = self._infer_expr_mojo_type(tgt.slice)
+                    if idx_t not in ("Int", "Bool"):
+                        raise ASTTranspileError("del list[i] index must be int")
+                    obj_e = self.visit_expr(recv_n)
+                    idx_c = self.visit_expr(tgt.slice)
+                    idx_v = f"(1 if {idx_c} else 0)" if idx_t == "Bool" else idx_c
+                    out_del.append(f"{ind}_ = _py_list_pop({obj_e}, True, {idx_v})")
+                    continue
+                raise ASTTranspileError(f"Unsupported del target type '{recv_t}'")
+            return "\n".join(out_del)
 
         else:
             raise ASTTranspileError(f"Unsupported statement type: {type(node).__name__}")
@@ -16477,11 +16551,31 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             self.var_types[sv] = f"Set[{sk}]"
             return sv
 
+        elif isinstance(node, ast.SetComp):
+            st_t = self._infer_expr_mojo_type(node)
+            if not st_t or self._parse_set_mojo_k(st_t) is None:
+                raise ASTTranspileError("Unable to infer typed set representation for set comprehension")
+            for sub_c in _opt_analysis.fast_walk(node):
+                if (
+                    isinstance(sub_c, ast.Constant)
+                    and isinstance(sub_c.value, str)
+                    and any(0xD800 <= ord(ch_s) <= 0xDFFF for ch_s in sub_c.value)
+                ):
+                    raise ASTTranspileError("Lone surrogate in set comprehension string requires Python fallback")
+            return self._emit_iter_lowered("set_from_iter", node.generators, node.elt, acc_type=st_t)
+
         elif isinstance(node, ast.Dict):
             dt = self._infer_expr_mojo_type(node)
             kv = self._parse_dict_mojo_kv(dt)
             if kv is None:
                 raise ASTTranspileError("Empty or untyped dict literal requires type annotation (e.g. d: dict[str, int] = {})")
+            for sub_c in (*node.keys, *node.values):
+                if (
+                    isinstance(sub_c, ast.Constant)
+                    and isinstance(sub_c.value, str)
+                    and any(0xD800 <= ord(ch_s) <= 0xDFFF for ch_s in sub_c.value)
+                ):
+                    raise ASTTranspileError("Lone surrogate in dict literal requires Python fallback")
             d_km, d_vm = kv
             ind = self.indent()
             dv = self._next_tmp("_dict_lit")
@@ -17860,10 +17954,10 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
     calls = {}
     for node in (*helper_nodes, *target_nodes):
         fn_calls = {
-            call.func.id for call in ast.walk(node)
+            call.func.id for call in _opt_analysis.fast_walk(node)
             if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
         }
-        for call in ast.walk(node):
+        for call in _opt_analysis.fast_walk(node):
             if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in ("min", "max"):
                 for kw in call.keywords:
                     if kw.arg == "key" and isinstance(kw.value, ast.Name):
@@ -17873,7 +17967,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
             if arg.annotation and parse_type_annotation(arg.annotation)[2] is not None:
                 if not _borrowed_list_is_read_only(node, arg.arg):
                     restricted.add(node.name)
-        if any(isinstance(item, (ast.For, ast.While)) and item.orelse for item in ast.walk(node)):
+        if any(isinstance(item, (ast.For, ast.While)) and item.orelse for item in _opt_analysis.fast_walk(node)):
             restricted.add(node.name)
     while callers := {name for name, targets in calls.items() if targets & restricted} - restricted:
         restricted.update(callers)
@@ -17933,7 +18027,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
             caller_sv = func_strview_params.get(caller_fn.name, set())
             caller_reassigned = _collect_reassigned_vars(caller_fn)
             caller_param_idx = {arg.arg: idx for idx, arg in enumerate(caller_fn.args.args)}
-            for sub in ast.walk(caller_fn):
+            for sub in _opt_analysis.fast_walk(caller_fn):
                 if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name):
                     callee = sub.func.id
                     if callee not in func_strview_params or not func_strview_params[callee]:
@@ -17968,7 +18062,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         _min_decl = min(_dp_p["decl_indices"])
         _fmod = ast.Module(body=_fn.body, type_ignores=[])
         _fpm: Dict[int, ast.AST] = {}
-        for _pp in ast.walk(_fmod):
+        for _pp in _opt_analysis.fast_walk(_fmod):
             for _cc in ast.iter_child_nodes(_pp):
                 _fpm[id(_cc)] = _pp
         _mut_all = _collect_reassigned_vars(_fn)
@@ -17981,7 +18075,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
                 continue
             _ok_dp_sv = True
             _has_sub_dp = False
-            for _nd in ast.walk(_fmod):
+            for _nd in _opt_analysis.fast_walk(_fmod):
                 if not (isinstance(_nd, ast.Name) and _nd.id == _pnm and isinstance(_nd.ctx, ast.Load)):
                     continue
                 _par = _fpm.get(id(_nd))
@@ -18003,7 +18097,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
                         _ch_ok = all(
                             isinstance(_fpm.get(id(_cn)), ast.Compare)
                             or (isinstance(_fpm.get(id(_cn)), ast.Call) and isinstance(_fpm.get(id(_cn)).func, ast.Name) and _fpm.get(id(_cn)).func.id in ("ord", "int"))
-                            for _cn in ast.walk(_fmod)
+                            for _cn in _opt_analysis.fast_walk(_fmod)
                             if isinstance(_cn, ast.Name) and _cn.id == _tgnm and isinstance(_cn.ctx, ast.Load)
                         )
                         if _ch_ok:
@@ -18027,7 +18121,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
             _sv_c = func_strview_params.setdefault(_fn.name, set())
             _cmod = ast.Module(body=_fn.body, type_ignores=[])
             _cpm: Dict[int, ast.AST] = {}
-            for _pp in ast.walk(_cmod):
+            for _pp in _opt_analysis.fast_walk(_cmod):
                 for _cc in ast.iter_child_nodes(_pp):
                     _cpm[id(_cc)] = _pp
             for _ci, _carg in enumerate(_fn.args.args):
@@ -18038,7 +18132,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
                     continue
                 _uses_ok = True
                 _calls_promo = False
-                for _nd in ast.walk(_cmod):
+                for _nd in _opt_analysis.fast_walk(_cmod):
                     if not (isinstance(_nd, ast.Name) and _nd.id == _carg.arg):
                         continue
                     if not isinstance(_nd.ctx, ast.Load):
@@ -18074,7 +18168,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
             continue
         _pmod = ast.Module(body=_fn.body, type_ignores=[])
         _pmap: Dict[int, ast.AST] = {}
-        for _pp in ast.walk(_pmod):
+        for _pp in _opt_analysis.fast_walk(_pmod):
             for _cc in ast.iter_child_nodes(_pp):
                 _pmap[id(_cc)] = _pp
         for _a_idx in list(_ps_idxs):
@@ -18082,7 +18176,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
                 continue
             _pnm = _fn.args.args[_a_idx].arg
             _ok_sv = True
-            for _nd in ast.walk(_pmod):
+            for _nd in _opt_analysis.fast_walk(_pmod):
                 if not (isinstance(_nd, ast.Name) and _nd.id == _pnm and isinstance(_nd.ctx, ast.Load)):
                     continue
                 _par = _pmap.get(id(_nd))
@@ -18158,7 +18252,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
                     set(),
                     bytespan_param=p_name,
                 )
-                _bs_deco = "@always_inline\n" if sum(1 for _ in ast.walk(node)) <= 120 else ""
+                _bs_deco = "@always_inline\n" if sum(1 for _ in _opt_analysis.fast_walk(node)) <= 120 else ""
                 native_funcs.append(f"{_bs_deco}def _bs_{node.name}({', '.join(bs_args)}) raises -> Bool:\n{bs_body}")
 
     # Next, transpile @hotloop target functions with C-ABI wrappers and module export
@@ -18176,7 +18270,12 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         raise ASTTranspileError("Function name is reserved for private provenance metadata")
     export_regs.append('        m.def_function[_hotloop_context_spec_impl]("_hotloop_provenance_v1")')
     export_regs.append('        m.def_function[_hotloop_capsules_v1_impl]("_hotloop_capsules_v1")')
-    spec_literal = repr(json.dumps(layout.spec(),sort_keys=True,separators=(",",":")))
+    spec_dict = dict(layout.spec())
+    if transpiler.writable_strided_funcs:
+        spec_dict["writable_strided"] = sorted(
+            fn_nm for fn_nm in transpiler.writable_strided_funcs if fn_nm in exported_target_names
+        )
+    spec_literal = repr(json.dumps(spec_dict,sort_keys=True,separators=(",",":")))
     wrappers.append(f"def _hotloop_context_spec_impl() raises -> PythonObject:\n    return PythonObject(String({spec_literal}))")
     cap_lines = ["def _hotloop_capsules_v1_impl() raises -> PythonObject:", "    var caps = Python.dict()"]
     for _cap_idx, (py_name, fc_sym) in enumerate(sorted(transpiler.fc_funcs.items())):

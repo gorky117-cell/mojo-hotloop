@@ -131,8 +131,13 @@ def run_tests():
     nc_la = np.linspace(10.0, 20.0, 40, dtype=np.float64)[::2]
     nc_lo = np.linspace(30.0, 40.0, 40, dtype=np.float64)[::2]
     nc_res = accumulate_haversine_distance(nc_la, nc_lo)
-    assert accumulate_haversine_distance._last_backend == "python_fallback_incompatible_layout"
+    assert accumulate_haversine_distance._last_backend == "native"
     assert math.isclose(nc_res, accumulate_haversine_distance._original(nc_la, nc_lo), rel_tol=1e-12)
+    bcast_la = np.broadcast_to(nc_la[:1], (20,))
+    bcast_lo = np.broadcast_to(nc_lo[:1], (20,))
+    bcast_res = accumulate_haversine_distance(bcast_la, bcast_lo)
+    assert accumulate_haversine_distance._last_backend == "python_fallback_incompatible_layout"
+    assert math.isclose(bcast_res, accumulate_haversine_distance._original(bcast_la, bcast_lo), rel_tol=1e-12)
     native_runs = forced._call_count_native
     np_native_runs = accumulate_haversine_distance._call_count_native
     print(f"[✓] Stage D6: Geo Distance PASSED: {total_tests} tests verified ({total_points} GPS waypoints, 100% matched against NumPy & Py, {np_native_runs} default-native ndarray calls, {native_runs} forced native boxed-list calls, 0 mismatches). Zero errors.")

@@ -117,13 +117,13 @@ def verify_buffer_owner(value: Any) -> bool:
 
 
 def verify_strided_extent(value: Any, address: int, length: int, stride_bytes: int) -> bool:
-    """Verify backing-storage bounds for a 1D strided memoryview without trusting subclasses."""
+    """Verify backing-storage bounds for a 1D strided buffer without trusting subclasses."""
     ndarray_type = _get_ndarray_type()
     source_type = type(value)
     owner = _storage_owner(value.obj if source_type is memoryview else value, ndarray_type)
     if owner is None or length < 0:
         return False
-    if length <= 1:
+    if length == 0:
         return True
     if stride_bytes == 0 or (stride_bytes % 8) != 0:
         return False

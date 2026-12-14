@@ -196,10 +196,14 @@ def test_alpha23_general_simd_signed_zero_nan_exception_and_fallback(alpha23_com
     with pytest.raises(ValueError):
         alpha23_comp_mod.simd_zip_strict_gen([1.0] * 10, [1.0] * 9)
 
-    # Non-contiguous slice safe fallback
+    # Valid writable 1D strided executes natively; broadcast zero-stride falls back safely
     strided = np.arange(32, dtype=np.float64)[::2]
     got_strided = alpha23_comp_mod.simd_cond_if_sum(strided, 5.0)
     assert math.isclose(got_strided, alpha23_comp_mod.simd_cond_if_sum._original(strided, 5.0))
+    assert alpha23_comp_mod.simd_cond_if_sum._last_backend == "native"
+    bcast = np.broadcast_to(strided[:1], (16,))
+    got_bcast = alpha23_comp_mod.simd_cond_if_sum(bcast, 5.0)
+    assert math.isclose(got_bcast, alpha23_comp_mod.simd_cond_if_sum._original(bcast, 5.0))
     assert alpha23_comp_mod.simd_cond_if_sum._last_backend == "python_fallback_incompatible_layout"
 
     # Zero division non-SIMD negative control exact parity

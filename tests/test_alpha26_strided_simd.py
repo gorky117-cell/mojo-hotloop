@@ -129,9 +129,14 @@ def test_strided_float64_sum_extrema_and_zip_strict(tmp_path):
     assert mod.s_argmin(tv) == mod.s_argmin._original(tv) == 1
     assert mod.s_argmin._last_backend == "native"
 
-    # Negative control: writable strided view MUST stay Python semantics fallback
+    # Alpha.28: valid aligned native-endian writable 1D strided views execute natively on proven read-only kernels
     wr = np.ones(128, dtype=np.float64)[::2]
     assert math.isclose(mod.s_filtered_sum(wr), mod.s_filtered_sum._original(wr))
+    assert mod.s_filtered_sum._last_backend == "native"
+
+    # Negative control: non-native endianness / zero-stride strided view MUST stay Python fallback
+    wr_be = np.ones(128, dtype=">f8")[::2]
+    assert math.isclose(mod.s_filtered_sum(wr_be), mod.s_filtered_sum._original(wr_be))
     assert mod.s_filtered_sum._last_backend == "python_fallback_incompatible_layout"
 
 

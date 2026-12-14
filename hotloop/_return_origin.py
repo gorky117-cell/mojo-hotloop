@@ -1,5 +1,6 @@
 """Conservative input-object provenance for generated native return metadata."""
 import ast
+from ._opt_analysis import fast_walk
 from ._provenance import INTRINSICS
 
 UNKNOWN = -(1 << 62)
@@ -89,7 +90,7 @@ def is_slice_list_str_eligible(fn):
     if not str_params:
         return None
 
-    returns = [n for n in ast.walk(fn) if isinstance(n, ast.Return)]
+    returns = [n for n in fast_walk(fn) if isinstance(n, ast.Return)]
     if not returns or any(r.value is None for r in returns):
         return None
     ret_vars = set()
@@ -105,12 +106,12 @@ def is_slice_list_str_eligible(fn):
     ret_var = next(iter(ret_vars))
 
     parent_map = {}
-    for parent in ast.walk(fn):
+    for parent in fast_walk(fn):
         for child in ast.iter_child_nodes(parent):
             parent_map[id(child)] = parent
 
     sliced_params = set()
-    for node in ast.walk(fn):
+    for node in fast_walk(fn):
         if isinstance(node, (ast.For, ast.While)) and node.orelse:
             return None
         if isinstance(node, ast.Call):
@@ -165,7 +166,7 @@ def is_slice_list_str_eligible(fn):
     if not sliced_params:
         return None
 
-    for node in ast.walk(fn):
+    for node in fast_walk(fn):
         if isinstance(node, ast.Name) and node.id in sliced_params:
             if isinstance(node.ctx, ast.Store):
                 return None
@@ -197,11 +198,11 @@ class ReturnOrigin:
         self.layout = layout
         self.arguments = {a.arg: i for i, a in enumerate(fn.args.args)}
         self.types = {a.arg: ast.unparse(a.annotation) for a in fn.args.args if a.annotation}
-        self.types.update({n.target.id: ast.unparse(n.annotation) for n in ast.walk(fn)
+        self.types.update({n.target.id: ast.unparse(n.annotation) for n in fast_walk(fn)
                            if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name)})
         self.sources = {name: {index} for name, index in self.arguments.items()}
         self.summaries = summaries
-        self.assignments = [n for n in ast.walk(fn) if isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign))]
+        self.assignments = [n for n in fast_walk(fn) if isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign))]
         changed = True
         while changed:
             previous = {name: set(items) for name, items in self.sources.items()}
@@ -236,7 +237,7 @@ class ReturnOrigin:
                     if isinstance(node.value, ast.Name) and name not in self.types and not (isinstance(node, ast.Assign) and isinstance(node.targets[0], (ast.Tuple, ast.List))):
                         if node.value.id in self.types:
                             self.types[name] = self.types[node.value.id]
-            for node in ast.walk(fn):
+            for node in fast_walk(fn):
                 if (isinstance(node, ast.Assign) and len(node.targets) == 1
                         and isinstance(node.targets[0], ast.Subscript)
                         and isinstance(node.targets[0].value, ast.Name)):
@@ -253,7 +254,7 @@ class ReturnOrigin:
                 if isinstance(node, ast.For):
                     self._update_for_target_sources_and_types(node.target, node.iter)
             changed = self.sources != previous
-        self.returns = [n.value for n in ast.walk(fn) if isinstance(n, ast.Return) and n.value is not None]
+        self.returns = [n.value for n in fast_walk(fn) if isinstance(n, ast.Return) and n.value is not None]
         self.returned = set().union(*(self.origins(n) for n in self.returns))
         self.needed = {n.id for value in self.returns for n in self._alias_names(value)}
         changed = True
@@ -271,13 +272,13 @@ class ReturnOrigin:
                     self.needed.update(n.id for n in self._alias_names(node.value))
             changed = previous != self.needed
         self.needed = {name for name in self.needed if self.sources.get(name)}
-        self.assigned = {name for node in ast.walk(fn) for name in _targets(node)}
+        self.assigned = {name for node in fast_walk(fn) for name in _targets(node)}
         self.slice_list_str = is_slice_list_str_eligible(fn)
         self.ptr_buffer_only = False
         self.ptr_buf_req_ids = set()
         self.reason = self._restriction()
         self.scalar = (self.fn.returns is not None and not ast.unparse(self.fn.returns).startswith("list[")) and (self.slice_list_str is None)
-        occupied = {n.id for n in ast.walk(fn) if isinstance(n, ast.Name)} | set(self.arguments)
+        occupied = {n.id for n in fast_walk(fn) if isinstance(n, ast.Name)} | set(self.arguments)
         prefix = "_hotloop_origin"
         while any(name.startswith(prefix) for name in occupied):
             prefix += "_"
@@ -295,10 +296,10 @@ class ReturnOrigin:
         """Prove static per-Return (tag, slot) across <=4 bool flag variables."""
         if self.reason or not self.scalar or not self.tags:
             return None
-        if any(isinstance(n, (ast.NamedExpr, ast.Delete, ast.Global, ast.Nonlocal)) for n in ast.walk(self.fn)):
+        if any(isinstance(n, (ast.NamedExpr, ast.Delete, ast.Global, ast.Nonlocal)) for n in fast_walk(self.fn)):
             return None
         simple_kinds = ("constant", "format_int", "value", "string_identity", "name")
-        ret_stmts = [n for n in ast.walk(self.fn) if isinstance(n, ast.Return)]
+        ret_stmts = [n for n in fast_walk(self.fn) if isinstance(n, ast.Return)]
         if not ret_stmts:
             return None
         ret_keys = []
@@ -313,7 +314,7 @@ class ReturnOrigin:
         # Identify pure local boolean flags: never parameters, never loop targets,
         # and only assigned literal Python bools (True/False).
         non_bool_targets = set(self.arguments)
-        for node in ast.walk(self.fn):
+        for node in fast_walk(self.fn):
             if isinstance(node, ast.For):
                 non_bool_targets.update(_targets(node.target))
             elif isinstance(node, ast.AugAssign):
@@ -690,11 +691,17 @@ class ReturnOrigin:
             if {bt, et} <= {"int", "float"}:
                 return "float"
             return bt or et
-        if isinstance(node,(ast.ListComp, ast.GeneratorExp)):
+        if isinstance(node, (ast.ListComp, ast.GeneratorExp)):
             elt_t = self._with_comp_generators(node.generators, lambda: self.expression_type(node.elt))
             if elt_t:
                 return f"list[{elt_t}]" if isinstance(node, ast.ListComp) else elt_t
-        if isinstance(node,ast.List) and node.elts:
+        if isinstance(node, ast.SetComp):
+            elt_t = self._with_comp_generators(node.generators, lambda: self.expression_type(node.elt))
+            if elt_t == "bool":
+                elt_t = "int"
+            if elt_t in ("int", "str"):
+                return f"set[{elt_t}]"
+        if isinstance(node, ast.List) and node.elts:
             et = self.expression_type(node.elts[0])
             if et:
                 return f"list[{et}]"
@@ -708,8 +715,24 @@ class ReturnOrigin:
             ):
                 return f"set[{et}]"
         if isinstance(node, ast.Dict) and node.keys and node.values:
-            kt = self.expression_type(node.keys[0])
-            vt = self.expression_type(node.values[0])
+            kts = [self.expression_type(k) if k is not None else None for k in node.keys]
+            vts = [self.expression_type(v) for v in node.values]
+            if all(t in ("int", "bool") for t in kts):
+                kt = "int"
+            elif all(t == "str" for t in kts):
+                kt = "str"
+            else:
+                kt = None
+            if all(t == "bool" for t in vts):
+                vt = "bool"
+            elif all(t in ("int", "bool") for t in vts):
+                vt = "int"
+            elif all(t in ("int", "bool", "float") for t in vts):
+                vt = "float"
+            elif all(t == "str" for t in vts):
+                vt = "str"
+            else:
+                vt = None
             if kt and vt:
                 return f"dict[{kt}, {vt}]"
         if isinstance(node, ast.DictComp):
@@ -839,7 +862,7 @@ class ReturnOrigin:
             if len(node.values) == 1 and isinstance(node.values[0], ast.FormattedValue):
                 return self.origins(node.values[0].value) | {UNKNOWN}
             return {UNKNOWN}
-        if isinstance(node, (ast.ListComp, ast.GeneratorExp)):
+        if isinstance(node, (ast.ListComp, ast.GeneratorExp, ast.SetComp)):
             return self._with_comp_generators(node.generators, lambda: self.origins(node.elt))
         constant=self.layout.constant(self.fn.name,node)
         if constant is not None:
@@ -966,7 +989,7 @@ class ReturnOrigin:
                     raw_o = self.origins(arg0)
                     if not any(x >= 0 for x in raw_o) and isinstance(arg0, ast.Name):
                         all_fresh_appends = True
-                        for st in ast.walk(self.fn):
+                        for st in fast_walk(self.fn):
                             if isinstance(st, (ast.Assign, ast.AnnAssign)) and arg0.id in _targets(st):
                                 if not (isinstance(st.value, ast.List) and len(st.value.elts) == 0):
                                     all_fresh_appends = False
@@ -1070,7 +1093,7 @@ class ReturnOrigin:
 
     def _container_aliases_safe(self):
         parents={}
-        for parent in ast.walk(self.fn):
+        for parent in fast_walk(self.fn):
             for child in ast.iter_child_nodes(parent): parents[child]=parent
         groups={}
         def root(name):
@@ -1100,7 +1123,7 @@ class ReturnOrigin:
                     return [name for arg in value.args for name in escaped(arg)]
             return []
         uses=[]
-        for node in ast.walk(self.fn):
+        for node in fast_walk(self.fn):
             if isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute) and node.func.attr=="append" and node.args:
                 if isinstance(node.args[0],ast.Subscript):
                     return False
@@ -1167,14 +1190,14 @@ class ReturnOrigin:
                 if terminal(node,loop): continue
                 if isinstance(loop,ast.For) and isinstance(loop.target,ast.Name) and loop.target.id==name:
                     continue
-                loop_assigns=[n for n in ast.walk(loop) if isinstance(n,(ast.Assign,ast.AnnAssign,ast.AugAssign)) and name in _targets(n) and
+                loop_assigns=[n for n in fast_walk(loop) if isinstance(n,(ast.Assign,ast.AnnAssign,ast.AugAssign)) and name in _targets(n) and
                     ((isinstance(n,ast.AugAssign) and not isinstance(n.op,ast.Mod) and self.types.get(name) in ("int","float")) or
                      (not isinstance(n,ast.AugAssign) and fresh(n.value,(name,))))]
                 if not fresh(ast.Name(id=name,ctx=ast.Load())):
                     return False
                 if not loop_assigns:
                     return False
-                has_continue = any(isinstance(n,ast.Continue) for n in ast.walk(loop))
+                has_continue = any(isinstance(n,ast.Continue) for n in fast_walk(loop))
                 body_assigns = [a for a in loop_assigns if a in loop.body]
                 if has_continue or not body_assigns:
                     assigns_set = set(loop_assigns)
@@ -1188,7 +1211,7 @@ class ReturnOrigin:
                             seq = getattr(par, seq_attr, None)
                             if isinstance(seq, list) and cur in seq:
                                 idx = seq.index(cur)
-                                if any(prev in assigns_set and not any(isinstance(sub, ast.Continue) for sub in ast.walk(prev)) for prev in seq[:idx]):
+                                if any(prev in assigns_set and not any(isinstance(sub, ast.Continue) for sub in fast_walk(prev)) for prev in seq[:idx]):
                                     safe_before = True
                                 break
                         if safe_before or par is loop or not isinstance(par, ast.If):
@@ -1202,7 +1225,7 @@ class ReturnOrigin:
         if self.fn.returns is None:
             return "return annotation is required"
         bound=set(self.arguments)|self.assigned
-        for call in ast.walk(self.fn):
+        for call in fast_walk(self.fn):
             if isinstance(call,ast.Call) and isinstance(call.func,ast.Name) and call.func.id=="print":
                 return "Python stream effects require Python execution"
             if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
@@ -1266,7 +1289,7 @@ class ReturnOrigin:
                             and self.types[target] != self.types[node.value.id]):
                         return "alias annotation changes the native representation"
         loop_target_names = set()
-        for node in ast.walk(self.fn):
+        for node in fast_walk(self.fn):
             if isinstance(node, ast.For):
                 for tname in _extract_target_names(node.target):
                     if tname in self.needed:

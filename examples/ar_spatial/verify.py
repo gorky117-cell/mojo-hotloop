@@ -146,8 +146,12 @@ def run_tests():
     total_tests = deterministic_passed + random_passed
     nc = np.linspace(1.0, 20.0, 40, dtype=np.float64)[::2]
     nc_res = find_closest_point_to_ray(nc, nc, nc, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
-    assert find_closest_point_to_ray._last_backend == "python_fallback_incompatible_layout"
+    assert find_closest_point_to_ray._last_backend == "native"
     assert nc_res == find_closest_point_to_ray._original(nc, nc, nc, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    bcast = np.broadcast_to(nc[:1], (20,))
+    bcast_res = find_closest_point_to_ray(bcast, bcast, bcast, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
+    assert find_closest_point_to_ray._last_backend == "python_fallback_incompatible_layout"
+    assert bcast_res == find_closest_point_to_ray._original(bcast, bcast, bcast, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
     native_runs = forced._call_count_native
     np_native_runs = find_closest_point_to_ray._call_count_native
     print(f"[✓] Stage D7: AR Spatial 3D PASSED: {total_tests} tests verified ({total_3d_points} 3D vertices, 100% matched against NumPy & Py, {np_native_runs} default-native ndarray calls, {native_runs} forced native boxed-list calls, 0 mismatches). Zero errors.")

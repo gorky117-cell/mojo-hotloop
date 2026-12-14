@@ -184,16 +184,19 @@ def test_alpha17_numpy_ptr_codegen_and_loops(np_mod):
     assert math.isclose(float(got_py), float(exp_py), rel_tol=1e-12)
     assert np_mod.np_zip_dot._last_backend == "native"
 
-    # Alpha.24: contiguous ndarray + list executes natively with NumPy scalar type parity;
-    # strided or mismatched mixed layouts still fall back safely.
+    # Alpha.28: contiguous/valid 1D strided ndarray + list execute natively with NumPy scalar parity;
+    # broadcast/incompatible layouts still fall back safely.
     got_mix = np_mod.np_zip_dot(a, py_b)
     exp_mix = np_mod.np_zip_dot._original(a, py_b)
     assert math.isclose(float(got_mix), float(exp_mix), rel_tol=1e-12)
     assert type(got_mix) is type(exp_mix)
     assert np_mod.np_zip_dot._last_backend == "native"
+    got_strided_mix = np_mod.np_zip_dot(a[::2], py_b[:50])
+    assert math.isclose(float(got_strided_mix), float(np_mod.np_zip_dot._original(a[::2], py_b[:50])), rel_tol=1e-12)
+    assert np_mod.np_zip_dot._last_backend == "native"
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        _ = np_mod.np_zip_dot(a[::2], py_b[:50])
+        _ = np_mod.np_zip_dot(np.broadcast_to(a[:1], (50,)), py_b[:50])
         assert np_mod.np_zip_dot._last_backend == "python_fallback_incompatible_layout"
 
 
@@ -239,7 +242,10 @@ def test_alpha17_numpy_thresholds_layouts_and_safety(np_mod):
         arr_unaligned = np.ndarray(shape=(16,), dtype=np.float64, buffer=memoryview(raw)[1:], strides=(8,))
         arr_unaligned[:] = 2.0
 
-        for bad in (arr_f32, arr_be, arr_strided, arr_unaligned):
+        assert math.isclose(np_mod.np_for_scaled(arr_strided), np_mod.np_for_scaled._original(arr_strided))
+        assert np_mod.np_for_scaled._last_backend == "native"
+        arr_bcast = np.broadcast_to(a[:1], (16,))
+        for bad in (arr_f32, arr_be, arr_bcast, arr_unaligned):
             assert math.isclose(np_mod.np_for_scaled(bad), np_mod.np_for_scaled._original(bad))
             assert np_mod.np_for_scaled._last_backend == "python_fallback_incompatible_layout"
         assert np_mod.np_for_scaled(arr_2d[0]) == np_mod.np_for_scaled._original(arr_2d[0])

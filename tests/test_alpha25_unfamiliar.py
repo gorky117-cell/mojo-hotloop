@@ -178,7 +178,10 @@ def test_alpha25_unfamiliar_safety_fallbacks(unfam25_mod, tmp_path):
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        for bad in (writable_strided, bcast_ro):
+        res_wr = unfam25_mod.uf25_reverse_mirrored_energy(writable_strided)
+        assert math.isclose(float(res_wr), float(unfam25_mod.uf25_reverse_mirrored_energy._original(writable_strided)))
+        assert unfam25_mod.uf25_reverse_mirrored_energy._last_backend == "native"
+        for bad in (bcast_ro,):
             res = unfam25_mod.uf25_reverse_mirrored_energy(bad)
             assert math.isclose(float(res), float(unfam25_mod.uf25_reverse_mirrored_energy._original(bad)))
             assert unfam25_mod.uf25_reverse_mirrored_energy._last_backend == "python_fallback_incompatible_layout"
@@ -191,7 +194,7 @@ def test_alpha25_unfamiliar_safety_fallbacks(unfam25_mod, tmp_path):
 
     for idx, bad_src in enumerate([
         "from hotloop import hotloop\n@hotloop\ndef u_dict(d: dict[str, int], k: str) -> int:\n    return d[k]\n",
-        "from hotloop import hotloop\n@hotloop\ndef u_setcomp(xs: list[int]) -> int:\n    return len({x + 1 for x in xs})\n",
+        "from hotloop import hotloop\n@hotloop\ndef u_setcomp_escape(xs: list[int]) -> set[int]:\n    return {x + 1 for x in xs}\n",
     ]):
         p = tmp_path / f"bad_unfam_{idx}.py"
         p.write_text(bad_src, encoding="utf-8")

@@ -331,6 +331,7 @@ def _capi_try_acquire_buffer_ptr(
     mut pb: _PyCBuffer,
     mut is_np_out: Bool,
     mut stride_elems_out: Int,
+    allow_writable_strided: Bool = False,
 ) raises -> Int:
     var tp = _raw_ob_type_addr(p)
     if tp == list_tp:
@@ -391,7 +392,7 @@ def _capi_try_acquire_buffer_ptr(
         var stride_p = Pointer(to=pb.strides).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
         var stride_b = stride_p[unsafe_offset=0]
         if stride_b != 8:
-            if pb.readonly == 0 or stride_b == 0 or (stride_b & 7) != 0:
+            if ((not allow_writable_strided) and pb.readonly == 0) or stride_b == 0 or (stride_b & 7) != 0:
                 external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
                 pb.active = False
                 stride_elems_out = 1
@@ -412,7 +413,7 @@ def _capi_try_acquire_buffer_ptr(
                 stride_elems_out = 1
                 is_np_out = False
                 return -2
-            if is_mv:
+            if is_mv or pb.readonly == 0:
                 _capi_incref(p)
                 var mv_obj2 = PythonObject(from_owned=p)
                 var _bmod2 = Python.import_module("hotloop._buffer")
@@ -435,9 +436,10 @@ def _capi_try_acquire_buffer(
     mut pb: _PyCBuffer,
     mut is_np_out: Bool,
     mut stride_elems_out: Int,
+    allow_writable_strided: Bool = False,
 ) raises -> Int:
     return _capi_try_acquire_buffer_ptr(
-        arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out, stride_elems_out
+        arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out, stride_elems_out, allow_writable_strided
     )
 
 @always_inline
@@ -537,8 +539,8 @@ def _pywrap_accumulate_haversine_distance(_hotloop_origin_context: PythonObject,
         var _pstride_lons: Int = 1
         var _pnp_lons: Bool = False
         try:
-            _plen_lats = _capi_try_acquire_buffer(arg0, True, _htp, _pb_lats, _pnp_lats, _pstride_lats)
-            _plen_lons = _capi_try_acquire_buffer(arg1, True, _htp, _pb_lons, _pnp_lons, _pstride_lons)
+            _plen_lats = _capi_try_acquire_buffer(arg0, True, _htp, _pb_lats, _pnp_lats, _pstride_lats, True)
+            _plen_lons = _capi_try_acquire_buffer(arg1, True, _htp, _pb_lons, _pnp_lons, _pstride_lons, True)
             if _plen_lats >= 0 and _plen_lons >= 0:
                 var _dummy_lats: Float64 = 0.0
                 var _ptr_lats: UnsafePointer[Float64, ImmUntrackedOrigin] = Pointer(to=_dummy_lats).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[] if _plen_lats == 0 else Pointer(to=_pb_lats.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
@@ -671,8 +673,8 @@ def _fc_accumulate_haversine_distance(
         var _pstride_lons: Int = 1
         var _pnp_lons: Bool = False
         try:
-            _plen_lats = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=0], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_lats, _pnp_lats, _pstride_lats)
-            _plen_lons = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=1], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_lons, _pnp_lons, _pstride_lons)
+            _plen_lats = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=0], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_lats, _pnp_lats, _pstride_lats, True)
+            _plen_lons = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=1], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_lons, _pnp_lons, _pstride_lons, True)
             if _plen_lats >= 0 and _plen_lons >= 0:
                 var _dummy_lats: Float64 = 0.0
                 var _ptr_lats: UnsafePointer[Float64, ImmUntrackedOrigin] = Pointer(to=_dummy_lats).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[] if _plen_lats == 0 else Pointer(to=_pb_lats.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
@@ -746,7 +748,7 @@ def _fc_accumulate_haversine_distance(
         return _capi_set_err_out(e, err_out)
 
 def _hotloop_context_spec_impl() raises -> PythonObject:
-    return PythonObject(String('{"builtins":{"accumulate_haversine_distance":["len","range"]},"calls":{"accumulate_haversine_distance":[]},"canonical":[0,5,6,7],"codes":{"accumulate_haversine_distance":"b44f0d78991f83b90c9c6ecbf0f08b389177835bf85ea1765fe99a9befd9cf94"},"constants":[["accumulate_haversine_distance",1],["accumulate_haversine_distance",2],["accumulate_haversine_distance",2],["accumulate_haversine_distance",3],["accumulate_haversine_distance",4],["accumulate_haversine_distance",1],["accumulate_haversine_distance",1],["accumulate_haversine_distance",1],["accumulate_haversine_distance",5],["accumulate_haversine_distance",5],["accumulate_haversine_distance",6],["accumulate_haversine_distance",6],["accumulate_haversine_distance",2],["accumulate_haversine_distance",2],["accumulate_haversine_distance",7],["accumulate_haversine_distance",6]],"math":{"accumulate_haversine_distance":["atan2","cos","sin","sqrt"]},"profile":"cpython-3.12.16-pylong30-linux-x86_64-gil","version":1}'))
+    return PythonObject(String('{"builtins":{"accumulate_haversine_distance":["len","range"]},"calls":{"accumulate_haversine_distance":[]},"canonical":[0,5,6,7],"codes":{"accumulate_haversine_distance":"b44f0d78991f83b90c9c6ecbf0f08b389177835bf85ea1765fe99a9befd9cf94"},"constants":[["accumulate_haversine_distance",1],["accumulate_haversine_distance",2],["accumulate_haversine_distance",2],["accumulate_haversine_distance",3],["accumulate_haversine_distance",4],["accumulate_haversine_distance",1],["accumulate_haversine_distance",1],["accumulate_haversine_distance",1],["accumulate_haversine_distance",5],["accumulate_haversine_distance",5],["accumulate_haversine_distance",6],["accumulate_haversine_distance",6],["accumulate_haversine_distance",2],["accumulate_haversine_distance",2],["accumulate_haversine_distance",7],["accumulate_haversine_distance",6]],"math":{"accumulate_haversine_distance":["atan2","cos","sin","sqrt"]},"profile":"cpython-3.12.16-pylong30-linux-x86_64-gil","version":1,"writable_strided":["accumulate_haversine_distance"]}'))
 
 def _hotloop_capsules_v1_impl() raises -> PythonObject:
     var caps = Python.dict()

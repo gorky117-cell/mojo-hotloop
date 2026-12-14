@@ -161,11 +161,14 @@ def test_alpha26_unfamiliar_holdout_corpus(tmp_path):
     assert mod.nested_matrix_diagonal_energy._last_backend == "native"
     assert math.isclose(float(got_diag), float(mod.nested_matrix_diagonal_energy._original(ro_sq, len(ro_sq))), rel_tol=1e-12)
 
-    # Negative holdout 1: writable strided buffer -> python_fallback_incompatible_layout
+    # Valid writable 1D strided buffer executes natively; zero-stride broadcast falls back safely
     wr_f = np.ones(64, dtype=np.float64)[::2]
+    assert math.isclose(mod.strided_energy_sum(wr_f, 1.0), mod.strided_energy_sum._original(wr_f, 1.0), rel_tol=1e-12)
+    assert mod.strided_energy_sum._last_backend == "native"
+    bcast_f = np.broadcast_to(wr_f[:1], (32,))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        assert math.isclose(mod.strided_energy_sum(wr_f, 1.0), mod.strided_energy_sum._original(wr_f, 1.0), rel_tol=1e-12)
+        assert math.isclose(mod.strided_energy_sum(bcast_f, 1.0), mod.strided_energy_sum._original(bcast_f, 1.0), rel_tol=1e-12)
         assert mod.strided_energy_sum._last_backend == "python_fallback_incompatible_layout"
 
     # Negative holdout 2: set parameter at ABI boundary -> Python fallback

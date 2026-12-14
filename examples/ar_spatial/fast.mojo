@@ -334,6 +334,7 @@ def _capi_try_acquire_buffer_ptr(
     mut pb: _PyCBuffer,
     mut is_np_out: Bool,
     mut stride_elems_out: Int,
+    allow_writable_strided: Bool = False,
 ) raises -> Int:
     var tp = _raw_ob_type_addr(p)
     if tp == list_tp:
@@ -394,7 +395,7 @@ def _capi_try_acquire_buffer_ptr(
         var stride_p = Pointer(to=pb.strides).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
         var stride_b = stride_p[unsafe_offset=0]
         if stride_b != 8:
-            if pb.readonly == 0 or stride_b == 0 or (stride_b & 7) != 0:
+            if ((not allow_writable_strided) and pb.readonly == 0) or stride_b == 0 or (stride_b & 7) != 0:
                 external_call["PyBuffer_Release", NoneType](Pointer(to=pb))
                 pb.active = False
                 stride_elems_out = 1
@@ -415,7 +416,7 @@ def _capi_try_acquire_buffer_ptr(
                 stride_elems_out = 1
                 is_np_out = False
                 return -2
-            if is_mv:
+            if is_mv or pb.readonly == 0:
                 _capi_incref(p)
                 var mv_obj2 = PythonObject(from_owned=p)
                 var _bmod2 = Python.import_module("hotloop._buffer")
@@ -438,9 +439,10 @@ def _capi_try_acquire_buffer(
     mut pb: _PyCBuffer,
     mut is_np_out: Bool,
     mut stride_elems_out: Int,
+    allow_writable_strided: Bool = False,
 ) raises -> Int:
     return _capi_try_acquire_buffer_ptr(
-        arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out, stride_elems_out
+        arg._obj_ptr, is_float64, htp.list_tp, htp.ndarray_tp, htp.array_tp, htp.mv_tp, pb, is_np_out, stride_elems_out, allow_writable_strided
     )
 
 @always_inline
@@ -554,9 +556,9 @@ def _pywrap_find_closest_point_to_ray(_hotloop_origin_context: PythonObject, arg
         var _pstride_zs: Int = 1
         var _pnp_zs: Bool = False
         try:
-            _plen_xs = _capi_try_acquire_buffer(arg0, True, _htp, _pb_xs, _pnp_xs, _pstride_xs)
-            _plen_ys = _capi_try_acquire_buffer(arg1, True, _htp, _pb_ys, _pnp_ys, _pstride_ys)
-            _plen_zs = _capi_try_acquire_buffer(arg2, True, _htp, _pb_zs, _pnp_zs, _pstride_zs)
+            _plen_xs = _capi_try_acquire_buffer(arg0, True, _htp, _pb_xs, _pnp_xs, _pstride_xs, True)
+            _plen_ys = _capi_try_acquire_buffer(arg1, True, _htp, _pb_ys, _pnp_ys, _pstride_ys, True)
+            _plen_zs = _capi_try_acquire_buffer(arg2, True, _htp, _pb_zs, _pnp_zs, _pstride_zs, True)
             if _plen_xs >= 0 and _plen_ys >= 0 and _plen_zs >= 0:
                 var _dummy_xs: Float64 = 0.0
                 var _ptr_xs: UnsafePointer[Float64, ImmUntrackedOrigin] = Pointer(to=_dummy_xs).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[] if _plen_xs == 0 else Pointer(to=_pb_xs.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
@@ -760,9 +762,9 @@ def _fc_find_closest_point_to_ray(
         var _pstride_zs: Int = 1
         var _pnp_zs: Bool = False
         try:
-            _plen_xs = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=0], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_xs, _pnp_xs, _pstride_xs)
-            _plen_ys = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=1], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_ys, _pnp_ys, _pstride_ys)
-            _plen_zs = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=2], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_zs, _pnp_zs, _pstride_zs)
+            _plen_xs = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=0], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_xs, _pnp_xs, _pstride_xs, True)
+            _plen_ys = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=1], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_ys, _pnp_ys, _pstride_ys, True)
+            _plen_zs = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=2], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_zs, _pnp_zs, _pstride_zs, True)
             if _plen_xs >= 0 and _plen_ys >= 0 and _plen_zs >= 0:
                 var _dummy_xs: Float64 = 0.0
                 var _ptr_xs: UnsafePointer[Float64, ImmUntrackedOrigin] = Pointer(to=_dummy_xs).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[] if _plen_xs == 0 else Pointer(to=_pb_xs.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
@@ -864,7 +866,7 @@ def _fc_find_closest_point_to_ray(
         return _capi_set_err_out(e, err_out)
 
 def _hotloop_context_spec_impl() raises -> PythonObject:
-    return PythonObject(String('{"builtins":{"find_closest_point_to_ray":["len","range"]},"calls":{"find_closest_point_to_ray":[]},"canonical":[0,1,3,5],"codes":{"find_closest_point_to_ray":"2e551af22b09ab3c01f1c6452440562276e152a93311d3eec0a01c9f2d0af899"},"constants":[["find_closest_point_to_ray",1],["find_closest_point_to_ray",2],["find_closest_point_to_ray",3],["find_closest_point_to_ray",2],["find_closest_point_to_ray",4],["find_closest_point_to_ray",2],["find_closest_point_to_ray",5],["find_closest_point_to_ray",3],["find_closest_point_to_ray",3]],"math":{"find_closest_point_to_ray":["sqrt"]},"profile":"cpython-3.12.16-pylong30-linux-x86_64-gil","version":1}'))
+    return PythonObject(String('{"builtins":{"find_closest_point_to_ray":["len","range"]},"calls":{"find_closest_point_to_ray":[]},"canonical":[0,1,3,5],"codes":{"find_closest_point_to_ray":"2e551af22b09ab3c01f1c6452440562276e152a93311d3eec0a01c9f2d0af899"},"constants":[["find_closest_point_to_ray",1],["find_closest_point_to_ray",2],["find_closest_point_to_ray",3],["find_closest_point_to_ray",2],["find_closest_point_to_ray",4],["find_closest_point_to_ray",2],["find_closest_point_to_ray",5],["find_closest_point_to_ray",3],["find_closest_point_to_ray",3]],"math":{"find_closest_point_to_ray":["sqrt"]},"profile":"cpython-3.12.16-pylong30-linux-x86_64-gil","version":1,"writable_strided":["find_closest_point_to_ray"]}'))
 
 def _hotloop_capsules_v1_impl() raises -> PythonObject:
     var caps = Python.dict()

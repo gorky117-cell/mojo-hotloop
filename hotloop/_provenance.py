@@ -191,7 +191,7 @@ class Entry:
         "fn", "raw", "spec", "code", "defaults", "kwdefaults", "closure",
         "context", "guards", "builtin_guards", "math_guards",
         "owners", "_pool", "_pool_len", "_has_ndarray_type", "_types_tuple",
-        "_bg_fast", "_mg_fast", "fast_capsule",
+        "_bg_fast", "_mg_fast", "fast_capsule", "allow_writable_strided",
     )
 
     def __init__(self, fn, raw, spec):
@@ -210,6 +210,8 @@ class Entry:
         self._bg_fast = ()
         self._mg_fast = ()
         self.fast_capsule = None
+        ws_list = spec.get("writable_strided", ()) if isinstance(spec, dict) else ()
+        self.allow_writable_strided = fn.__name__ in ws_list
     def root_valid(self):
         fn=self.fn
         return (fn.__code__ is self.code and fn.__defaults__ is self.defaults

@@ -109,7 +109,12 @@ def test_alpha20_strided_unaligned_endian_numpy_safety(safe20_mod):
     raw = bytearray(b"\x01" + np.arange(8, dtype="<f8").tobytes())
     unaligned = np.ndarray(shape=(8,), dtype="<f8", buffer=memoryview(raw)[1:])
 
-    for bad in (strided, rev, be, unaligned):
+    for ok in (strided, rev):
+        got = safe20_mod.ptr_identity_param(ok, 0.0, False)
+        assert safe20_mod.ptr_identity_param._last_backend == "native"
+        assert float(got) == float(np.sum(ok))
+    bcast = np.broadcast_to(base[:1], (16,))
+    for bad in (be, unaligned, bcast):
         got = safe20_mod.ptr_identity_param(bad, 0.0, False)
         assert safe20_mod.ptr_identity_param._last_backend == "python_fallback_incompatible_layout"
         assert float(got) == float(np.sum(bad))

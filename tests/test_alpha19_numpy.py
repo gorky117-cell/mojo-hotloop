@@ -175,11 +175,17 @@ def test_alpha19_numpy_thresholds_layouts_and_safety(np19_mod):
     raw_unaligned = np.empty(64, dtype=np.uint8)
     unaligned_f64 = np.frombuffer(raw_unaligned.data, dtype=np.float64, count=5, offset=1)
     unaligned_f64[:] = [1.0, 2.0, 3.0, 4.0, 5.0]
+    for sx, sy in [
+        (np.arange(16, dtype=np.float64)[::2], np.arange(16, dtype=np.float64)[::2]),
+        (np.arange(8, dtype=np.float64)[::-1], np.arange(8, dtype=np.float64)[::-1]),
+    ]:
+        got_s = np19_mod.np_hypot_norm_sum(sx, sy)
+        assert np19_mod.np_hypot_norm_sum._last_backend == "native"
+        assert math.isclose(float(got_s), float(np19_mod.np_hypot_norm_sum._original(sx, sy)), rel_tol=1e-12)
     bad_inputs = [
         (np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32), np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)),
         (np.array([1.0, 2.0, 3.0, 4.0], dtype=">f8"), np.array([1.0, 2.0, 3.0, 4.0], dtype=">f8")),
-        (np.arange(16, dtype=np.float64)[::2], np.arange(16, dtype=np.float64)[::2]),
-        (np.arange(8, dtype=np.float64)[::-1], np.arange(8, dtype=np.float64)[::-1]),
+        (np.broadcast_to(a4[:1], (8,)), np.broadcast_to(b4[:1], (8,))),
         (unaligned_f64, a4),
     ]
     with warnings.catch_warnings():

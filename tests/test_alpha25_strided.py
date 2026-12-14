@@ -74,6 +74,24 @@ def canonical_ar_dot_like(a: list[float], b: list[float]) -> float:
     for i in range(n):
         tot += a[i] * b[i]
     return tot
+
+@hotloop(strict=True)
+def strict_mutating_strided_kernel(xs: list[float]) -> float:
+    tot: float = 0.0
+    for x in xs:
+        tot += x
+    if len(xs) > 0:
+        xs[0] = 0.0
+    return tot
+
+@hotloop(force_native=True)
+def mutating_strided_kernel(xs: list[float]) -> float:
+    tot: float = 0.0
+    for x in xs:
+        tot += x
+    if len(xs) > 0:
+        xs[0] = xs[0]
+    return tot
 """
 
 
@@ -225,9 +243,9 @@ def test_alpha25_strided_lengths_0_1_3_4_and_int64_ops(strided25_mod):
 
 def test_alpha25_strided_safety_negative_controls(strided25_mod):
     base = np.arange(32, dtype=np.float64)
-    w_stride = base[::2]  # writeable=True -> MUST remain rejected
-    w_rev = base[::-1]    # writeable=True -> MUST remain rejected
-    w_mv = memoryview(base)[::2]  # readonly=False -> MUST remain rejected
+    w_stride = base[::2]  # writeable=True -> safe natively for proven read-only kernels
+    w_rev = base[::-1]    # writeable=True -> safe natively for proven read-only kernels
+    w_mv = memoryview(base)[::2]  # readonly=False -> safe natively for proven read-only kernels
     bcast = np.broadcast_to(base[:1], (16,))  # stride=0, writeable=False -> MUST reject
     f32 = np.arange(32, dtype=np.float32)[::2]
     f32.setflags(write=False)
@@ -240,7 +258,27 @@ def test_alpha25_strided_safety_negative_controls(strided25_mod):
     unaligned = np.ndarray(shape=(12,), dtype=unaligned_dt, buffer=raw.data[1:], strides=(16,))
     unaligned.setflags(write=False)
 
-    for bad in (w_stride, w_rev, w_mv, bcast, f32, be_f64, unaligned):
+    # Proven read-only kernels admit safe aligned native-endian writable 1D strided views
+    for good_w in (w_stride, w_rev, w_mv):
+        res_g = strided25_mod.canonical_ar_dot_like(good_w, good_w)
+        assert math.isclose(float(res_g), float(strided25_mod.canonical_ar_dot_like._original(good_w, good_w)))
+        assert strided25_mod.canonical_ar_dot_like._last_backend == "native"
+        assert math.isclose(float(strided25_mod.strict_strided_sum(good_w)), float(strided25_mod.strict_strided_sum._original(good_w)))
+        assert strided25_mod.strict_strided_sum._last_backend == "native"
+        # Mutating / non-read-only-proven kernels MUST still reject writable strided buffers
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            m_res = strided25_mod.mutating_strided_kernel(good_w)
+            assert math.isclose(float(m_res), float(strided25_mod.mutating_strided_kernel._original(good_w)))
+            assert strided25_mod.mutating_strided_kernel._last_backend in (
+                "python_fallback_incompatible_layout",
+                "python_fallback_semantics",
+                "python_fallback",
+            )
+        with pytest.raises(HotloopNativeExecutionError):
+            strided25_mod.strict_mutating_strided_kernel(good_w)
+
+    for bad in (bcast, f32, be_f64, unaligned):
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             res = strided25_mod.canonical_ar_dot_like(bad, bad)
