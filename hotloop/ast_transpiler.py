@@ -1290,6 +1290,26 @@ def _simd_max_f64(a: SIMD[DType.float64, 4], b: SIMD[DType.float64, 4]) -> SIMD[
     return b.gt(a).select(b, a)
 
 @always_inline
+def _hl_gather4_f64(ptr: UnsafePointer[Float64, ImmUntrackedOrigin], idx: Int, stride: Int) -> SIMD[DType.float64, 4]:
+    var base = idx * stride
+    return SIMD[DType.float64, 4](
+        ptr[unsafe_offset=base],
+        ptr[unsafe_offset=base + stride],
+        ptr[unsafe_offset=base + 2 * stride],
+        ptr[unsafe_offset=base + 3 * stride],
+    )
+
+@always_inline
+def _hl_gather4_i64(ptr: UnsafePointer[Int64, ImmUntrackedOrigin], idx: Int, stride: Int) -> SIMD[DType.int64, 4]:
+    var base = idx * stride
+    return SIMD[DType.int64, 4](
+        ptr[unsafe_offset=base],
+        ptr[unsafe_offset=base + stride],
+        ptr[unsafe_offset=base + 2 * stride],
+        ptr[unsafe_offset=base + 3 * stride],
+    )
+
+@always_inline
 def _simd_i64_add(a: SIMD[DType.int64, 4], b: SIMD[DType.int64, 4]) raises -> SIMD[DType.int64, 4]:
     var r = a + b
     if any(((a ^ r) & (b ^ r)).lt(0)):
@@ -2195,11 +2215,23 @@ def _capi_unbox_int_items_into(
         var t1 = Pointer(to=p1).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
         var t2 = Pointer(to=p2).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
         var t3 = Pointer(to=p3).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
-        if ((t0 ^ 8) | (t1 ^ 8) | (t2 ^ 8) | (t3 ^ 8)) == 0:
-            dst[unsafe_offset=i] = Int(Pointer(to=p0).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
-            dst[unsafe_offset=i + 1] = Int(Pointer(to=p1).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
-            dst[unsafe_offset=i + 2] = Int(Pointer(to=p2).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
-            dst[unsafe_offset=i + 3] = Int(Pointer(to=p3).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+        var small0 = ((t0 == 1) | (((t0 ^ 8) & ~2) == 0))
+        var small1 = ((t1 == 1) | (((t1 ^ 8) & ~2) == 0))
+        var small2 = ((t2 == 1) | (((t2 ^ 8) & ~2) == 0))
+        var small3 = ((t3 == 1) | (((t3 ^ 8) & ~2) == 0))
+        if small0 and small1 and small2 and small3:
+            var d0 = Int(Pointer(to=p0).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6]) & -Int(t0 >> 3)
+            var d1 = Int(Pointer(to=p1).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6]) & -Int(t1 >> 3)
+            var d2 = Int(Pointer(to=p2).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6]) & -Int(t2 >> 3)
+            var d3 = Int(Pointer(to=p3).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6]) & -Int(t3 >> 3)
+            var m0 = -Int((t0 >> 1) & 1)
+            var m1 = -Int((t1 >> 1) & 1)
+            var m2 = -Int((t2 >> 1) & 1)
+            var m3 = -Int((t3 >> 1) & 1)
+            dst[unsafe_offset=i] = (d0 ^ m0) - m0
+            dst[unsafe_offset=i + 1] = (d1 ^ m1) - m1
+            dst[unsafe_offset=i + 2] = (d2 ^ m2) - m2
+            dst[unsafe_offset=i + 3] = (d3 ^ m3) - m3
         else:
             dst[unsafe_offset=i] = _capi_unbox_int_val(p0, t0)
             dst[unsafe_offset=i + 1] = _capi_unbox_int_val(p1, t1)
@@ -6833,6 +6865,7 @@ class MojoASTTranspiler:
         self._direct_pystr_tmps: Set[str] = set()
         self.licm_expr_map: Dict[str, str] = {}
         self._ptr_uses_vmath: bool = False
+        self._sptr_uses_vmath: bool = False
         self._ptr_may_return_np: bool = False
         self._ptr_ret_np_exprs: List[str] = []
         self.dp_plan: Optional[Dict[str, Any]] = None
@@ -8990,7 +9023,11 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                 self.ptr_np_vars = set()
             _ptr_may_np_2 = _compute_ptr_may_np(sptr_body_code, self._ptr_ret_np_exprs)
             self._ptr_may_return_np = _ptr_may_np_1 or _ptr_may_np_2
+            _sptr_vmath_2 = self._ptr_uses_vmath
+            if _sptr_vmath_2:
+                sptr_args_def.append("_hl_vmath_ptr: Int = 0")
             self._ptr_uses_vmath = _ptr_vmath_1
+            self._sptr_uses_vmath = _sptr_vmath_2
             _sptr_no_raise_m = not any(m in sptr_body_code for m in _RAISE_MARKERS)
             _sptr_called = re.findall(r"\b(_(?:ptr|sptr|native)_[A-Za-z0-9_]+)\s*\(", sptr_body_code)
             _sptr_no_raise_c = all(cm in self.nonraising_ptr_funcs for cm in _sptr_called)
@@ -9368,6 +9405,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     sptr_call_args.append(f"_p_{name}")
 
             _fc_ptr_call_args = [*ptr_call_args, "types_ptr[unsafe_offset=14]"] if self._ptr_uses_vmath else ptr_call_args
+            _fc_sptr_call_args = [*sptr_call_args, "types_ptr[unsafe_offset=14]"] if self._sptr_uses_vmath else sptr_call_args
             _ptr_has_canonical = (
                 use_origin_on_ptr
                 and plan is not None
@@ -9385,7 +9423,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 f"                if {all_unit_stride}:",
                 f"                    _ptr_res = _ptr_{func_def.name}({', '.join(_fc_ptr_call_args)})",
                 "                else:",
-                f"                    _ptr_res = _sptr_{func_def.name}({', '.join(sptr_call_args)})",
+                f"                    _ptr_res = _sptr_{func_def.name}({', '.join(_fc_sptr_call_args)})",
             ]
             _ptr_ret_tail_idx = 5
             if _ptr_has_canonical:
@@ -9597,6 +9635,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         mx_call_args.append(f"_p_{name}")
                         sptr_mx_call_args.append(f"_p_{name}")
                 _fc_mx_call_args = [*mx_call_args, "types_ptr[unsafe_offset=14]"] if self._ptr_uses_vmath else mx_call_args
+                _fc_sptr_mx_call_args = [*sptr_mx_call_args, "types_ptr[unsafe_offset=14]"] if self._sptr_uses_vmath else sptr_mx_call_args
                 _py_mx_lines = [
                     *mx_prep,
                     f"                var _ptr_res: Tuple[{ret_mojo_type}, Int, Int, Bool]",
@@ -9613,7 +9652,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     f"                if {all_unit_stride}:",
                     f"                    _ptr_res = _ptr_{func_def.name}({', '.join(_fc_mx_call_args)})",
                     "                else:",
-                    f"                    _ptr_res = _sptr_{func_def.name}({', '.join(sptr_mx_call_args)})",
+                    f"                    _ptr_res = _sptr_{func_def.name}({', '.join(_fc_sptr_mx_call_args)})",
                     *mx_keepalive,
                     *fc_ptr_ret_lines[_ptr_ret_tail_idx:],
                 ]
@@ -11780,7 +11819,6 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             if (
                 sum_t in ("Float64", "Int")
                 and self.active_ptr_lens
-                and not self.active_ptr_strides
                 and not self.dp_stack_mode
                 and not self._comp_var_map
                 and len(generators) == 1
@@ -12632,6 +12670,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         c = _opt_analysis._is_exact_int_const(sl.right) or 0
                         off = c if isinstance(sl.op, ast.Add) else -c
                     idx_s = f"{ivar}" if off == 0 else f"({ivar} + ({off}))"
+                    if bn in self.active_ptr_strides:
+                        return f"_hl_gather4_f64({bn}, {idx_s}, {self.active_ptr_strides[bn]})"
                     return f"{bn}.unsafe_load[width=4]({idx_s})"
                 if isinstance(e, ast.BinOp):
                     lv = _simd_expr(e.left)
@@ -12708,7 +12748,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     lines.append(f'{w_ind[:-4]}var _vfn_{_vn} = Pointer(to=_vm_{_vn}).unsafe_bitcast[def({_sig_a}) thin abi("C") -> SIMD[DType.float64, 4]]()[]')
             lines.append(f"{w_ind[:-4]}while ({ivar} + 4) <= {e_tmp}:")
             for _ev, _ia in iter_pairs:
-                lines.append(f"{w_ind}var {_ev} = {_ia}.unsafe_load[width=4]({ivar})")
+                if _ia in self.active_ptr_strides:
+                    lines.append(f"{w_ind}var {_ev} = _hl_gather4_f64({_ia}, {ivar}, {self.active_ptr_strides[_ia]})")
+                else:
+                    lines.append(f"{w_ind}var {_ev} = {_ia}.unsafe_load[width=4]({ivar})")
             for st in node.body[:-_tail_n]:
                 if isinstance(st, (ast.AnnAssign, ast.Assign)):
                     tn = st.target.id if isinstance(st, ast.AnnAssign) else st.targets[0].id  # type: ignore[attr-defined]
@@ -12930,11 +12973,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     self.bound_facts.setdefault(ivar, []).append((_bn, _mo, _mx))
             for _ev, _ia in iter_pairs:
                 _b_ind = self.indent()
+                _sc_off = f"({ivar}) * {self.active_ptr_strides[_ia]}" if _ia in self.active_ptr_strides else ivar
                 if any(_ev in sc for sc in self.scopes):
-                    lines.append(f"{_b_ind}{_ev} = {_ia}[unsafe_offset={ivar}]")
+                    lines.append(f"{_b_ind}{_ev} = {_ia}[unsafe_offset={_sc_off}]")
                 else:
                     self.scopes[-1].add(_ev)
-                    lines.append(f"{_b_ind}var {_ev}: Float64 = {_ia}[unsafe_offset={ivar}]")
+                    lines.append(f"{_b_ind}var {_ev}: Float64 = {_ia}[unsafe_offset={_sc_off}]")
                 self.var_types[_ev] = "Float64"
                 if self.ptr_np_tracking and _ev in self.ptr_np_vars:
                     lines.append(f"{_b_ind}{self.ptr_np_prefix}{_ev} = _np_{_ia}")
@@ -13107,6 +13151,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     c = _opt_analysis._is_exact_int_const(sl.right) or 0
                     off = c if isinstance(sl.op, ast.Add) else -c
                 idx_s = f"{ivar}" if off == 0 else f"({ivar} + ({off}))"
+                if bn in self.active_ptr_strides:
+                    return f"_hl_gather4_i64({i64_ptrs[bn]}, {idx_s}, {self.active_ptr_strides[bn]})"
                 return f"{i64_ptrs[bn]}.unsafe_load[width=4]({idx_s})"
             if isinstance(e, ast.BinOp):
                 lv = _is_vec(e.left)
@@ -13134,7 +13180,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
         def _emit_prelude(w_ind: str) -> None:
             lines.append(f"{w_ind[:-4]}while ({ivar} + 4) <= {e_tmp}:")
             for _ev, _ia in iter_pairs:
-                lines.append(f"{w_ind}var {_ev} = {i64_ptrs[_ia]}.unsafe_load[width=4]({ivar})")
+                if _ia in self.active_ptr_strides:
+                    lines.append(f"{w_ind}var {_ev} = _hl_gather4_i64({i64_ptrs[_ia]}, {ivar}, {self.active_ptr_strides[_ia]})")
+                else:
+                    lines.append(f"{w_ind}var {_ev} = {i64_ptrs[_ia]}.unsafe_load[width=4]({ivar})")
             for st in node.body[:-_tail_n]:
                 if isinstance(st, (ast.AnnAssign, ast.Assign)):
                     tn = st.target.id if isinstance(st, ast.AnnAssign) else st.targets[0].id  # type: ignore[attr-defined]
@@ -13264,11 +13313,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     self.bound_facts.setdefault(ivar, []).append((_bn, _mo, _mx))
             for _ev, _ia in iter_pairs:
                 _b_ind = self.indent()
+                _sc_off = f"({ivar}) * {self.active_ptr_strides[_ia]}" if _ia in self.active_ptr_strides else ivar
                 if any(_ev in sc for sc in self.scopes):
-                    lines.append(f"{_b_ind}{_ev} = {_ia}[unsafe_offset={ivar}]")
+                    lines.append(f"{_b_ind}{_ev} = {_ia}[unsafe_offset={_sc_off}]")
                 else:
                     self.scopes[-1].add(_ev)
-                    lines.append(f"{_b_ind}var {_ev}: Int = {_ia}[unsafe_offset={ivar}]")
+                    lines.append(f"{_b_ind}var {_ev}: Int = {_ia}[unsafe_offset={_sc_off}]")
                 self.var_types[_ev] = "Int"
                 if self.ptr_np_tracking and _ev in self.ptr_np_vars:
                     lines.append(f"{_b_ind}{self.ptr_np_prefix}{_ev} = _np_{_ia}")
@@ -14429,7 +14479,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     tsw = self._next_tmp("_dpsw")
                     return f"{ind}var {tsw} = {dst_v}\n{ind}{dst_v} = {src_v}\n{ind}{src_v} = {tsw}"
                 return f"{self.indent()}swap({dst_v}, {src_v})"
-            if self.active_ptr_lens and not self.active_ptr_strides and not self.dp_stack_mode:
+            if self.active_ptr_lens and not self.dp_stack_mode:
                 _p_floats = {k for k, t in self.var_types.items() if t == "UnsafePointer[Float64, ImmUntrackedOrigin]"}
                 _s_floats = {k for k, t in self.var_types.items() if t == "Float64"}
                 _s_ints = {k for k, t in self.var_types.items() if t == "Int"}
