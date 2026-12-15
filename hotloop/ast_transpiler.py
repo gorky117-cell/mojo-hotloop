@@ -5550,6 +5550,20 @@ def _py_dict_get_req[K: KeyElement, V: Copyable](d: Dict[K, V], k: K) raises -> 
         raise Error("HOTLOOP_KEY_ERROR: key not found")
 
 @always_inline
+def _py_dict_get_req_str[V: Copyable](d: Dict[String, V], k: String) raises -> V:
+    try:
+        return d[k].copy()
+    except:
+        raise Error("HOTLOOP_KEY_ERROR_STR: " + k)
+
+@always_inline
+def _py_dict_get_req_int[V: Copyable](d: Dict[Int, V], k: Int) raises -> V:
+    try:
+        return d[k].copy()
+    except:
+        raise Error("HOTLOOP_KEY_ERROR_INT: " + String(k))
+
+@always_inline
 def _py_dict_get_def[K: KeyElement, V: Copyable](d: Dict[K, V], k: K, default_v: V) -> V:
     try:
         return d[k].copy()
@@ -5617,6 +5631,40 @@ def _py_dict_add_req_int[K: KeyElement & Copyable & Deinitable](mut d: Dict[K, I
         _ = _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")
     if miss:
         _raise_key_err("HOTLOOP_KEY_ERROR: key not found")
+
+@always_inline
+def _py_dict_add_req_int_str(mut d: Dict[String, Int], k: String, delta: Int) raises:
+    var miss = False
+    var ovf = False
+    try:
+        ref v = d[k]
+        if (delta > 0 and v > Int.MAX - delta) or (delta < 0 and v < Int.MIN - delta):
+            ovf = True
+        else:
+            v += delta
+    except:
+        miss = True
+    if ovf:
+        _ = _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")
+    if miss:
+        raise Error("HOTLOOP_KEY_ERROR_STR: " + k)
+
+@always_inline
+def _py_dict_add_req_int_int(mut d: Dict[Int, Int], k: Int, delta: Int) raises:
+    var miss = False
+    var ovf = False
+    try:
+        ref v = d[k]
+        if (delta > 0 and v > Int.MAX - delta) or (delta < 0 and v < Int.MIN - delta):
+            ovf = True
+        else:
+            v += delta
+    except:
+        miss = True
+    if ovf:
+        _ = _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")
+    if miss:
+        raise Error("HOTLOOP_KEY_ERROR_INT: " + String(k))
 
 @always_inline
 def _py_dict_setdefault[K: KeyElement & Copyable & Deinitable, V: Copyable & Deinitable](mut d: Dict[K, V], k: K, default_v: V) -> V:
@@ -14824,7 +14872,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             arr_expr = self.visit_expr(target.value)
                             kc = self._coerce_dict_key(target.slice, d_km, own=False)
                             self._invalidate_bounds(set())
-                            return f"{self.indent()}_py_dict_add_req_int({arr_expr}, {kc}, {delta_c})"
+                            add_fn = "_py_dict_add_req_int_str" if d_km == "String" else ("_py_dict_add_req_int_int" if d_km == "Int" else "_py_dict_add_req_int")
+                            return f"{self.indent()}{add_fn}({arr_expr}, {kc}, {delta_c})"
                         # d[k] = d.get(k, init_v) +/- delta
                         if (
                             isinstance(target.slice, (ast.Name, ast.Constant))
@@ -15141,14 +15190,15 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         vc_r = self.visit_expr(node.value)
                         vi_r = f"(1 if {vc_r} else 0)" if vt_r == "Bool" else vc_r
                         delta_c = vi_r if isinstance(node.op, ast.Add) else f"(-({vi_r}))"
-                        return f"{self.indent()}_py_dict_add_req_int({arr_expr}, {kc_r}, {delta_c})"
+                        add_fn = "_py_dict_add_req_int_str" if d_km == "String" else ("_py_dict_add_req_int_int" if d_km == "Int" else "_py_dict_add_req_int")
+                        return f"{self.indent()}{add_fn}({arr_expr}, {kc_r}, {delta_c})"
                     kc = self._coerce_dict_key(node.target.slice, d_km)
                     kt_tmp = self._next_tmp("_dk")
                     cur_v_tmp = self._next_tmp("_dv")
                     ind = self.indent()
                     lines = [
                         f"{ind}var {kt_tmp}: {d_km} = {kc}",
-                        f"{ind}var {cur_v_tmp}: {d_vm} = _py_dict_get_req({arr_expr}, {kt_tmp})",
+                        f"{ind}var {cur_v_tmp}: {d_vm} = {'_py_dict_get_req_str' if d_km == 'String' else ('_py_dict_get_req_int' if d_km == 'Int' else '_py_dict_get_req')}({arr_expr}, {kt_tmp})",
                     ]
                     val_code = self.visit_expr(node.value)
                     helper = next((h for cls, h in op_helper_map.items() if isinstance(node.op, cls)), None)
@@ -16265,7 +16315,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 d_km, _ = kv
                 d_expr = self.visit_expr(node.value)
                 kc = self._coerce_dict_key(node.slice, d_km, own=False)
-                return f"_py_dict_get_req({d_expr}, {kc})"
+                get_fn = "_py_dict_get_req_str" if d_km == "String" else ("_py_dict_get_req_int" if d_km == "Int" else "_py_dict_get_req")
+                return f"{get_fn}({d_expr}, {kc})"
             val = self.visit_expr(node.value)
             val_type = self.var_types.get(node.value.id) if isinstance(node.value, ast.Name) else None
             if val_type == "_ByteSpan":
@@ -17759,18 +17810,52 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     other_t = self._infer_expr_mojo_type(arg0)
                     if other_t == recv_t:
                         other = self.visit_expr(arg0)
+                        if isinstance(arg0, ast.Name):
+                            ind = self.indent()
+                            cp_v = self._next_tmp("_excp")
+                            self._pre_stmt_lines.append(f"{ind}var {cp_v} = {other}.copy()")
+                            return f"_py_list_extend({obj}, {cp_v})"
                         return f"_py_list_extend({obj}, {other})"
-                    if isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Name) and arg0.func.id == "range" and not arg0.keywords and elt_t in ("Int", "Float64"):
-                        r_args = ", ".join(self.visit_expr(a) for a in arg0.args)
+                    if isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Name) and arg0.func.id == "range" and elt_t in ("Int", "Float64"):
+                        if arg0.keywords or not (1 <= len(arg0.args) <= 3):
+                            raise ASTTranspileError("Unsupported range() arguments in list.extend()")
+                        for ra in arg0.args:
+                            if self._infer_expr_mojo_type(ra) == "Float64":
+                                raise ASTTranspileError("range() integer step/bounds cannot be float")
                         ind = self.indent()
-                        rv_v = self._next_tmp("_exv")
-                        val_e = f"Float64({rv_v})" if elt_t == "Float64" else rv_v
+                        rk_v = self._next_tmp("_exrk")
+                        if len(arg0.args) == 1:
+                            re_v = self._next_tmp("_exre")
+                            self._pre_stmt_lines.append(f"{ind}var {re_v}: Int = {self.visit_expr(arg0.args[0])}")
+                            rl_v = self._next_tmp("_exrl")
+                            self._pre_stmt_lines.append(f"{ind}var {rl_v}: Int = {re_v} if {re_v} > 0 else 0")
+                            elem_raw = rk_v
+                        else:
+                            rs_v = self._next_tmp("_exrs")
+                            re_v = self._next_tmp("_exre")
+                            self._pre_stmt_lines.append(f"{ind}var {rs_v}: Int = {self.visit_expr(arg0.args[0])}")
+                            self._pre_stmt_lines.append(f"{ind}var {re_v}: Int = {self.visit_expr(arg0.args[1])}")
+                            if len(arg0.args) == 2:
+                                rl_v = self._next_tmp("_exrl")
+                                self._pre_stmt_lines.append(f"{ind}var {rl_v}: Int = _py_range_len({rs_v}, {re_v}, 1)")
+                                elem_raw = f"({rs_v} + {rk_v})"
+                            else:
+                                rst_v = self._next_tmp("_exrst")
+                                rl_v = self._next_tmp("_exrl")
+                                self._pre_stmt_lines.append(f"{ind}var {rst_v}: Int = {self.visit_expr(arg0.args[2])}")
+                                self._pre_stmt_lines.append(f"{ind}var {rl_v}: Int = _py_range_len({rs_v}, {re_v}, {rst_v})")
+                                elem_raw = f"_checked_add({rs_v}, _checked_mul({rk_v}, {rst_v}))"
+                        val_e = f"Float64({elem_raw})" if elt_t == "Float64" else elem_raw
                         self._pre_stmt_lines.extend([
-                            f"{ind}for {rv_v} in range({r_args}):",
+                            f"{ind}for {rk_v} in range({rl_v}):",
                             f"{ind}    {obj}.append({val_e})",
                         ])
                         return "_py_noop()"
                     if isinstance(arg0, ast.GeneratorExp):
+                        if isinstance(node.func.value, ast.Name):
+                            recv_nm = node.func.value.id
+                            if any(isinstance(nd, ast.Name) and nd.id == recv_nm for nd in _opt_analysis.fast_walk(arg0)):
+                                raise ASTTranspileError("Self-referencing generator in list.extend() requires Python semantics")
                         lc_c = self._emit_iter_lowered("listcomp", arg0.generators, arg0.elt, acc_type=elt_t)
                         return f"_py_list_extend({obj}, {lc_c})"
                     if other_t and other_t.startswith("Tuple[") and other_t.endswith("]"):
