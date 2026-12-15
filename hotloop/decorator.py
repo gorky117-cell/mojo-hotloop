@@ -502,8 +502,17 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
 
     has_loop = False
     heavy_loop = False
+    str_work_ops = 0
     all_fixed_scalar = False
     has_str_list_param = False
+    _STR_WORK_METHODS = frozenset({
+        "strip", "lstrip", "rstrip", "split", "rsplit", "splitlines",
+        "lower", "upper", "casefold", "replace", "find", "rfind",
+        "index", "rindex", "startswith", "endswith", "partition",
+        "rpartition", "isnumeric", "isdigit", "isalpha", "isalnum",
+        "isspace", "isupper", "islower",
+    })
+    _STR_PARSE_BUILTINS = frozenset({"int", "float", "ord"})
     global ast
     if ast is None:
         import ast as _ast
@@ -520,7 +529,7 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
                 all_fixed_scalar = all(_is_fixed_scalar_ann(a.annotation) for a in _all_params)
                 has_str_list_param = any(_is_str_list_ann(a.annotation) for a in _all_params)
             def _walk_loop(stmts, depth):
-                nonlocal has_loop, heavy_loop
+                nonlocal has_loop, heavy_loop, str_work_ops
                 for st in stmts:
                     if isinstance(st, (ast.For, ast.While)):
                         has_loop = True
@@ -532,10 +541,16 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
                         if depth >= 1:
                             for node in ast.walk(st):
                                 if isinstance(node, ast.Call):
-                                    if isinstance(node.func, ast.Name) and node.func.id not in _BUILTIN_INTRINSICS:
-                                        heavy_loop = True
-                                    elif isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
-                                        heavy_loop = True
+                                    if isinstance(node.func, ast.Name):
+                                        if node.func.id in _STR_PARSE_BUILTINS:
+                                            str_work_ops += 1
+                                        if node.func.id not in _BUILTIN_INTRINSICS:
+                                            heavy_loop = True
+                                    elif isinstance(node.func, ast.Attribute):
+                                        if isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
+                                            heavy_loop = True
+                                        elif node.func.attr in _STR_WORK_METHODS:
+                                            str_work_ops += 1
                         for child_attr in ("body", "orelse", "handlers", "finalbody"):
                             sub = getattr(st, child_attr, None)
                             if isinstance(sub, list):
@@ -601,7 +616,14 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
         res = (False, 4, 4, -1)
     elif has_loop:
         if has_str_list_param:
-            min_lst = 16 if heavy_loop else 256
+            if heavy_loop or str_work_ops >= 2:
+                min_lst = 16
+            elif str_work_ops >= 1 and not has_sorted_call:
+                min_lst = 32
+            elif has_sorted_call:
+                min_lst = 512
+            else:
+                min_lst = 256
         elif has_slice_node and not has_explicit_loop and not multi_op_num_loop:
             min_lst = 1024
         elif has_sorted_call and not heavy_loop and not multi_op_num_loop:

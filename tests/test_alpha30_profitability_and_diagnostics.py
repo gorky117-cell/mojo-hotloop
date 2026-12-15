@@ -57,6 +57,26 @@ def def_layout_vec(xs: list[float], ys: list[float]) -> float:
     for x, y in zip(xs, ys, strict=True):
         tot += x * y
     return tot
+
+@hotloop
+def def_csv_extract(rows: list[str], tag: str) -> int:
+    tot: int = 0
+    for r in rows:
+        rs = r.strip()
+        if not rs or rs.startswith("#"):
+            continue
+        parts = rs.split(",")
+        if len(parts) >= 3 and parts[0].strip() == tag:
+            tot += int(parts[2].strip())
+    return tot
+
+@hotloop
+def def_token_strip(lines: list[str], target: str) -> int:
+    hits: int = 0
+    for ln in lines:
+        if ln.strip() == target:
+            hits += 1
+    return hits
 """
 
 
@@ -93,6 +113,22 @@ def test_alpha30_profitability_routing_and_diagnostics(tmp_path, monkeypatch):
         qvals = [float((i * 19) % 53) for i in range(120)]
         assert m.def_quantile_energy(qvals, 12) == pytest.approx(m.def_quantile_energy._original(qvals, 12))
         assert m.def_quantile_energy._last_backend == "native"
+
+        # Profitable multi-op list[str] parsing runs natively even on small inputs (>= 16)
+        csv_rows = ["# h", "OK,a,10", "ERR,b,42", " ERR , c , -7 "] * 8
+        assert len(csv_rows) == 32
+        assert m.def_csv_extract(csv_rows, "ERR") == m.def_csv_extract._original(csv_rows, "ERR")
+        assert m.def_csv_extract._last_backend == "native"
+
+        # Single-op list[str] parsing falls back cleanly below threshold (16 < 32) and runs native at 40 (>= 32)
+        toks_16 = [" ERR ", "OK"] * 8
+        toks_40 = [" ERR ", "OK"] * 20
+        with warnings.catch_warnings(record=True):
+            warnings.simplefilter("always")
+            assert m.def_token_strip(toks_16, "ERR") == 8
+            assert m.def_token_strip._last_backend == "python_fallback_slower"
+        assert m.def_token_strip(toks_40, "ERR") == 20
+        assert m.def_token_strip._last_backend == "native"
 
         # Forced-native override still compiles & executes natively cleanly
         for fn, args in [(m.def_sparse_hist, (keys, 10)), (m.def_kth_abs, (vals, 24)), (m.def_slice_sum, (ints, 3))]:
