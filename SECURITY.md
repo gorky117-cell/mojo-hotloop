@@ -4,8 +4,9 @@
 
 | Version | Supported |
 |---------|-----------|
-| 0.2.x (Developer Preview) | ✅ Active security support |
-| 0.1.x (Developer Preview) | ⚠️ Maintenance only |
+| 0.3.x (`v0.3.0a20` / `v0.3.0a30` Experimental Preview) | ✅ Active security support |
+| 0.2.x (Developer Preview) | ⚠️ Maintenance only |
+| 0.1.x (Developer Preview) | ⚠️ Unsupported historical preview |
 
 ## Reporting a Vulnerability
 
