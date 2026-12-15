@@ -588,6 +588,7 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
     has_explicit_loop = False
     has_sorted_call = False
     has_slice_node = False
+    has_local_hash_coll = False
     if fdef is not None:
         for _st_m in ast.walk(fdef):
             if isinstance(_st_m, (ast.For, ast.While)):
@@ -598,8 +599,13 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
                     _subs = sum(1 for _bn in ast.walk(_st_m) if isinstance(_bn, ast.Subscript))
                     if _bin_ops >= 2 or (_bin_ops >= 1 and _subs >= 2) or _aug_mul:
                         multi_op_num_loop = True
-            elif isinstance(_st_m, ast.Call) and isinstance(_st_m.func, ast.Name) and _st_m.func.id == "sorted":
-                has_sorted_call = True
+            elif isinstance(_st_m, (ast.Dict, ast.Set, ast.DictComp, ast.SetComp)):
+                has_local_hash_coll = True
+            elif isinstance(_st_m, ast.Call) and isinstance(_st_m.func, ast.Name):
+                if _st_m.func.id == "sorted":
+                    has_sorted_call = True
+                elif _st_m.func.id in ("dict", "set"):
+                    has_local_hash_coll = True
             elif isinstance(_st_m, ast.Slice):
                 has_slice_node = True
         if not multi_op_num_loop and not has_explicit_loop and has_loop and not has_str_list_param:
@@ -618,12 +624,12 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
         if has_str_list_param:
             if heavy_loop or str_work_ops >= 2:
                 min_lst = 16
-            elif str_work_ops >= 1 and not has_sorted_call:
-                min_lst = 32
             elif has_sorted_call:
                 min_lst = 512
+            elif has_local_hash_coll:
+                min_lst = 256 if str_work_ops == 0 else 32
             else:
-                min_lst = 256
+                min_lst = 16
         elif has_slice_node and not has_explicit_loop and not multi_op_num_loop:
             min_lst = 1024
         elif has_sorted_call and not heavy_loop and not multi_op_num_loop:

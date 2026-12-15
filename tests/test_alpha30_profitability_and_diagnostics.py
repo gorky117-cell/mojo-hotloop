@@ -120,14 +120,14 @@ def test_alpha30_profitability_routing_and_diagnostics(tmp_path, monkeypatch):
         assert m.def_csv_extract(csv_rows, "ERR") == m.def_csv_extract._original(csv_rows, "ERR")
         assert m.def_csv_extract._last_backend == "native"
 
-        # Single-op list[str] parsing falls back cleanly below threshold (16 < 32) and runs native at 40 (>= 32)
+        # Simple list[str] parsing falls back cleanly below threshold (12 < 16) and runs native at 16/40 (>= 16)
+        toks_12 = [" ERR ", "OK"] * 6
         toks_16 = [" ERR ", "OK"] * 8
-        toks_40 = [" ERR ", "OK"] * 20
         with warnings.catch_warnings(record=True):
             warnings.simplefilter("always")
-            assert m.def_token_strip(toks_16, "ERR") == 8
+            assert m.def_token_strip(toks_12, "ERR") == 6
             assert m.def_token_strip._last_backend == "python_fallback_slower"
-        assert m.def_token_strip(toks_40, "ERR") == 20
+        assert m.def_token_strip(toks_16, "ERR") == 8
         assert m.def_token_strip._last_backend == "native"
 
         # Forced-native override still compiles & executes natively cleanly
