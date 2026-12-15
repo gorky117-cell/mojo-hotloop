@@ -230,3 +230,25 @@ If any step produces unexpected results:
 
 All **correctness** properties (Python fallback behavior, stale cache
 detection, adversarial transpiler tests) can be verified without Mojo.
+
+
+---
+
+## M1 Independent External Evaluation Protocol (Non-Maintainers)
+
+Internal project holdouts test compiler coverage but **do not** count as independent external validation (`M1`). Before advancing beyond `M1`, at least **two distinct non-maintainers** must independently install Hotloop and evaluate their own unfamiliar Python functions without maintainer source edits.
+
+Use the [External Evaluation Issue Template](../.github/ISSUE_TEMPLATE/external_evaluation.md) or record the following fields verbatim:
+
+1. **Installation success** (wheel/source install, Mojo present vs absent, OS/WSL2/Python exact version).
+2. **Time to first native execution** (`_last_backend == "native"`).
+3. **Required source modifications** (type annotations, unsupported syntax edits).
+4. **Native admission rate** (functions compiled & executed natively vs fallen back).
+5. **Correctness parity** (`fn(*args)` vs `fn._original(*args)` including edge cases & exceptions).
+6. **Measured end-to-end performance** (warm `p50` Hotloop vs CPython, explicitly noting unprofitable cases).
+7. **Compilation overhead** (`hotloop build` cold vs warm `.mojoc`/`.so` time).
+8. **Observed fallback reasons & warnings** (`HotloopFallbackWarning` / `inspect_dispatch(fn)`).
+9. **Top three practical blockers**.
+10. **Practical economic value assessment**.
+
+For error diagnosis during evaluation, see [TROUBLESHOOTING.md](TROUBLESHOOTING.md).

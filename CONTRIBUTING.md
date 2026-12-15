@@ -40,10 +40,12 @@ Mojo Hotloop currently transpiles a deterministic subset of Python 3.12 into idi
 ### Native Execution vs. Transparent Fallback
 - When compilation succeeds and hardware supports it, `@hotloop` executes native C-ABI libraries.
 - If native compilation fails or is unavailable, `@hotloop` emits a `HotloopFallbackWarning` and transparently executes the original Python function.
-- If native FFI boxing overhead exceeds compute savings (e.g., returning thousands of boxed strings as in the RAG chunker), `@hotloop` prefers Python fallback to avoid performance degradation.
+- If native FFI boxing overhead exceeds compute savings (e.g., small Python `list` slicing/sorting dominated by C builtins), `@hotloop` selects `python_fallback_slower` to avoid performance degradation (`force_native=True` overrides profitability qualification only).
 - **Environment Overrides**:
-  - `HOTLOOP_STRICT_NATIVE=1`: Raises `HotloopNativeExecutionError` instead of falling back.
-  - `HOTLOOP_FORCE_FALLBACK=1`: Forces pure Python execution for debugging.
+  - `HOTLOOP_STRICT=1`: Raises `HotloopNativeExecutionError` instead of falling back.
+  - `HOTLOOP_FORCE_NATIVE=1`: Overrides profitability heuristics (`force_native=True`) without bypassing safety checks.
+  - `HOTLOOP_STRICT_PERF=1`: Raises `HotloopNativeExecutionError` when routed to `python_fallback_slower`.
+  - `HOTLOOP_NO_AVX2=1`: Disables AVX2/`libmvec` dispatch for scalar fallback testing.
 
 ### Running Tests Locally
 ```bash
@@ -62,7 +64,11 @@ python tests/test_unfamiliar_functions.py
 python tests/test_runtime_security.py
 
 # 4. Run full real-world business verification suites (Requires Mojo 1.2.0, 7,220 assertions)
-python audit/run_all_verifications.py
+python audit/verify_all.py
+python examples/numpy_vector/verify.py
+
+# 5. Run full pytest regression & safety suite
+pytest -q tests
 ```
 
 ### Reproducing Benchmarks

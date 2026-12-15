@@ -7,7 +7,28 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [0.3.0a20] / Mojo Hotloop v0.3.0-alpha.20 — Candidate (Unreleased on `v0.3.0/alpha.20-engineering`, `0.3.0a20.dev0`)
+## [0.3.0a30] / Mojo Hotloop v0.3.0-alpha.30 — Candidate Release Readiness (`v0.3.0/alpha.30-engineering`, `0.3.0a30.dev0`)
+
+> Cumulative engineering & release-readiness summary covering **Alpha.21 → Alpha.30** atop published [`v0.3.0a20`](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a20) (`46e3b5c`). Preserves all historical tags, checkpoints (`alpha.1`–`alpha.29`), `v0.2.1`, and `v0.3.0a4`. Candidate for founder-authorized GitHub prerelease `v0.3.0a30`; **not yet published**.
+
+### Added & Improved (`v0.3.0a20` → `0.3.0a30.dev0`)
+- **Runtime Dispatch & ABI Efficiency (`Alpha.21`–`Alpha.30`):**
+  - Inline CPython refcounting fast paths, branchless `int`/`0`/`-1` unboxing, invariant-TSC staleness fast gate (with `HOTLOOP_NO_RDTSC=1` / `CLOCK_MONOTONIC_COARSE` fallback), packed `gate_flags`, cached empty ASCII Unicode return, and CPython 3.12 `PyFunction_AddWatcher` / `_guard_bdicts` invalidation.
+  - Leaf-clean `HotloopDispatcher_vectorcall` (`350 B`) restoring `hl_vectorcall_full_tail` out-of-line so unguarded fast entries (`pii_scrubber`) eliminate stack-frame register spills (`0.981x` near-parity on `pii/empty` vs `g++ -O3` and `1.140x` on `pii/short`).
+  - Fast exact-`list` dispatch (`_fc_fast_list_block`) enabled for collection-returning functions while rejecting `list` subclasses.
+- **Buffer, SIMD & Math Coverage (`Alpha.21`–`Alpha.28`):**
+  - 1D read-only and qualified writable strided `numpy.ndarray`/`memoryview` buffers with `_sptr_*` / `_hl_gather4_*` SIMD kernels, owner/extent verification (`verify_strided_extent`, `verify_buffer_owner`), and read-only List `unsafe_ptr()` bounds-check elimination.
+  - Int64 SIMD arithmetic/reductions with per-lane overflow recovery; 11 additional `math` functions (`sinh`, `cosh`, `tanh`, `asin`, `acos`, `atan`, `expm1`, `log1p`, `log2`, `log10`, `copysign`, plus `trunc`/`fabs`); AVX2/witness-interval Unicode materialization & `UCS-4 -> UCS-1/ASCII` narrowing.
+- **General Python Language Coverage (`Alpha.26`–`Alpha.30`):**
+  - Local non-escaping `set[int|str]` (`set()`, literals, `{expr for ...}` `SetComp`) with order-sensitive iteration fallback; cross-entry `ast.Dict` unification (`> 2**53` & mixed-numeric `IfExp`/`DictComp`/division safety guards) + `del dict[k]` / `del list[i]` with exact `KeyError(k)` and `IndexError` parity.
+  - Tuple-returning internal helpers + local unpacking (`_native_return_origin_<helper>` retained cleanly), CPython-stable `sorted(..., key=..., reverse=...)` (with NaN safe fallback), `list`/pointer slicing `xs[start:stop:step]` (`_py_slice_bounds`, `step == 0` `ValueError`, local slice-mutation rejection), and `list.extend()` on `range`/`GeneratorExp`/`tuple`/self-aliasing `list`.
+- **Profitability, Diagnostics & Developer Experience (`Alpha.30`):**
+  - Refined AST profitability cost model routing small C-builtin-dominated `list` workloads (`sorted()`, slice+reduction, short `list[str]` dict/set) to `python_fallback_slower` by default while preserving `force_native=True` and `HOTLOOP_STRICT_PERF=1`.
+  - Added `HotloopFallbackWarning` for `python_fallback_incompatible_layout`, plus [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md), updated [docs/SUPPORTED_SYNTAX.md](docs/SUPPORTED_SYNTAX.md), [README.md](README.md) 5-minute quickstart, and M1 evaluation protocol ([docs/EXTERNAL_TESTING_GUIDE.md](docs/EXTERNAL_TESTING_GUIDE.md)).
+
+---
+
+## [0.3.0a20] / Mojo Hotloop v0.3.0-alpha.20 — Published Experimental Preview (`46e3b5c`)
 
 > Consolidated candidate summary covering **Alpha.5 → Alpha.20** (`85+` DCO-signed commits atop published `v0.3.0a4` `e5e21319`; frozen code/test commit `33a784b`). Preserves immutable `v0.3.0a4`, `main` (`v0.2.1`), and local checkpoints `checkpoint/v0.3.0-alpha.1`..`alpha.19`. Candidate for founder-authorized prerelease `v0.3.0a20`; **not yet published**.
 
