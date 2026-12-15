@@ -7,11 +7,11 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [0.3.0a30] / Mojo Hotloop v0.3.0-alpha.30 — Candidate Release Readiness (`v0.3.0/alpha.30-engineering`, `0.3.0a30.dev0`)
+## [0.3.0a30] / Mojo Hotloop v0.3.0-alpha.30 — Release Candidate (`v0.3.0/alpha.30-public-rc`, `0.3.0a30`)
 
-> Cumulative engineering & release-readiness summary covering **Alpha.21 → Alpha.30** atop published [`v0.3.0a20`](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a20) (`46e3b5c`). Preserves all historical tags, checkpoints (`alpha.1`–`alpha.29`), `v0.2.1`, and `v0.3.0a4`. Candidate for founder-authorized GitHub prerelease `v0.3.0a30`; **not yet published**.
+> Cumulative engineering & release-candidate summary covering **Alpha.21 → Alpha.30** atop published [`v0.3.0a20`](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a20) (`46e3b5c`). Preserves all historical tags, checkpoints (`alpha.1`–`alpha.30`), `v0.2.1`, and `v0.3.0a4`. Candidate for founder-authorized GitHub prerelease `v0.3.0a30`; **not yet tagged or published**.
 
-### Added & Improved (`v0.3.0a20` → `0.3.0a30.dev0`)
+### Added & Improved (`v0.3.0a20` → `0.3.0a30`)
 - **Runtime Dispatch & ABI Efficiency (`Alpha.21`–`Alpha.30`):**
   - Inline CPython refcounting fast paths, branchless `int`/`0`/`-1` unboxing, invariant-TSC staleness fast gate (with `HOTLOOP_NO_RDTSC=1` / `CLOCK_MONOTONIC_COARSE` fallback), packed `gate_flags`, cached empty ASCII Unicode return, and CPython 3.12 `PyFunction_AddWatcher` / `_guard_bdicts` invalidation.
   - Leaf-clean `HotloopDispatcher_vectorcall` (`350 B`) restoring `hl_vectorcall_full_tail` out-of-line so unguarded fast entries (`pii_scrubber`) eliminate stack-frame register spills (`0.981x` near-parity on `pii/empty` vs `g++ -O3` and `1.140x` on `pii/short`).

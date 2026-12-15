@@ -1,6 +1,6 @@
 # mojo-hotloop
 
-> **Latest Public Prerelease: `Mojo Hotloop v0.3.0-alpha.20` (`v0.3.0a20`, immutable). Alpha.30 Release Candidate Target: `v0.3.0a30` (`0.3.0a30.dev0` on `v0.3.0/alpha.30-engineering` — awaiting hosted CI & founder publication authorization).**
+> **Latest Public Prerelease: `Mojo Hotloop v0.3.0-alpha.20` (`v0.3.0a20`, immutable). Alpha.30 Release Candidate: `v0.3.0a30` (`0.3.0a30` on `v0.3.0/alpha.30-public-rc` — Experimental Developer Preview pending hosted CI & final owner tag/release authorization).**
 >
 > **Summary of `v0.3.0a20` → `Alpha.30`:** Consolidates 10 cumulative engineering cycles (`Alpha.21`–`Alpha.30`) atop published `v0.3.0a20`: inline CPython refcounting fast paths, branchless integer unboxing, read-only & qualified writable 1D strided PEP-3118 buffers + gather SIMD (`ndarray`/`memoryview`), 11 additional `math` functions with `libmvec`/precision parity, local non-escaping `set`/`SetComp` & unified `dict` (with `> 2**53` & mixed-numeric safety guards, `del`, exact `KeyError`/`IndexError` arguments), AVX2 Unicode narrowing (`UCS-4 -> UCS-1/ASCII`), tuple-returning internal helpers, CPython-stable `sorted(..., key=..., reverse=...)`, `list`/pointer slicing `xs[start:stop:step]`, `list.extend(range/genexpr/tuple/self)`, leaf-clean `HotloopDispatcher_vectorcall` dispatch, and AST-based profitability & layout diagnostics.
 
