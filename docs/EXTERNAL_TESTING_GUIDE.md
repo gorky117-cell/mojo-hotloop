@@ -1,4 +1,4 @@
-# External Testing Guide — mojo-hotloop v0.1.0
+# External Testing Guide — mojo-hotloop (`v0.3.0a30`)
 
 This guide explains how to independently verify the mojo-hotloop project
 from scratch on your own machine.
@@ -9,8 +9,8 @@ from scratch on your own machine.
 
 ### Required
 
-- **Linux** (Ubuntu 20.04+ or Debian 12+) or **WSL2** on Windows 11
-- **Python 3.12** (`python3 --version`)
+- **Tested Linux Host:** **Ubuntu 24.04 LTS** (`x86_64`, native or **WSL2** on Windows 11; wheel ELF requires `GLIBC_2.34+` and untested distros are not qualified)
+- **CPython 3.12** (`python3.12 --version` — tested on **3.12.16**, GIL-enabled)
 - **git**
 
 ### For Native Mojo Acceleration (Optional but Recommended)
@@ -29,10 +29,12 @@ from scratch on your own machine.
 
 ---
 
-## Step 1 — Clone and Install
+## Step 1 — Clone Alpha.30 (or Install Release Artifacts)
+
+> Protected `main` intentionally remains on `v0.2.1`. Check out `v0.3.0a30` explicitly (or download the `v0.3.0a30` wheel/sdist from [GitHub Releases](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a30)):
 
 ```bash
-git clone https://github.com/gorky117-cell/mojo-hotloop
+git clone --branch v0.3.0a30 https://github.com/gorky117-cell/mojo-hotloop
 cd mojo-hotloop
 
 # Verify git HEAD / branch

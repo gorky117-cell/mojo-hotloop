@@ -1,19 +1,19 @@
 # mojo-hotloop
 
-> **Latest Public Prerelease: `Mojo Hotloop v0.3.0-alpha.20` (`v0.3.0a20`, immutable). Alpha.30 Release Candidate: `v0.3.0a30` (`0.3.0a30` on `v0.3.0/alpha.30-public-rc` — Experimental Developer Preview pending hosted CI & final owner tag/release authorization).**
+> **Latest Public Prerelease: [`Mojo Hotloop v0.3.0-alpha.30`](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a30) (`v0.3.0a30`, `0.3.0a30` on `v0.3.0/alpha.30-public-rc` — Experimental Developer Preview; protected `main` intentionally remains on `v0.2.1` — check out tag `v0.3.0a30` or download assets from [GitHub Releases](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a30)).**
 >
 > **Summary of `v0.3.0a20` → `Alpha.30`:** Consolidates 10 cumulative engineering cycles (`Alpha.21`–`Alpha.30`) atop published `v0.3.0a20`: inline CPython refcounting fast paths, branchless integer unboxing, read-only & qualified writable 1D strided PEP-3118 buffers + gather SIMD (`ndarray`/`memoryview`), 11 additional `math` functions with `libmvec`/precision parity, local non-escaping `set`/`SetComp` & unified `dict` (with `> 2**53` & mixed-numeric safety guards, `del`, exact `KeyError`/`IndexError` arguments), AVX2 Unicode narrowing (`UCS-4 -> UCS-1/ASCII`), tuple-returning internal helpers, CPython-stable `sorted(..., key=..., reverse=...)`, `list`/pointer slicing `xs[start:stop:step]`, `list.extend(range/genexpr/tuple/self)`, leaf-clean `HotloopDispatcher_vectorcall` dispatch, and AST-based profitability & layout diagnostics.
 
 An offline, deterministic Python-to-Mojo transpiler for a documented typed Python subset via `@hotloop`, with observable native execution and automatic safe Python fallback.
 
-The published releases on GitHub are `v0.1.0`, [v0.2.0 Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.0), [v0.2.1 Corrective Release](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.1) (`reference/m0-v1`), [v0.3.0-alpha.4 Experimental Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a4), and [v0.3.0-alpha.20 Experimental Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a20).
+The published prereleases on GitHub are `v0.1.0`, [v0.2.0 Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.0), [v0.2.1 Corrective Release](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.1) (`reference/m0-v1`), [v0.3.0-alpha.4 Experimental Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a4), [v0.3.0-alpha.20 Experimental Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a20), and [v0.3.0-alpha.30 Experimental Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a30) (`v0.3.0a30`).
 
 ---
 
 ## Supported environment and boundaries
 
 Native compilation and execution are qualified **only** on:
-- **OS:** Linux x86-64, little-endian, 64-bit Ubuntu 24.04 LTS (native Linux or **Windows WSL2 Ubuntu Linux VM** — **not** native Windows without WSL2)
+- **Actually tested host OS:** Linux x86-64, little-endian, 64-bit Ubuntu 24.04 LTS (`glibc 2.39`, native Linux or **Windows WSL2 Ubuntu Linux VM** — **not** native Windows without WSL2). The compiled wheel's C dispatcher ELF (`_fast_dispatch.cpython-312-x86_64-linux-gnu.so`) links `libc.so.6` with observed max symbol `GLIBC_2.34`; untested distros are not claimed as qualified.
 - **Python:** GIL-enabled CPython **3.12.16** (64-bit, 30-bit `PyLong` digits)
 - **Mojo compiler:** External Mojo **1.2.0** (`2016d0cd`) (`pip install mojo==1.2.0`)
 - **SIMD:** AVX2/`libmvec` dynamically gated on CPUID + OSXSAVE + XCR0 `0x6` + AVX2 (scalar fallback verified via `HOTLOOP_NO_AVX2=1`)
@@ -37,9 +37,12 @@ python3.12 -m venv .venv
 python -m pip install mojo==1.2.0
 mojo --version       # Mojo 1.2.0 (2016d0cd)
 
-# Install from source or an approved wheel:
+# Install from GitHub Release v0.3.0a30 wheel or sdist (verify SHA256SUMS.txt first):
+#   https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a30
+# Or clone the Alpha.30 release tag directly (main stays on v0.2.1):
+#   git clone --branch v0.3.0a30 https://github.com/gorky117-cell/mojo-hotloop.git
 python -m pip install --no-build-isolation .
-# Or offline wheel: python -m pip install --no-index --no-deps dist/mojo_hotloop-*.whl
+# Or offline wheel: python -m pip install --no-index --no-deps mojo_hotloop-0.3.0a30-cp312-cp312-linux_x86_64.whl
 ~~~
 
 ---
@@ -127,7 +130,7 @@ python tools/check_math_semantics.py --output /tmp/math-parity
 python benchmarks/generate_benchmark_reports.py --check
 ~~~
 
-Published [`v0.3.0a20`](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a20) passed hosted GitHub Actions CI ([run 47835460554](https://github.com/gorky117-cell/mojo-hotloop/actions/runs/47835460554)). Alpha.30 (`v0.3.0/alpha.30-engineering`) adds extended semantic/safety suites (`568+` pytest tests, `7,220` canonical checks, `34/34` NumPy checks, `390` exception parity checks, `15/15` math parity checks, `M0-v3` positive/negative controls, ASan/UBSan/LSan, non-AVX2, `220,000+`-call `PYTHONMALLOC=debug`, clean install matrix, and detached 8-example recovery). Local checks never substitute for an authorized hosted GitHub Actions run.
+Published [`v0.3.0a20`](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a20) passed hosted GitHub Actions CI ([run 47835460554](https://github.com/gorky117-cell/mojo-hotloop/actions/runs/47835460554)). Alpha.30 (`v0.3.0a30`) adds extended semantic/safety suites (`568` pytest tests, `7,220` canonical checks, `34/34` NumPy checks, `390` exception parity checks, `15/15` math parity checks, `M0-v3` positive/negative controls, ASan/UBSan/LSan, non-AVX2, `225,000`-call `PYTHONMALLOC=debug`, clean install matrix, and detached 8-example recovery); see [`RELEASE_NOTES_v0.3.0-alpha.30.md`](RELEASE_NOTES_v0.3.0-alpha.30.md). Local checks never substitute for an authorized hosted GitHub Actions run.
 
 ## Contributing and reporting
 
