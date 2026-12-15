@@ -570,21 +570,45 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
         return False, 16, 1_000_000_000, -1
 
     multi_op_num_loop = False
-    if not heavy_loop and has_loop and not has_str_list_param and fdef is not None:
+    has_explicit_loop = False
+    has_sorted_call = False
+    has_slice_node = False
+    if fdef is not None:
         for _st_m in ast.walk(fdef):
             if isinstance(_st_m, (ast.For, ast.While)):
-                _bin_ops = sum(1 for _bn in ast.walk(_st_m) if isinstance(_bn, ast.BinOp))
-                _aug_mul = any(isinstance(_bn, ast.AugAssign) and not isinstance(_bn.op, (ast.Add, ast.Sub)) for _bn in ast.walk(_st_m))
-                _subs = sum(1 for _bn in ast.walk(_st_m) if isinstance(_bn, ast.Subscript))
-                if _bin_ops >= 2 or (_bin_ops >= 1 and _subs >= 2) or _aug_mul:
-                    multi_op_num_loop = True
-                    break
+                has_explicit_loop = True
+                if not heavy_loop and not has_str_list_param:
+                    _bin_ops = sum(1 for _bn in ast.walk(_st_m) if isinstance(_bn, ast.BinOp))
+                    _aug_mul = any(isinstance(_bn, ast.AugAssign) and not isinstance(_bn.op, (ast.Add, ast.Sub)) for _bn in ast.walk(_st_m))
+                    _subs = sum(1 for _bn in ast.walk(_st_m) if isinstance(_bn, ast.Subscript))
+                    if _bin_ops >= 2 or (_bin_ops >= 1 and _subs >= 2) or _aug_mul:
+                        multi_op_num_loop = True
+            elif isinstance(_st_m, ast.Call) and isinstance(_st_m.func, ast.Name) and _st_m.func.id == "sorted":
+                has_sorted_call = True
+            elif isinstance(_st_m, ast.Slice):
+                has_slice_node = True
+        if not multi_op_num_loop and not has_explicit_loop and has_loop and not has_str_list_param:
+            _red_calls = sum(
+                1 for _bn in ast.walk(fdef)
+                if isinstance(_bn, ast.Call) and isinstance(_bn.func, ast.Name) and _bn.func.id in ("sum", "any", "all")
+            )
+            _fn_bin_ops = sum(1 for _bn in ast.walk(fdef) if isinstance(_bn, ast.BinOp))
+            if _red_calls >= 2 or _fn_bin_ops >= 2:
+                multi_op_num_loop = True
     if all_fixed_scalar:
         res = (False, -1, -1, -1)
     elif (heavy_loop or multi_op_num_loop) and not has_str_list_param:
         res = (False, 4, 4, -1)
     elif has_loop:
-        res = (False, 4, 16 if has_str_list_param else 8, -1)
+        if has_str_list_param:
+            min_lst = 16 if heavy_loop else 256
+        elif has_slice_node and not has_explicit_loop and not multi_op_num_loop:
+            min_lst = 1024
+        elif has_sorted_call and not heavy_loop and not multi_op_num_loop:
+            min_lst = 512
+        else:
+            min_lst = 8
+        res = (False, 4, min_lst, -1)
     else:
         res = (False, 1_000_000_000, 1_000_000_000, -1)
     if code_key is not None:
@@ -828,6 +852,11 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
                 ) from exc_obj
             target._last_backend = "python_fallback_incompatible_layout"
             target._call_count_fallback += 1
+            _warn_once(
+                (f"{fn.__module__}.{fn.__qualname__}", "incompatible_layout"),
+                f"[mojo-hotloop] Incompatible buffer or mixed container layout for '{fn.__name__}'; "
+                f"safely falling back to pure Python implementation: {err_str}"
+            )
             return target._original(*args, **kwargs)
         if ("HOTLOOP_INTEGER_OVERFLOW" in err_str or
             "Python int too large to convert to C ssize_t" in err_str):
