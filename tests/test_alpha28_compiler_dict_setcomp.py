@@ -170,12 +170,14 @@ def test_setcomp_negative_controls_fallback(comp28_mods):
 
 
 def test_fast_walk_matches_stdlib_ast_walk():
+    import hotloop._opt_analysis as opt_mod
+
     for path in (
         "examples/pii_scrubber/original.py",
         "examples/pdf_cleaner/original.py",
         "examples/rag_chunker/original.py",
         "examples/quant_backtest/original.py",
-        "hotloop/_opt_analysis.py",
+        opt_mod.__file__,
     ):
         tree = ast.parse(open(path, encoding="utf-8").read())
         assert fast_walk(tree) == list(ast.walk(tree))

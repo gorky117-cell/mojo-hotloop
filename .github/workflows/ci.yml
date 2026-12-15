@@ -128,7 +128,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/installed-suite/benchmarks"
           cp -R tests audit examples "$RUNNER_TEMP/installed-suite/"
           cd "$RUNNER_TEMP/installed-suite"
-          for app in pii_scrubber pdf_cleaner quant_backtest rag_chunker ocr_matcher geo_distance ar_spatial; do
+          for app in pii_scrubber pdf_cleaner quant_backtest rag_chunker ocr_matcher geo_distance ar_spatial numpy_vector; do
             python -m hotloop.cli build "examples/$app/original.py" --no-verify
           done
       - name: Current regression and security suite
@@ -142,7 +142,7 @@ jobs:
       - name: Seven original application suites
         run: |
           cd "$RUNNER_TEMP/installed-suite"
-          for app in pii_scrubber pdf_cleaner quant_backtest rag_chunker ocr_matcher geo_distance ar_spatial; do
+          for app in pii_scrubber pdf_cleaner quant_backtest rag_chunker ocr_matcher geo_distance ar_spatial numpy_vector; do
             python "examples/$app/verify.py"
           done
       - name: Blocking Python math exception parity gate
