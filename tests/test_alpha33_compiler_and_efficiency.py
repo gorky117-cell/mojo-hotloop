@@ -292,3 +292,69 @@ def test_alpha33_negative_controls(tmp_path):
         assert m.dict_values_large_int_float_neg._last_backend != "native"
     finally:
         sys.modules.pop("alpha33_neg_mod", None)
+
+
+MIXED_PTR_UPTR_SRC = """from hotloop import hotloop
+
+@hotloop
+def mixed_list_and_uptr_scan(keys: list[str], xs: list[int], fs: list[float], text: str, n_lc: int) -> int:
+    d = dict.fromkeys(keys, 0)
+    dg = dict((keys[i], xs[i]) for i in range(len(keys)))
+    dl = dict([(keys[i], fs[i]) for i in range(len(keys))])
+    sd = sorted(d)
+    lc = [x * 2 + 1 for x in range(n_lc)]
+    idx = len(text) - 1
+    hit = -1
+    while idx >= 0:
+        ch = text[idx]
+        if ch == "," or ch == "|":
+            hit = idx
+            break
+        idx -= 1
+    return len(sd) + len(dg) + (1 if 2.0 in dl.values() else 0) + (lc[len(lc) - 1] if len(lc) > 0 else 0) + hit
+"""
+
+
+def test_alpha33_mixed_list_and_unicode_ptr_wrapper(tmp_path):
+    mojo_out = transpile_python_to_mojo(MIXED_PTR_UPTR_SRC, mod_name="mixed_ptr_uptr_chk")
+    assert "var text = _input3._obj_ptr" in mojo_out
+    p = tmp_path / "mixed_ptr_uptr.py"
+    p.write_text(MIXED_PTR_UPTR_SRC, encoding="utf-8")
+    ok, diag, _ = MojoBackend().build_ast(p)
+    assert ok, diag
+    m = _load_mod(p, "mixed_ptr_uptr_mod")
+    try:
+        m.mixed_list_and_uptr_scan._force_native = True
+        ks = ["k0", "k1", "k2", "k3"]
+        xs = [1, 2, 3, 4]
+        fs = [1.0, 2.0, 3.0, 4.0]
+        for txt in [
+            "alpha," + "x" * 70 + "|tail",
+            ("क" * 20) + "," + ("ख" * 20),
+            ("🚀" * 10) + "|" + ("🧠" * 10),
+        ]:
+            assert m.mixed_list_and_uptr_scan(ks, xs, fs, txt, 64) == m.mixed_list_and_uptr_scan._original(ks, xs, fs, txt, 64)
+            assert m.mixed_list_and_uptr_scan._last_backend == "native"
+        # Also verify non-AVX2 subprocess parity
+        sub_code = (
+            f"import sys, hotloop._fast_dispatch as fd\n"
+            f"sys.path.insert(0, {str(tmp_path)!r})\n"
+            f"import mixed_ptr_uptr as m\n"
+            f"_, env_off, slots = fd.avx2_status()\n"
+            f"assert env_off == 1 and slots == 0\n"
+            f"m.mixed_list_and_uptr_scan._force_native = True\n"
+            f"ks = ['k0', 'k1', 'k2', 'k3']\n"
+            f"xs = [1, 2, 3, 4]\n"
+            f"fs = [1.0, 2.0, 3.0, 4.0]\n"
+            f"txt = ('🚀' * 10) + '|' + ('🧠' * 10)\n"
+            f"assert m.mixed_list_and_uptr_scan(ks, xs, fs, txt, 64) == m.mixed_list_and_uptr_scan._original(ks, xs, fs, txt, 64)\n"
+            f"assert m.mixed_list_and_uptr_scan._last_backend == 'native'\n"
+        )
+        env = os.environ.copy()
+        env["HOTLOOP_NO_AVX2"] = "1"
+        r = subprocess.run([sys.executable, "-c", sub_code], env=env, capture_output=True, text=True)
+        assert r.returncode == 0, f"NO_AVX2 mixed_list_and_uptr_scan failed:\n{r.stdout}\n{r.stderr}"
+    finally:
+        m.mixed_list_and_uptr_scan._force_native = False
+        sys.modules.pop("mixed_ptr_uptr_mod", None)
+        sys.modules.pop("mixed_ptr_uptr", None)

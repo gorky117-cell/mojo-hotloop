@@ -10728,8 +10728,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
         fn_slice_list_str = plan.slice_list_str if plan is not None else None
         fn_unicode_ptr_names = set(fn_slice_list_str[1]) if fn_slice_list_str is not None else set()
         if (
-            not can_use_ptr
-            and fn_slice_list_str is None
+            fn_slice_list_str is None
             and func_def.name not in self.called_funcs
         ):
             _bs_c = self.byte_stream_plans.get(func_def.name)
@@ -10760,6 +10759,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
             elem_type: Optional[str],
             indent: str,
             ptr_mode: bool = False,
+            allow_ptr_str: bool = True,
         ) -> str:
             arg_ref = f"args_ptr[unsafe_offset={i}]" if ptr_mode else f"arg{i}"
             sfx = "_ptr" if ptr_mode else ""
@@ -10772,10 +10772,10 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                 elif py_type == "bool":
                     return f"{indent}var {name} = _capi_check_bool{sfx}({arg_ref}, {tp_pfx}bool_tp, {tp_pfx}true_ptr)"
                 elif py_type == "str":
-                    if name in fn_unicode_ptr_names:
+                    if allow_ptr_str and name in fn_unicode_ptr_names:
                         fn_n = "_capi_check_str_ptr_raw" if ptr_mode else "_capi_check_str_ptr"
                         return f"{indent}var {name} = {fn_n}({arg_ref}, {tp_pfx}str_tp)"
-                    if name in fn_byte_stream_names:
+                    if allow_ptr_str and name in fn_byte_stream_names:
                         return f"{indent}var {name} = _capi_unbox_utf8{sfx}({arg_ref}, {tp_pfx}str_tp)"
                     if i in fn_strview_params:
                         return f"{indent}var {name} = _capi_unbox_strview{sfx}({arg_ref}, {tp_pfx}str_tp)"
@@ -11089,8 +11089,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     ptr_call_args.extend([f"_ptr_{name}", f"_plen_{name}", f"_pnp_{name}"])
                     sptr_call_args.extend([f"_ptr_{name}", f"_plen_{name}", f"_pstride_{name}", f"_pnp_{name}"])
                 else:
-                    ptr_prep.append(_build_capi_unbox_stmt(j, f"_p_{name}", py_type, mojo_type, elem_type, "                "))
-                    fc_ptr_prep.append(_build_capi_unbox_stmt(j, f"_p_{name}", py_type, mojo_type, elem_type, "                ", ptr_mode=True))
+                    ptr_prep.append(_build_capi_unbox_stmt(j, f"_p_{name}", py_type, mojo_type, elem_type, "                ", allow_ptr_str=False))
+                    fc_ptr_prep.append(_build_capi_unbox_stmt(j, f"_p_{name}", py_type, mojo_type, elem_type, "                ", ptr_mode=True, allow_ptr_str=False))
                     ptr_call_args.append(f"_p_{name}")
                     sptr_call_args.append(f"_p_{name}")
 
@@ -11233,8 +11233,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         bx_keepalive.append(f"                _ = _bx_hp_{name}")
                         bx_call_args.extend([f"_bx_ptr_{name}", f"_bx_len_{name}", "False"])
                     else:
-                        bx_prep.append(_build_capi_unbox_stmt(j, f"_bx_s_{name}", py_type, mojo_type, elem_type, "                "))
-                        fc_bx_prep.append(_build_capi_unbox_stmt(j, f"_bx_s_{name}", py_type, mojo_type, elem_type, "                ", ptr_mode=True))
+                        bx_prep.append(_build_capi_unbox_stmt(j, f"_bx_s_{name}", py_type, mojo_type, elem_type, "                ", allow_ptr_str=False))
+                        fc_bx_prep.append(_build_capi_unbox_stmt(j, f"_bx_s_{name}", py_type, mojo_type, elem_type, "                ", ptr_mode=True, allow_ptr_str=False))
                         bx_call_args.append(f"_bx_s_{name}")
                 _fc_bx_call_args = [*bx_call_args, "types_ptr[unsafe_offset=14]"] if self._ptr_uses_vmath else bx_call_args
                 bx_ret_lines = [
@@ -11320,8 +11320,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         mx_call_args.extend([f"_mx_ptr_{name}", f"_mx_len_{name}", f"_pnp_{name}"])
                         sptr_mx_call_args.extend([f"_mx_ptr_{name}", f"_mx_len_{name}", f"_pstride_{name}", f"_pnp_{name}"])
                     else:
-                        mx_prep.append(_build_capi_unbox_stmt(j, f"_p_{name}", py_type, mojo_type, elem_type, "                "))
-                        fc_mx_prep.append(_build_capi_unbox_stmt(j, f"_p_{name}", py_type, mojo_type, elem_type, "                ", ptr_mode=True))
+                        mx_prep.append(_build_capi_unbox_stmt(j, f"_p_{name}", py_type, mojo_type, elem_type, "                ", allow_ptr_str=False))
+                        fc_mx_prep.append(_build_capi_unbox_stmt(j, f"_p_{name}", py_type, mojo_type, elem_type, "                ", ptr_mode=True, allow_ptr_str=False))
                         mx_call_args.append(f"_p_{name}")
                         sptr_mx_call_args.append(f"_p_{name}")
                 _fc_mx_call_args = [*mx_call_args, "types_ptr[unsafe_offset=14]"] if self._ptr_uses_vmath else mx_call_args
