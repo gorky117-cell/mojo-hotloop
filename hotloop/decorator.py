@@ -481,6 +481,350 @@ def _prove_empty_str_passthrough(fn: Callable) -> Tuple[int, int]:
     return -1, 0
 
 
+def _is_coll_or_buf_ann(ann: Optional[ast.expr]) -> bool:
+    if ann is None:
+        return True
+    if isinstance(ann, ast.Subscript):
+        ann = ann.value
+    if isinstance(ann, ast.Name):
+        return ann.id in ("list", "List", "set", "Set", "tuple", "Tuple", "Sequence", "ndarray", "array", "memoryview")
+    if isinstance(ann, ast.Attribute):
+        return ann.attr in ("ndarray", "array", "List", "Sequence")
+    return False
+
+
+def _prove_collection_arg_roles(fn: Callable) -> int:
+    """
+    Statically prove from the Python AST which parameters (bits 0..63) are
+    strictly read-only AUXILIARY_LOOKUP collections/buffers rather than primary
+    or co-length iteration drivers (e.g., zip(xs, ys) or range(len(p))).
+
+    An auxiliary parameter may safely be small (len >= 1) whenever at least one
+    primary non-auxiliary collection/buffer driver parameter exists, while
+    empty ([]) or unknown/aliasing/zip/indexed parameters still fall back.
+    """
+    global ast
+    if ast is None:
+        import ast as _ast
+        ast = _ast
+    import inspect
+    import textwrap
+
+    try:
+        src = textwrap.dedent(inspect.getsource(fn))
+        tree = ast.parse(src)
+        fdef = next((n for n in tree.body if isinstance(n, ast.FunctionDef)), None)
+        if fdef is None:
+            fdef = next((n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)), None)
+    except Exception:
+        return 0
+    if fdef is None or fdef.args.vararg is not None or fdef.args.kwarg is not None:
+        return 0
+    params = list(getattr(fdef.args, "posonlyargs", ())) + list(fdef.args.args) + list(fdef.args.kwonlyargs)
+    if len(params) < 2:
+        return 0
+
+    limited = params[:64]
+    param_names = [p.arg for p in limited]
+    param_set = set(param_names)
+    param_idx = {p.arg: i for i, p in enumerate(limited)}
+    param_map = {p.arg: p for p in limited}
+
+    # Pre-identify simple local aliases of set(param) used solely in `in`/`not in`.
+    set_alias_source: Dict[str, str] = {}
+    set_alias_bad: set[str] = set()
+    set_alias_used: set[str] = set()
+
+    def _collect_set_aliases(stmts: List[ast.stmt]) -> None:
+        for st in stmts:
+            if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                tgt = st.targets[0].id
+                if (
+                    tgt not in param_set
+                    and isinstance(st.value, ast.Call)
+                    and isinstance(st.value.func, ast.Name)
+                    and st.value.func.id == "set"
+                    and len(st.value.args) == 1
+                    and not st.value.keywords
+                    and isinstance(st.value.args[0], ast.Name)
+                    and st.value.args[0].id in param_set
+                ):
+                    if tgt in set_alias_source:
+                        set_alias_bad.add(tgt)
+                    else:
+                        set_alias_source[tgt] = st.value.args[0].id
+            elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            for child in ast.iter_child_nodes(st):
+                if isinstance(child, ast.stmt):
+                    _collect_set_aliases([child])
+
+    _collect_set_aliases(fdef.body)
+
+    accounted_loads: Dict[str, set[int]] = {p: set() for p in param_names}
+    all_loads: Dict[str, set[int]] = {p: set() for p in param_names}
+    disqualified: set[str] = set()
+    outer_drivers: set[str] = set()
+    aux_used: set[str] = set()
+
+    def _extract_len_arg(expr: ast.expr) -> Optional[str]:
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "len"
+            and len(expr.args) == 1
+            and not expr.keywords
+            and isinstance(expr.args[0], ast.Name)
+            and expr.args[0].id in param_set
+        ):
+            return expr.args[0].id
+        return None
+
+    def _extract_iter_drivers(iter_expr: ast.expr) -> Tuple[List[str], bool]:
+        """Returns (driver_names, is_zip_or_multi)."""
+        if isinstance(iter_expr, ast.Name) and iter_expr.id in param_set:
+            return [iter_expr.id], False
+        if isinstance(iter_expr, ast.Call) and isinstance(iter_expr.func, ast.Name):
+            fn_id = iter_expr.func.id
+            if fn_id in ("enumerate", "reversed") and len(iter_expr.args) >= 1 and not iter_expr.keywords:
+                a0 = iter_expr.args[0]
+                if isinstance(a0, ast.Name) and a0.id in param_set:
+                    return [a0.id], False
+            if fn_id == "range" and not iter_expr.keywords:
+                hits: List[str] = []
+                for ra in iter_expr.args:
+                    ln = _extract_len_arg(ra)
+                    if ln is not None:
+                        hits.append(ln)
+                if hits:
+                    return hits, len(hits) > 1
+            if fn_id == "zip":
+                hits_z: List[str] = []
+                for za in iter_expr.args:
+                    d_names, _ = _extract_iter_drivers(za)
+                    hits_z.extend(d_names)
+                return hits_z, True
+        return [], False
+
+    def _visit_expr(expr: ast.AST, enclosing_drivers: Tuple[str, ...]) -> None:
+        if isinstance(expr, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            for n in ast.walk(expr):
+                if isinstance(n, ast.Name):
+                    if n.id in param_set:
+                        disqualified.add(n.id)
+                    if n.id in set_alias_source:
+                        set_alias_bad.add(n.id)
+            return
+
+        if isinstance(expr, ast.Compare):
+            _visit_expr(expr.left, enclosing_drivers)
+            for op, comp in zip(expr.ops, expr.comparators):
+                if isinstance(op, (ast.In, ast.NotIn)) and isinstance(comp, ast.Name):
+                    if comp.id in param_set:
+                        accounted_loads[comp.id].add(id(comp))
+                        all_loads[comp.id].add(id(comp))
+                        aux_used.add(comp.id)
+                        continue
+                    if comp.id in set_alias_source:
+                        set_alias_used.add(comp.id)
+                        continue
+                _visit_expr(comp, enclosing_drivers)
+            return
+
+        if isinstance(expr, ast.Subscript):
+            if (
+                isinstance(expr.value, ast.Name)
+                and expr.value.id in param_set
+                and isinstance(expr.ctx, ast.Load)
+                and isinstance(expr.slice, ast.Constant)
+                and isinstance(expr.slice.value, int)
+                and not isinstance(expr.slice.value, bool)
+            ):
+                accounted_loads[expr.value.id].add(id(expr.value))
+                all_loads[expr.value.id].add(id(expr.value))
+                aux_used.add(expr.value.id)
+                return
+            _visit_expr(expr.value, enclosing_drivers)
+            _visit_expr(expr.slice, enclosing_drivers)
+            return
+
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not) and isinstance(expr.operand, ast.Name):
+            if expr.operand.id in param_set:
+                accounted_loads[expr.operand.id].add(id(expr.operand))
+                all_loads[expr.operand.id].add(id(expr.operand))
+                return
+
+        if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Name):
+                if expr.func.id == "len" and len(expr.args) == 1 and not expr.keywords and isinstance(expr.args[0], ast.Name):
+                    pname = expr.args[0].id
+                    if pname in param_set:
+                        accounted_loads[pname].add(id(expr.args[0]))
+                        all_loads[pname].add(id(expr.args[0]))
+                        return
+                if expr.func.id in ("min", "max", "zip", "map"):
+                    for a in expr.args:
+                        ln = _extract_len_arg(a)
+                        if ln is not None:
+                            disqualified.add(ln)
+                        elif isinstance(a, ast.Name) and a.id in param_set:
+                            disqualified.add(a.id)
+            _visit_expr(expr.func, enclosing_drivers)
+            for a in expr.args:
+                _visit_expr(a, enclosing_drivers)
+            for kw in expr.keywords:
+                _visit_expr(kw.value, enclosing_drivers)
+            return
+
+        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            cur_drv = enclosing_drivers
+            for g in expr.generators:
+                d_names, is_multi = _extract_iter_drivers(g.iter)
+                if is_multi:
+                    for dn in d_names:
+                        disqualified.add(dn)
+                elif len(d_names) == 1 and not cur_drv:
+                    outer_drivers.add(d_names[0])
+                elif len(d_names) == 1 and cur_drv:
+                    dn = d_names[0]
+                    if any(ed != dn for ed in cur_drv):
+                        for nd in ast.walk(g.iter):
+                            if isinstance(nd, ast.Name) and nd.id == dn:
+                                accounted_loads[dn].add(id(nd))
+                                all_loads[dn].add(id(nd))
+                        aux_used.add(dn)
+                _visit_expr(g.iter, cur_drv)
+                for ifc in g.ifs:
+                    _visit_expr(ifc, cur_drv + tuple(d_names))
+                cur_drv = cur_drv + tuple(d_names)
+            for fld_name, val in ast.iter_fields(expr):
+                if fld_name != "generators":
+                    if isinstance(val, ast.AST):
+                        _visit_expr(val, cur_drv)
+            return
+
+        if isinstance(expr, ast.Name):
+            if expr.id in param_set:
+                all_loads[expr.id].add(id(expr))
+                if not isinstance(expr.ctx, ast.Load):
+                    disqualified.add(expr.id)
+            elif expr.id in set_alias_source:
+                set_alias_bad.add(expr.id)
+            return
+
+        for child in ast.iter_child_nodes(expr):
+            _visit_expr(child, enclosing_drivers)
+
+    def _visit_stmts(stmts: List[ast.stmt], enclosing_drivers: Tuple[str, ...]) -> None:
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                for n in ast.walk(st):
+                    if isinstance(n, ast.Name):
+                        if n.id in param_set:
+                            disqualified.add(n.id)
+                        if n.id in set_alias_source:
+                            set_alias_bad.add(n.id)
+                continue
+            if (
+                isinstance(st, ast.Assign)
+                and len(st.targets) == 1
+                and isinstance(st.targets[0], ast.Name)
+                and st.targets[0].id in set_alias_source
+                and isinstance(st.value, ast.Call)
+                and isinstance(st.value.func, ast.Name)
+                and st.value.func.id == "set"
+                and len(st.value.args) == 1
+                and isinstance(st.value.args[0], ast.Name)
+            ):
+                sname = st.targets[0].id
+                pname = st.value.args[0].id
+                if sname not in set_alias_bad and pname in param_set:
+                    accounted_loads[pname].add(id(st.value.args[0]))
+                    all_loads[pname].add(id(st.value.args[0]))
+                    continue
+            if isinstance(st, ast.For):
+                d_names, is_multi = _extract_iter_drivers(st.iter)
+                if is_multi:
+                    for dn in d_names:
+                        disqualified.add(dn)
+                        if not enclosing_drivers:
+                            outer_drivers.add(dn)
+                elif len(d_names) == 1:
+                    dn = d_names[0]
+                    if not enclosing_drivers:
+                        outer_drivers.add(dn)
+                    elif any(ed != dn for ed in enclosing_drivers):
+                        for nd in ast.walk(st.iter):
+                            if isinstance(nd, ast.Name) and nd.id == dn:
+                                accounted_loads[dn].add(id(nd))
+                                all_loads[dn].add(id(nd))
+                        aux_used.add(dn)
+                _visit_expr(st.iter, enclosing_drivers)
+                _visit_expr(st.target, enclosing_drivers)
+                _visit_stmts(st.body, enclosing_drivers + tuple(d_names))
+                _visit_stmts(st.orelse, enclosing_drivers)
+                continue
+            if isinstance(st, ast.While):
+                for nd in ast.walk(st.test):
+                    if isinstance(nd, ast.Name) and nd.id in param_set:
+                        disqualified.add(nd.id)
+                _visit_expr(st.test, enclosing_drivers)
+                _visit_stmts(st.body, enclosing_drivers)
+                _visit_stmts(st.orelse, enclosing_drivers)
+                continue
+            for _field, val in ast.iter_fields(st):
+                if isinstance(val, ast.AST):
+                    if isinstance(val, ast.stmt):
+                        _visit_stmts([val], enclosing_drivers)
+                    else:
+                        _visit_expr(val, enclosing_drivers)
+                elif isinstance(val, list):
+                    for item in val:
+                        if isinstance(item, ast.stmt):
+                            _visit_stmts([item], enclosing_drivers)
+                        elif isinstance(item, ast.expr):
+                            _visit_expr(item, enclosing_drivers)
+                        elif isinstance(item, ast.AST):
+                            for sub in ast.iter_child_nodes(item):
+                                if isinstance(sub, ast.stmt):
+                                    _visit_stmts([sub], enclosing_drivers)
+                                elif isinstance(sub, ast.AST):
+                                    _visit_expr(sub, enclosing_drivers)
+
+    _visit_stmts(fdef.body, ())
+
+    for sname, pname in set_alias_source.items():
+        if sname in set_alias_bad:
+            disqualified.add(pname)
+        elif sname in set_alias_used:
+            aux_used.add(pname)
+
+    aux_mask = 0
+    for p in param_names:
+        if (
+            p in aux_used
+            and p not in disqualified
+            and p not in outer_drivers
+            and all_loads[p]
+            and all_loads[p].issubset(accounted_loads[p])
+        ):
+            aux_mask |= (1 << param_idx[p])
+
+    if aux_mask == 0:
+        return 0
+
+    has_primary_coll = False
+    for p in outer_drivers:
+        if not ((aux_mask >> param_idx[p]) & 1):
+            pnode = param_map[p]
+            ann = pnode.annotation
+            is_str_ann = _is_str_ann(ann) if ann is not None else False
+            if not is_str_ann and _is_coll_or_buf_ann(ann):
+                has_primary_coll = True
+                break
+    return aux_mask if has_primary_coll else 0
+
+
 def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
     """
     Derive collection admission thresholds statically from the function AST:
@@ -660,6 +1004,8 @@ def _is_slower_workload(
     fn: Optional[Callable] = None,
     perf_profile: Optional[Tuple[bool, int, int]] = None,
     buf_types: Tuple[type, ...] = (array.array, memoryview),
+    aux_coll_mask: int = 0,
+    param_names: Tuple[str, ...] = (),
 ) -> bool:
     """
     Checks whether collection arguments or return types have insufficient work
@@ -700,29 +1046,33 @@ def _is_slower_workload(
         if max(max_u, max_kw) < min_ret_str_len:
             return True
 
-    for a in args:
+    for idx, a in enumerate(args):
+        is_aux = bool((aux_coll_mask >> idx) & 1) if idx < 64 else False
         t = type(a)
         if t is list:
-            if len(a) < min_list_len:
+            if len(a) < (1 if is_aux else min_list_len):
                 return True
         elif t is set:
             return True
         elif t in buf_types:
             try:
-                if len(a) < min_buf_len:
+                if len(a) < (1 if is_aux else min_buf_len):
                     return True
             except TypeError:
                 return True
-    for v in kwargs.values():
+    kw_map = {n: i for i, n in enumerate(param_names[:64])} if aux_coll_mask and param_names else {}
+    for k, v in kwargs.items():
+        idx = kw_map.get(k, -1)
+        is_aux = bool((aux_coll_mask >> idx) & 1) if idx >= 0 else False
         t = type(v)
         if t is list:
-            if len(v) < min_list_len:
+            if len(v) < (1 if is_aux else min_list_len):
                 return True
         elif t is set:
             return True
         elif t in buf_types:
             try:
-                if len(v) < min_buf_len:
+                if len(v) < (1 if is_aux else min_buf_len):
                     return True
             except TypeError:
                 return True
@@ -789,6 +1139,7 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
 
     last_check_time = 0.0
     _returns_list_str, _min_buf_len, _min_list_len, _min_ret_str_len = _compute_perf_profile_v2(fn)
+    _aux_coll_mask = _prove_collection_arg_roles(fn)
     _warned_slower = False
     _scalar_exact = _SCALAR_EXACT_TYPES
     _strict_flag = strict
@@ -985,12 +1336,14 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
                     _, _, nd_cls = _get_allowed_types()
                 if nd_cls is not None:
                     _nd_cls_local = nd_cls
-            for value in call_args:
+            for _arg_idx, value in enumerate(call_args):
                 vt = type(value)
                 if vt in _scalar_exact:
                     continue
+                _is_aux_arg = bool((_aux_coll_mask >> _arg_idx) & 1) if _arg_idx < 64 else False
                 if vt is list:
-                    if not needs_slower and len(value) < _min_list_len:
+                    _req_list = 1 if _is_aux_arg else _min_list_len
+                    if not needs_slower and len(value) < _req_list:
                         if is_forced is None:
                             is_forced = _compute_is_forced()
                         if not is_forced:
@@ -1001,7 +1354,8 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
                         buf_len = len(value)
                     except TypeError:
                         return python_semantics(args, kwargs, "buffer layout requires Python semantics")
-                    if buf_len < _min_buf_len:
+                    _req_buf = 1 if _is_aux_arg else _min_buf_len
+                    if buf_len < _req_buf:
                         if is_forced is None:
                             is_forced = _compute_is_forced()
                         if not is_forced:
@@ -1124,6 +1478,7 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
             _min_ret_str_len,
             _empty_str_arg,
             _scalar_tag_mask,
+            _aux_coll_mask,
         )
         target = disp
         return disp
