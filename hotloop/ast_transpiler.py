@@ -2448,12 +2448,15 @@ def _capi_box_int_list_ptr(res: List[Int]) raises -> PyObjectPtr:
     var py_list = external_call["PyList_New", PyObjectPtr](n)
     if not py_list:
         raise Error("MemoryError")
-    for i in range(n):
-        var el = external_call["PyLong_FromLong", PyObjectPtr](res[i])
-        if not el:
-            external_call["Py_DecRef", NoneType](py_list)
-            raise Error("MemoryError")
-        _ = external_call["PyList_SetItem", c_int](py_list, i, el)
+    if n > 0:
+        var rptr = res.unsafe_ptr()
+        var items = _raw_list_items(py_list).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
+        for i in range(n):
+            var el = external_call["PyLong_FromLong", PyObjectPtr](rptr[unsafe_offset=i])
+            if not el:
+                external_call["Py_DecRef", NoneType](py_list)
+                raise Error("MemoryError")
+            items[unsafe_offset=i] = el
     return py_list
 
 @always_inline
@@ -2466,12 +2469,15 @@ def _capi_box_float_list_ptr(res: List[Float64]) raises -> PyObjectPtr:
     var py_list = external_call["PyList_New", PyObjectPtr](n)
     if not py_list:
         raise Error("MemoryError")
-    for i in range(n):
-        var el = external_call["PyFloat_FromDouble", PyObjectPtr](res[i])
-        if not el:
-            external_call["Py_DecRef", NoneType](py_list)
-            raise Error("MemoryError")
-        _ = external_call["PyList_SetItem", c_int](py_list, i, el)
+    if n > 0:
+        var rptr = res.unsafe_ptr()
+        var items = _raw_list_items(py_list).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]()
+        for i in range(n):
+            var el = external_call["PyFloat_FromDouble", PyObjectPtr](rptr[unsafe_offset=i])
+            if not el:
+                external_call["Py_DecRef", NoneType](py_list)
+                raise Error("MemoryError")
+            items[unsafe_offset=i] = el
     return py_list
 
 @always_inline
@@ -2691,6 +2697,42 @@ def _bs_find_first_lane16(m: SIMD[DType.bool, 16]) -> Int:
         return Int(count_trailing_zeros(mask)) >> 1
     else:
         return Int(m.select(SIMD[DType.uint8, 16](0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), SIMD[DType.uint8, 16](16)).reduce_min())
+
+@always_inline
+def _bw_find_last_lane32(m: SIMD[DType.bool, 32]) -> Int:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = m.select(SIMD[DType.int8, 32](-1), SIMD[DType.int8, 32](0))
+        var mask = llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+        return Int(count_leading_zeros(mask))
+    else:
+        return Int(m.select(SIMD[DType.uint8, 32](31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0), SIMD[DType.uint8, 32](32)).reduce_min())
+
+@always_inline
+def _bw_find_last_lane16_u8(m: SIMD[DType.bool, 16]) -> Int:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = bitcast[DType.int8, 32](m.select(SIMD[DType.int16, 16](-1), SIMD[DType.int16, 16](0)))
+        var mask = llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+        return Int(count_leading_zeros(mask)) >> 1
+    else:
+        return Int(m.select(SIMD[DType.uint8, 16](15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0), SIMD[DType.uint8, 16](16)).reduce_min())
+
+@always_inline
+def _bw_find_last_lane16_u16(m: SIMD[DType.bool, 16]) -> Int:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = bitcast[DType.int8, 32](m.select(SIMD[DType.int16, 16](-1), SIMD[DType.int16, 16](0)))
+        var mask = llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+        return Int(count_leading_zeros(mask)) >> 1
+    else:
+        return Int(m.select(SIMD[DType.uint8, 16](15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0), SIMD[DType.uint8, 16](16)).reduce_min())
+
+@always_inline
+def _bw_find_last_lane8_u32(m: SIMD[DType.bool, 8]) -> Int:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = bitcast[DType.int8, 32](m.select(SIMD[DType.int32, 8](-1), SIMD[DType.int32, 8](0)))
+        var mask = llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+        return Int(count_leading_zeros(mask)) >> 2
+    else:
+        return Int(m.select(SIMD[DType.uint8, 8](7, 6, 5, 4, 3, 2, 1, 0), SIMD[DType.uint8, 8](8)).reduce_min())
 
 
 @always_inline
@@ -8821,6 +8863,196 @@ class MojoASTTranspiler:
     def _expr_is_float64(self, node: ast.expr) -> bool:
         return self._infer_expr_mojo_type(node) == "Float64"
 
+    def _match_backward_unicode_delim_while(
+        self, node: ast.While, body_mutated: Set[str]
+    ) -> Optional[Tuple[str, str, ast.expr, bool, Tuple[int, ...]]]:
+        """Match `while idx > lb: ch = u[idx]; if ch in delims: break; idx -= 1` for backward SIMD skip."""
+        if node.orelse:
+            return None
+        if not (isinstance(node.test, ast.Compare) and len(node.test.ops) == 1 and len(node.test.comparators) == 1):
+            return None
+        op = node.test.ops[0]
+        lhs, rhs = node.test.left, node.test.comparators[0]
+        if isinstance(op, (ast.Gt, ast.GtE)) and isinstance(lhs, ast.Name):
+            idx_var, lb_expr, is_strict = lhs.id, rhs, isinstance(op, ast.Gt)
+        elif isinstance(op, (ast.Lt, ast.LtE)) and isinstance(rhs, ast.Name):
+            idx_var, lb_expr, is_strict = rhs.id, lhs, isinstance(op, ast.Lt)
+        else:
+            return None
+        if idx_var not in self.pure_int_vars:
+            return None
+        if _opt_analysis.analyze_unit_step_var(node.body, idx_var) != -1:
+            return None
+
+        # Ensure lb_expr is side-effect-free pure integer arithmetic invariant across the loop.
+        def _is_pure_int_bound(e: ast.expr) -> bool:
+            if isinstance(e, ast.Constant):
+                return isinstance(e.value, int) and not isinstance(e.value, bool)
+            if isinstance(e, ast.Name):
+                return e.id != idx_var and e.id in self.pure_int_vars and e.id not in body_mutated
+            if isinstance(e, ast.UnaryOp) and isinstance(e.op, (ast.USub, ast.UAdd)):
+                return _is_pure_int_bound(e.operand)
+            if isinstance(e, ast.BinOp) and isinstance(e.op, (ast.Add, ast.Sub, ast.Mult)):
+                return _is_pure_int_bound(e.left) and _is_pure_int_bound(e.right)
+            return False
+
+        if not _is_pure_int_bound(lb_expr):
+            return None
+
+        stmts = node.body
+        ch_var: Optional[str] = None
+        ch_is_ord = False
+        uvar: Optional[str] = None
+        if len(stmts) == 3:
+            s0, s1, s2 = stmts
+            s0_tgt: Optional[str] = None
+            s0_val: Optional[ast.expr] = None
+            if isinstance(s0, ast.Assign) and len(s0.targets) == 1 and isinstance(s0.targets[0], ast.Name):
+                s0_tgt = s0.targets[0].id
+                s0_val = s0.value
+            elif isinstance(s0, ast.AnnAssign) and isinstance(s0.target, ast.Name) and s0.value is not None:
+                s0_tgt = s0.target.id
+                s0_val = s0.value
+            if s0_tgt is not None and s0_val is not None:
+                ch_var = s0_tgt
+                val = s0_val
+                if (
+                    isinstance(val, ast.Call)
+                    and isinstance(val.func, ast.Name)
+                    and val.func.id == "ord"
+                    and len(val.args) == 1
+                    and not val.keywords
+                ):
+                    ch_is_ord = True
+                    val = val.args[0]
+                if (
+                    isinstance(val, ast.Subscript)
+                    and isinstance(val.value, ast.Name)
+                    and val.value.id in self.unicode_ptr_vars
+                    and isinstance(val.slice, ast.Name)
+                    and val.slice.id == idx_var
+                ):
+                    uvar = val.value.id
+        elif len(stmts) == 2:
+            s1, s2 = stmts
+        else:
+            return None
+        if len(stmts) == 3 and uvar is None:
+            return None
+
+        # Last statement must be idx -= 1 (or idx = idx - 1)
+        is_dec = (
+            isinstance(s2, ast.AugAssign)
+            and isinstance(s2.target, ast.Name)
+            and s2.target.id == idx_var
+            and isinstance(s2.op, ast.Sub)
+            and isinstance(s2.value, ast.Constant)
+            and type(s2.value.value) is int
+            and s2.value.value == 1
+        ) or (
+            isinstance(s2, ast.Assign)
+            and len(s2.targets) == 1
+            and isinstance(s2.targets[0], ast.Name)
+            and s2.targets[0].id == idx_var
+            and isinstance(s2.value, ast.BinOp)
+            and isinstance(s2.value.op, ast.Sub)
+            and isinstance(s2.value.left, ast.Name)
+            and s2.value.left.id == idx_var
+            and isinstance(s2.value.right, ast.Constant)
+            and type(s2.value.right.value) is int
+            and s2.value.right.value == 1
+        )
+        if not is_dec:
+            return None
+
+        if not (isinstance(s1, ast.If) and not s1.orelse and len(s1.body) >= 1 and isinstance(s1.body[-1], ast.Break)):
+            return None
+        for b_st in s1.body[:-1]:
+            if any(isinstance(n, (ast.For, ast.While, ast.Continue)) for n in _opt_analysis.fast_walk(b_st)):
+                return None
+
+        def _extract_subject(expr: ast.expr) -> Optional[Tuple[str, bool]]:
+            nonlocal uvar
+            if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "ord" and len(expr.args) == 1 and not expr.keywords:
+                inner = expr.args[0]
+                if ch_var is not None and not ch_is_ord and isinstance(inner, ast.Name) and inner.id == ch_var and uvar is not None:
+                    return uvar, True
+                if (
+                    ch_var is None
+                    and isinstance(inner, ast.Subscript)
+                    and isinstance(inner.value, ast.Name)
+                    and inner.value.id in self.unicode_ptr_vars
+                    and isinstance(inner.slice, ast.Name)
+                    and inner.slice.id == idx_var
+                ):
+                    uvar = inner.value.id
+                    return uvar, True
+                return None
+            if ch_var is not None and isinstance(expr, ast.Name) and expr.id == ch_var and uvar is not None:
+                return uvar, ch_is_ord
+            if (
+                ch_var is None
+                and isinstance(expr, ast.Subscript)
+                and isinstance(expr.value, ast.Name)
+                and expr.value.id in self.unicode_ptr_vars
+                and isinstance(expr.slice, ast.Name)
+                and expr.slice.id == idx_var
+            ):
+                uvar = expr.value.id
+                return uvar, False
+            return None
+
+        def _extract_consts(expr: ast.expr, as_ord: bool) -> Optional[List[int]]:
+            if isinstance(expr, ast.Constant):
+                if as_ord and type(expr.value) is int and 0 <= expr.value < 128:
+                    return [expr.value]
+                if not as_ord and type(expr.value) is str and len(expr.value) == 1 and ord(expr.value) < 128:
+                    return [ord(expr.value)]
+            return None
+
+        found_ords: List[int] = []
+
+        def _collect_delim_cond(cond: ast.expr) -> bool:
+            if isinstance(cond, ast.BoolOp) and isinstance(cond.op, ast.Or):
+                return all(_collect_delim_cond(v) for v in cond.values)
+            if isinstance(cond, ast.Compare) and len(cond.ops) == 1 and len(cond.comparators) == 1:
+                op_c, l_c, r_c = cond.ops[0], cond.left, cond.comparators[0]
+                if isinstance(op_c, ast.Eq):
+                    sb = _extract_subject(l_c)
+                    cs = _extract_consts(r_c, sb[1]) if sb is not None else None
+                    if sb is not None and cs is not None:
+                        found_ords.extend(cs)
+                        return True
+                    sb2 = _extract_subject(r_c)
+                    cs2 = _extract_consts(l_c, sb2[1]) if sb2 is not None else None
+                    if sb2 is not None and cs2 is not None:
+                        found_ords.extend(cs2)
+                        return True
+                elif isinstance(op_c, ast.In):
+                    sb = _extract_subject(l_c)
+                    if sb is None:
+                        return False
+                    as_ord = sb[1]
+                    if not as_ord and isinstance(r_c, ast.Constant) and type(r_c.value) is str and 1 <= len(r_c.value) <= 12:
+                        if all(ord(c) < 128 for c in r_c.value):
+                            found_ords.extend(ord(c) for c in r_c.value)
+                            return True
+                    if isinstance(r_c, (ast.Tuple, ast.List, ast.Set)) and 1 <= len(r_c.elts) <= 12:
+                        for elt in r_c.elts:
+                            cs = _extract_consts(elt, as_ord)
+                            if cs is None:
+                                return False
+                            found_ords.extend(cs)
+                        return True
+            return False
+
+        if not _collect_delim_cond(s1.test) or uvar is None:
+            return None
+        dedup = tuple(dict.fromkeys(found_ords))
+        if not (1 <= len(dedup) <= 12):
+            return None
+        return (uvar, idx_var, lb_expr, is_strict, dedup)
+
     def _collect_float_licm(self, stmts: List[ast.stmt], loop_mutated: Set[str]) -> List[Tuple[ast.BinOp, str]]:
         """Collect pure loop-invariant scalar Float64 (+, -, *) expressions safe to hoist before a loop."""
         declared = {n for s in self.scopes for n in s}
@@ -10466,7 +10698,37 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     *fc_ptr_ret_lines[_ptr_ret_tail_idx:],
                 ]
                 _py_mixed_branch = f"            elif {mixed_ptr_cond}:\n" + "\n".join(_py_mx_lines) + "\n"
-                _fc_mixed_branch = f"            elif {mixed_ptr_cond}:\n" + "\n".join(_fc_mx_lines) + "\n"
+                _mx_helper_params = [
+                    "pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin]",
+                    "ctx_obj: PyObjectPtr",
+                    "args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin]",
+                    "types_ptr: UnsafePointer[Int, ImmutAnyOrigin]",
+                ]
+                _mx_helper_call_args = ["pool_ptr", "ctx_obj", "args_ptr", "types_ptr"]
+                for _mn, *_ in safe_coll_args:
+                    _mx_helper_params.extend([
+                        f"_plen_{_mn}: Int",
+                        f"_pstride_{_mn}: Int",
+                        f"_pnp_{_mn}: Bool",
+                        f"mut _pb_{_mn}: _PyCBuffer",
+                    ])
+                    _mx_helper_call_args.extend([f"_plen_{_mn}", f"_pstride_{_mn}", f"_pnp_{_mn}", f"_pb_{_mn}"])
+                _mx_flat_lines = [sub for ln in _fc_mx_lines for sub in ln.splitlines()]
+                _mx_body_raw = "\n".join("    " + (sub[16:] if sub.startswith("                ") else sub.lstrip()) for sub in _mx_flat_lines)
+                _mx_tp_decl = "\n".join(
+                    "    " + ln.lstrip()
+                    for ln in _prune_fc_tp(fc_tp_decl, _mx_body_raw).splitlines()
+                    if ln.strip()
+                )
+                _mx_tp_part = (_mx_tp_decl + "\n") if _mx_tp_decl else ""
+                _fc_mx_helper_code = (
+                    f"@no_inline\ndef _fc_mx_{func_def.name}(\n    "
+                    + ",\n    ".join(_mx_helper_params)
+                    + ",\n) raises -> PyObjectPtr:\n"
+                    + _mx_tp_part
+                    + _mx_body_raw
+                )
+                _fc_mixed_branch = f"            elif {mixed_ptr_cond}:\n                return _fc_mx_{func_def.name}({', '.join(_mx_helper_call_args)})\n"
 
             wrapper_code = f"""def _pywrap_{func_def.name}({wrapper_args_def}) raises -> PythonObject:
     var _htp = _extract_hotloop_types({context_name}, {self.meta_idx})
@@ -10490,20 +10752,40 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 {legacy_call_block}"""
             _fc_fast_list_block = ""
             _fc_list_fast_cond = ""
+            _fc_extra_helpers: List[str] = []
             if not ptr_buf_only and safe_coll_args:
                 _fc_list_fast_cond = " and ".join(
                     f"_raw_ob_type_addr(args_ptr[unsafe_offset={idx}]) == _fc_tp_list_tp"
                     for _, _, _, _, idx in safe_coll_args
                 )
                 _fast_list_lines = [
-                    line[4:] if line.startswith("    ") else line
+                    sub[16:] if sub.startswith("                ") else sub.lstrip()
                     for line in [*fc_capi_boxed_convs, *fc_boxed_call.splitlines()]
+                    for sub in line.splitlines()
                 ]
+                _fl_body_raw = "\n".join("    " + ln for ln in _fast_list_lines)
+                _fl_tp_decl = "\n".join(
+                    "    " + ln.lstrip()
+                    for ln in _prune_fc_tp(fc_tp_decl, _fl_body_raw).splitlines()
+                    if ln.strip()
+                )
+                _fl_tp_part = (_fl_tp_decl + "\n") if _fl_tp_decl else ""
+                _fc_extra_helpers.append(
+                    f"""@no_inline
+def _fc_list_{func_def.name}(
+    pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    ctx_obj: PyObjectPtr,
+    args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
+) raises -> PyObjectPtr:
+{_fl_tp_part}{_fl_body_raw}"""
+                )
                 _fc_fast_list_block = (
                     f"        if {_fc_list_fast_cond}:\n"
-                    + "\n".join(_fast_list_lines)
-                    + "\n"
+                    f"            return _fc_list_{func_def.name}(pool_ptr, ctx_obj, args_ptr, types_ptr)\n"
                 )
+            if _fc_mixed_branch:
+                _fc_extra_helpers.append(_fc_mx_helper_code)
             _fc_boxed_branch = ""
             if not _fc_fast_list_block:
                 _fc_boxed_branch = (
@@ -10516,7 +10798,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 *lease_decl, *fc_lease_acq, ptr_cond, *fc_ptr_prep, *fc_ptr_ret_lines,
                 _fc_boxed_branch, _fc_mixed_branch, fc_incompat_cond, *finally_rel,
             ])
-            fc_code = f"""def _fc_{func_def.name}(
+            _fc_helpers_prefix = ("\n\n".join(_fc_extra_helpers) + "\n\n") if _fc_extra_helpers else ""
+            fc_code = f"""{_fc_helpers_prefix}def _fc_{func_def.name}(
     pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
     ctx_obj: PyObjectPtr,
     args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
@@ -15827,6 +16110,16 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 
             if unswitch_uvar is not None:
                 u_ind = self.indent()
+                bw_info = self._match_backward_unicode_delim_while(node, body_mutated)
+                bw_stop_var: Optional[str] = None
+                if bw_info is not None and bw_info[0] == unswitch_uvar:
+                    bw_uvar, bw_idx, bw_lb, bw_strict, bw_ords = bw_info
+                    bw_stop_var = self._next_tmp("_bw_stop")
+                    bw_lb_code = self.visit_expr(bw_lb)
+                    if bw_strict:
+                        lines.append(f"{u_ind}var {bw_stop_var}: Int = max({bw_lb_code}, -1)")
+                    else:
+                        lines.append(f"{u_ind}var {bw_stop_var}: Int = max(({bw_lb_code}) - 1, -1)")
                 snap_scopes_u = [set(sc) for sc in self.scopes]
                 snap_vt_u = dict(self.var_types)
                 snap_u_b = self._snapshot_bounds()
@@ -15844,6 +16137,97 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     self.guarded_ascii_digits = set(snap_digs_u) | w_digs
                     lines.append(f"{u_ind}{cond_kw}")
                     self.indent_level += 1
+                    if bw_stop_var is not None and k_val in (1, 2, 4):
+                        _, bw_idx, _, _, bw_ords = bw_info  # type: ignore[misc]
+                        b_ind = self.indent()
+                        bw_orig_reset: List[str] = []
+                        if self.origin_plan is not None and bw_idx in self.origin_plan.tags:
+                            _otag, _oslot = self.origin_plan.reference(bw_idx)
+                            bw_orig_reset = [f"{_otag} = -1", f"{_oslot} = -1"]
+                        if k_val == 1:
+                            v32 = self._next_tmp("_bw_v32")
+                            m32 = self._next_tmp("_bw_m32")
+                            d32 = self._next_tmp("_bw_d32")
+                            hit32 = self._next_tmp("_bw_hit")
+                            m32_expr = " | ".join(f"{v32}.eq({c})" for c in bw_ords)
+                            v16 = self._next_tmp("_bw_v16")
+                            m16 = self._next_tmp("_bw_m16")
+                            d16 = self._next_tmp("_bw_d16")
+                            m16_expr = " | ".join(f"{v16}.eq({c})" for c in bw_ords)
+                            _or_32_hit = [f"{b_ind}            {ln}" for ln in bw_orig_reset]
+                            _or_32_step = [f"{b_ind}    {ln}" for ln in bw_orig_reset]
+                            _or_16_hit = [f"{b_ind}            {ln}" for ln in bw_orig_reset]
+                            _or_16_step = [f"{b_ind}        {ln}" for ln in bw_orig_reset]
+                            lines.extend([
+                                f"{b_ind}var {hit32}: Bool = False",
+                                f"{b_ind}while {bw_idx} > ({bw_stop_var} + 32) and {bw_idx} < _py_len_{unswitch_uvar}:",
+                                f"{b_ind}    var {v32} = _udata_{unswitch_uvar}.unsafe_load[width=32]({bw_idx} - 31)",
+                                f"{b_ind}    var {m32} = {m32_expr}",
+                                f"{b_ind}    if any({m32}):",
+                                f"{b_ind}        var {d32} = _bw_find_last_lane32({m32})",
+                                f"{b_ind}        if {d32} > 0:",
+                                f"{b_ind}            {bw_idx} -= {d32}",
+                                *_or_32_hit,
+                                f"{b_ind}        {hit32} = True",
+                                f"{b_ind}        break",
+                                f"{b_ind}    {bw_idx} -= 32",
+                                *_or_32_step,
+                                f"{b_ind}if not {hit32} and {bw_idx} > ({bw_stop_var} + 16) and {bw_idx} < _py_len_{unswitch_uvar}:",
+                                f"{b_ind}    var {v16} = _udata_{unswitch_uvar}.unsafe_load[width=16]({bw_idx} - 15)",
+                                f"{b_ind}    var {m16} = {m16_expr}",
+                                f"{b_ind}    if any({m16}):",
+                                f"{b_ind}        var {d16} = _bw_find_last_lane16_u8({m16})",
+                                f"{b_ind}        if {d16} > 0:",
+                                f"{b_ind}            {bw_idx} -= {d16}",
+                                *_or_16_hit,
+                                f"{b_ind}    else:",
+                                f"{b_ind}        {bw_idx} -= 16",
+                                *_or_16_step,
+                            ])
+                        elif k_val == 2:
+                            p2 = self._next_tmp("_bw_p2")
+                            v16 = self._next_tmp("_bw_v16")
+                            m16 = self._next_tmp("_bw_m16")
+                            d16 = self._next_tmp("_bw_d16")
+                            m16_expr = " | ".join(f"{v16}.eq({c})" for c in bw_ords)
+                            _or_k2_hit = [f"{b_ind}            {ln}" for ln in bw_orig_reset]
+                            _or_k2_step = [f"{b_ind}    {ln}" for ln in bw_orig_reset]
+                            lines.extend([
+                                f"{b_ind}var {p2} = _udata_{unswitch_uvar}.unsafe_bitcast[UInt16]()",
+                                f"{b_ind}while {bw_idx} > ({bw_stop_var} + 16) and {bw_idx} < _py_len_{unswitch_uvar}:",
+                                f"{b_ind}    var {v16} = {p2}.unsafe_load[width=16]({bw_idx} - 15)",
+                                f"{b_ind}    var {m16} = {m16_expr}",
+                                f"{b_ind}    if any({m16}):",
+                                f"{b_ind}        var {d16} = _bw_find_last_lane16_u16({m16})",
+                                f"{b_ind}        if {d16} > 0:",
+                                f"{b_ind}            {bw_idx} -= {d16}",
+                                *_or_k2_hit,
+                                f"{b_ind}        break",
+                                f"{b_ind}    {bw_idx} -= 16",
+                                *_or_k2_step,
+                            ])
+                        elif k_val == 4:
+                            p4 = self._next_tmp("_bw_p4")
+                            v8 = self._next_tmp("_bw_v8")
+                            m8 = self._next_tmp("_bw_m8")
+                            d8 = self._next_tmp("_bw_d8")
+                            m8_expr = " | ".join(f"{v8}.eq({c})" for c in bw_ords)
+                            _or_k4_hit = [f"{b_ind}            {ln}" for ln in bw_orig_reset]
+                            _or_k4_step = [f"{b_ind}    {ln}" for ln in bw_orig_reset]
+                            lines.extend([
+                                f"{b_ind}var {p4} = _udata_{unswitch_uvar}.unsafe_bitcast[UInt32]()",
+                                f"{b_ind}while {bw_idx} > ({bw_stop_var} + 8) and {bw_idx} < _py_len_{unswitch_uvar}:",
+                                f"{b_ind}    var {v8} = {p4}.unsafe_load[width=8]({bw_idx} - 7)",
+                                f"{b_ind}    var {m8} = {m8_expr}",
+                                f"{b_ind}    if any({m8}):",
+                                f"{b_ind}        var {d8} = _bw_find_last_lane8_u32({m8})",
+                                f"{b_ind}        if {d8} > 0:",
+                                f"{b_ind}            {bw_idx} -= {d8}",
+                                *_or_k4_hit,
+                                f"{b_ind}        break",
+                                f"{b_ind}    {bw_idx} -= 8",
+                                *_or_k4_step,
+                            ])
                     lines.append(f"{self.indent()}while {test_code}:")
                     self.indent_level += 1
                     self.scopes.append(set())
