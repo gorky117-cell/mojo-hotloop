@@ -15,10 +15,7 @@
 
 from __future__ import annotations
 
-import array
 import functools
-import importlib.machinery
-import importlib.util
 import math as _math_mod
 import os
 import sys
@@ -30,10 +27,10 @@ import warnings
 ast = None  # lazy-loaded on first @hotloop use
 
 if False:
+    import array
     import ast
+    from pathlib import Path
     from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-
-from pathlib import Path
 
 from . import _buffer as _buffer_mod
 from ._native_cache import (
@@ -97,6 +94,8 @@ def _load_native_module(so_path: str, export_symbol: str, digest: str):
                 # Keep a distinct descriptor path alive for each resident extension.
                 # CPython and the dynamic linker can cache an extension by this path.
                 pinned = os.dup(binary.fileno())
+            import importlib.machinery
+            import importlib.util
             name = f"_hotloop_mod_{len(_LOADED_MODULES)}.{export_symbol}"
             path = f"/proc/self/fd/{pinned}"
             original_env = {k: os.environ.get(k) for k in ("PYTHONEXECUTABLE", "PYTHONPATH", "MOJO_PYTHON_LIBRARY")}
@@ -124,13 +123,14 @@ def _load_native_module(so_path: str, export_symbol: str, digest: str):
 
 def _is_binary_stale(so_path: str, mod_file: str, current_hash: Optional[str]) -> Tuple[bool, Optional[str]]:
     """Use the adjacent export manifest for stale-source diagnostics."""
+    from pathlib import Path
     path = Path(so_path).with_suffix(".hotloop_manifest.json")
     try:
         data = read_manifest(path)
     except (OSError, ValueError):
         return False, None
-    if data.get("source_sha256") != current_hash or data.get("source_file") != Path(mod_file).name:
-        return True, f"Source SHA256 mismatch (source modified after '{Path(so_path).name}' was built)"
+    if data.get("source_sha256") != current_hash or data.get("source_file") != os.path.basename(mod_file):
+        return True, f"Source SHA256 mismatch (source modified after '{os.path.basename(so_path)}' was built)"
     return False, None
 
 
@@ -142,11 +142,22 @@ def _find_and_load_native_fn(fn: Callable):
     if not mod_file:
         return None, None, f"Cannot determine defining source file for function '{fn_name}'", None, None, None
 
-    source = Path(mod_file).absolute()
-    source_stamp = file_stamp(source)
-    source_hash = _compute_file_hash(source)
-    stems = tuple(dict.fromkeys((source.stem, f"{source.stem}_mojo", "fast")))
-    cache_dir = source.parent / "__mojocache__"
+    src_abs = os.path.abspath(mod_file)
+    src_dir = os.path.dirname(src_abs)
+    src_name = os.path.basename(src_abs)
+    src_stem = os.path.splitext(src_name)[0]
+    source_stamp = file_stamp(src_abs)
+    source_hash = _compute_file_hash(src_abs)
+    stems = tuple(dict.fromkeys((src_stem, f"{src_stem}_mojo", "fast")))
+    cache_dir_str = os.path.join(src_dir, "__mojocache__")
+    has_cache_dir = os.path.exists(cache_dir_str) or os.path.islink(cache_dir_str)
+    has_alias = any(os.path.isfile(os.path.join(src_dir, f"{stem}.so")) for stem in stems)
+    if not has_cache_dir and not has_alias:
+        return None, None, f"No native binary found for {src_name}", mod_file, source_hash, source_stamp
+
+    from pathlib import Path
+    source = Path(src_abs)
+    cache_dir = Path(cache_dir_str)
     if cache_dir.exists() or cache_dir.is_symlink():
         try:
             verify_cache_directory(cache_dir)
@@ -215,21 +226,35 @@ def _is_force_native(explicit_force: bool, explicit_strict: bool) -> bool:
     return explicit_force or explicit_strict or _env_truthy("HOTLOOP_FORCE_NATIVE")
 
 _SCALAR_EXACT_TYPES = frozenset((int, float, str, bool))
-_BASE_ALLOWED_TUPLE = (int, float, str, bool, list, array.array, memoryview)
-_BASE_BUF_TYPES = (array.array, memoryview)
+_ARRAY_CLS = None
+_BASE_ALLOWED_TUPLE = None
+_BASE_BUF_TYPES = None
 _CACHED_ND_CLS = None
-_CACHED_ALLOWED_TUPLE = _BASE_ALLOWED_TUPLE
-_CACHED_BUF_TYPES = _BASE_BUF_TYPES
+_CACHED_ALLOWED_TUPLE = None
+_CACHED_BUF_TYPES = None
 _BUILTIN_INTRINSICS = frozenset({"len", "range", "enumerate", "zip", "reversed", "ord", "chr", "abs", "min", "max", "sum", "any", "all", "int", "float", "str", "bool"})
 
+def _get_array_cls():
+    global _ARRAY_CLS
+    if _ARRAY_CLS is None:
+        import array as _arr_mod
+        _ARRAY_CLS = _arr_mod.array
+    return _ARRAY_CLS
+
 def _get_allowed_types():
-    global _CACHED_ND_CLS, _CACHED_ALLOWED_TUPLE, _CACHED_BUF_TYPES
+    global _BASE_ALLOWED_TUPLE, _BASE_BUF_TYPES, _CACHED_ND_CLS, _CACHED_ALLOWED_TUPLE, _CACHED_BUF_TYPES
+    arr_cls = _get_array_cls()
+    if _BASE_ALLOWED_TUPLE is None:
+        _BASE_ALLOWED_TUPLE = (int, float, str, bool, list, arr_cls, memoryview)
+        _BASE_BUF_TYPES = (arr_cls, memoryview)
+        _CACHED_ALLOWED_TUPLE = _BASE_ALLOWED_TUPLE
+        _CACHED_BUF_TYPES = _BASE_BUF_TYPES
     if _CACHED_ND_CLS is None and "numpy" in sys.modules:
         nd = getattr(sys.modules["numpy"], "ndarray", None)
         if nd is not None:
             _CACHED_ND_CLS = nd
-            _CACHED_ALLOWED_TUPLE = (int, float, str, bool, list, array.array, memoryview, nd)
-            _CACHED_BUF_TYPES = (array.array, memoryview, nd)
+            _CACHED_ALLOWED_TUPLE = (int, float, str, bool, list, arr_cls, memoryview, nd)
+            _CACHED_BUF_TYPES = (arr_cls, memoryview, nd)
     return _CACHED_ALLOWED_TUPLE, _CACHED_BUF_TYPES, _CACHED_ND_CLS
 
 
@@ -255,7 +280,7 @@ def _is_valid_native_buffer(value: Any, nd_cls: Any, allow_writable_strided: boo
                 return False
             return True
         return False
-    if t is array.array:
+    if t is _get_array_cls():
         return value.itemsize == 8 and value.typecode in ("d", "l", "q")
     if t is memoryview:
         try:
@@ -1012,7 +1037,7 @@ def _is_slower_workload(
     kwargs: Dict,
     fn: Optional[Callable] = None,
     perf_profile: Optional[Tuple[bool, int, int]] = None,
-    buf_types: Tuple[type, ...] = (array.array, memoryview),
+    buf_types: Optional[Tuple[type, ...]] = None,
     aux_coll_mask: int = 0,
     param_names: Tuple[str, ...] = (),
 ) -> bool:
@@ -1020,6 +1045,8 @@ def _is_slower_workload(
     Checks whether collection arguments or return types have insufficient work
     to amortize FFI/copy overhead compared to pure Python.
     """
+    if buf_types is None:
+        buf_types = (_get_array_cls(), memoryview)
     if perf_profile is None:
         if fn is not None:
             try:
@@ -1152,7 +1179,7 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
     _warned_slower = False
     _scalar_exact = _SCALAR_EXACT_TYPES
     _strict_flag = strict
-    _arr_cls = array.array
+    _arr_cls = _get_array_cls()
     _mv_cls = memoryview
 
     _monotonic = time.monotonic

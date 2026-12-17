@@ -1,0 +1,392 @@
+"""Alpha.32 compiler generalization, native syntax coverage, and semantic parity tests."""
+
+from __future__ import annotations
+
+import importlib.util
+import math
+import subprocess
+import sys
+import warnings
+
+import pytest
+
+from hotloop.ast_transpiler import ASTTranspileError, transpile_python_to_mojo
+from hotloop.backends.mojo import MojoBackend
+
+
+def _has_native_def(src: str, fn_name: str) -> bool:
+    try:
+        mojo = transpile_python_to_mojo(src, "t_a32")
+    except ASTTranspileError:
+        return False
+    return f"caps[{repr(fn_name)}]" in mojo
+
+
+A32_POS_SRC = """
+from __future__ import annotations
+import math
+from hotloop import hotloop
+
+@hotloop(force_native=True)
+def hl_set_ops_int(xs: list[int], ys: list[int], zs: list[int]) -> int:
+    a = set(xs)
+    b = set(ys)
+    c = set(zs)
+    u = a | b
+    u2 = a.union(ys, zs)
+    i = a & b
+    i2 = a.intersection(b, zs)
+    d = a - b
+    d2 = u2.difference(b, zs)
+    sd = a ^ b
+    sd2 = a.symmetric_difference(c)
+    s1 = i <= a <= u
+    s2 = i < u
+    s3 = u >= a
+    s4 = u > i
+    s5 = (a & b) == (b & a)
+    s6 = d.isdisjoint(b)
+    s7 = u.issuperset(a)
+    s8 = a.issubset(u)
+    s9 = (a & b) != u
+    chain = i <= a < u2
+    mut_s = set(xs)
+    mut_s.update(mut_s)
+    mut_s.update(ys)
+    mut_s |= c
+    mut_s &= u2
+    mut_s -= d
+    mut_s ^= sd
+    mut_s ^= mut_s
+    return (
+        len(u) * 2
+        + len(u2) * 3
+        + len(i) * 5
+        + len(i2) * 7
+        + len(d) * 11
+        + len(d2) * 13
+        + len(sd) * 17
+        + len(sd2) * 19
+        + (1 if s1 else 0)
+        + (1 if s2 else 0)
+        + (1 if s3 else 0)
+        + (1 if s4 else 0)
+        + (1 if s5 else 0)
+        + (1 if s6 else 0)
+        + (1 if s7 else 0)
+        + (1 if s8 else 0)
+        + (1 if s9 else 0)
+        + (1 if chain else 0)
+        + len(mut_s) * 23
+    )
+
+@hotloop(force_native=True)
+def hl_set_ops_str(ws1: list[str], ws2: list[str]) -> bool:
+    a = set(ws1)
+    b = set(ws2)
+    u = a.union(b)
+    d = u.difference(b)
+    return a.issubset(u) and u.issuperset(ws1) and d.isdisjoint(b) and (d <= a)
+
+@hotloop(force_native=True)
+def hl_branch_hoist(flag: int, x: float) -> float:
+    if flag > 0:
+        scale = 1.5
+        label = "pos"
+    elif flag == 0:
+        scale = 2
+        label = "zero"
+    else:
+        scale = -0.25
+        label = "neg"
+    return x * scale + float(len(label))
+
+@hotloop(force_native=True)
+def hl_branch_early_exit(flag: int, x: float) -> float:
+    if flag < 0:
+        return -1.0
+    else:
+        scale = 2.5
+    return x * scale
+
+@hotloop(force_native=True)
+def hl_unann_list(n: int) -> int:
+    xs = []
+    for i in range(n):
+        if i % 3 != 0:
+            xs.append(i * 2)
+    return sum(xs)
+
+@hotloop(force_native=True)
+def hl_math_extras(x: float, y: float) -> float:
+    return (
+        math.radians(x)
+        + math.degrees(x)
+        + math.erf(x)
+        + math.erfc(x)
+        + math.asinh(x)
+        + (math.tau if math.isfinite(y) else 0.0)
+        + (1.0 if math.isinf(math.inf) else 0.0)
+        + (1.0 if math.isnan(math.nan) else 0.0)
+    )
+
+@hotloop(force_native=True)
+def hl_math_domain_calls(op: int, x: float, y: float) -> float:
+    if op == 0:
+        return math.acosh(x)
+    elif op == 1:
+        return math.atanh(x)
+    elif op == 2:
+        return math.gamma(x)
+    elif op == 3:
+        return math.lgamma(x)
+    else:
+        return math.fmod(x, y)
+
+@hotloop(force_native=True)
+def hl_dict_zip_lookup(ks: list[str], vs: list[int], q: str) -> int:
+    d = dict(zip(ks, vs))
+    return (d.get(q, 0) * 10 + 1) if q in d else -999
+
+@hotloop(force_native=True)
+def hl_dict_zip_strict(ks: list[int], vs: list[float]) -> float:
+    d = dict(zip(ks, vs, strict=True))
+    tot = 0.0
+    for k in d:
+        tot += d[k]
+    return tot
+"""
+
+
+A32_NEG_SRC = """
+from __future__ import annotations
+import math
+from hotloop import hotloop
+
+@hotloop(force_native=True)
+def keep_ceil(x: float) -> int:
+    return math.ceil(x)
+
+@hotloop(force_native=True)
+def keep_floor(x: float) -> int:
+    return math.floor(x)
+
+@hotloop(force_native=True)
+def partial_branch_unbound(flag: int) -> int:
+    if flag > 0:
+        r = 7
+    return r
+
+@hotloop(force_native=True)
+def mixed_unann_list(n: int) -> int:
+    xs = []
+    xs.append(n)
+    xs.append("bad")
+    return len(xs)
+
+@hotloop(force_native=True)
+def cross_type_set_cmp(xs: list[int], ws: list[str]) -> bool:
+    return set(xs) <= set(ws)
+
+@hotloop(force_native=True)
+def invalid_set_list_cmp(xs: list[int], ys: list[int]) -> bool:
+    return set(xs) <= ys
+
+@hotloop(force_native=True)
+def bool_key_dict_zip(ks: list[bool], vs: list[int]) -> int:
+    d = dict(zip(ks, vs))
+    return len(d)
+
+@hotloop(force_native=True)
+def raw_elem_dict_zip_identity(ks: list[str], vs: list[int], q: str) -> int:
+    d = dict(zip(ks, vs))
+    return d.get(q, -999)
+"""
+
+
+@pytest.fixture(scope="module")
+def a32_mods(tmp_path_factory):
+    td = tmp_path_factory.mktemp("alpha32_comp")
+    p_pos = td / "a32_pos.py"
+    p_pos.write_text(A32_POS_SRC, encoding="utf-8")
+    subprocess.run([sys.executable, "-m", "hotloop.cli", "build", str(p_pos), "--no-verify"], check=True)
+    sp_pos = importlib.util.spec_from_file_location("a32_pos_mod", p_pos)
+    mod_pos = importlib.util.module_from_spec(sp_pos)
+    sys.modules["a32_pos_mod"] = mod_pos
+    assert sp_pos.loader is not None
+    sp_pos.loader.exec_module(mod_pos)
+
+    p_neg = td / "a32_neg.py"
+    p_neg.write_text(A32_NEG_SRC, encoding="utf-8")
+    sp_neg = importlib.util.spec_from_file_location("a32_neg_mod", p_neg)
+    mod_neg = importlib.util.module_from_spec(sp_neg)
+    sys.modules["a32_neg_mod"] = mod_neg
+    assert sp_neg.loader is not None
+    sp_neg.loader.exec_module(mod_neg)
+    return mod_pos, mod_neg
+
+
+def test_alpha32_native_lowering_and_intentional_fallbacks(tmp_path) -> None:
+    for fn_name in (
+        "hl_set_ops_int",
+        "hl_set_ops_str",
+        "hl_branch_hoist",
+        "hl_branch_early_exit",
+        "hl_unann_list",
+        "hl_math_extras",
+        "hl_math_domain_calls",
+        "hl_dict_zip_lookup",
+        "hl_dict_zip_strict",
+    ):
+        assert _has_native_def(A32_POS_SRC, fn_name), f"{fn_name} did not lower natively"
+
+    for fn_name in (
+        "keep_ceil",
+        "keep_floor",
+        "partial_branch_unbound",
+        "mixed_unann_list",
+        "cross_type_set_cmp",
+        "invalid_set_list_cmp",
+        "bool_key_dict_zip",
+        "raw_elem_dict_zip_identity",
+    ):
+        idx = A32_NEG_SRC.index(f"def {fn_name}(")
+        hdr_start = A32_NEG_SRC.rfind("@hotloop", 0, idx)
+        next_at = A32_NEG_SRC.find("\n@hotloop", idx)
+        fn_snip = "from __future__ import annotations\nimport math\nfrom hotloop import hotloop\n" + (
+            A32_NEG_SRC[hdr_start:] if next_at == -1 else A32_NEG_SRC[hdr_start:next_at]
+        )
+        if fn_name == "partial_branch_unbound":
+            p_part = tmp_path / "partial_branch.py"
+            p_part.write_text(fn_snip, encoding="utf-8")
+            ok, _, _ = MojoBackend().build_ast(str(p_part))
+            assert not ok, "partial_branch_unbound must not compile natively"
+        else:
+            assert not _has_native_def(fn_snip, fn_name), f"{fn_name} should fall back cleanly"
+
+
+def test_alpha32_set_ops_native_parity(a32_mods) -> None:
+    mod_pos, _ = a32_mods
+    for xs, ys, zs in [
+        ([1, 2, 3], [2, 3, 4], [4, 5]),
+        ([], [1, 2], [2]),
+        ([1, 1, 2], [1, 2], [1, 2]),
+        ([-5, 0, 5], [10, 20], [-5, 10]),
+    ]:
+        assert mod_pos.hl_set_ops_int(xs, ys, zs) == mod_pos.hl_set_ops_int._original(xs, ys, zs)
+        assert mod_pos.hl_set_ops_int._last_backend == "native"
+
+    for w1, w2 in [
+        (["alpha", "beta"], ["beta", "gamma"]),
+        (["", "x"], ["y"]),
+        ([], []),
+    ]:
+        assert mod_pos.hl_set_ops_str(w1, w2) == mod_pos.hl_set_ops_str._original(w1, w2)
+        assert mod_pos.hl_set_ops_str._last_backend == "native"
+
+
+def test_alpha32_branch_hoist_unann_list_and_negative_controls(a32_mods) -> None:
+    mod_pos, mod_neg = a32_mods
+    for flag in (-2, 0, 3):
+        for x in (-1.5, 0.0, 4.25):
+            assert mod_pos.hl_branch_hoist(flag, x) == pytest.approx(mod_pos.hl_branch_hoist._original(flag, x))
+            assert mod_pos.hl_branch_hoist._last_backend == "native"
+            assert mod_pos.hl_branch_early_exit(flag, x) == pytest.approx(mod_pos.hl_branch_early_exit._original(flag, x))
+            assert mod_pos.hl_branch_early_exit._last_backend == "native"
+
+    for n in (0, 1, 10, 64):
+        assert mod_pos.hl_unann_list(n) == mod_pos.hl_unann_list._original(n)
+        assert mod_pos.hl_unann_list._last_backend == "native"
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert mod_neg.keep_ceil(2.1) == 3 and mod_neg.keep_ceil._last_backend != "native"
+        assert mod_neg.keep_floor(-2.1) == -3 and mod_neg.keep_floor._last_backend != "native"
+        assert mod_neg.partial_branch_unbound(1) == 7 and mod_neg.partial_branch_unbound._last_backend != "native"
+        with pytest.raises(UnboundLocalError):
+            mod_neg.partial_branch_unbound(0)
+        assert mod_neg.mixed_unann_list(5) == 2 and mod_neg.mixed_unann_list._last_backend != "native"
+        assert mod_neg.cross_type_set_cmp([1], ["a"]) is False
+        assert mod_neg.cross_type_set_cmp._last_backend != "native"
+        with pytest.raises(TypeError):
+            mod_neg.invalid_set_list_cmp([1], [1])
+        assert mod_neg.bool_key_dict_zip([True, False], [1, 2]) == 2 and mod_neg.bool_key_dict_zip._last_backend != "native"
+        shared_big = 100000
+        assert mod_neg.raw_elem_dict_zip_identity(["k"], [shared_big], "k") is shared_big
+
+
+def test_alpha32_math_extras_and_errors_native_parity(a32_mods) -> None:
+    mod_pos, _ = a32_mods
+    for x in (-2.5, -0.25, 0.0, 0.5, 3.25):
+        for y in (1.0, math.inf, -math.inf):
+            got = mod_pos.hl_math_extras(x, y)
+            exp = mod_pos.hl_math_extras._original(x, y)
+            assert got == pytest.approx(exp, rel=1e-12, abs=1e-12)
+            assert mod_pos.hl_math_extras._last_backend == "native"
+
+    valid_domain = [
+        (0, 1.0, 0.0),
+        (0, 2.5, 0.0),
+        (1, 0.0, 0.0),
+        (1, -0.5, 0.0),
+        (2, 0.5, 0.0),
+        (2, 5.0, 0.0),
+        (3, 1.0, 0.0),
+        (3, -1.5, 0.0),
+        (4, 5.5, 2.0),
+        (4, -5.5, 2.0),
+        (4, 0.0, -2.0),
+        (4, float("nan"), 0.0),
+    ]
+    for op, x, y in valid_domain:
+        got = mod_pos.hl_math_domain_calls(op, x, y)
+        exp = mod_pos.hl_math_domain_calls._original(op, x, y)
+        if math.isnan(exp):
+            assert math.isnan(got)
+        else:
+            assert got == pytest.approx(exp, rel=1e-12, abs=1e-12)
+        assert mod_pos.hl_math_domain_calls._last_backend == "native"
+
+    error_domain = [
+        (0, 0.5, 0.0),
+        (1, 1.0, 0.0),
+        (1, -1.0, 0.0),
+        (1, 1.5, 0.0),
+        (2, 0.0, 0.0),
+        (2, -2.0, 0.0),
+        (3, 0.0, 0.0),
+        (3, -3.0, 0.0),
+        (4, 1.0, 0.0),
+        (4, math.inf, 2.0),
+    ]
+    for op, x, y in error_domain:
+        with pytest.raises(ValueError):
+            mod_pos.hl_math_domain_calls._original(op, x, y)
+        with pytest.raises(ValueError):
+            mod_pos.hl_math_domain_calls(op, x, y)
+
+
+def test_alpha32_dict_zip_native_parity(a32_mods) -> None:
+    mod_pos, _ = a32_mods
+    assert mod_pos.hl_dict_zip_lookup(["a", "b", "c"], [10, 20], "b") == 201
+    assert mod_pos.hl_dict_zip_lookup._last_backend == "native"
+    assert mod_pos.hl_dict_zip_lookup(["a", "b"], [10, 20, 30], "z") == -999
+    assert mod_pos.hl_dict_zip_lookup._last_backend == "native"
+    assert mod_pos.hl_dict_zip_lookup(["a", "a"], [1, 2], "a") == 21
+    assert mod_pos.hl_dict_zip_lookup._last_backend == "native"
+
+    assert mod_pos.hl_dict_zip_strict([1, 2, 3], [0.5, 1.5, 2.5]) == pytest.approx(4.5)
+    assert mod_pos.hl_dict_zip_strict._last_backend == "native"
+    with pytest.raises(ValueError):
+        mod_pos.hl_dict_zip_strict([1, 2], [0.5])
+
+
+def test_alpha32_cold_import_skips_heavy_stdlib() -> None:
+    code = (
+        "import sys, hotloop; "
+        "assert 'pathlib' not in sys.modules; "
+        "assert 'array' not in sys.modules; "
+        "print('LAZY_OK')"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
+    assert "LAZY_OK" in res.stdout

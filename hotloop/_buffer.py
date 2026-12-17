@@ -7,11 +7,20 @@ and box NumPy scalar outputs matching CPython's exact scalar class.
 
 from __future__ import annotations
 
-from array import array
 import sys
 
 if False:
     from typing import Any, Optional, Tuple
+
+_ARRAY_TYPE: Any = None
+
+
+def _get_array_type() -> Any:
+    global _ARRAY_TYPE
+    if _ARRAY_TYPE is None:
+        from array import array
+        _ARRAY_TYPE = array
+    return _ARRAY_TYPE
 
 _PyBUF_SIMPLE = 0x0000
 _PyBUF_FULL_RO = 0x011C
@@ -103,7 +112,7 @@ def _storage_owner(owner: Any, ndarray_type: Any) -> Any:
             if base is None:
                 return owner if owner.flags.owndata else None
             owner = base
-        elif owner_type in (array, bytes, bytearray):
+        elif owner_type in (bytes, bytearray) or owner_type is _get_array_type():
             return owner
         else:
             return None
@@ -200,8 +209,8 @@ def numeric_lease_info(
 
     ndarray_type = _get_ndarray_type()
     is_ndarray = ndarray_type is not None and source_type is ndarray_type
-    is_array = source_type is array
     is_mview = source_type is memoryview
+    is_array = (not is_ndarray and not is_mview and source_type is _get_array_type())
 
     if not (is_ndarray or is_array or is_mview):
         return _UNSUPPORTED_INFO

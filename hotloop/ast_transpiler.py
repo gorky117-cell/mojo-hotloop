@@ -1278,6 +1278,68 @@ def _checked_math_copysign(x: Float64, y: Float64) -> Float64:
     return external_call["copysign", c_double](c_double(x), c_double(y))
 
 @always_inline
+def _checked_math_isfinite(x: Float64) -> Bool:
+    return math.isfinite(x)
+
+@always_inline
+def _checked_math_radians(x: Float64) -> Float64:
+    return x * 0.017453292519943295
+
+@always_inline
+def _checked_math_degrees(x: Float64) -> Float64:
+    return x * 57.29577951308232
+
+@always_inline
+def _checked_math_erf(x: Float64) -> Float64:
+    return external_call["erf", c_double](c_double(x))
+
+@always_inline
+def _checked_math_erfc(x: Float64) -> Float64:
+    return external_call["erfc", c_double](c_double(x))
+
+@always_inline
+def _checked_math_asinh(x: Float64) -> Float64:
+    return external_call["asinh", c_double](c_double(x))
+
+@always_inline
+def _checked_math_acosh(x: Float64) raises -> Float64:
+    if not math.isnan(x) and x < 1.0:
+        raise Error("HOTLOOP_VALUE_ERROR: math domain error")
+    return external_call["acosh", c_double](c_double(x))
+
+@always_inline
+def _checked_math_atanh(x: Float64) raises -> Float64:
+    if not math.isnan(x) and (x <= -1.0 or x >= 1.0):
+        raise Error("HOTLOOP_VALUE_ERROR: math domain error")
+    return external_call["atanh", c_double](c_double(x))
+
+@always_inline
+def _checked_math_gamma(x: Float64) raises -> Float64:
+    if (math.isfinite(x) and x <= 0.0 and external_call["trunc", c_double](c_double(x)) == x) or (math.isinf(x) and x < 0.0):
+        raise Error("HOTLOOP_VALUE_ERROR: math domain error")
+    var result = external_call["tgamma", c_double](c_double(x))
+    if math.isinf(result) and math.isfinite(x):
+        raise Error("HOTLOOP_MATH_RANGE_ERROR: math range error")
+    return result
+
+@always_inline
+def _checked_math_lgamma(x: Float64) raises -> Float64:
+    if math.isfinite(x) and x <= 0.0 and external_call["trunc", c_double](c_double(x)) == x:
+        raise Error("HOTLOOP_VALUE_ERROR: math domain error")
+    var result = external_call["lgamma", c_double](c_double(x))
+    if math.isinf(result) and math.isfinite(x):
+        raise Error("HOTLOOP_MATH_RANGE_ERROR: math range error")
+    return result
+
+@always_inline
+def _checked_math_fmod(x: Float64, y: Float64) raises -> Float64:
+    if math.isnan(x) or math.isnan(y):
+        return external_call["fmod", c_double](c_double(x), c_double(y))
+    if y == 0.0 or math.isinf(x):
+        raise Error("HOTLOOP_VALUE_ERROR: math domain error")
+    return external_call["fmod", c_double](c_double(x), c_double(y))
+
+@always_inline
 def _simd_hypot(
     x: SIMD[DType.float64, 4], y: SIMD[DType.float64, 4], vm_hypot: Int
 ) raises -> SIMD[DType.float64, 4]:
@@ -5785,6 +5847,81 @@ def _py_set_to_list[K: KeyElement & Copyable & Deinitable](s: Dict[K, UInt8]) ->
     return out^
 
 @always_inline
+def _py_set_union[K: KeyElement & Copyable & Deinitable](a: Dict[K, UInt8], b: Dict[K, UInt8]) -> Dict[K, UInt8]:
+    var out = a.copy()
+    for e in b.keys():
+        out[e.copy()] = 1
+    return out^
+
+@always_inline
+def _py_set_inter[K: KeyElement & Copyable & Deinitable](a: Dict[K, UInt8], b: Dict[K, UInt8]) -> Dict[K, UInt8]:
+    var out = Dict[K, UInt8]()
+    if len(a) <= len(b):
+        for e in a.keys():
+            if e in b:
+                out[e.copy()] = 1
+    else:
+        for e in b.keys():
+            if e in a:
+                out[e.copy()] = 1
+    return out^
+
+@always_inline
+def _py_set_diff[K: KeyElement & Copyable & Deinitable](a: Dict[K, UInt8], b: Dict[K, UInt8]) -> Dict[K, UInt8]:
+    var out = Dict[K, UInt8]()
+    for e in a.keys():
+        if e not in b:
+            out[e.copy()] = 1
+    return out^
+
+@always_inline
+def _py_set_symdiff[K: KeyElement & Copyable & Deinitable](a: Dict[K, UInt8], b: Dict[K, UInt8]) -> Dict[K, UInt8]:
+    var out = Dict[K, UInt8]()
+    for e in a.keys():
+        if e not in b:
+            out[e.copy()] = 1
+    for e in b.keys():
+        if e not in a:
+            out[e.copy()] = 1
+    return out^
+
+@always_inline
+def _py_set_iinter[K: KeyElement & Copyable & Deinitable](mut a: Dict[K, UInt8], b: Dict[K, UInt8]):
+    var tmp = _py_set_inter(a, b)
+    a = tmp^
+
+@always_inline
+def _py_set_idiff[K: KeyElement & Copyable & Deinitable](mut a: Dict[K, UInt8], b: Dict[K, UInt8]):
+    var tmp = _py_set_diff(a, b)
+    a = tmp^
+
+@always_inline
+def _py_set_isymdiff[K: KeyElement & Copyable & Deinitable](mut a: Dict[K, UInt8], b: Dict[K, UInt8]):
+    var tmp = _py_set_symdiff(a, b)
+    a = tmp^
+
+@always_inline
+def _py_set_issubset[K: KeyElement & Copyable & Deinitable](a: Dict[K, UInt8], b: Dict[K, UInt8]) -> Bool:
+    if len(a) > len(b):
+        return False
+    for e in a.keys():
+        if e not in b:
+            return False
+    return True
+
+@always_inline
+def _py_set_isdisjoint[K: KeyElement & Copyable & Deinitable](a: Dict[K, UInt8], b: Dict[K, UInt8]) -> Bool:
+    if len(a) <= len(b):
+        for e in a.keys():
+            if e in b:
+                return False
+    else:
+        for e in b.keys():
+            if e in a:
+                return False
+    return True
+
+@always_inline
 def _py_list_insert[T: Copyable & Movable & Deinitable](mut xs: List[T], idx_in: Int, val: T):
     var n = len(xs)
     var idx = idx_in
@@ -6728,6 +6865,17 @@ def _is_ro_seq_iter_consumer(
             and any(a is iter_expr for a in consumer.args)
         ):
             return _is_ro_seq_iter_consumer(consumer, parent_map, arg_name, allow_sorted_and_minmax=allow_sorted_and_minmax)
+        if (
+            allow_sorted_and_minmax
+            and cid == "dict"
+            and not consumer.keywords
+            and len(consumer.args) == 1
+            and consumer.args[0] is iter_expr
+            and isinstance(iter_expr, ast.Call)
+            and isinstance(iter_expr.func, ast.Name)
+            and iter_expr.func.id == "zip"
+        ):
+            return True
     return False
 
 
@@ -6980,6 +7128,24 @@ def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> boo
                 if parent.func.id == "zip" and any(a is node for a in parent.args) and _is_ro_iter_consumer(parent):
                     continue
             if (
+                isinstance(parent, ast.Call)
+                and isinstance(parent.func, ast.Attribute)
+                and parent.func.attr
+                in (
+                    "union",
+                    "intersection",
+                    "difference",
+                    "symmetric_difference",
+                    "issubset",
+                    "issuperset",
+                    "isdisjoint",
+                    "update",
+                )
+                and not parent.keywords
+                and any(a is node for a in parent.args)
+            ):
+                continue
+            if (
                 isinstance(parent, ast.Attribute)
                 and parent.value is node
                 and parent.attr in ("count", "index")
@@ -7166,6 +7332,10 @@ def _eval_constant_expr(node: ast.expr) -> Optional[object]:
                 return 2.718281828459045
             elif node.attr == "tau":
                 return 6.283185307179586
+            elif node.attr == "inf":
+                return float("inf")
+            elif node.attr == "nan":
+                return float("nan")
         return None
     elif isinstance(node, ast.UnaryOp):
         val = _eval_constant_expr(node.operand)
@@ -8608,6 +8778,9 @@ class MojoASTTranspiler:
                 return "Float64"
             lt = self._infer_expr_mojo_type(node.left)
             rt = self._infer_expr_mojo_type(node.right)
+            if isinstance(node.op, (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor)):
+                if self._parse_set_mojo_k(lt) is not None or self._parse_set_mojo_k(rt) is not None:
+                    return lt if lt == rt else None
             if "Float64" in (lt, rt):
                 return "Float64"
             if isinstance(node.op, ast.Add) and any(t in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint") for t in (lt, rt)):
@@ -8764,6 +8937,9 @@ class MojoASTTranspiler:
         if isinstance(node, ast.GeneratorExp):
             return self._with_comp_type_bindings(node.generators, lambda: self._infer_expr_mojo_type(node.elt))
         if isinstance(node, ast.Call):
+            dz_comp = self._as_dict_zip_comp(node)
+            if dz_comp is not None:
+                return self._infer_expr_mojo_type(dz_comp)
             if isinstance(node.func, ast.Name):
                 fn_id = node.func.id
                 if fn_id in ("bool", "any", "all"):
@@ -8844,11 +9020,19 @@ class MojoASTTranspiler:
                     return parse_type_annotation(rnode)[1]
             elif isinstance(node.func, ast.Attribute):
                 if isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
-                    if node.func.attr in ("isnan", "isinf"):
+                    if node.func.attr in ("isnan", "isinf", "isfinite"):
                         return "Bool"
                     if node.func.attr == "trunc":
                         return "Int"
                     return "Float64"
+                if node.func.attr in ("union", "intersection", "difference", "symmetric_difference"):
+                    rt_s = self._infer_expr_mojo_type(node.func.value)
+                    if self._parse_set_mojo_k(rt_s) is not None:
+                        return rt_s
+                if node.func.attr in ("issubset", "issuperset", "isdisjoint"):
+                    rt_s = self._infer_expr_mojo_type(node.func.value)
+                    if self._parse_set_mojo_k(rt_s) is not None:
+                        return "Bool"
                 if node.func.attr in ("startswith", "endswith", "isdigit", "isalpha", "isalnum", "isascii", "isspace"):
                     return "Bool"
                 if node.func.attr in ("count", "index", "find", "rfind", "rindex"):
@@ -8868,10 +9052,232 @@ class MojoASTTranspiler:
                         return kv[1]
                     if node.func.attr == "pop" and rt and rt.startswith("List[") and rt.endswith("]"):
                         return self._iter_elem_mojo_type(node.func.value, rt)
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id == "math" and node.attr in ("pi", "e", "tau", "inf", "nan"):
+                return "Float64"
         return None
 
     def _expr_is_float64(self, node: ast.expr) -> bool:
         return self._infer_expr_mojo_type(node) == "Float64"
+
+    def _infer_unannotated_list_type(self, var_name: str) -> Optional[str]:
+        """Infer List[T] for unannotated `xs = []` from uniform .append/.extend/subscript stores."""
+        fn = getattr(self, "_cur_func_def", None)
+        if fn is None:
+            return None
+        elem_ts: Set[str] = set()
+        for nd in _opt_analysis.fast_walk(ast.Module(body=fn.body, type_ignores=[])):
+            if (
+                isinstance(nd, ast.Call)
+                and isinstance(nd.func, ast.Attribute)
+                and isinstance(nd.func.value, ast.Name)
+                and nd.func.value.id == var_name
+                and not nd.keywords
+            ):
+                if nd.func.attr == "append" and len(nd.args) == 1:
+                    et = self._normalize_list_elem_type(self._infer_expr_mojo_type(nd.args[0]))
+                    if et not in ("Int", "Float64", "Bool", "String"):
+                        return None
+                    elem_ts.add(et)
+                elif nd.func.attr == "extend" and len(nd.args) == 1:
+                    it_t = self._infer_expr_mojo_type(nd.args[0])
+                    et = self._normalize_list_elem_type(self._iter_elem_mojo_type(nd.args[0], it_t))
+                    if et not in ("Int", "Float64", "Bool", "String"):
+                        return None
+                    elem_ts.add(et)
+            elif isinstance(nd, ast.Return) and isinstance(nd.value, ast.Name) and nd.value.id == var_name:
+                if self.ret_mojo_type.startswith("List[") and self.ret_mojo_type.endswith("]"):
+                    elem_ts.add(self.ret_mojo_type[5:-1])
+        if len(elem_ts) == 1:
+            return f"List[{next(iter(elem_ts))}]"
+        return None
+
+    def _hoist_if_branch_vars(self, node: ast.If) -> List[str]:
+        """Hoist scalar/String locals definitely assigned across all non-exiting if/elif/else paths."""
+        if not node.orelse:
+            return []
+        excluded = (
+            set(self.static_tuple_lists)
+            | set(self.fixed_stack_lists)
+            | set(self.stack_reused_lists)
+            | set(self.reused_list_vars)
+            | set(self.pystr_local_vars)
+            | set(self.safe_local_strview_vars)
+            | set(self.case_strview_vars)
+            | set(self.strview_split_lists)
+            | set(self.byte_ord_vars)
+            | set(self.byte_span_vars)
+            | set(self.unicode_ord_vars)
+            | set(self.codepoint_vars)
+        )
+        if self.slice_list_ret_var:
+            excluded.add(self.slice_list_ret_var)
+        declared = set().union(*self.scopes) | set(self.var_types.keys()) | excluded
+
+        # Flatten if/elif/else branches: returns list of stmt lists.
+        branches: List[List[ast.stmt]] = [node.body]
+        cur_or = node.orelse
+        has_else = False
+        while cur_or:
+            if len(cur_or) == 1 and isinstance(cur_or[0], ast.If):
+                branches.append(cur_or[0].body)
+                cur_or = cur_or[0].orelse
+            else:
+                branches.append(cur_or)
+                has_else = True
+                break
+        if not has_else:
+            return []
+
+        def _branch_assign_info(stmts: List[ast.stmt]) -> Tuple[Dict[str, List[Tuple[Optional[str], Optional[ast.expr]]]], Set[str]]:
+            assigns: Dict[str, List[Tuple[Optional[str], Optional[ast.expr]]]] = {}
+            bad_before_def: Set[str] = set()
+            seen_def: Set[str] = set()
+
+            def _scan_loads(n: ast.AST) -> None:
+                for sub in _opt_analysis.fast_walk(n):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load) and sub.id not in seen_def:
+                        bad_before_def.add(sub.id)
+
+            for st in stmts:
+                if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                    _scan_loads(st.value)
+                    nm = st.targets[0].id
+                    assigns.setdefault(nm, []).append((None, st.value))
+                    seen_def.add(nm)
+                elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+                    if st.value is not None:
+                        _scan_loads(st.value)
+                    nm = st.target.id
+                    try:
+                        _, mt, _ = parse_type_annotation(st.annotation)
+                    except Exception:
+                        mt = None
+                    assigns.setdefault(nm, []).append((mt, st.value))
+                    seen_def.add(nm)
+                else:
+                    _scan_loads(st)
+                    for sub in _opt_analysis.fast_walk(st):
+                        if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                            bad_before_def.add(sub.id)
+            return assigns, bad_before_def
+
+        br_data = [(_branch_assign_info(b), self._stmts_always_exit(b)) for b in branches]
+        candidates: List[str] = []
+        seen_cand: Set[str] = set()
+        for (asg, _), _ in br_data:
+            for nm in asg:
+                if nm not in declared and nm not in seen_cand:
+                    seen_cand.add(nm)
+                    candidates.append(nm)
+
+        hoist_lines: List[str] = []
+        ind = self.indent()
+        for nm in candidates:
+            all_rhs: List[Tuple[Optional[str], Optional[ast.expr]]] = []
+            ok = True
+            assigned_branches = 0
+            for (asg, bad), exits in br_data:
+                if nm in bad:
+                    ok = False
+                    break
+                if nm in asg:
+                    assigned_branches += 1
+                    all_rhs.extend(asg[nm])
+                elif not exits:
+                    ok = False
+                    break
+            if not ok or assigned_branches == 0 or not all_rhs:
+                continue
+            inferred_ts: List[str] = []
+            t_ok = True
+            for ann_t, rhs_n in all_rhs:
+                mt = ann_t
+                if mt is None and rhs_n is not None:
+                    mt = self._infer_expr_mojo_type(rhs_n)
+                if mt in ("_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                    mt = "String"
+                if mt not in ("Int", "Float64", "Bool", "String"):
+                    t_ok = False
+                    break
+                inferred_ts.append(mt)
+            if not t_ok or not inferred_ts:
+                continue
+            tset = set(inferred_ts)
+            if len(tset) == 1:
+                unified = next(iter(tset))
+            elif tset <= {"Int", "Bool"}:
+                unified = "Int"
+            elif tset <= {"Int", "Float64", "Bool"}:
+                unified = "Float64"
+            else:
+                continue
+            zero_val = {"Int": "0", "Float64": "0.0", "Bool": "False", "String": 'String("")'}[unified]
+            self.scopes[-1].add(nm)
+            self.var_types[nm] = unified
+            hoist_lines.append(f"{ind}var {nm}: {unified} = {zero_val}")
+        return hoist_lines
+
+    def _as_dict_zip_comp(self, node: ast.Call) -> Optional[ast.DictComp]:
+        """Lower pure `dict(zip(ks, vs))` (with optional `strict=`) to an equivalent DictComp."""
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "dict"
+            and not node.keywords
+            and len(node.args) == 1
+            and isinstance(zcall := node.args[0], ast.Call)
+            and isinstance(zcall.func, ast.Name)
+            and zcall.func.id == "zip"
+            and len(zcall.args) == 2
+            and all(kw.arg == "strict" for kw in zcall.keywords)
+        ):
+            k_id = "__hl_dzk"
+            v_id = "__hl_dzv"
+            return ast.DictComp(
+                key=ast.Name(id=k_id, ctx=ast.Load()),
+                value=ast.Name(id=v_id, ctx=ast.Load()),
+                generators=[
+                    ast.comprehension(
+                        target=ast.Tuple(
+                            elts=[
+                                ast.Name(id=k_id, ctx=ast.Store()),
+                                ast.Name(id=v_id, ctx=ast.Store()),
+                            ],
+                            ctx=ast.Store(),
+                        ),
+                        iter=zcall,
+                        ifs=[],
+                        is_async=0,
+                    )
+                ],
+            )
+        return None
+
+    def _emit_set_arg_expr(self, arg_n: ast.expr, sk_k: str, err_msg: str) -> str:
+        """Emit an owned/borrowed Dict[K, UInt8] expression for a set or matching iterable arg."""
+        arg_t = self._infer_expr_mojo_type(arg_n)
+        if self._parse_set_mojo_k(arg_t) == sk_k:
+            return self.visit_expr(arg_n)
+        if self._parse_set_mojo_k(arg_t) is not None:
+            raise ASTTranspileError("Cross-type set operation requires Python")
+        if isinstance(arg_n, ast.GeneratorExp):
+            et = self._with_comp_type_bindings(
+                arg_n.generators,
+                lambda: self._normalize_list_elem_type(self._infer_expr_mojo_type(arg_n.elt)),
+            )
+            if et == "Bool":
+                et = "Int"
+            if et != sk_k:
+                raise ASTTranspileError(err_msg)
+            return self._emit_iter_lowered("set_from_iter", arg_n.generators, arg_n.elt, acc_type=f"Set[{sk_k}]")
+        elt_t = self._normalize_list_elem_type(self._iter_elem_mojo_type(arg_n, arg_t))
+        if elt_t == "Bool":
+            elt_t = "Int"
+        if elt_t != sk_k:
+            raise ASTTranspileError(err_msg)
+        v_el = self._next_tmp("_set_el")
+        comp_s = ast.comprehension(target=ast.Name(id=v_el, ctx=ast.Store()), iter=arg_n, ifs=[], is_async=0)
+        return self._emit_iter_lowered("set_from_iter", [comp_s], ast.Name(id=v_el, ctx=ast.Load()), acc_type=f"Set[{sk_k}]")
 
     def _match_backward_unicode_delim_while(
         self, node: ast.While, body_mutated: Set[str]
@@ -15287,8 +15693,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         _ps_src = self.dp_sv_pystr_map.get(src_name, src_name)
                         expr_code = f"{_ps_src}.{get_fn}({idx_code})"
                 elif isinstance(node.value, ast.List) and len(node.value.elts) == 0:
-                    inferred_type = self.var_types.get(var_name, self.ret_mojo_type)
+                    inferred_type = self.var_types.get(var_name) or self._infer_unannotated_list_type(var_name)
+                    if not inferred_type:
+                        raise ASTTranspileError("Empty list requires type annotation or inferable element append (e.g. xs: list[int] = [])")
                     self.var_types.setdefault(var_name, inferred_type)
+                    if not is_declared and not inferred_annot:
+                        inferred_annot = f": {inferred_type}"
                     expr_code = f"{inferred_type}()"
                 elif isinstance(node.value, ast.List):
                     inferred_list = _infer_list_mojo_type(node.value.elts)
@@ -15388,6 +15798,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             expr_code = f"({expr_code}).to_string()"
                         elif inferred_mt == "Codepoint":
                             expr_code = f"String({expr_code})"
+                    elif is_declared and self.var_types.get(var_name) == "Float64" and inferred_mt in ("Int", "Bool"):
+                        expr_code = f"(1.0 if {expr_code} else 0.0)" if inferred_mt == "Bool" else f"Float64({expr_code})"
+                    elif is_declared and self.var_types.get(var_name) == "Int" and inferred_mt == "Bool":
+                        expr_code = f"(1 if {expr_code} else 0)"
                     if expr_code in self._owned_tmps:
                         expr_code = f"{expr_code}^"
 
@@ -15510,6 +15924,24 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             if not isinstance(node.target, ast.Name):
                 raise ASTTranspileError("Only variable or subscript augmented assignments are supported")
             var_name = node.target.id
+            _aug_set_k = self._parse_set_mojo_k(self.var_types.get(var_name))
+            if _aug_set_k is not None and isinstance(node.op, (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor)):
+                _rhs_set_k = self._parse_set_mojo_k(self._infer_expr_mojo_type(node.value))
+                if _rhs_set_k != _aug_set_k:
+                    raise ASTTranspileError("Cross-type or incompatible set operation requires Python")
+                ind = self.indent()
+                if isinstance(node.value, ast.Name) and node.value.id == var_name:
+                    if isinstance(node.op, (ast.BitOr, ast.BitAnd)):
+                        return f"{ind}pass"
+                    return f"{ind}{var_name}.clear()"
+                rhs_code = self.visit_expr(node.value)
+                fn_map = {
+                    ast.BitOr: "_py_set_update",
+                    ast.BitAnd: "_py_set_iinter",
+                    ast.Sub: "_py_set_idiff",
+                    ast.BitXor: "_py_set_isymdiff",
+                }
+                return f"{ind}{fn_map[type(node.op)]}({var_name}, {rhs_code})"
             if self.var_types.get(var_name) == "_ByteBuf" and isinstance(node.op, ast.Add):
                 if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
                     bs = node.value.value.encode("utf-8")
@@ -15644,9 +16076,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     self._invalidate_bounds(mutated_on_fall)
                     return "\n".join(lines)
 
+            hoist_lines = self._hoist_if_branch_vars(node)
             test_code = self._emit_cond_expr(node.test)
             snap = self._snapshot_bounds()
-            lines = [f"{self.indent()}if {test_code}:"]
+            lines = [*hoist_lines, f"{self.indent()}if {test_code}:"]
             self.indent_level += 1
             self.scopes.append(set())
             self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
@@ -16732,6 +17165,19 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     return f"_py_list_repeat({ec}, {cnt_c})"
             left = self.visit_expr(node.left)
             right = self.visit_expr(node.right)
+            if isinstance(node.op, (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor)):
+                sk_l = self._parse_set_mojo_k(lt_bin)
+                sk_r = self._parse_set_mojo_k(rt_bin)
+                if sk_l is not None or sk_r is not None:
+                    if sk_l is None or sk_l != sk_r:
+                        raise ASTTranspileError("Cross-type or mixed set binary operation requires Python")
+                    set_fn = {
+                        ast.BitOr: "_py_set_union",
+                        ast.BitAnd: "_py_set_inter",
+                        ast.Sub: "_py_set_diff",
+                        ast.BitXor: "_py_set_symdiff",
+                    }[type(node.op)]
+                    return f"{set_fn}({left}, {right})"
             if isinstance(node.op, ast.Add) and (
                 lt_bin in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint")
                 or rt_bin in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint")
@@ -17203,6 +17649,29 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 
                 raise ASTTranspileError("Unsupported 'in' / 'not in' membership target")
 
+            if len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq, ast.LtE, ast.Lt, ast.GtE, ast.Gt)):
+                lt_set_cmp = self._infer_expr_mojo_type(node.left)
+                rt_set_cmp = self._infer_expr_mojo_type(node.comparators[0])
+                sk_l = self._parse_set_mojo_k(lt_set_cmp)
+                sk_r = self._parse_set_mojo_k(rt_set_cmp)
+                if sk_l is not None or sk_r is not None:
+                    if sk_l != sk_r:
+                        raise ASTTranspileError("Cross-type or mixed set comparison requires Python")
+                    sc_l = self.visit_expr(node.left)
+                    sc_r = self.visit_expr(node.comparators[0])
+                    op0 = node.ops[0]
+                    if isinstance(op0, ast.Eq):
+                        return f"_py_dict_eq({sc_l}, {sc_r})"
+                    if isinstance(op0, ast.NotEq):
+                        return f"(not _py_dict_eq({sc_l}, {sc_r}))"
+                    if isinstance(op0, ast.LtE):
+                        return f"_py_set_issubset({sc_l}, {sc_r})"
+                    if isinstance(op0, ast.Lt):
+                        return f"(len({sc_l}) < len({sc_r}) and _py_set_issubset({sc_l}, {sc_r}))"
+                    if isinstance(op0, ast.GtE):
+                        return f"_py_set_issubset({sc_r}, {sc_l})"
+                    return f"(len({sc_r}) < len({sc_l}) and _py_set_issubset({sc_r}, {sc_l}))"
+
             if len(node.ops) == 1 and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
                 is_neq_c = isinstance(node.ops[0], ast.NotEq)
                 # 1. Zero-alloc case-folded StrView equality (lvl == "ERR" / s.upper() == "ERR")
@@ -17250,15 +17719,40 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     dc_r = self.visit_expr(node.comparators[0])
                     eq_s = f"_py_dict_eq({dc_l}, {dc_r})"
                     return f"(not {eq_s})" if isinstance(node.ops[0], ast.NotEq) else eq_s
-                sk_l = self._parse_set_mojo_k(lt_cmp)
-                sk_r = self._parse_set_mojo_k(rt_cmp)
-                if sk_l is not None or sk_r is not None:
-                    if sk_l != sk_r:
-                        raise ASTTranspileError("Cross-type set comparison requires Python")
-                    sc_l = self.visit_expr(node.left)
-                    sc_r = self.visit_expr(node.comparators[0])
-                    eq_s = f"_py_dict_eq({sc_l}, {sc_r})"
-                    return f"(not {eq_s})" if isinstance(node.ops[0], ast.NotEq) else eq_s
+
+            if len(node.ops) > 1 and all(
+                isinstance(o, (ast.Eq, ast.NotEq, ast.LtE, ast.Lt, ast.GtE, ast.Gt))
+                for o in node.ops
+            ):
+                cmp_nodes = [node.left, *node.comparators]
+                cmp_sks = [self._parse_set_mojo_k(self._infer_expr_mojo_type(cn)) for cn in cmp_nodes]
+                if any(sk is not None for sk in cmp_sks):
+                    if any(sk is None or sk != cmp_sks[0] for sk in cmp_sks):
+                        raise ASTTranspileError("Cross-type or mixed set comparison requires Python")
+                    if any(not isinstance(m, ast.Name) for m in node.comparators[:-1]):
+                        raise ASTTranspileError("Complex chained set comparison requires Python")
+                    s_parts: List[str] = []
+                    self._no_pre_stmt_depth += 1
+                    try:
+                        cur_s = self.visit_expr(node.left)
+                        for op_c, nxt_n in zip(node.ops, node.comparators):
+                            nxt_s = self.visit_expr(nxt_n)
+                            if isinstance(op_c, ast.Eq):
+                                s_parts.append(f"_py_dict_eq({cur_s}, {nxt_s})")
+                            elif isinstance(op_c, ast.NotEq):
+                                s_parts.append(f"(not _py_dict_eq({cur_s}, {nxt_s}))")
+                            elif isinstance(op_c, ast.LtE):
+                                s_parts.append(f"_py_set_issubset({cur_s}, {nxt_s})")
+                            elif isinstance(op_c, ast.Lt):
+                                s_parts.append(f"(len({cur_s}) < len({nxt_s}) and _py_set_issubset({cur_s}, {nxt_s}))")
+                            elif isinstance(op_c, ast.GtE):
+                                s_parts.append(f"_py_set_issubset({nxt_s}, {cur_s})")
+                            else:
+                                s_parts.append(f"(len({nxt_s}) < len({cur_s}) and _py_set_issubset({nxt_s}, {cur_s}))")
+                            cur_s = nxt_s
+                    finally:
+                        self._no_pre_stmt_depth -= 1
+                    return f"({' and '.join(s_parts)})"
 
             if (
                 len(node.ops) == 2
@@ -17784,6 +18278,24 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     self._owned_tmps.add(_out_v)
                     self.var_types[_out_v] = out_mt
                     return _out_v
+                if fn_name == "dict":
+                    dz_comp = self._as_dict_zip_comp(node)
+                    if dz_comp is not None:
+                        dt = self._infer_expr_mojo_type(dz_comp)
+                        if dt and self._parse_dict_mojo_kv(dt) is not None:
+                            k_v = self._next_tmp("_dzk")
+                            v_v = self._next_tmp("_dzv")
+                            dz_comp.key = ast.Name(id=k_v, ctx=ast.Load())
+                            dz_comp.value = ast.Name(id=v_v, ctx=ast.Load())
+                            dz_comp.generators[0].target = ast.Tuple(
+                                elts=[
+                                    ast.Name(id=k_v, ctx=ast.Store()),
+                                    ast.Name(id=v_v, ctx=ast.Store()),
+                                ],
+                                ctx=ast.Store(),
+                            )
+                            return self._emit_iter_lowered("dictcomp", dz_comp.generators, dz_comp.key, acc_type=dt, val_node=dz_comp.value)
+                    raise ASTTranspileError("dict() call outside dict(zip(ks, vs)) requires Python")
                 if fn_name == "set":
                     if node.keywords or len(node.args) != 1:
                         raise ASTTranspileError("set() call outside annotation requires 1 positional iterable argument")
@@ -18215,12 +18727,19 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     sk = self._parse_set_mojo_k(recv_t)
                     if sk is not None:
                         if node.keywords or len(node.args) != 1:
-                            raise ASTTranspileError("set.update() expects 1 positional set argument")
-                        other_t = self._infer_expr_mojo_type(node.args[0])
-                        if other_t != recv_t:
-                            raise ASTTranspileError("set.update() requires matching typed set")
+                            raise ASTTranspileError("set.update() expects 1 positional iterable argument")
                         s_expr = self.visit_expr(node.func.value)
-                        other_expr = self.visit_expr(node.args[0])
+                        if (
+                            isinstance(node.func.value, ast.Name)
+                            and isinstance(node.args[0], ast.Name)
+                            and self._resolve_var_name(node.func.value.id) == self._resolve_var_name(node.args[0].id)
+                        ):
+                            if self._no_pre_stmt_depth > 0:
+                                raise ASTTranspileError("Self-aliased set.update() requires statement context")
+                            _upd_t = self._next_tmp("_setupd")
+                            self._pre_stmt_lines.append(f"{self.indent()}var {_upd_t} = {s_expr}.copy()")
+                            return f"_py_set_update({s_expr}, {_upd_t})"
+                        other_expr = self._emit_set_arg_expr(node.args[0], sk, "set.update() requires matching typed iterable")
                         return f"_py_set_update({s_expr}, {other_expr})"
                     kv = self._parse_dict_mojo_kv(recv_t)
                     if kv is None or node.keywords or len(node.args) != 1:
@@ -18231,6 +18750,45 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     d_expr = self.visit_expr(node.func.value)
                     other_expr = self.visit_expr(node.args[0])
                     return f"_py_dict_update({d_expr}, {other_expr})"
+                elif node.func.attr in ("issubset", "issuperset", "isdisjoint", "symmetric_difference", "union", "intersection", "difference"):
+                    recv_t = self._infer_expr_mojo_type(node.func.value)
+                    sk = self._parse_set_mojo_k(recv_t)
+                    if sk is None:
+                        raise ASTTranspileError(f"Unsupported .{node.func.attr}() receiver type '{recv_t}'")
+                    if node.keywords:
+                        raise ASTTranspileError(f"set.{node.func.attr}() does not accept keyword arguments")
+                    s_expr = self.visit_expr(node.func.value)
+                    if node.func.attr in ("issubset", "issuperset", "isdisjoint", "symmetric_difference"):
+                        if len(node.args) != 1:
+                            raise ASTTranspileError(f"set.{node.func.attr}() expects 1 positional argument")
+                        if node.func.attr == "issuperset":
+                            if not isinstance(node.func.value, ast.Name):
+                                if self._no_pre_stmt_depth > 0:
+                                    raise ASTTranspileError("Complex set.issuperset() receiver requires statement context")
+                                _ss_r = self._next_tmp("_ssr")
+                                self._pre_stmt_lines.append(f"{self.indent()}var {_ss_r} = {s_expr}")
+                                s_expr = _ss_r
+                            other_expr = self._emit_set_arg_expr(node.args[0], sk, "set.issuperset() requires matching typed iterable")
+                            return f"_py_set_issubset({other_expr}, {s_expr})"
+                        other_expr = self._emit_set_arg_expr(node.args[0], sk, f"set.{node.func.attr}() requires matching typed iterable")
+                        fn_set_1 = {
+                            "issubset": "_py_set_issubset",
+                            "isdisjoint": "_py_set_isdisjoint",
+                            "symmetric_difference": "_py_set_symdiff",
+                        }[node.func.attr]
+                        return f"{fn_set_1}({s_expr}, {other_expr})"
+                    if not node.args:
+                        return f"{s_expr}.copy()"
+                    op_set_n = {
+                        "union": "_py_set_union",
+                        "intersection": "_py_set_inter",
+                        "difference": "_py_set_diff",
+                    }[node.func.attr]
+                    cur_s = s_expr
+                    for arg_n in node.args:
+                        arg_e = self._emit_set_arg_expr(arg_n, sk, f"set.{node.func.attr}() requires matching typed iterable")
+                        cur_s = f"{op_set_n}({cur_s}, {arg_e})"
+                    return cur_s
                 elif node.func.attr == "pop":
                     recv_t = self._infer_expr_mojo_type(node.func.value)
                     kv = self._parse_dict_mojo_kv(recv_t)
@@ -18838,6 +19396,17 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             return f'_str_join(String(""), [{", ".join(pieces)}])'
 
         elif isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id == "math":
+                _math_const_exprs = {
+                    "pi": "3.141592653589793",
+                    "e": "2.718281828459045",
+                    "tau": "6.283185307179586",
+                    "inf": "bitcast[DType.float64](UInt64(0x7ff0000000000000))",
+                    "nan": "bitcast[DType.float64](UInt64(0x7ff8000000000000))",
+                }
+                if node.attr in _math_const_exprs:
+                    return _math_const_exprs[node.attr]
+                raise ASTTranspileError(f"Unsupported math attribute 'math.{node.attr}'")
             val = self.visit_expr(node.value)
             return f"{val}.{node.attr}"
 

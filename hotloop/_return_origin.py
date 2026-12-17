@@ -10,8 +10,12 @@ UNKNOWN = -(1 << 62)
 NATIVE_MATH_ARITIES = {
     "sin": 1, "cos": 1, "tan": 1, "sqrt": 1, "log": 1, "log1p": 1, "log2": 1, "log10": 1,
     "exp": 1, "expm1": 1, "sinh": 1, "cosh": 1, "tanh": 1, "asin": 1, "acos": 1, "atan": 1,
-    "atan2": 2, "hypot": 2, "copysign": 2, "isnan": 1, "isinf": 1, "trunc": 1, "fabs": 1,
+    "asinh": 1, "acosh": 1, "atanh": 1, "erf": 1, "erfc": 1, "gamma": 1, "lgamma": 1,
+    "radians": 1, "degrees": 1, "fmod": 2,
+    "atan2": 2, "hypot": 2, "copysign": 2, "isnan": 1, "isinf": 1, "isfinite": 1,
+    "trunc": 1, "fabs": 1,
 }
+NATIVE_MATH_CONSTANTS = frozenset({"pi", "e", "tau", "inf", "nan"})
 
 def native_math_call(node):
     return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
@@ -248,6 +252,10 @@ class ReturnOrigin:
                         and node.func.attr in ("append", "add", "insert", "extend", "update") and isinstance(node.func.value, ast.Name)):
                     self.sources.setdefault(node.func.value.id, set()).update(
                         set().union(*(self.origins(arg) for arg in node.args)))
+                    if node.func.attr == "append" and node.args and node.func.value.id not in self.types:
+                        et = self.expression_type(node.args[0])
+                        if et in ("int", "float", "bool", "str"):
+                            self.types[node.func.value.id] = f"list[{et}]"
                 if (isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name)
                         and self.types.get(node.target.id) == "str"):
                     self.sources.setdefault(node.target.id, set()).update(self.origins(node.value))
@@ -665,8 +673,15 @@ class ReturnOrigin:
             return type(node.value).__name__
         if isinstance(node,ast.UnaryOp):
             return self.expression_type(node.operand)
+        if isinstance(node, ast.Attribute):
+            if isinstance(node.value, ast.Name) and node.value.id == "math" and node.attr in NATIVE_MATH_CONSTANTS:
+                return "float"
+            return None
         if isinstance(node,ast.BinOp):
             left,right=self.expression_type(node.left),self.expression_type(node.right)
+            if isinstance(node.op, (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor)):
+                if left and right and left == right and left.startswith("set["):
+                    return left
             if left==right=="str" and isinstance(node.op, ast.Add): return "str"
             if isinstance(node.op, ast.Mult) and ((left == "str" and right in ("int", "bool")) or (right == "str" and left in ("int", "bool"))):
                 return "str"
@@ -741,24 +756,38 @@ class ReturnOrigin:
             if kt and vt:
                 return f"dict[{kt}, {vt}]"
         if isinstance(node,ast.Call) and isinstance(node.func,ast.Name):
+            def _iter_elem_t(seq_node: ast.AST):
+                if isinstance(seq_node, ast.GeneratorExp):
+                    return self._with_comp_generators(seq_node.generators, lambda: self.expression_type(seq_node.elt))
+                if isinstance(seq_node, ast.Call) and isinstance(seq_node.func, ast.Name) and seq_node.func.id == "range":
+                    return "int"
+                st = self.expression_type(seq_node)
+                if st == "str":
+                    return "str"
+                if st and st.startswith(("list[", "List[")) and st.endswith("]"):
+                    return st[5:-1].strip()
+                if st and st.startswith(("set[", "Set[")) and st.endswith("]"):
+                    return st[4:-1].strip()
+                return None
+
             if node.func.id == "set" and len(node.args) == 1 and not node.keywords:
-                arg0 = node.args[0]
-                if isinstance(arg0, ast.GeneratorExp):
-                    et = self._with_comp_generators(arg0.generators, lambda: self.expression_type(arg0.elt))
-                else:
-                    at = self.expression_type(arg0)
-                    if at == "str":
-                        et = "str"
-                    elif at and at.startswith("list[") and at.endswith("]"):
-                        et = at[5:-1].strip()
-                    elif at and at.startswith(("set[", "Set[")) and at.endswith("]"):
-                        et = at[4:-1].strip()
-                    elif isinstance(arg0, ast.Call) and isinstance(arg0.func, ast.Name) and arg0.func.id == "range":
-                        et = "int"
-                    else:
-                        et = None
+                et = _iter_elem_t(node.args[0])
                 if et in ("int", "str"):
                     return f"set[{et}]"
+            if (
+                node.func.id == "dict"
+                and not node.keywords
+                and len(node.args) == 1
+                and isinstance(zc := node.args[0], ast.Call)
+                and isinstance(zc.func, ast.Name)
+                and zc.func.id == "zip"
+                and len(zc.args) == 2
+                and all(kw.arg == "strict" for kw in zc.keywords)
+            ):
+                kt = _iter_elem_t(zc.args[0])
+                vt = _iter_elem_t(zc.args[1])
+                if kt in ("int", "str") and vt in ("int", "float", "bool", "str"):
+                    return f"dict[{kt}, {vt}]"
             if node.func.id in ("str","int","float","bool"): return node.func.id
             if node.func.id in ("len","ord"): return "int"
             if node.func.id in ("any","all"): return "bool"
@@ -825,9 +854,17 @@ class ReturnOrigin:
             if isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
                 if node.func.attr == "trunc":
                     return "int"
-                if node.func.attr in ("isnan", "isinf"):
+                if node.func.attr in ("isnan", "isinf", "isfinite"):
                     return "bool"
                 return "float"
+            if node.func.attr in ("union", "intersection", "difference", "symmetric_difference"):
+                rt = self.expression_type(node.func.value)
+                if rt and rt.startswith("set["):
+                    return rt
+            if node.func.attr in ("issubset", "issuperset", "isdisjoint"):
+                rt = self.expression_type(node.func.value)
+                if rt and rt.startswith("set["):
+                    return "bool"
             if node.func.attr in ("count", "index", "find", "rfind", "rindex"):
                 return "int"
             if node.func.attr in ("get", "pop", "setdefault"):
@@ -924,6 +961,17 @@ class ReturnOrigin:
                 name = node.func.id
                 if name=="str" and len(node.args)==1 and self.expression_type(node.args[0])!="str":
                     return {UNKNOWN}
+                if (
+                    name == "dict"
+                    and not node.keywords
+                    and len(node.args) == 1
+                    and isinstance(zc := node.args[0], ast.Call)
+                    and isinstance(zc.func, ast.Name)
+                    and zc.func.id == "zip"
+                    and len(zc.args) == 2
+                    and all(kw.arg == "strict" for kw in zc.keywords)
+                ):
+                    return self.origins(zc.args[1])
                 if name == "int" and node.args and self.expression_type(node.args[0]) in ("str", "float"):
                     return set()
                 if name == "float" and node.args and self.expression_type(node.args[0]) in ("str", "int"):

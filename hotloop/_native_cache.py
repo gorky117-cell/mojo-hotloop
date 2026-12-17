@@ -4,7 +4,6 @@
 
 from functools import cache, lru_cache
 import os
-from pathlib import Path
 import stat
 import sys
 
@@ -15,7 +14,11 @@ _BUILD_ENV = frozenset({
     "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH", "LIBRARY_PATH", "LD_LIBRARY_PATH",
     "LD_PRELOAD", "SDKROOT",
 })
-_PACKAGE = Path(__file__).resolve().parent
+
+
+def _get_package_dir():
+    from pathlib import Path
+    return Path(__file__).resolve().parent
 
 
 def verify_cache_directory(directory):
@@ -67,10 +70,11 @@ def _json_hash(value):
 def implementation_revision():
     # Installed wheels and editable checkouts use the same bytes. The imported
     # implementation is fixed for the lifetime of a Python process.
+    pkg = _get_package_dir()
     return _json_hash({
-        path.relative_to(_PACKAGE).as_posix(): file_hash(path)
+        path.relative_to(pkg).as_posix(): file_hash(path)
         for pattern in ("*.py", "*.c")
-        for path in sorted(_PACKAGE.rglob(pattern))
+        for path in sorted(pkg.rglob(pattern))
     })
 
 
@@ -81,12 +85,13 @@ def host_abi():
     import sysconfig
     cpu = {}
     try:
-        for line in Path("/proc/cpuinfo").read_text().splitlines():
-            if not line.strip() and cpu:
-                break
-            name, _, value = line.partition(":")
-            if name.strip() in {"vendor_id", "cpu family", "model", "stepping", "flags"}:
-                cpu[name.strip()] = value.strip()
+        with open("/proc/cpuinfo", encoding="utf-8") as stream:
+            for line in stream:
+                if not line.strip() and cpu:
+                    break
+                name, _, value = line.partition(":")
+                if name.strip() in {"vendor_id", "cpu family", "model", "stepping", "flags"}:
+                    cpu[name.strip()] = value.strip()
     except OSError:
         pass
     return _json_hash([
@@ -99,6 +104,7 @@ def host_abi():
 
 
 def build_environment():
+    from pathlib import Path
     env = os.environ.copy()
     venv = Path(sys.executable).absolute().parent.parent
     if (venv / "pyvenv.cfg").is_file():
@@ -109,6 +115,7 @@ def build_environment():
 
 
 def find_mojo():
+    from pathlib import Path
     import shutil
     env_bin = os.environ.get("MOJO_BIN", "").strip()
     if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
@@ -134,6 +141,7 @@ def _sdk_files(root):
 
 
 def _toolchain_files(launcher, env):
+    from pathlib import Path
     # Support the SDK executable and its wheel launcher. Other executables are
     # fingerprinted themselves together with explicitly selected SDK assets.
     path = Path(launcher)
@@ -202,6 +210,7 @@ def _version(launcher, fingerprint, settings, env):
 
 
 def build_context(launcher, env):
+    from pathlib import Path
     launcher = str(Path(launcher).absolute())
     settings = compilation_settings(env)
     fingerprint = toolchain_fingerprint(launcher, env)
