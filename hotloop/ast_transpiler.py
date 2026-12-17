@@ -7388,11 +7388,13 @@ class MojoASTTranspiler:
                 return (
                     f'{ind}var {var_name} = PythonObject(from_owned=external_call["PyList_New", PyObjectPtr](0))\n'
                     f'{ind}if not {var_name}._obj_ptr:\n'
+                    f'{ind}    external_call["PyErr_Clear", NoneType]()\n'
                     f'{ind}    raise Error("MemoryError")'
                 )
             return (
                 f'{ind}{var_name} = PythonObject(from_owned=external_call["PyList_New", PyObjectPtr](0))\n'
                 f'{ind}if not {var_name}._obj_ptr:\n'
+                f'{ind}    external_call["PyErr_Clear", NoneType]()\n'
                 f'{ind}    raise Error("MemoryError")'
             )
         self.var_types[var_name] = "_SliceListAcc"
@@ -16331,10 +16333,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     f'{clamp_lines}'
                     f'{ind}var {ts} = external_call["PyUnicode_Substring", PyObjectPtr]({src_p}, {s_bound}, {e_bound})\n'
                     f'{ind}if not {ts}:\n'
+                    f'{ind}    external_call["PyErr_Clear", NoneType]()\n'
                     f'{ind}    raise Error("MemoryError")\n'
                     f'{ind}var {trc} = external_call["PyList_Append", c_int]({self.slice_list_ret_var}._obj_ptr, {ts})\n'
                     f'{ind}external_call["Py_DecRef", NoneType]({ts})\n'
                     f'{ind}if {trc} != 0:\n'
+                    f'{ind}    external_call["PyErr_Clear", NoneType]()\n'
                     f'{ind}    raise Error("MemoryError")'
                 )
             if (

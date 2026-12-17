@@ -243,3 +243,161 @@ def noncache_float_list(n: int, scale: float) -> list[float]:
         pyapi.Py_DecRef(lp)
     finally:
         sys.modules.pop("box_audit31", None)
+
+
+def test_alpha31_list_boxing_runtime_oom_exception_and_fallback(tmp_path):
+    """Inject real CPython allocator OOM during compiled direct list boxing and verify MemoryError, cleanup, and post-OOM execution."""
+    import ctypes
+    import shutil
+    import sysconfig
+
+    if not shutil.which("gcc"):
+        return
+
+    src = """
+from hotloop import hotloop
+
+@hotloop
+def box_i_oom(n: int) -> list[int]:
+    out: list[int] = []
+    for i in range(n):
+        out.append(1_000_000 + i)
+    return out
+
+@hotloop
+def box_f_oom(n: int) -> list[float]:
+    out: list[float] = []
+    for i in range(n):
+        out.append(float(i) * 1.5 + 0.125)
+    return out
+"""
+    p = tmp_path / "oom_rt31.py"
+    p.write_text(src, encoding="utf-8")
+    ok, diag, _ = MojoBackend().build_ast(p)
+    assert ok, diag
+
+    c_src = tmp_path / "oom_hook31.c"
+    c_src.write_text(
+        r"""
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+
+static PyMemAllocatorEx g_orig_obj, g_orig_mem;
+static int g_armed = 0;
+static long g_countdown = -1;
+static long g_fail_count = 0;
+static int g_track = 0;
+static long g_live_obj = 0, g_live_mem = 0;
+
+static void *wrap_malloc(size_t size, PyMemAllocatorEx *orig, long *live) {
+    if (g_armed && size > 0) {
+        if (g_countdown == 0) { g_armed = 0; g_fail_count++; return NULL; }
+        if (g_countdown > 0) g_countdown--;
+    }
+    void *p = orig->malloc(orig->ctx, size);
+    if (p && g_track) (*live)++;
+    return p;
+}
+static void *wrap_calloc(size_t nelem, size_t elsize, PyMemAllocatorEx *orig, long *live) {
+    if (g_armed && nelem > 0 && elsize > 0) {
+        if (g_countdown == 0) { g_armed = 0; g_fail_count++; return NULL; }
+        if (g_countdown > 0) g_countdown--;
+    }
+    void *p = orig->calloc(orig->ctx, nelem, elsize);
+    if (p && g_track) (*live)++;
+    return p;
+}
+static void *obj_malloc(void *c, size_t s) { return wrap_malloc(s, &g_orig_obj, &g_live_obj); }
+static void *obj_calloc(void *c, size_t n, size_t e) { return wrap_calloc(n, e, &g_orig_obj, &g_live_obj); }
+static void *obj_realloc(void *c, void *p, size_t s) { return g_orig_obj.realloc(g_orig_obj.ctx, p, s); }
+static void obj_free(void *c, void *p) { if (p && g_track) g_live_obj--; g_orig_obj.free(g_orig_obj.ctx, p); }
+
+static void *mem_malloc(void *c, size_t s) { return wrap_malloc(s, &g_orig_mem, &g_live_mem); }
+static void *mem_calloc(void *c, size_t n, size_t e) { return wrap_calloc(n, e, &g_orig_mem, &g_live_mem); }
+static void *mem_realloc(void *c, void *p, size_t s) { return g_orig_mem.realloc(g_orig_mem.ctx, p, s); }
+static void mem_free(void *c, void *p) { if (p && g_track) g_live_mem--; g_orig_mem.free(g_orig_mem.ctx, p); }
+
+void install_oom_hook(void) {
+    PyMem_GetAllocator(PYMEM_DOMAIN_OBJ, &g_orig_obj);
+    PyMem_GetAllocator(PYMEM_DOMAIN_MEM, &g_orig_mem);
+    PyMemAllocatorEx h_obj = {NULL, obj_malloc, obj_calloc, obj_realloc, obj_free};
+    PyMemAllocatorEx h_mem = {NULL, mem_malloc, mem_calloc, mem_realloc, mem_free};
+    PyMem_SetAllocator(PYMEM_DOMAIN_OBJ, &h_obj);
+    PyMem_SetAllocator(PYMEM_DOMAIN_MEM, &h_mem);
+}
+void arm_oom(long countdown) { g_countdown = countdown; g_fail_count = 0; g_armed = 1; }
+void disarm_oom(long *fails) { g_armed = 0; *fails = g_fail_count; }
+void reset_track(void) { g_live_obj = 0; g_live_mem = 0; g_track = 1; }
+void read_track(long *o, long *m) { g_track = 0; *o = g_live_obj; *m = g_live_mem; }
+void uninstall_oom_hook(void) {
+    PyMem_SetAllocator(PYMEM_DOMAIN_OBJ, &g_orig_obj);
+    PyMem_SetAllocator(PYMEM_DOMAIN_MEM, &g_orig_mem);
+}
+""",
+        encoding="utf-8",
+    )
+    so_path = tmp_path / "liboom31.so"
+    subprocess.check_call(
+        ["gcc", "-shared", "-fPIC", "-O2", "-I" + sysconfig.get_path("include"), str(c_src), "-o", str(so_path)]
+    )
+
+    # Test both fast_dispatch (_fc_*) and HOTLOOP_NO_FAST_DISPATCH=1 (_pywrap_*) in isolated subprocesses
+    # (so global PyMem_SetAllocator hook doesn't perturb pytest's own allocations or ASan/PythonMALLOC hooks)
+    import os
+
+    sub_code = f"""
+import ctypes, importlib.util, sys
+sys.path.insert(0, {str(tmp_path)!r})
+sp = importlib.util.spec_from_file_location("oom_rt31", {str(p)!r})
+mod = importlib.util.module_from_spec(sp)
+sys.modules[sp.name] = mod
+sp.loader.exec_module(mod)
+for fn in (mod.box_i_oom, mod.box_f_oom):
+    fn._force_native = True
+    assert len(fn(150)) == 150 and fn._last_backend == "native"
+
+lib = ctypes.CDLL({str(so_path)!r})
+lib.install_oom_hook()
+fails, od, md = ctypes.c_long(), ctypes.c_long(), ctypes.c_long()
+try:
+    for fn in (mod.box_i_oom, mod.box_f_oom):
+        for cd in (0, 1, 2, 10, 20):
+            lib.arm_oom(cd)
+            try:
+                fn(150)
+                raise AssertionError(f"Expected MemoryError at cd={{cd}}")
+            except MemoryError:
+                pass
+            lib.disarm_oom(ctypes.byref(fails))
+            assert fails.value == 1
+        # Repeated 120-call OOM loop checking bounded object/mem delta (freelist warmed)
+        lib.reset_track()
+        for _ in range(120):
+            lib.arm_oom(20)
+            try:
+                fn(150)
+                raise AssertionError("Expected MemoryError")
+            except MemoryError:
+                pass
+            lib.disarm_oom(ctypes.byref(fails))
+        lib.read_track(ctypes.byref(od), ctypes.byref(md))
+        assert abs(od.value) < 32 and abs(md.value) < 16, (fn.__name__, od.value, md.value)
+finally:
+    lib.uninstall_oom_hook()
+
+# Confirm clean post-OOM recovery on both native and Python-semantics fallback paths
+assert mod.box_i_oom(8) == [1_000_000 + i for i in range(8)]
+assert mod.box_i_oom._last_backend == "native"
+assert mod.box_f_oom(8) == [float(i) * 1.5 + 0.125 for i in range(8)]
+assert mod.box_f_oom._last_backend == "native"
+assert mod.box_i_oom(1 << 80 if False else True) == [1_000_000]
+assert mod.box_i_oom._last_backend == "python_fallback_semantics"
+"""
+    for no_fd in ("0", "1"):
+        env = dict(os.environ)
+        env["HOTLOOP_NO_FAST_DISPATCH"] = no_fd
+        # Avoid PYMEM_DOMAIN hook clash with PYTHONMALLOC=debug in parent sanitizer/leak envs
+        env.pop("PYTHONMALLOC", None)
+        proc = subprocess.run([sys.executable, "-c", sub_code], cwd=str(ROOT), env=env, capture_output=True, text=True)
+        assert proc.returncode == 0, f"no_fd={no_fd} failed:\nSTDOUT:{proc.stdout}\nSTDERR:{proc.stderr}"
+

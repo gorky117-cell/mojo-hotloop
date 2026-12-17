@@ -1298,6 +1298,12 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
             msg = err_str.split("HOTLOOP_KEY_ERROR: ", 1)[-1]
             raise KeyError(msg) from None
 
+        if err_str == "MemoryError" or "HOTLOOP_MEMORY_ERROR" in err_str:
+            target._last_backend = "native"
+            target._call_count_native += 1
+            msg = err_str.split("HOTLOOP_MEMORY_ERROR: ", 1)[-1] if "HOTLOOP_MEMORY_ERROR" in err_str else ""
+            raise MemoryError(msg) from None
+
         target._call_count_native += 1
         if exc_obj is not None:
             raise exc_obj
