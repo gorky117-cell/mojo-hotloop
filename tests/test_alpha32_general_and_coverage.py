@@ -257,13 +257,7 @@ def test_alpha32_native_lowering_and_intentional_fallbacks(tmp_path) -> None:
         fn_snip = "from __future__ import annotations\nimport math\nfrom hotloop import hotloop\n" + (
             A32_NEG_SRC[hdr_start:] if next_at == -1 else A32_NEG_SRC[hdr_start:next_at]
         )
-        if fn_name == "partial_branch_unbound":
-            p_part = tmp_path / "partial_branch.py"
-            p_part.write_text(fn_snip, encoding="utf-8")
-            ok, _, _ = MojoBackend().build_ast(str(p_part))
-            assert not ok, "partial_branch_unbound must not compile natively"
-        else:
-            assert not _has_native_def(fn_snip, fn_name), f"{fn_name} should fall back cleanly"
+        assert not _has_native_def(fn_snip, fn_name), f"{fn_name} should fall back cleanly"
 
 
 def test_alpha32_set_ops_native_parity(a32_mods) -> None:
@@ -485,3 +479,122 @@ def test_alpha32_default_aux_set_algebra_and_dict_zip_roles(tmp_path) -> None:
         assert m.score_weighted_rows._last_backend == "python_fallback_slower"
         assert m.filter_union_rows(rows[:4], ["OK"], ["ERR"]) == m.filter_union_rows._original(rows[:4], ["OK"], ["ERR"])
         assert m.filter_union_rows._last_backend == "python_fallback_slower"
+
+def test_alpha32_soundness_audit_regressions(tmp_path) -> None:
+    src = '''from __future__ import annotations
+import math
+from hotloop import hotloop
+
+@hotloop(force_native=True)
+def hl_chained_set_sc(xs: list[int], ys: list[int], d: int) -> bool:
+    a = set(xs)
+    b = set(ys)
+    ok = False
+    for _ in range(1):
+        ok = a <= b <= {10 // d}
+    return ok
+
+@hotloop(force_native=True)
+def hl_non_exhaustive_loop(a: int) -> int:
+    tot = 0
+    for _ in range(1):
+        if a > 0:
+            x = 42
+        tot += x
+    return tot
+
+@hotloop(force_native=True)
+def hl_nested_partial_loop(a: int, b: int) -> int:
+    tot = 0
+    for _ in range(1):
+        if a > 0:
+            if b > 0:
+                v = 10
+        else:
+            v = 20
+        tot += v
+    return tot
+
+@hotloop(force_native=True)
+def hl_math_edge_scalar(op: int, x: float, y: float) -> float:
+    acc = 0.0
+    for _ in range(1):
+        if op == 0:
+            acc = math.fmod(x, y)
+        elif op == 1:
+            acc = math.gamma(x)
+        elif op == 2:
+            acc = math.lgamma(x)
+        elif op == 3:
+            acc = math.atanh(x)
+        else:
+            acc = math.erf(x)
+    return acc
+'''
+    def _snip(fn_name: str) -> str:
+        idx = src.index(f"def {fn_name}(")
+        hdr = src.rfind("@hotloop", 0, idx)
+        nxt = src.find("\n@hotloop", idx)
+        return "from __future__ import annotations\nimport math\nfrom hotloop import hotloop\n" + (
+            src[hdr:] if nxt == -1 else src[hdr:nxt]
+        )
+
+    assert not _has_native_def(_snip("hl_non_exhaustive_loop"), "hl_non_exhaustive_loop")
+    assert not _has_native_def(_snip("hl_nested_partial_loop"), "hl_nested_partial_loop")
+    assert _has_native_def(_snip("hl_chained_set_sc"), "hl_chained_set_sc")
+    assert _has_native_def(_snip("hl_math_edge_scalar"), "hl_math_edge_scalar")
+
+    pos_src = _snip("hl_chained_set_sc") + "\n" + _snip("hl_math_edge_scalar").split("from hotloop import hotloop\n", 1)[1]
+    mod_p = tmp_path / "a32_audit_reg.py"
+    mod_p.write_text(pos_src, encoding="utf-8")
+    subprocess.run([sys.executable, "-m", "hotloop.cli", "build", str(mod_p), "--no-verify"], check=True)
+    sp = importlib.util.spec_from_file_location("a32_audit_reg_mod", mod_p)
+    mod = importlib.util.module_from_spec(sp)
+    sys.modules["a32_audit_reg_mod"] = mod
+    assert sp.loader is not None
+    sp.loader.exec_module(mod)
+
+    neg_src = _snip("hl_non_exhaustive_loop") + "\n" + _snip("hl_nested_partial_loop").split("from hotloop import hotloop\n", 1)[1]
+    neg_p = tmp_path / "a32_audit_neg.py"
+    neg_p.write_text(neg_src, encoding="utf-8")
+    sp_n = importlib.util.spec_from_file_location("a32_audit_neg_mod", neg_p)
+    mod_n = importlib.util.module_from_spec(sp_n)
+    sys.modules["a32_audit_neg_mod"] = mod_n
+    assert sp_n.loader is not None
+    sp_n.loader.exec_module(mod_n)
+
+    # Short-circuit chained set comparison
+    assert mod.hl_chained_set_sc([9], [1, 2], 0) is False
+    assert mod.hl_chained_set_sc._last_backend == "native"
+    assert mod.hl_chained_set_sc([2], [1, 2], 5) is False
+    assert mod.hl_chained_set_sc._last_backend == "native"
+    assert mod.hl_chained_set_sc([2], [2], 5) is True
+    assert mod.hl_chained_set_sc._last_backend == "native"
+    with pytest.raises(ZeroDivisionError):
+        mod.hl_chained_set_sc([2], [1, 2], 0)
+
+    # Partial branches cleanly fall back to Python without emitting broken Mojo
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert mod_n.hl_non_exhaustive_loop(1) == 42
+        assert mod_n.hl_non_exhaustive_loop._last_backend != "native"
+        with pytest.raises(UnboundLocalError):
+            mod_n.hl_non_exhaustive_loop(0)
+        with pytest.raises(UnboundLocalError):
+            mod_n.hl_nested_partial_loop(1, 0)
+
+    # Signed zero, OverflowError, and +/-inf domain parity
+    z_fmod = mod.hl_math_edge_scalar(0, -0.0, 2.0)
+    assert z_fmod == 0.0 and math.copysign(1.0, z_fmod) == -1.0
+    assert mod.hl_math_edge_scalar._last_backend == "native"
+    z_atanh = mod.hl_math_edge_scalar(3, -0.0, 0.0)
+    assert z_atanh == 0.0 and math.copysign(1.0, z_atanh) == -1.0
+    z_erf = mod.hl_math_edge_scalar(4, -0.0, 0.0)
+    assert z_erf == 0.0 and math.copysign(1.0, z_erf) == -1.0
+    assert math.isinf(mod.hl_math_edge_scalar(2, float("-inf"), 0.0))
+    with pytest.raises(ValueError):
+        mod.hl_math_edge_scalar(1, float("-inf"), 0.0)
+    with pytest.raises(OverflowError):
+        mod.hl_math_edge_scalar(1, 200.0, 0.0)
+    with pytest.raises(OverflowError):
+        mod.hl_math_edge_scalar(2, 1e308, 0.0)

@@ -7446,6 +7446,7 @@ class MojoASTTranspiler:
             self.tagged_names[name] = tagged
         self.indent_level = 0
         self.scopes: List[Set[str]] = [set()]
+        self._popped_out_of_scope_vars: Set[str] = set()
         self.var_types: Dict[str, str] = {}
         self.has_math = False
         self.ret_mojo_type: str = "Int"
@@ -8301,6 +8302,14 @@ class MojoASTTranspiler:
         finally:
             self._pre_stmt_lines = saved
         return captured, res
+
+    def _pop_block_scope(self) -> None:
+        popped = self.scopes.pop()
+        live = set().union(*self.scopes) if self.scopes else set()
+        for v in popped:
+            if v not in live:
+                self.var_types.pop(v, None)
+                self._popped_out_of_scope_vars.add(v)
 
     @staticmethod
     def _parse_dict_mojo_kv(mojo_t: Optional[str]) -> Optional[Tuple[str, str]]:
@@ -9667,6 +9676,7 @@ class MojoASTTranspiler:
         bounded_exact_slices: Optional[Set[Tuple[int, int]]] = None,
     ) -> Tuple[List[str], str]:
         self.scopes = [set()]
+        self._popped_out_of_scope_vars = set()
         self.var_types.clear()
         self._cur_func_def = func_def
         _, self._cur_func_parents = _opt_analysis.fast_walk_with_parents(func_def)
@@ -16108,7 +16118,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             lines.append(self.visit_stmt(s))
                     finally:
                         self.guarded_ascii_digits -= added_digs
-                    self.scopes.pop()
+                    self._pop_block_scope()
                     self.indent_level -= 2
                     self._restore_bounds(snap)
                     mutated_on_fall = (
@@ -16132,7 +16142,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 lines.extend(self._emit_stmt_block(node.body))
             finally:
                 self.guarded_ascii_digits -= added_digs
-            self.scopes.pop()
+            self._pop_block_scope()
             self.indent_level -= 1
             self._restore_bounds(snap)
             mutated_on_fall = (
@@ -16165,7 +16175,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             lines.append(self.visit_stmt(s))
                     finally:
                         self.guarded_ascii_digits -= el_digs
-                    self.scopes.pop()
+                    self._pop_block_scope()
                     self.indent_level -= 1
                     self._restore_bounds(snap_el)
                     curr_orelse = elif_stmt.orelse
@@ -16174,7 +16184,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     self.indent_level += 1
                     self.scopes.append(set())
                     lines.extend(self._emit_stmt_block(curr_orelse))
-                    self.scopes.pop()
+                    self._pop_block_scope()
                     self.indent_level -= 1
                     break
             self.indent_level -= extra_ind
@@ -16353,7 +16363,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     self.var_types[vn] = pt
                 else:
                     self.var_types.pop(vn, None)
-            self.scopes.pop()
+            self._pop_block_scope()
             self.indent_level -= 1
             self.licm_expr_map = prev_licm
             self._restore_bounds(snap)
@@ -16464,7 +16474,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             lines.append(self.visit_stmt(s))
                     finally:
                         self._loop_broke_vars.pop()
-                    self.scopes.pop()
+                    self._pop_block_scope()
                     self.indent_level -= 1
                     self.licm_expr_map = prev_licm
                     self._restore_bounds(snap)
@@ -16486,7 +16496,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     lines.extend(self._emit_stmt_block(node.body))
                 finally:
                     self._loop_broke_vars.pop()
-                self.scopes.pop()
+                self._pop_block_scope()
                 self.indent_level -= 1
                 self.licm_expr_map = prev_licm
                 self._restore_bounds(snap)
@@ -16574,7 +16584,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     finally:
                         self._loop_broke_vars.pop()
                         self.pinned_unicode_kinds.pop(unswitch_uvar, None)
-                    self.scopes.pop()
+                    self._pop_block_scope()
                     self.indent_level -= 2
                 self.guarded_ascii_digits -= w_digs
                 self.licm_expr_map = prev_licm
@@ -16703,7 +16713,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             finally:
                 self._loop_broke_vars.pop()
                 self.guarded_ascii_digits -= w_digs
-            self.scopes.pop()
+            self._pop_block_scope()
             self.indent_level -= 1
             self.licm_expr_map = prev_licm
             self._restore_bounds(snap)
@@ -16920,7 +16930,15 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 raise ASTTranspileError(f"Unsupported constant type: {type(node.value).__name__}")
 
         elif isinstance(node, ast.Name):
-            return self._resolve_var_name(node.id)
+            rn = self._resolve_var_name(node.id)
+            if (
+                not self._in_restricted_fn
+                and rn in self._popped_out_of_scope_vars
+                and rn not in self.var_types
+                and not any(rn in sc for sc in self.scopes)
+            ):
+                raise ASTTranspileError(f"Variable '{node.id}' may be uninitialized or out of scope")
+            return rn
 
         elif isinstance(node, ast.Subscript):
             if isinstance(node.value, ast.Name) and node.value.id in self.active_ptr_lens:
@@ -17774,28 +17792,43 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         raise ASTTranspileError("Cross-type or mixed set comparison requires Python")
                     if any(not isinstance(m, ast.Name) for m in node.comparators[:-1]):
                         raise ASTTranspileError("Complex chained set comparison requires Python")
-                    s_parts: List[str] = []
-                    self._no_pre_stmt_depth += 1
-                    try:
-                        cur_s = self.visit_expr(node.left)
-                        for op_c, nxt_n in zip(node.ops, node.comparators):
-                            nxt_s = self.visit_expr(nxt_n)
-                            if isinstance(op_c, ast.Eq):
-                                s_parts.append(f"_py_dict_eq({cur_s}, {nxt_s})")
-                            elif isinstance(op_c, ast.NotEq):
-                                s_parts.append(f"(not _py_dict_eq({cur_s}, {nxt_s}))")
-                            elif isinstance(op_c, ast.LtE):
-                                s_parts.append(f"_py_set_issubset({cur_s}, {nxt_s})")
-                            elif isinstance(op_c, ast.Lt):
-                                s_parts.append(f"(len({cur_s}) < len({nxt_s}) and _py_set_issubset({cur_s}, {nxt_s}))")
-                            elif isinstance(op_c, ast.GtE):
-                                s_parts.append(f"_py_set_issubset({nxt_s}, {cur_s})")
-                            else:
-                                s_parts.append(f"(len({nxt_s}) < len({cur_s}) and _py_set_issubset({nxt_s}, {cur_s}))")
-                            cur_s = nxt_s
-                    finally:
-                        self._no_pre_stmt_depth -= 1
-                    return f"({' and '.join(s_parts)})"
+                    pre_left, cur_s = self._capture_pre_stmt(lambda: self.visit_expr(node.left))
+                    pair_items: List[Tuple[List[str], str]] = []
+                    for op_c, nxt_n in zip(node.ops, node.comparators):
+                        nxt_pre, nxt_s = self._capture_pre_stmt(lambda n=nxt_n: self.visit_expr(n))
+                        if isinstance(op_c, ast.Eq):
+                            cond_s = f"_py_dict_eq({cur_s}, {nxt_s})"
+                        elif isinstance(op_c, ast.NotEq):
+                            cond_s = f"(not _py_dict_eq({cur_s}, {nxt_s}))"
+                        elif isinstance(op_c, ast.LtE):
+                            cond_s = f"_py_set_issubset({cur_s}, {nxt_s})"
+                        elif isinstance(op_c, ast.Lt):
+                            cond_s = f"(len({cur_s}) < len({nxt_s}) and _py_set_issubset({cur_s}, {nxt_s}))"
+                        elif isinstance(op_c, ast.GtE):
+                            cond_s = f"_py_set_issubset({nxt_s}, {cur_s})"
+                        else:
+                            cond_s = f"(len({nxt_s}) < len({cur_s}) and _py_set_issubset({nxt_s}, {cur_s}))"
+                        pair_items.append((nxt_pre, cond_s))
+                        cur_s = nxt_s
+                    if not any(pr for pr, _ in pair_items[1:]):
+                        if self._no_pre_stmt_depth > 0 and (pre_left or pair_items[0][0]):
+                            raise ASTTranspileError("Complex chained set comparison requires Python")
+                        self._pre_stmt_lines.extend(pre_left)
+                        self._pre_stmt_lines.extend(pair_items[0][0])
+                        return f"({' and '.join(c for _, c in pair_items)})"
+                    if self._no_pre_stmt_depth > 0:
+                        raise ASTTranspileError("Complex short-circuit chained set comparison requires Python")
+                    self._pre_stmt_lines.extend(pre_left)
+                    self._pre_stmt_lines.extend(pair_items[0][0])
+                    sc_v = self._next_tmp("_sc_set")
+                    ind = self.indent()
+                    self._pre_stmt_lines.append(f"{ind}var {sc_v}: Bool = {pair_items[0][1]}")
+                    for pr_k, cond_k in pair_items[1:]:
+                        self._pre_stmt_lines.append(f"{ind}if {sc_v}:")
+                        for pl in pr_k:
+                            self._pre_stmt_lines.append(f"    {pl}")
+                        self._pre_stmt_lines.append(f"{ind}    {sc_v} = {cond_k}")
+                    return sc_v
 
             if (
                 len(node.ops) == 2
