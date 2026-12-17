@@ -5886,6 +5886,56 @@ def _py_set_to_list[K: KeyElement & Copyable & Deinitable](s: Dict[K, UInt8]) ->
     return out^
 
 @always_inline
+def _py_dict_keys_to_list[K: KeyElement & Copyable & Deinitable, V: Copyable & Deinitable](d: Dict[K, V]) -> List[K]:
+    var out = List[K](capacity=len(d))
+    for k in d.keys():
+        out.append(k.copy())
+    return out^
+
+@always_inline
+def _py_dict_values_to_list[K: KeyElement & Copyable & Deinitable, V: Copyable & Deinitable](d: Dict[K, V]) -> List[V]:
+    var out = List[V](capacity=len(d))
+    for v in d.values():
+        out.append(v.copy())
+    return out^
+
+@always_inline
+def _py_dict_contains_val_int[K: KeyElement & Copyable & Deinitable](d: Dict[K, Int], v: Int) -> Bool:
+    for item in d.values():
+        if item == v:
+            return True
+    return False
+
+@always_inline
+def _py_dict_contains_val_float_of_int[K: KeyElement & Copyable & Deinitable](d: Dict[K, Int], v: Float64) -> Bool:
+    if not math.isfinite(v) or math.trunc(v) != v or v < -9223372036854775808.0 or v > 9223372036854774784.0:
+        return False
+    return _py_dict_contains_val_int(d, Int(v))
+
+@always_inline
+def _py_dict_contains_val_float[K: KeyElement & Copyable & Deinitable](d: Dict[K, Float64], v: Float64) raises -> Bool:
+    if v != v:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: NaN identity check requires Python")
+    for item in d.values():
+        if item == v:
+            return True
+    return False
+
+@always_inline
+def _py_dict_contains_val_bool[K: KeyElement & Copyable & Deinitable](d: Dict[K, Bool], v: Int) -> Bool:
+    for item in d.values():
+        if (1 if item else 0) == v:
+            return True
+    return False
+
+@always_inline
+def _py_dict_contains_val_str[K: KeyElement & Copyable & Deinitable](d: Dict[K, String], v: String) -> Bool:
+    for item in d.values():
+        if item == v:
+            return True
+    return False
+
+@always_inline
 def _py_set_union[K: KeyElement & Copyable & Deinitable](a: Dict[K, UInt8], b: Dict[K, UInt8]) -> Dict[K, UInt8]:
     var out = a.copy()
     for e in b.keys():
@@ -6837,6 +6887,17 @@ def _is_ro_seq_iter_consumer(
     consumer = parent_map.get(id(iter_expr))
     if isinstance(consumer, (ast.For, ast.comprehension)) and consumer.iter is iter_expr:
         return True
+    if (
+        isinstance(consumer, ast.Call)
+        and isinstance(consumer.func, ast.Attribute)
+        and isinstance(consumer.func.value, ast.Name)
+        and consumer.func.value.id == "dict"
+        and consumer.func.attr == "fromkeys"
+        and len(consumer.args) == 2
+        and consumer.args[0] is iter_expr
+        and not consumer.keywords
+    ):
+        return True
     if isinstance(consumer, ast.Call) and isinstance(consumer.func, ast.Name):
         cid = consumer.func.id
         if cid in ("any", "all") and len(consumer.args) == 1 and consumer.args[0] is iter_expr and not consumer.keywords:
@@ -7166,6 +7227,17 @@ def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> boo
                         continue
                 if parent.func.id == "zip" and any(a is node for a in parent.args) and _is_ro_iter_consumer(parent):
                     continue
+            if (
+                isinstance(parent, ast.Call)
+                and isinstance(parent.func, ast.Attribute)
+                and isinstance(parent.func.value, ast.Name)
+                and parent.func.value.id == "dict"
+                and parent.func.attr == "fromkeys"
+                and len(parent.args) == 2
+                and parent.args[0] is node
+                and not parent.keywords
+            ):
+                continue
             if (
                 isinstance(parent, ast.Call)
                 and isinstance(parent.func, ast.Attribute)
@@ -9059,6 +9131,10 @@ class MojoASTTranspiler:
                         return "List[String]"
                     if st == "Set[Int]":
                         return "List[Int]"
+                    d_s = self._analyze_dict_iter(a0)
+                    if d_s is not None and d_s[3] != "UInt8" and d_s[0] in ("keys", "values"):
+                        el_d = d_s[2] if d_s[0] == "keys" else d_s[3]
+                        return f"List[{el_d}]"
                     return st
                 if fn_id in self.return_origins and self.return_origins[fn_id].fn.returns is not None:
                     rnode = self.return_origins[fn_id].fn.returns
@@ -9068,6 +9144,17 @@ class MojoASTTranspiler:
                             return lt[1]
                     return parse_type_annotation(rnode)[1]
             elif isinstance(node.func, ast.Attribute):
+                if (
+                    isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "dict"
+                    and node.func.attr == "fromkeys"
+                    and not node.keywords
+                    and len(node.args) == 2
+                ):
+                    fk_kv = self._infer_dict_fromkeys_kv(node.args[0], node.args[1])
+                    if fk_kv is not None:
+                        return f"Dict[{fk_kv[0]}, {fk_kv[1]}]"
+                    return None
                 if isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
                     if node.func.attr in ("isnan", "isinf", "isfinite"):
                         return "Bool"
@@ -9310,39 +9397,62 @@ class MojoASTTranspiler:
             hoist_lines.append(f"{ind}var {nm}: {unified} = {zero_val}")
         return hoist_lines
 
+    def _infer_dict_fromkeys_kv(self, seq_n: ast.expr, val_n: ast.expr) -> Optional[Tuple[str, str]]:
+        """Infer `(K, V)` for typed `dict.fromkeys(seq, val)`, returning None for unsafe/untyped keys."""
+        if self._expr_mixes_numeric_types(val_n):
+            return None
+        kt = self._normalize_list_elem_type(self._iter_elem_mojo_type(seq_n, self._infer_expr_mojo_type(seq_n)))
+        vt = self._normalize_list_elem_type(self._infer_expr_mojo_type(val_n))
+        if kt in ("Int", "String") and vt in ("Int", "Float64", "Bool", "String"):
+            return kt, vt
+        return None
+
     def _as_dict_zip_comp(self, node: ast.Call) -> Optional[ast.DictComp]:
-        """Lower pure `dict(zip(ks, vs))` (with optional `strict=`) to an equivalent DictComp."""
+        """Lower pure `dict(zip(ks, vs))` or `dict((k, v) for ...)` / `dict([(k, v) for ...])` to a DictComp."""
         if (
             isinstance(node.func, ast.Name)
             and node.func.id == "dict"
             and not node.keywords
             and len(node.args) == 1
-            and isinstance(zcall := node.args[0], ast.Call)
-            and isinstance(zcall.func, ast.Name)
-            and zcall.func.id == "zip"
-            and len(zcall.args) == 2
-            and all(kw.arg == "strict" for kw in zcall.keywords)
         ):
-            k_id = "__hl_dzk"
-            v_id = "__hl_dzv"
-            return ast.DictComp(
-                key=ast.Name(id=k_id, ctx=ast.Load()),
-                value=ast.Name(id=v_id, ctx=ast.Load()),
-                generators=[
-                    ast.comprehension(
-                        target=ast.Tuple(
-                            elts=[
-                                ast.Name(id=k_id, ctx=ast.Store()),
-                                ast.Name(id=v_id, ctx=ast.Store()),
-                            ],
-                            ctx=ast.Store(),
-                        ),
-                        iter=zcall,
-                        ifs=[],
-                        is_async=0,
-                    )
-                ],
-            )
+            a0 = node.args[0]
+            if (
+                isinstance(a0, ast.Call)
+                and isinstance(a0.func, ast.Name)
+                and a0.func.id == "zip"
+                and len(a0.args) == 2
+                and all(kw.arg == "strict" for kw in a0.keywords)
+            ):
+                k_id = "__hl_dzk"
+                v_id = "__hl_dzv"
+                return ast.DictComp(
+                    key=ast.Name(id=k_id, ctx=ast.Load()),
+                    value=ast.Name(id=v_id, ctx=ast.Load()),
+                    generators=[
+                        ast.comprehension(
+                            target=ast.Tuple(
+                                elts=[
+                                    ast.Name(id=k_id, ctx=ast.Store()),
+                                    ast.Name(id=v_id, ctx=ast.Store()),
+                                ],
+                                ctx=ast.Store(),
+                            ),
+                            iter=a0,
+                            ifs=[],
+                            is_async=0,
+                        )
+                    ],
+                )
+            if (
+                isinstance(a0, (ast.GeneratorExp, ast.ListComp))
+                and isinstance(a0.elt, (ast.Tuple, ast.List))
+                and len(a0.elt.elts) == 2
+            ):
+                return ast.DictComp(
+                    key=a0.elt.elts[0],
+                    value=a0.elt.elts[1],
+                    generators=a0.generators,
+                )
         return None
 
     def _emit_set_arg_expr(self, arg_n: ast.expr, sk_k: str, err_msg: str) -> str:
@@ -17845,6 +17955,44 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     kc = self._coerce_dict_key(lhs_n, _d_in_iter[2], own=False)
                     rhs_code = self.visit_expr(_d_in_iter[1])
                     return _wrap_in_res(f"({kc} in {rhs_code})")
+                if _d_in_iter is not None and _d_in_iter[0] == "values":
+                    val_mj = _d_in_iter[3]
+                    lhs_code = self.visit_expr(lhs_n)
+                    d_rhs_code = self.visit_expr(_d_in_iter[1])
+                    if val_mj == "Int":
+                        if lhs_t == "Int":
+                            return _wrap_in_res(f"_py_dict_contains_val_int({d_rhs_code}, {lhs_code})")
+                        if lhs_t == "Bool":
+                            return _wrap_in_res(f"_py_dict_contains_val_int({d_rhs_code}, (1 if {lhs_code} else 0))")
+                        if lhs_t == "Float64":
+                            return _wrap_in_res(f"_py_dict_contains_val_float_of_int({d_rhs_code}, {lhs_code})")
+                        raise ASTTranspileError("Incompatible membership operand for dict[*, int].values()")
+                    if val_mj == "Float64":
+                        if lhs_t == "Float64":
+                            v_c = lhs_code
+                        elif lhs_t == "Bool":
+                            v_c = f"(1.0 if {lhs_code} else 0.0)"
+                        elif lhs_t == "Int":
+                            ind_v = self.indent()
+                            iv_t = self._next_tmp("_inv_iv")
+                            self._pre_stmt_lines.append(f"{ind_v}var {iv_t}: Int = {lhs_code}")
+                            self._pre_stmt_lines.append(f"{ind_v}if {iv_t} > 9007199254740992 or {iv_t} < -9007199254740992:")
+                            self._pre_stmt_lines.append(f'{ind_v}    _ = _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: large int float equality requires Python")')
+                            v_c = f"Float64({iv_t})"
+                        else:
+                            raise ASTTranspileError("Incompatible membership operand for dict[*, float].values()")
+                        return _wrap_in_res(f"_py_dict_contains_val_float({d_rhs_code}, {v_c})")
+                    if val_mj == "Bool":
+                        if lhs_t not in ("Int", "Bool"):
+                            raise ASTTranspileError("Incompatible membership operand for dict[*, bool].values()")
+                        v_c = f"(1 if {lhs_code} else 0)" if lhs_t == "Bool" else lhs_code
+                        return _wrap_in_res(f"_py_dict_contains_val_bool({d_rhs_code}, {v_c})")
+                    if val_mj == "String":
+                        if lhs_t not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                            raise ASTTranspileError("Incompatible membership operand for dict[*, str].values()")
+                        v_c = f"String({lhs_code})" if lhs_t == "Codepoint" else (f"{lhs_code}.to_string()" if lhs_t in ("_PyStr", "_ByteSpan", "_StrView") else lhs_code)
+                        return _wrap_in_res(f"_py_dict_contains_val_str({d_rhs_code}, {v_c})")
+                    raise ASTTranspileError(f"Unsupported dict value type '{val_mj}' in values() membership test")
 
                 # 4. Typed list / active ptr buffer containment: v in xs
                 rhs_name = self._resolve_var_name(rhs_n.id) if isinstance(rhs_n, ast.Name) else None
@@ -18445,6 +18593,19 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         if src_t in ("String", "_PyStr", "_ByteSpan", "_StrView"):
                             s_sl = self._emit_utf8_slice_expr(src_n)
                             return f"_py_sorted_utf8({s_sl}, {rev_expr})"
+                        _d_sr = self._analyze_dict_iter(src_n)
+                        if _d_sr is not None and _d_sr[3] != "UInt8" and _d_sr[0] in ("keys", "values"):
+                            _d_ex = self.visit_expr(_d_sr[1])
+                            _el_dt = _d_sr[2] if _d_sr[0] == "keys" else _d_sr[3]
+                            _ext_fn = "_py_dict_keys_to_list" if _d_sr[0] == "keys" else "_py_dict_values_to_list"
+                            _srt_fn = {
+                                "Int": "_py_sorted_int",
+                                "Float64": "_py_sorted_float",
+                                "Bool": "_py_sorted_bool",
+                                "String": "_py_sorted_str",
+                            }.get(_el_dt)
+                            if _srt_fn is not None:
+                                return f"{_srt_fn}({_ext_fn}({_d_ex}), {rev_expr})"
                         src_c = self.visit_expr(src_n)
                         if src_t == "List[Int]":
                             return f"_py_sorted_int({src_c}, {rev_expr})"
@@ -18489,6 +18650,12 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                             f"{ind}for {_sk_c} in {s_sl}.codepoints():",
                             f"{ind}    {arr_v}.append(String({_sk_c}))",
                         ])
+                    elif (_d_sr := self._analyze_dict_iter(src_n)) is not None and _d_sr[3] != "UInt8" and _d_sr[0] in ("keys", "values"):
+                        elem_t = _d_sr[2] if _d_sr[0] == "keys" else _d_sr[3]
+                        out_mt = f"List[{elem_t}]"
+                        _d_ex = self.visit_expr(_d_sr[1])
+                        _ext_fn = "_py_dict_keys_to_list" if _d_sr[0] == "keys" else "_py_dict_values_to_list"
+                        self._pre_stmt_lines.append(f"{ind}var {arr_v} = {_ext_fn}({_d_ex})")
                     else:
                         src_c = self.visit_expr(src_n)
                         if src_t == "List[Int]":
@@ -18562,21 +18729,29 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 if fn_name == "dict":
                     dz_comp = self._as_dict_zip_comp(node)
                     if dz_comp is not None:
+                        for sub_c in _opt_analysis.fast_walk(dz_comp):
+                            if (
+                                isinstance(sub_c, ast.Constant)
+                                and isinstance(sub_c.value, str)
+                                and any(0xD800 <= ord(ch_s) <= 0xDFFF for ch_s in sub_c.value)
+                            ):
+                                raise ASTTranspileError("Lone surrogate in dict() comprehension requires Python fallback")
                         dt = self._infer_expr_mojo_type(dz_comp)
                         if dt and self._parse_dict_mojo_kv(dt) is not None:
-                            k_v = self._next_tmp("_dzk")
-                            v_v = self._next_tmp("_dzv")
-                            dz_comp.key = ast.Name(id=k_v, ctx=ast.Load())
-                            dz_comp.value = ast.Name(id=v_v, ctx=ast.Load())
-                            dz_comp.generators[0].target = ast.Tuple(
-                                elts=[
-                                    ast.Name(id=k_v, ctx=ast.Store()),
-                                    ast.Name(id=v_v, ctx=ast.Store()),
-                                ],
-                                ctx=ast.Store(),
-                            )
+                            if isinstance(node.args[0], ast.Call):
+                                k_v = self._next_tmp("_dzk")
+                                v_v = self._next_tmp("_dzv")
+                                dz_comp.key = ast.Name(id=k_v, ctx=ast.Load())
+                                dz_comp.value = ast.Name(id=v_v, ctx=ast.Load())
+                                dz_comp.generators[0].target = ast.Tuple(
+                                    elts=[
+                                        ast.Name(id=k_v, ctx=ast.Store()),
+                                        ast.Name(id=v_v, ctx=ast.Store()),
+                                    ],
+                                    ctx=ast.Store(),
+                                )
                             return self._emit_iter_lowered("dictcomp", dz_comp.generators, dz_comp.key, acc_type=dt, val_node=dz_comp.value)
-                    raise ASTTranspileError("dict() call outside dict(zip(ks, vs)) requires Python")
+                    raise ASTTranspileError("dict() call outside dict(zip(ks, vs)) or dict((k, v) for ...) requires Python")
                 if fn_name == "set":
                     if node.keywords or len(node.args) != 1:
                         raise ASTTranspileError("set() call outside annotation requires 1 positional iterable argument")
@@ -18818,6 +18993,54 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         rnm = self._resolve_var_name(node.func.value.id)
                         if rnm in self.param_names:
                             raise ASTTranspileError(f"In-place .{attr_nm}() on parameter requires Python execution")
+
+                if (
+                    isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "dict"
+                    and node.func.attr == "fromkeys"
+                ):
+                    if node.keywords or len(node.args) != 2 or self._no_pre_stmt_depth > 0:
+                        raise ASTTranspileError("dict.fromkeys() requires 2 positional typed arguments in statement context")
+                    for sub_c in _opt_analysis.fast_walk(node):
+                        if (
+                            isinstance(sub_c, ast.Constant)
+                            and isinstance(sub_c.value, str)
+                            and any(0xD800 <= ord(ch_s) <= 0xDFFF for ch_s in sub_c.value)
+                        ):
+                            raise ASTTranspileError("Lone surrogate in dict.fromkeys() requires Python fallback")
+                    seq_fk, val_fk = node.args[0], node.args[1]
+                    fk_kv = self._infer_dict_fromkeys_kv(seq_fk, val_fk)
+                    if fk_kv is None:
+                        raise ASTTranspileError("Unsupported dict.fromkeys() key/value types")
+                    fk_kt, fk_vt = fk_kv
+                    ind_fk = self.indent()
+                    fk_v_raw = self.visit_expr(val_fk)
+                    fk_v_mt = self._infer_expr_mojo_type(val_fk)
+                    fk_v_c = self._coerce_typed_val(fk_v_raw, fk_v_mt, fk_vt)
+                    if fk_v_raw in self._owned_tmps and fk_v_c == fk_v_raw:
+                        fk_v_bind = f"{fk_v_c}^"
+                    elif fk_vt == "String" and isinstance(val_fk, ast.Name) and fk_v_mt == "String":
+                        fk_v_bind = f"{fk_v_c}.copy()"
+                    else:
+                        fk_v_bind = fk_v_c
+                    fk_val_tmp = self._next_tmp("_fkval")
+                    self._pre_stmt_lines.append(f"{ind_fk}var {fk_val_tmp}: {fk_vt} = {fk_v_bind}")
+                    self.var_types[fk_val_tmp] = fk_vt
+                    self.scopes[-1].add(fk_val_tmp)
+                    fk_k_tmp = self._next_tmp("_fkk")
+                    comp_fk = ast.comprehension(
+                        target=ast.Name(id=fk_k_tmp, ctx=ast.Store()),
+                        iter=seq_fk,
+                        ifs=[],
+                        is_async=0,
+                    )
+                    return self._emit_iter_lowered(
+                        "dictcomp",
+                        [comp_fk],
+                        ast.Name(id=fk_k_tmp, ctx=ast.Load()),
+                        acc_type=f"Dict[{fk_kt}, {fk_vt}]",
+                        val_node=ast.Name(id=fk_val_tmp, ctx=ast.Load()),
+                    )
 
                 if node.func.attr == "append":
                     _reject_param_mutation("append")
