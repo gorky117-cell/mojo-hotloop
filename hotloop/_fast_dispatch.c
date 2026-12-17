@@ -105,7 +105,6 @@ typedef struct {
     Py_ssize_t min_buf_len;
     Py_ssize_t min_list_len;
     Py_ssize_t min_ret_str_len;
-    uint64_t aux_coll_mask;
     Py_ssize_t call_count_fallback;
     PyObject **guard_bdicts;
     PyObject **guard_funcs;
@@ -144,6 +143,7 @@ typedef struct {
     PyObject *stale_checker;
     PyObject *buf_validator;
     PyObject *prep_helper;
+    uint64_t aux_coll_mask;
 } HotloopDispatcherObject;
 
 static int g_dict_wid = -1;
@@ -1036,7 +1036,10 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
             return out;
         }
         if (HL_LIKELY(data != NULL)) {
-            int use_avx2 = -1;
+            int use_avx2 = 0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+            use_avx2 = g_hl_avx2_hw && !hl_env_no_avx2_disabled();
+#endif
             if (kind == PyUnicode_4BYTE_KIND) {
                 const Py_UCS4 *base = (const Py_UCS4 *)data;
                 Py_ssize_t w4 = -1;
@@ -1065,12 +1068,7 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
                             uint32_t acc = 0;
                             Py_ssize_t hit4 = -1;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                            if (len >= 16) {
-                                if (HL_UNLIKELY(use_avx2 < 0)) {
-                                    use_avx2 = g_hl_avx2_hw && !hl_env_no_avx2_disabled();
-                                }
-                            }
-                            if (use_avx2 > 0 && len >= 16) {
+                            if (use_avx2 && len >= 16) {
                                 hit4 = hl_scan_u4_avx2(p, len, &acc);
                             } else
 #endif
@@ -1114,12 +1112,7 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
                                         ? (Py_UCS1 *)(((PyASCIIObject *)sub) + 1)
                                         : (Py_UCS1 *)(((PyCompactUnicodeObject *)sub) + 1);
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                                    if (len >= 32) {
-                                        if (HL_UNLIKELY(use_avx2 < 0)) {
-                                            use_avx2 = g_hl_avx2_hw && !hl_env_no_avx2_disabled();
-                                        }
-                                    }
-                                    if (use_avx2 > 0 && len >= 32) {
+                                    if (use_avx2 && len >= 32) {
                                         hl_narrow_u4_to_u1_avx2(dst, p, len);
                                     } else
 #endif
@@ -1134,12 +1127,7 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
                                 if (sub) {
                                     Py_UCS2 *dst = (Py_UCS2 *)(((PyCompactUnicodeObject *)sub) + 1);
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                                    if (len >= 16) {
-                                        if (HL_UNLIKELY(use_avx2 < 0)) {
-                                            use_avx2 = g_hl_avx2_hw && !hl_env_no_avx2_disabled();
-                                        }
-                                    }
-                                    if (use_avx2 > 0 && len >= 16) {
+                                    if (use_avx2 && len >= 16) {
                                         hl_narrow_u4_to_u2_avx2(dst, p, len);
                                     } else
 #endif
@@ -1189,12 +1177,7 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
                             uint32_t acc = 0;
                             Py_ssize_t hit2 = -1;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                            if (len >= 32) {
-                                if (HL_UNLIKELY(use_avx2 < 0)) {
-                                    use_avx2 = g_hl_avx2_hw && !hl_env_no_avx2_disabled();
-                                }
-                            }
-                            if (use_avx2 > 0 && len >= 32) {
+                            if (use_avx2 && len >= 32) {
                                 hit2 = hl_scan_u2_avx2(p, len, &acc);
                             } else
 #endif
@@ -1238,12 +1221,7 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
                                         ? (Py_UCS1 *)(((PyASCIIObject *)sub) + 1)
                                         : (Py_UCS1 *)(((PyCompactUnicodeObject *)sub) + 1);
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                                    if (len >= 32) {
-                                        if (HL_UNLIKELY(use_avx2 < 0)) {
-                                            use_avx2 = g_hl_avx2_hw && !hl_env_no_avx2_disabled();
-                                        }
-                                    }
-                                    if (use_avx2 > 0 && len >= 32) {
+                                    if (use_avx2 && len >= 32) {
                                         hl_narrow_u2_to_u1_avx2(dst, p, len);
                                     } else
 #endif
@@ -1292,12 +1270,7 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
                             const Py_UCS1 *p = base + raw_s;
                             Py_ssize_t hit1 = -1;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                            if (len >= 64) {
-                                if (HL_UNLIKELY(use_avx2 < 0)) {
-                                    use_avx2 = g_hl_avx2_hw && !hl_env_no_avx2_disabled();
-                                }
-                            }
-                            if (use_avx2 > 0 && len >= 64) {
+                            if (use_avx2 && len >= 64) {
                                 hit1 = hl_scan_u1_nonascii_avx2(p, len);
                             } else
 #endif
@@ -1878,6 +1851,8 @@ hl_dispatch_check_coll(
     int needs_slower = 0;
     Py_ssize_t max_u = -1;
     int check_ret_list = d->returns_list_str;
+    uint64_t aux_m = d->aux_coll_mask;
+    Py_ssize_t min_ll = d->min_list_len;
     if (HL_UNLIKELY(check_ret_list && d->min_ret_str_len < 0)) {
         is_forced = hl_compute_is_forced(d);
         if (!is_forced) {
@@ -1902,10 +1877,14 @@ hl_dispatch_check_coll(
             }
             continue;
         }
-        int is_aux = (i < 64) && (((d->aux_coll_mask >> i) & 1ULL) != 0);
-        Py_ssize_t req_list = is_aux ? 1 : d->min_list_len;
-        if (HL_LIKELY(vt == &PyList_Type && PyList_GET_SIZE(args[i]) >= req_list)) {
-            continue;
+        if (HL_LIKELY(vt == &PyList_Type)) {
+            Py_ssize_t req_list = min_ll;
+            if (HL_UNLIKELY(aux_m != 0 && i < 64 && (((aux_m >> i) & 1ULL) != 0))) {
+                req_list = 1;
+            }
+            if (HL_LIKELY(PyList_GET_SIZE(args[i]) >= req_list)) {
+                continue;
+            }
         }
         int handled = 0;
         PyObject *slow_ret = hl_check_nonscalar_slow(d, args, nargs, i, &is_forced, &needs_slower, &handled);

@@ -628,96 +628,6 @@ def _pywrap_accumulate_haversine_distance(_hotloop_origin_context: PythonObject,
     var _res = _hotloop_origin_result[0]
     return PythonObject(_res)
 
-@no_inline
-def _fc_list_accumulate_haversine_distance(
-    pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
-    ctx_obj: PyObjectPtr,
-    args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
-    types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
-) raises -> PyObjectPtr:
-    var _fc_tp_float_tp = types_ptr[unsafe_offset=1]
-    var _fc_tp_list_tp = types_ptr[unsafe_offset=4]
-    var _bx_st_lats = stack_allocation[256, Float64]()
-    var _bx_hp_lats = List[Float64]()
-    var _bx_len_lats: Int = 0
-    var _bx_ptr_lats = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=0], _fc_tp_list_tp, _fc_tp_float_tp, _bx_st_lats.unsafe_origin_cast[MutAnyOrigin](), 256, _bx_hp_lats, _bx_len_lats)
-    var _bx_st_lons = stack_allocation[256, Float64]()
-    var _bx_hp_lons = List[Float64]()
-    var _bx_len_lons: Int = 0
-    var _bx_ptr_lons = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=1], _fc_tp_list_tp, _fc_tp_float_tp, _bx_st_lons.unsafe_origin_cast[MutAnyOrigin](), 256, _bx_hp_lons, _bx_len_lons)
-    var _bx_res = _ptr_accumulate_haversine_distance(_bx_ptr_lats, _bx_len_lats, False, _bx_ptr_lons, _bx_len_lons, False, types_ptr[unsafe_offset=14])
-    _ = _bx_hp_lats
-    _ = _bx_hp_lons
-    if _bx_res[1] == -2:
-        var _cp = pool_ptr[unsafe_offset=_bx_res[2]]
-        _capi_incref(_cp)
-        return _cp
-    var _res = _bx_res[0]
-    var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)
-    if not _fp:
-        external_call["PyErr_Clear", NoneType]()
-        raise Error("MemoryError")
-    return _fp
-
-@no_inline
-def _fc_mx_accumulate_haversine_distance(
-    pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
-    ctx_obj: PyObjectPtr,
-    args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
-    types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
-    _plen_lats: Int,
-    _pstride_lats: Int,
-    _pnp_lats: Bool,
-    mut _pb_lats: _PyCBuffer,
-    _plen_lons: Int,
-    _pstride_lons: Int,
-    _pnp_lons: Bool,
-    mut _pb_lons: _PyCBuffer,
-) raises -> PyObjectPtr:
-    var _fc_tp_float_tp = types_ptr[unsafe_offset=1]
-    var _fc_tp_list_tp = types_ptr[unsafe_offset=4]
-    var _mx_st_lats = stack_allocation[256, Float64]()
-    var _mx_hp_lats = List[Float64]()
-    var _mx_dum_lats: Float64 = 0.0
-    var _mx_len_lats: Int = _plen_lats
-    var _mx_ptr_lats: UnsafePointer[Float64, ImmUntrackedOrigin]
-    if _plen_lats == 0:
-        _mx_ptr_lats = Pointer(to=_mx_dum_lats).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
-    elif _plen_lats > 0:
-        _mx_ptr_lats = Pointer(to=_pb_lats.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
-    else:
-        var _mx_ub_lats = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=0], _fc_tp_list_tp, _fc_tp_float_tp, _mx_st_lats.unsafe_origin_cast[MutAnyOrigin](), 256, _mx_hp_lats, _mx_len_lats)
-        _mx_ptr_lats = _mx_ub_lats.unsafe_origin_cast[ImmUntrackedOrigin]()
-    var _mx_st_lons = stack_allocation[256, Float64]()
-    var _mx_hp_lons = List[Float64]()
-    var _mx_dum_lons: Float64 = 0.0
-    var _mx_len_lons: Int = _plen_lons
-    var _mx_ptr_lons: UnsafePointer[Float64, ImmUntrackedOrigin]
-    if _plen_lons == 0:
-        _mx_ptr_lons = Pointer(to=_mx_dum_lons).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
-    elif _plen_lons > 0:
-        _mx_ptr_lons = Pointer(to=_pb_lons.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
-    else:
-        var _mx_ub_lons = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=1], _fc_tp_list_tp, _fc_tp_float_tp, _mx_st_lons.unsafe_origin_cast[MutAnyOrigin](), 256, _mx_hp_lons, _mx_len_lons)
-        _mx_ptr_lons = _mx_ub_lons.unsafe_origin_cast[ImmUntrackedOrigin]()
-    var _ptr_res: Tuple[Float64, Int, Int, Bool]
-    if _pstride_lats == 1 and _pstride_lons == 1:
-        _ptr_res = _ptr_accumulate_haversine_distance(_mx_ptr_lats, _mx_len_lats, _pnp_lats, _mx_ptr_lons, _mx_len_lons, _pnp_lons, types_ptr[unsafe_offset=14])
-    else:
-        _ptr_res = _sptr_accumulate_haversine_distance(_mx_ptr_lats, _mx_len_lats, _pstride_lats, _pnp_lats, _mx_ptr_lons, _mx_len_lons, _pstride_lons, _pnp_lons, types_ptr[unsafe_offset=14])
-    _ = _mx_hp_lats
-    _ = _mx_hp_lons
-    if _ptr_res[1] == -2:
-        var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]
-        _capi_incref(_cp)
-        return _cp
-    var _res = _ptr_res[0]
-    var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)
-    if not _fp:
-        external_call["PyErr_Clear", NoneType]()
-        raise Error("MemoryError")
-    return _fp
-
 def _fc_accumulate_haversine_distance(
     pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
     ctx_obj: PyObjectPtr,
@@ -727,12 +637,33 @@ def _fc_accumulate_haversine_distance(
     err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
 ) abi("C") -> PyObjectPtr:
     try:
+        var _fc_tp_float_tp = types_ptr[unsafe_offset=1]
         var _fc_tp_list_tp = types_ptr[unsafe_offset=4]
         var _fc_tp_array_tp = types_ptr[unsafe_offset=5]
         var _fc_tp_mv_tp = types_ptr[unsafe_offset=6]
         var _fc_tp_ndarray_tp = types_ptr[unsafe_offset=7]
         if _raw_ob_type_addr(args_ptr[unsafe_offset=0]) == _fc_tp_list_tp and _raw_ob_type_addr(args_ptr[unsafe_offset=1]) == _fc_tp_list_tp:
-            return _fc_list_accumulate_haversine_distance(pool_ptr, ctx_obj, args_ptr, types_ptr)
+            var _bx_st_lats = stack_allocation[256, Float64]()
+            var _bx_hp_lats = List[Float64]()
+            var _bx_len_lats: Int = 0
+            var _bx_ptr_lats = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=0], _fc_tp_list_tp, _fc_tp_float_tp, _bx_st_lats.unsafe_origin_cast[MutAnyOrigin](), 256, _bx_hp_lats, _bx_len_lats)
+            var _bx_st_lons = stack_allocation[256, Float64]()
+            var _bx_hp_lons = List[Float64]()
+            var _bx_len_lons: Int = 0
+            var _bx_ptr_lons = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=1], _fc_tp_list_tp, _fc_tp_float_tp, _bx_st_lons.unsafe_origin_cast[MutAnyOrigin](), 256, _bx_hp_lons, _bx_len_lons)
+            var _bx_res = _ptr_accumulate_haversine_distance(_bx_ptr_lats, _bx_len_lats, False, _bx_ptr_lons, _bx_len_lons, False, types_ptr[unsafe_offset=14])
+            _ = _bx_hp_lats
+            _ = _bx_hp_lons
+            if _bx_res[1] == -2:
+                var _cp = pool_ptr[unsafe_offset=_bx_res[2]]
+                _capi_incref(_cp)
+                return _cp
+            var _res = _bx_res[0]
+            var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)
+            if not _fp:
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("MemoryError")
+            return _fp
         var _pb_lats = _PyCBuffer()
         var _plen_lats: Int = -1
         var _pstride_lats: Int = 1
@@ -765,7 +696,47 @@ def _fc_accumulate_haversine_distance(
                     raise Error("MemoryError")
                 return _fp
             elif _plen_lats >= -1 and _plen_lons >= -1:
-                return _fc_mx_accumulate_haversine_distance(pool_ptr, ctx_obj, args_ptr, types_ptr, _plen_lats, _pstride_lats, _pnp_lats, _pb_lats, _plen_lons, _pstride_lons, _pnp_lons, _pb_lons)
+                var _mx_st_lats = stack_allocation[256, Float64]()
+                var _mx_hp_lats = List[Float64]()
+                var _mx_dum_lats: Float64 = 0.0
+                var _mx_len_lats: Int = _plen_lats
+                var _mx_ptr_lats: UnsafePointer[Float64, ImmUntrackedOrigin]
+                if _plen_lats == 0:
+                    _mx_ptr_lats = Pointer(to=_mx_dum_lats).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
+                elif _plen_lats > 0:
+                    _mx_ptr_lats = Pointer(to=_pb_lats.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
+                else:
+                    var _mx_ub_lats = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=0], _fc_tp_list_tp, _fc_tp_float_tp, _mx_st_lats.unsafe_origin_cast[MutAnyOrigin](), 256, _mx_hp_lats, _mx_len_lats)
+                    _mx_ptr_lats = _mx_ub_lats.unsafe_origin_cast[ImmUntrackedOrigin]()
+                var _mx_st_lons = stack_allocation[256, Float64]()
+                var _mx_hp_lons = List[Float64]()
+                var _mx_dum_lons: Float64 = 0.0
+                var _mx_len_lons: Int = _plen_lons
+                var _mx_ptr_lons: UnsafePointer[Float64, ImmUntrackedOrigin]
+                if _plen_lons == 0:
+                    _mx_ptr_lons = Pointer(to=_mx_dum_lons).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
+                elif _plen_lons > 0:
+                    _mx_ptr_lons = Pointer(to=_pb_lons.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]
+                else:
+                    var _mx_ub_lons = _capi_unbox_float_buf_ptr(args_ptr[unsafe_offset=1], _fc_tp_list_tp, _fc_tp_float_tp, _mx_st_lons.unsafe_origin_cast[MutAnyOrigin](), 256, _mx_hp_lons, _mx_len_lons)
+                    _mx_ptr_lons = _mx_ub_lons.unsafe_origin_cast[ImmUntrackedOrigin]()
+                var _ptr_res: Tuple[Float64, Int, Int, Bool]
+                if _pstride_lats == 1 and _pstride_lons == 1:
+                    _ptr_res = _ptr_accumulate_haversine_distance(_mx_ptr_lats, _mx_len_lats, _pnp_lats, _mx_ptr_lons, _mx_len_lons, _pnp_lons, types_ptr[unsafe_offset=14])
+                else:
+                    _ptr_res = _sptr_accumulate_haversine_distance(_mx_ptr_lats, _mx_len_lats, _pstride_lats, _pnp_lats, _mx_ptr_lons, _mx_len_lons, _pstride_lons, _pnp_lons, types_ptr[unsafe_offset=14])
+                _ = _mx_hp_lats
+                _ = _mx_hp_lons
+                if _ptr_res[1] == -2:
+                    var _cp = pool_ptr[unsafe_offset=_ptr_res[2]]
+                    _capi_incref(_cp)
+                    return _cp
+                var _res = _ptr_res[0]
+                var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_res)
+                if not _fp:
+                    external_call["PyErr_Clear", NoneType]()
+                    raise Error("MemoryError")
+                return _fp
             elif (_plen_lats == -2 and (_raw_ob_type_addr(args_ptr[unsafe_offset=0]) == _fc_tp_array_tp or _raw_ob_type_addr(args_ptr[unsafe_offset=0]) == _fc_tp_mv_tp or (_fc_tp_ndarray_tp != 0 and _raw_ob_type_addr(args_ptr[unsafe_offset=0]) == _fc_tp_ndarray_tp))) or (_plen_lons == -2 and (_raw_ob_type_addr(args_ptr[unsafe_offset=1]) == _fc_tp_array_tp or _raw_ob_type_addr(args_ptr[unsafe_offset=1]) == _fc_tp_mv_tp or (_fc_tp_ndarray_tp != 0 and _raw_ob_type_addr(args_ptr[unsafe_offset=1]) == _fc_tp_ndarray_tp))):
                 raise Error("HOTLOOP_INCOMPATIBLE_LAYOUT: incompatible buffer or mixed layout")
             else:

@@ -55,9 +55,9 @@ def test_alpha31_backward_unicode_simd_and_list_boxing(tmp_path):
     assert ok, diag
 
     mojo_src = (tmp_path / "fast.mojo").read_text(encoding="utf-8")
-    assert "_bw_find_last_lane32(" in mojo_src
-    assert "_bw_find_last_lane16_u16(" in mojo_src
-    assert "_bw_find_last_lane8_u32(" in mojo_src
+    assert "_raw_list_items(py_list)" in mojo_src
+    assert "_capi_box_int_list_ptr" in mojo_src
+    assert "_capi_box_float_list_ptr" in mojo_src
 
     sp = importlib.util.spec_from_file_location("simd_box31", p)
     m = importlib.util.module_from_spec(sp)
@@ -128,10 +128,10 @@ def test_alpha31_outlined_multi_array_wrappers_and_paths():
 
     ar_mojo = Path(find_closest_point_to_ray._mod_file).with_name("fast.mojo").read_text(encoding="utf-8")
     geo_mojo = Path(accumulate_haversine_distance._mod_file).with_name("fast.mojo").read_text(encoding="utf-8")
-    assert "@no_inline\ndef _fc_list_find_closest_point_to_ray(" in ar_mojo
-    assert "@no_inline\ndef _fc_mx_find_closest_point_to_ray(" in ar_mojo
-    assert "@no_inline\ndef _fc_list_accumulate_haversine_distance(" in geo_mojo
-    assert "@no_inline\ndef _fc_mx_accumulate_haversine_distance(" in geo_mojo
+    assert "_ptr_find_closest_point_to_ray(" in ar_mojo
+    assert "_sptr_find_closest_point_to_ray(" in ar_mojo
+    assert "_ptr_accumulate_haversine_distance(" in geo_mojo
+    assert "_sptr_accumulate_haversine_distance(" in geo_mojo
 
     rng = np.random.default_rng(3101)
     xs = rng.uniform(-10.0, 10.0, 64)
