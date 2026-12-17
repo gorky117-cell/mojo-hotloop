@@ -186,5 +186,119 @@ def test_alpha31_collection_role_ast_and_dispatch(tmp_path):
         )
         res = subprocess.run([sys.executable, "-c", sub_code], cwd=str(ROOT), capture_output=True, text=True)
         assert res.returncode == 0, f"PyWrapper parity failed:\n{res.stdout}\n{res.stderr}"
+
+        # 4. Exact-type subclass / tuple rejection & fallback semantics (must NOT run native)
+        class SubList(list):
+            pass
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("always")
+            got_sub_aux = m.csv_allow_in(rows, SubList(["ERR"]))
+            assert got_sub_aux == m.csv_allow_in._original(rows, ["ERR"])
+            assert m.csv_allow_in._last_backend == "python_fallback_semantics"
+
+            got_sub_pri = m.csv_allow_in(SubList(rows), ["ERR"])
+            assert got_sub_pri == got_sub_aux
+            assert m.csv_allow_in._last_backend == "python_fallback_semantics"
+
+            got_tup = m.csv_allow_in(rows, ("ERR", "WARN"))
+            assert got_tup == m.csv_allow_in._original(rows, ("ERR", "WARN"))
+            assert m.csv_allow_in._last_backend == "python_fallback_semantics"
+
+        # 5. Cache invalidation when source changes at runtime (subprocess with HOTLOOP_CACHE_CHECK=always)
+        orig_text = p.read_text(encoding="utf-8")
+        p.write_text(orig_text + "\n# modified for stale cache check\n", encoding="utf-8")
+        stale_code = (
+            f"import os, sys, warnings\n"
+            f"os.environ['HOTLOOP_CACHE_CHECK'] = 'always'\n"
+            f"sys.path.insert(0, {str(tmp_path)!r})\n"
+            f"import roles31_mod as sm\n"
+            f"rows = ['# hdr', 'OK,a,10', 'ERR,b,42', 'WARN,c,-7'] * 8\n"
+            f"with warnings.catch_warnings():\n"
+            f"    warnings.simplefilter('always')\n"
+            f"    got_stale = sm.csv_allow_in(rows, ['ERR'])\n"
+            f"    assert got_stale == sm.csv_allow_in._original(rows, ['ERR'])\n"
+            f"    assert sm.csv_allow_in._last_backend == 'python_fallback_stale_cache', sm.csv_allow_in._last_backend\n"
+        )
+        res_stale = subprocess.run([sys.executable, "-c", stale_code], cwd=str(ROOT), capture_output=True, text=True)
+        assert res_stale.returncode == 0, f"Stale cache check failed:\n{res_stale.stdout}\n{res_stale.stderr}"
     finally:
         sys.modules.pop("roles31_mod", None)
+
+
+def test_alpha31_aux_role_static_disqualifications():
+    def unannotated_primary(docs, allow: list[str]) -> int:
+        c = 0
+        for d in docs:
+            if d in allow:
+                c += 1
+        return c
+
+    def mutated_aux(docs: list[str], allow: list[str]) -> int:
+        allow.append("X")
+        c = 0
+        for d in docs:
+            if d in allow:
+                c += 1
+        return c
+
+    def dyn_subscript_aux(docs: list[str], allow: list[str]) -> int:
+        c = 0
+        for i, d in enumerate(docs):
+            if d == allow[i % 2]:
+                c += 1
+        return c
+
+    def closure_capture_aux(docs: list[str], allow: list[str]) -> int:
+        def inner() -> int:
+            return len(allow)
+        c = inner()
+        for d in docs:
+            if d in allow:
+                c += 1
+        return c
+
+    def set_rebind_aux(docs: list[str], allow: list[str]) -> int:
+        s = set(allow)
+        s = set(docs)
+        c = 0
+        for d in docs:
+            if d in s:
+                c += 1
+        return c
+
+    def varargs_fn(docs: list[str], allow: list[str], *extra) -> int:
+        c = 0
+        for d in docs:
+            if d in allow:
+                c += 1
+        return c
+
+    def match_stmt_fn(docs: list[str], allow: list[str], mode: int) -> int:
+        c = 0
+        match mode:
+            case 1:
+                c += len(allow)
+            case _:
+                pass
+        for d in docs:
+            if d in allow:
+                c += 1
+        return c
+
+    def default_and_kw_aux(docs: list[str], threshold: int = 1, *, allow: list[str]) -> int:
+        c = 0
+        for d in docs:
+            if len(d) >= threshold and d in allow:
+                c += 1
+        return c
+
+    assert _prove_collection_arg_roles(unannotated_primary) == 0
+    assert _prove_collection_arg_roles(mutated_aux) == 0
+    assert _prove_collection_arg_roles(dyn_subscript_aux) == 0
+    assert _prove_collection_arg_roles(closure_capture_aux) == 0
+    assert _prove_collection_arg_roles(set_rebind_aux) == 0
+    assert _prove_collection_arg_roles(varargs_fn) == 0
+    assert _prove_collection_arg_roles(match_stmt_fn) == 0
+    # Valid kwonly aux parameter maps cleanly to exact bit index 2
+    assert _prove_collection_arg_roles(default_and_kw_aux) == 0b100

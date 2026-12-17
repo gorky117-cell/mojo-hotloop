@@ -158,3 +158,88 @@ def test_alpha31_outlined_multi_array_wrappers_and_paths():
         assert find_closest_point_to_ray._last_backend == "native"
     finally:
         find_closest_point_to_ray._force_native = False
+
+
+def test_alpha31_list_boxing_refcounts_and_oom_cleanup(tmp_path):
+    """Audit direct ob_item int/float list stores for exact refcounts and OOM partial cleanup."""
+    import ctypes
+    import gc
+
+    src = """
+from hotloop import hotloop
+
+@hotloop
+def big_int_list(n: int, base: int) -> list[int]:
+    out: list[int] = []
+    for i in range(n):
+        out.append(base + i)
+    return out
+
+@hotloop
+def noncache_float_list(n: int, scale: float) -> list[float]:
+    out: list[float] = []
+    for i in range(n):
+        out.append(float(i) * scale + 0.125)
+    return out
+"""
+    p = tmp_path / "box_audit31.py"
+    p.write_text(src, encoding="utf-8")
+    ok, diag, _ = MojoBackend().build_ast(p)
+    assert ok, diag
+
+    sp = importlib.util.spec_from_file_location("box_audit31", p)
+    m = importlib.util.module_from_spec(sp)
+    sys.modules["box_audit31"] = m
+    sp.loader.exec_module(m)
+    try:
+        m.big_int_list._force_native = True
+        m.noncache_float_list._force_native = True
+        gc.collect()
+        li = m.big_int_list(64, 1_000_000)
+        lf = m.noncache_float_list(64, 1.5)
+        assert m.big_int_list._last_backend == "native"
+        assert m.noncache_float_list._last_backend == "native"
+        assert li == [1_000_000 + i for i in range(64)]
+        assert lf == [float(i) * 1.5 + 0.125 for i in range(64)]
+        # Newly allocated non-interned list and elements must have refcount == 1 + 1 (getrefcount arg)
+        rc_li = sys.getrefcount(li)
+        rc_lf = sys.getrefcount(lf)
+        # Note: use non-literal index (1_000_001 via li[1]) and assign refcount before assert (pytest assert rewriter holds operands)
+        el_i = li[1]
+        el_f = lf[1]
+        rc_eli = sys.getrefcount(el_i)
+        rc_elf = sys.getrefcount(el_f)
+        assert rc_li == 2
+        assert rc_lf == 2
+        assert rc_eli == 3  # held by li[1] + el_i + getrefcount frame arg
+        assert rc_elf == 3
+        del el_i, el_f
+
+        # Verify zero-initialized PyList_New + partial ob_item population + Py_DecRef cleanup parity via CPython C-API
+        pyapi = ctypes.pythonapi
+        pyapi.PyList_New.argtypes = [ctypes.c_ssize_t]
+        pyapi.PyList_New.restype = ctypes.c_void_p
+        pyapi.PyLong_FromLong.argtypes = [ctypes.c_long]
+        pyapi.PyLong_FromLong.restype = ctypes.c_void_p
+        pyapi.Py_DecRef.argtypes = [ctypes.c_void_p]
+        pyapi.Py_DecRef.restype = None
+
+        n = 16
+        lp = pyapi.PyList_New(n)
+        assert lp
+        # Confirm CPython zero-initialized every ob_item slot in PyList_New(n)
+        list_hdr_items_off = 24  # PyListObject->ob_item offset on 64-bit CPython 3.12 (16 + 8 Py_ssize_t ob_size)
+        ob_item_ptr = ctypes.c_void_p.from_address(lp + list_hdr_items_off).value
+        slots = (ctypes.c_void_p * n).from_address(ob_item_ptr)
+        for k in range(n):
+            assert slots[k] is None
+
+        # Simulate populating k=0..4 then OOM before filling 5..15 -> Py_DecRef must free 0..4 and ignore NULL 5..15
+        elem_addrs = [pyapi.PyLong_FromLong(9_000_000 + k) for k in range(5)]
+        for k, addr in enumerate(elem_addrs):
+            slots[k] = addr
+        # Bump one probe element refcount via ctypes check? Even cleaner: weakref? ints aren't weakrefable,
+        # so just check Py_DecRef completes cleanly without segfault under normal & ASan/debug modes!
+        pyapi.Py_DecRef(lp)
+    finally:
+        sys.modules.pop("box_audit31", None)

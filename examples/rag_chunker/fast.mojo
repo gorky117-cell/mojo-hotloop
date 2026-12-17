@@ -336,6 +336,7 @@ def _capi_box_int_list_ptr(res: List[Int]) raises -> PyObjectPtr:
     var n = len(res)
     var py_list = external_call["PyList_New", PyObjectPtr](n)
     if not py_list:
+        external_call["PyErr_Clear", NoneType]()
         raise Error("MemoryError")
     if n > 0:
         var rptr = res.unsafe_ptr()
@@ -343,6 +344,7 @@ def _capi_box_int_list_ptr(res: List[Int]) raises -> PyObjectPtr:
         for i in range(n):
             var el = external_call["PyLong_FromLong", PyObjectPtr](rptr[unsafe_offset=i])
             if not el:
+                external_call["PyErr_Clear", NoneType]()
                 external_call["Py_DecRef", NoneType](py_list)
                 raise Error("MemoryError")
             items[unsafe_offset=i] = el

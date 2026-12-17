@@ -483,7 +483,7 @@ def _prove_empty_str_passthrough(fn: Callable) -> Tuple[int, int]:
 
 def _is_coll_or_buf_ann(ann: Optional[ast.expr]) -> bool:
     if ann is None:
-        return True
+        return False
     if isinstance(ann, ast.Subscript):
         ann = ann.value
     if isinstance(ann, ast.Name):
@@ -771,6 +771,15 @@ def _prove_collection_arg_roles(fn: Callable) -> int:
                 _visit_expr(st.test, enclosing_drivers)
                 _visit_stmts(st.body, enclosing_drivers)
                 _visit_stmts(st.orelse, enclosing_drivers)
+                continue
+            match_cls = getattr(ast, "Match", None)
+            if match_cls is not None and isinstance(st, match_cls):
+                for nd in ast.walk(st):
+                    if isinstance(nd, ast.Name):
+                        if nd.id in param_set:
+                            disqualified.add(nd.id)
+                        elif nd.id in set_alias_source:
+                            set_alias_bad.add(nd.id)
                 continue
             for _field, val in ast.iter_fields(st):
                 if isinstance(val, ast.AST):
