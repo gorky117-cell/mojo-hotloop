@@ -36,6 +36,45 @@ from . import _return_origin
 import inspect
 from typing import Dict, List, Optional, Set, Tuple, Any
 
+_CLONE_PRIMS = frozenset((type(None), str, int, float, bool, bytes, complex))
+_AST_SUBS_TMP: Set[type] = set()
+def _collect_ast_subs(c: type) -> None:
+    for s in c.__subclasses__():
+        _AST_SUBS_TMP.add(s)
+        _collect_ast_subs(s)
+_collect_ast_subs(ast.AST)
+_CLONE_AST_TYPES = frozenset(_AST_SUBS_TMP)
+_CLONE_SINGLETON_TYPES = frozenset(
+    cls for cls in _CLONE_AST_TYPES
+    if not cls._fields and issubclass(cls, (ast.expr_context, ast.operator, ast.unaryop, ast.boolop, ast.cmpop))
+)
+
+
+def _clone_ast(node: Any) -> Any:
+    """Fast exact structural clone of ast.AST trees avoiding stdlib copy.deepcopy overhead."""
+    tn = type(node)
+    if tn is list:
+        return [_clone_ast(x) for x in node]
+    if tn in _CLONE_PRIMS:
+        return node
+    if tn in _CLONE_SINGLETON_TYPES and not node.__dict__:
+        return node
+    if tn in _CLONE_AST_TYPES or isinstance(node, ast.AST):
+        nn = tn.__new__(tn)
+        nd = nn.__dict__
+        for k, v in node.__dict__.items():
+            tv = type(v)
+            if tv in _CLONE_PRIMS:
+                nd[k] = v
+            elif tv is list:
+                nd[k] = [_clone_ast(x) for x in v]
+            elif tv in _CLONE_AST_TYPES or isinstance(v, ast.AST):
+                nd[k] = _clone_ast(v)
+            else:
+                nd[k] = _clone_ast(v)
+        return nn
+    return _clone_ast(node)
+
 TYPE_MAP = {
     "int": "Int",
     "float": "Float64",
@@ -7433,6 +7472,7 @@ class MojoASTTranspiler:
         self.called_funcs: Set[str] = called_funcs or set()
         self.helper_list_bounds: Dict[str, Dict[str, Tuple[int, int]]] = helper_list_bounds or {}
         self.nonraising_ptr_funcs: Set[str] = set()
+        self._fn_analysis_cache: Dict[Tuple[Any, ...], Any] = {}
         self.origin_plan = None
         self.ptr_buffer_safe_mode = False
         self.used_native_names = {"_native_" + name for name in (known_funcs or ())}
@@ -9563,7 +9603,7 @@ class MojoASTTranspiler:
         return found
 
     def _replace_cse_sub(self, node: ast.expr, seq_name: str, dump_key: str, cse_var: str) -> ast.expr:
-        cloned = copy.deepcopy(node)
+        cloned = _clone_ast(node)
 
         class _Replacer(ast.NodeTransformer):
             def visit_Subscript(self, sub: ast.Subscript):
@@ -9716,19 +9756,23 @@ class MojoASTTranspiler:
             _bs_pre = _opt_analysis.analyze_utf8_byte_stream(func_def, self.bytespan_helpers, parse_type_annotation)
             _excl_uptr = {_bs_pre["str_param"]} if _bs_pre is not None else set()
             self.unicode_ptr_vars |= self._collect_ro_unicode_ptr_params(func_def, args, _excl_uptr)
+        else:
+            _bs_pre = None
         self.unicode_ord_vars = set()
         self.licm_expr_map = {}
 
-        self.byte_builder_var = (
-            None
-            if (ptr_coll_names or slice_list_spec is not None or bytespan_param is not None)
-            else _opt_analysis.analyze_byte_builder_var(func_def, parse_type_annotation)
-        )
-        self.byte_stream_plan = (
-            None
-            if (ptr_coll_names or slice_list_spec is not None or bytespan_param is not None)
-            else _opt_analysis.analyze_utf8_byte_stream(func_def, self.bytespan_helpers, parse_type_annotation)
-        )
+        if ptr_coll_names or slice_list_spec is not None or bytespan_param is not None:
+            self.byte_builder_var = None
+            self.byte_stream_plan = None
+        else:
+            _bb_ck = ("byte_builder", func_def.name)
+            if _bb_ck not in self._fn_analysis_cache:
+                self._fn_analysis_cache[_bb_ck] = _opt_analysis.analyze_byte_builder_var(func_def, parse_type_annotation)
+            self.byte_builder_var = self._fn_analysis_cache[_bb_ck]
+            self.byte_stream_plan = (
+                _bs_pre if (_bs_pre is not None or (func_def.name not in self.called_funcs))
+                else _opt_analysis.analyze_utf8_byte_stream(func_def, self.bytespan_helpers, parse_type_annotation)
+            )
         self.byte_stream_vars = set()
         self.byte_ord_vars = set()
         self.byte_span_vars = set()
@@ -9830,18 +9874,24 @@ class MojoASTTranspiler:
             k: v for k, v in raw_fixed_stacks.items()
             if k not in self.static_tuple_lists and k not in self.reused_list_vars and k not in self.stack_reused_lists
         }
-        self.pure_int_vars, self.int_intervals = _opt_analysis.analyze_int_intervals(
-            func_def, args, self.static_tuple_lists
-        )
-        (
-            self.ro_seqs,
-            self.seq_len_vars,
-            self.fixed_seq_lens,
-            self.eq_len_groups,
-            self.plus_len_seqs,
-        ) = _opt_analysis.analyze_bounds_context(
-            func_def, args, self.active_ptr_lens, self.static_tuple_lists, self.pure_int_vars, self.int_intervals
-        )
+        _ii_ck = ("int_intervals", func_def.name, tuple(args))
+        if _ii_ck not in self._fn_analysis_cache:
+            self._fn_analysis_cache[_ii_ck] = _opt_analysis.analyze_int_intervals(
+                func_def, args, self.static_tuple_lists
+            )
+        _piv, _iiv = self._fn_analysis_cache[_ii_ck]
+        self.pure_int_vars, self.int_intervals = set(_piv), dict(_iiv)
+        _bc_ck = ("bounds_ctx", func_def.name, tuple(args), tuple(sorted(self.active_ptr_lens.items())))
+        if _bc_ck not in self._fn_analysis_cache:
+            self._fn_analysis_cache[_bc_ck] = _opt_analysis.analyze_bounds_context(
+                func_def, args, self.active_ptr_lens, self.static_tuple_lists, self.pure_int_vars, self.int_intervals
+            )
+        _bc_ro, _bc_slv, _bc_fsl, _bc_eqg, _bc_pls = self._fn_analysis_cache[_bc_ck]
+        self.ro_seqs = set(_bc_ro)
+        self.seq_len_vars = {k: set(v) for k, v in _bc_slv.items()}
+        self.fixed_seq_lens = dict(_bc_fsl)
+        self.eq_len_groups = {k: set(v) for k, v in _bc_eqg.items()}
+        self.plus_len_seqs = dict(_bc_pls)
         for _lv, _lseqs in self.seq_len_vars.items():
             for _ls in _lseqs:
                 if _ls in self.fixed_seq_lens and _lv in self.pure_int_vars:
@@ -10338,11 +10388,11 @@ class MojoASTTranspiler:
                 slow_fn_name = f"_native_{func_def.name}_slow"
                 self._in_slow_clone = True
                 try:
-                    slow_args, slow_body = self._transpile_body(copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
+                    slow_args, slow_body = self._transpile_body(_clone_ast(func_def), args, subscripted_args, reassigned_vars)
                 finally:
                     self._in_slow_clone = False
                 native_args, body_code = self._transpile_body(
-                    copy.deepcopy(func_def),
+                    _clone_ast(func_def),
                     args,
                     subscripted_args,
                     reassigned_vars,
@@ -10356,7 +10406,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
 
 """
             else:
-                native_args, body_code = self._transpile_body(copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
+                native_args, body_code = self._transpile_body(_clone_ast(func_def), args, subscripted_args, reassigned_vars)
         finally:
             self.direct_pystr_ret = False
             self.direct_ascii_fn_param = False
@@ -10432,7 +10482,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
             _saved_np_pfx = f"{plan.prefix}_np_" if plan is not None else "_hotloop_np_"
             try:
                 ptr_args_def, ptr_body_code = self._transpile_body(
-                    copy.deepcopy(func_def),
+                    _clone_ast(func_def),
                     args,
                     subscripted_args,
                     reassigned_vars,
@@ -10507,7 +10557,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
             self._ptr_ret_np_exprs = []
             try:
                 sptr_args_def, sptr_body_code = self._transpile_body(
-                    copy.deepcopy(func_def),
+                    _clone_ast(func_def),
                     args,
                     subscripted_args,
                     reassigned_vars,
@@ -10692,9 +10742,9 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                     b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices = bounded_info
                     tagged_slow_name = f"{tagged_name}_slow"
                     ts_args, ts_body = self._transpile_body(
-                        copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
+                        _clone_ast(func_def), args, subscripted_args, reassigned_vars)
                     tagged_args, tagged_body = self._transpile_body(
-                        copy.deepcopy(func_def),
+                        _clone_ast(func_def),
                         args,
                         subscripted_args,
                         reassigned_vars,
@@ -10709,7 +10759,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 {ts_body}"""
                 else:
                     tagged_args, tagged_body = self._transpile_body(
-                        copy.deepcopy(func_def), args, subscripted_args, reassigned_vars)
+                        _clone_ast(func_def), args, subscripted_args, reassigned_vars)
             finally:
                 self.direct_pyobj_builder = False
                 self.direct_ascii_fn_param = False
@@ -11465,7 +11515,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 lines.append(emit(f"var {temp} = {self.visit_expr(value) if value is not None else default}"))
                 names.append(temp)
             lower,upper,step=names
-            replacement=copy.deepcopy(node)
+            replacement=_clone_ast(node)
             replacement.slice=ast.Slice(
                 lower=ast.Name(id=lower,ctx=ast.Load()) if sl.lower is not None else None,
                 upper=ast.Name(id=upper,ctx=ast.Load()) if sl.upper is not None else None,
@@ -14029,7 +14079,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     lines_u.append(ptr_np_upd)
                 return "\n".join(lines_u)
         if isinstance(node,ast.AugAssign) and tracked and isinstance(node.op,ast.Mod) and self.var_types.get(targets[0])=="Int":
-            expression=ast.copy_location(ast.BinOp(left=copy.deepcopy(node.target),op=ast.Mod(),right=node.value),node)
+            expression=ast.copy_location(ast.BinOp(left=_clone_ast(node.target),op=ast.Mod(),right=node.value),node)
             replacement=ast.copy_location(ast.Assign(targets=[node.target],value=expression),node)
             return self.visit_stmt(replacement)
         if isinstance(node,ast.AugAssign) and tracked and self.var_types.get(targets[0]) in ("String", "_ByteBuf") and isinstance(node.op,ast.Add):
@@ -14059,7 +14109,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 else:
                     lines+=outer+[level+f"if {empty_chk}:",level+f"    {target_tag} = {tag}",level+f"    {target_slot} = {slot}",
                         level+"else:",level+f"    {target_tag} = -1",level+f"    {target_slot} = -1"]
-            replacement=copy.deepcopy(node)
+            replacement=_clone_ast(node)
             if lines and not constant and typ!="_ByteSpan":
                 temp=plan.temporary()
                 # The lowered expression may be a string literal or a Codepoint.
@@ -14092,7 +14142,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 _rk = (getattr(node, "lineno", -1), getattr(node, "col_offset", -1))
                 if _rk in plan.static_returns:
                     tag, slot = plan.static_returns[_rk]
-            replacement=copy.deepcopy(node)
+            replacement=_clone_ast(node)
             # Simple aliases keep existing _PyStr/Codepoint-aware statement lowering.
             if len(self._pre_stmt_lines) > _pre_cnt:
                 replacement.value = ast.Name(id=code, ctx=ast.Load())
@@ -19988,7 +20038,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
             if node.name in bytespan_helpers_called:
                 p_name, _ = bytespan_helpers[node.name]
                 bs_args, bs_body = transpiler._transpile_body(
-                    copy.deepcopy(node),
+                    _clone_ast(node),
                     [(p_name, "str", "String", None)],
                     {p_name},
                     set(),
