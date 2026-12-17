@@ -9114,20 +9114,21 @@ class MojoASTTranspiler:
             excluded.add(self.slice_list_ret_var)
         declared = set().union(*self.scopes) | set(self.var_types.keys()) | excluded
 
-        # Flatten if/elif/else branches: returns list of stmt lists.
-        branches: List[List[ast.stmt]] = [node.body]
-        cur_or = node.orelse
-        has_else = False
-        while cur_or:
-            if len(cur_or) == 1 and isinstance(cur_or[0], ast.If):
-                branches.append(cur_or[0].body)
-                cur_or = cur_or[0].orelse
-            else:
-                branches.append(cur_or)
-                has_else = True
-                break
-        if not has_else:
-            return []
+        def _flatten_if_branches(if_node: ast.If) -> Tuple[List[List[ast.stmt]], List[ast.expr], bool]:
+            brs: List[List[ast.stmt]] = [if_node.body]
+            tests: List[ast.expr] = [if_node.test]
+            cur = if_node.orelse
+            has_e = False
+            while cur:
+                if len(cur) == 1 and isinstance(cur[0], ast.If):
+                    tests.append(cur[0].test)
+                    brs.append(cur[0].body)
+                    cur = cur[0].orelse
+                else:
+                    brs.append(cur)
+                    has_e = True
+                    break
+            return brs, tests, has_e
 
         def _branch_assign_info(stmts: List[ast.stmt]) -> Tuple[Dict[str, List[Tuple[Optional[str], Optional[ast.expr]]]], Set[str]]:
             assigns: Dict[str, List[Tuple[Optional[str], Optional[ast.expr]]]] = {}
@@ -9155,12 +9156,54 @@ class MojoASTTranspiler:
                         mt = None
                     assigns.setdefault(nm, []).append((mt, st.value))
                     seen_def.add(nm)
+                elif isinstance(st, ast.If):
+                    sub_brs, sub_tests, sub_has_else = _flatten_if_branches(st)
+                    for sub_t in sub_tests:
+                        _scan_loads(sub_t)
+                    if sub_has_else:
+                        sub_data = [(_branch_assign_info(sb), self._stmts_always_exit(sb)) for sb in sub_brs]
+                        sub_cands = {nm for (sasg, _), _ in sub_data for nm in sasg}
+                        definite: Set[str] = set()
+                        for nm in sub_cands:
+                            if nm in bad_before_def:
+                                continue
+                            if any(nm in sbad for (_, sbad), _ in sub_data):
+                                bad_before_def.add(nm)
+                                continue
+                            non_exit_ok = True
+                            rhs_list: List[Tuple[Optional[str], Optional[ast.expr]]] = []
+                            for (sasg, _), sexits in sub_data:
+                                if nm in sasg:
+                                    rhs_list.extend(sasg[nm])
+                                elif not sexits:
+                                    non_exit_ok = False
+                                    break
+                            if non_exit_ok and rhs_list:
+                                assigns.setdefault(nm, []).extend(rhs_list)
+                                seen_def.add(nm)
+                                definite.add(nm)
+                            else:
+                                bad_before_def.add(nm)
+                        for sb in sub_brs:
+                            for sub in _opt_analysis.fast_walk(ast.Module(body=sb, type_ignores=[])):
+                                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store) and sub.id not in definite:
+                                    bad_before_def.add(sub.id)
+                    else:
+                        for sb in sub_brs:
+                            _scan_loads(ast.Module(body=sb, type_ignores=[]))
+                            for sub in _opt_analysis.fast_walk(ast.Module(body=sb, type_ignores=[])):
+                                if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                                    bad_before_def.add(sub.id)
                 else:
                     _scan_loads(st)
                     for sub in _opt_analysis.fast_walk(st):
                         if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
                             bad_before_def.add(sub.id)
             return assigns, bad_before_def
+
+        branches, _, has_else = _flatten_if_branches(node)
+        if not has_else:
+            return []
 
         br_data = [(_branch_assign_info(b), self._stmts_always_exit(b)) for b in branches]
         candidates: List[str] = []
