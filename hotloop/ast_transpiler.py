@@ -9556,6 +9556,26 @@ class MojoASTTranspiler:
 
         if not _collect_delim_cond(s1.test) or uvar is None:
             return None
+        if ch_var is not None and self._cur_func_def is not None:
+            _total_ch_loads = sum(
+                1
+                for _n in _opt_analysis.fast_walk(self._cur_func_def)
+                if isinstance(_n, ast.Name) and isinstance(_n.ctx, ast.Load) and _n.id == ch_var
+            )
+            _test_ch_loads = sum(
+                1
+                for _n in _opt_analysis.fast_walk(s1.test)
+                if isinstance(_n, ast.Name) and isinstance(_n.ctx, ast.Load) and _n.id == ch_var
+            )
+            if _total_ch_loads != _test_ch_loads:
+                return None
+        _declared_outer = {n for sc in self.scopes for n in sc}
+        for _bst in s1.body[:-1]:
+            if any(
+                isinstance(_n, ast.Name) and isinstance(_n.ctx, ast.Store) and _n.id not in _declared_outer
+                for _n in _opt_analysis.fast_walk(_bst)
+            ):
+                return None
         dedup = tuple(dict.fromkeys(found_ords))
         if not (1 <= len(dedup) <= 12):
             return None
@@ -13628,6 +13648,33 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 comp.target, comp.iter, set(), use_comp_temps=True, allow_comp_strview=_can_sv_comp
             )
             self._pre_stmt_lines.extend(setup_l)
+            if kind == "listcomp" and gen_idx == 0 and len(generators) == 1 and not comp.ifs:
+                _res_ind = self.indent()
+                _cap_e: Optional[str] = None
+                _is_range_iter = (
+                    isinstance(comp.iter, ast.Call)
+                    and isinstance(comp.iter.func, ast.Name)
+                    and comp.iter.func.id == "range"
+                )
+                _m_rng = re.match(r"^\s*for\s+[A-Za-z_]\w*\s+in\s+range\(([^,]+)\):\s*$", hdr_l)
+                if _m_rng:
+                    if not _is_range_iter or (
+                        len(comp.iter.args) == 1  # type: ignore[attr-defined]
+                        and not comp.iter.keywords  # type: ignore[attr-defined]
+                        and isinstance(comp.iter.args[0], (ast.Name, ast.Constant))  # type: ignore[attr-defined]
+                    ):
+                        _cap_e = _m_rng.group(1).strip()
+                else:
+                    _m_seq = re.match(r"^\s*for\s+[A-Za-z_]\w*\s+in\s+([A-Za-z_]\w*):\s*$", hdr_l)
+                    if _m_seq and self._infer_expr_mojo_type(comp.iter).startswith(("List[", "Set[")):
+                        _cap_e = f"len({_m_seq.group(1)})"
+                if _cap_e:
+                    _cap_v = self._next_tmp("_lcc")
+                    self._pre_stmt_lines.append(f"{_res_ind}var {_cap_v}: Int = {_cap_e}")
+                    self._pre_stmt_lines.append(f"{_res_ind}if {_cap_v} > 0:")
+                    self._pre_stmt_lines.append(
+                        f"{_res_ind}    {res_v}.reserve({_cap_v} if {_cap_v} <= 16777216 else 16777216)"
+                    )
             self._pre_stmt_lines.append(hdr_l)
             self.indent_level += 1
             for vn, vt in b_types:
@@ -16603,6 +16650,20 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 if len(_u_subs) == 1 and not _has_bad_call and not _test_uses_u:
                     unswitch_uvar = next(iter(_u_subs))
 
+            bw_uptr = (
+                self._match_backward_unicode_delim_while(node, body_mutated)
+                if unswitch_uvar is not None
+                else None
+            )
+            if bw_uptr is not None and bw_uptr[0] != unswitch_uvar:
+                bw_uptr = None
+            bw_lb_code: Optional[str] = None
+            if bw_uptr is not None:
+                try:
+                    bw_lb_code = self.visit_expr(bw_uptr[2])
+                except ASTTranspileError:
+                    bw_uptr = None
+
             if unswitch_uvar is not None:
                 u_ind = self.indent()
                 snap_scopes_u = [set(sc) for sc in self.scopes]
@@ -16610,6 +16671,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 snap_u_b = self._snapshot_bounds()
                 snap_digs_u = set(self.guarded_ascii_digits)
                 w_digs = {v for v in (self.byte_ord_vars | self.unicode_ord_vars) if v not in self.guarded_ascii_digits and _opt_analysis._cond_guards_ascii_digit(node.test, v)}
+                _bw_hit_stmts = node.body[1].body[:-1] if (bw_uptr is not None and len(node.body) == 3) else (node.body[0].body[:-1] if bw_uptr is not None else [])
                 for k_val, cond_kw in (
                     (1, f"if _ukind_{unswitch_uvar} == 1:"),
                     (2, f"elif _ukind_{unswitch_uvar} == 2:"),
@@ -16622,6 +16684,97 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     self.guarded_ascii_digits = set(snap_digs_u) | w_digs
                     lines.append(f"{u_ind}{cond_kw}")
                     self.indent_level += 1
+                    _use_bw_simd = bw_uptr is not None and k_val in (1, 2, 4) and bw_lb_code is not None
+                    if _use_bw_simd:
+                        _bw_u, _bw_idx, _, _bw_strict, _bw_ords = bw_uptr  # type: ignore[misc]
+                        _bw_bind = self.indent()
+                        _bw_lb_v = self._next_tmp("_bw_lb")
+                        _bw_min_v = self._next_tmp("_bw_min")
+                        _bw_brk_v = self._next_tmp("_bw_brk")
+                        lines.append(f"{_bw_bind}var {_bw_lb_v}: Int = {bw_lb_code}")
+                        lines.append(f"{_bw_bind}var {_bw_brk_v}: Bool = False")
+                        lines.append(f"{_bw_bind}if ({_bw_idx} < _py_len_{_bw_u}) and ({_bw_lb_v} < _py_len_{_bw_u}):")
+                        _min_expr = f"{_bw_lb_v} + 1" if _bw_strict else _bw_lb_v
+                        lines.append(f"{_bw_bind}    var {_bw_min_v}: Int = {_min_expr}")
+                        lines.append(f"{_bw_bind}    if ({_bw_min_v} >= 0) and ({_bw_idx} >= {_bw_min_v}):")
+                        _w_main, _cast_fn, _fl_fn, _u_ctor = (
+                            (32, "", "_bw_find_last_lane32", "UInt8")
+                            if k_val == 1
+                            else (
+                                (16, ".unsafe_bitcast[UInt16]()", "_bw_find_last_lane16_u16", "UInt16")
+                                if k_val == 2
+                                else (8, ".unsafe_bitcast[UInt32]()", "_bw_find_last_lane8_u32", "UInt32")
+                            )
+                        )
+                        _bw_v = self._next_tmp("_bw_v")
+                        _bw_m = self._next_tmp("_bw_m")
+                        _mask_expr = " | ".join(f"{_bw_v}.eq({_u_ctor}({b}))" for b in _bw_ords)
+                        _bw_inv_orig: List[str] = []
+                        if self.origin_plan is not None and _bw_idx in self.origin_plan.tags:
+                            _ot_i, _os_i = self.origin_plan.reference(_bw_idx)
+                            _bw_inv_orig = [f"{_ot_i} = -1", f"{_os_i} = -1"]
+                        lines.append(f"{_bw_bind}        while ({_bw_idx} - {_bw_min_v}) >= {_w_main - 1}:")
+                        lines.append(f"{_bw_bind}            var {_bw_v} = _udata_{_bw_u}{_cast_fn}.unsafe_load[width={_w_main}]({_bw_idx} - {_w_main - 1})")
+                        lines.append(f"{_bw_bind}            var {_bw_m} = {_mask_expr}")
+                        lines.append(f"{_bw_bind}            if any({_bw_m}):")
+                        lines.append(f"{_bw_bind}                {_bw_idx} -= {_fl_fn}({_bw_m})")
+                        for _iol in _bw_inv_orig:
+                            lines.append(f"{_bw_bind}                {_iol}")
+                        if _bw_hit_stmts:
+                            self.indent_level += 4
+                            self.scopes.append(set())
+                            self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
+                            self.pinned_unicode_kinds[unswitch_uvar] = k_val
+                            try:
+                                for _hs in _bw_hit_stmts:
+                                    lines.append(self.visit_stmt(_hs))
+                            finally:
+                                self.pinned_unicode_kinds.pop(unswitch_uvar, None)
+                            self._pop_block_scope()
+                            self.indent_level -= 4
+                            self.scopes = [set(sc) for sc in snap_scopes_u]
+                            self.var_types = dict(snap_vt_u)
+                            self._restore_bounds(snap_u_b)
+                            self.guarded_ascii_digits = set(snap_digs_u) | w_digs
+                        lines.append(f"{_bw_bind}                {_bw_brk_v} = True")
+                        lines.append(f"{_bw_bind}                break")
+                        lines.append(f"{_bw_bind}            {_bw_idx} -= {_w_main}")
+                        for _iol in _bw_inv_orig:
+                            lines.append(f"{_bw_bind}            {_iol}")
+                        if k_val == 1:
+                            _bw_v16 = self._next_tmp("_bw_v16")
+                            _bw_m16 = self._next_tmp("_bw_m16")
+                            _mask_expr16 = " | ".join(f"{_bw_v16}.eq(UInt8({b}))" for b in _bw_ords)
+                            lines.append(f"{_bw_bind}        if (not {_bw_brk_v}) and (({_bw_idx} - {_bw_min_v}) >= 15):")
+                            lines.append(f"{_bw_bind}            var {_bw_v16} = _udata_{_bw_u}.unsafe_load[width=16]({_bw_idx} - 15)")
+                            lines.append(f"{_bw_bind}            var {_bw_m16} = {_mask_expr16}")
+                            lines.append(f"{_bw_bind}            if any({_bw_m16}):")
+                            lines.append(f"{_bw_bind}                {_bw_idx} -= _bw_find_last_lane16_u8({_bw_m16})")
+                            for _iol in _bw_inv_orig:
+                                lines.append(f"{_bw_bind}                {_iol}")
+                            if _bw_hit_stmts:
+                                self.indent_level += 4
+                                self.scopes.append(set())
+                                self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
+                                self.pinned_unicode_kinds[unswitch_uvar] = k_val
+                                try:
+                                    for _hs in _bw_hit_stmts:
+                                        lines.append(self.visit_stmt(_hs))
+                                finally:
+                                    self.pinned_unicode_kinds.pop(unswitch_uvar, None)
+                                self._pop_block_scope()
+                                self.indent_level -= 4
+                                self.scopes = [set(sc) for sc in snap_scopes_u]
+                                self.var_types = dict(snap_vt_u)
+                                self._restore_bounds(snap_u_b)
+                                self.guarded_ascii_digits = set(snap_digs_u) | w_digs
+                            lines.append(f"{_bw_bind}                {_bw_brk_v} = True")
+                            lines.append(f"{_bw_bind}            else:")
+                            lines.append(f"{_bw_bind}                {_bw_idx} -= 16")
+                            for _iol in _bw_inv_orig:
+                                lines.append(f"{_bw_bind}                {_iol}")
+                        lines.append(f"{_bw_bind}if not {_bw_brk_v}:")
+                        self.indent_level += 1
                     lines.append(f"{self.indent()}while {test_code}:")
                     self.indent_level += 1
                     self.scopes.append(set())
@@ -16635,6 +16788,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         self._loop_broke_vars.pop()
                         self.pinned_unicode_kinds.pop(unswitch_uvar, None)
                     self._pop_block_scope()
+                    if _use_bw_simd:
+                        self.indent_level -= 1
                     self.indent_level -= 2
                 self.guarded_ascii_digits -= w_digs
                 self.licm_expr_map = prev_licm
