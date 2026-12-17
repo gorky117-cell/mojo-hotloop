@@ -555,29 +555,66 @@ def _prove_collection_arg_roles(fn: Callable) -> int:
     param_idx = {p.arg: i for i, p in enumerate(limited)}
     param_map = {p.arg: p for p in limited}
 
-    # Pre-identify simple local aliases of set(param) used solely in `in`/`not in`.
-    set_alias_source: Dict[str, str] = {}
+    # Pre-identify local set/dict lookup aliases (`set(p)`, `set(a) | set(b)`, `dict(zip(ks, vs))`)
+    # used solely for read-only membership (`in`/`not in`) or `.get()` lookup.
+    set_alias_source: Dict[str, Tuple[str, ...]] = {}
+    lookup_alias_kind: Dict[str, str] = {}
     set_alias_bad: set[str] = set()
     set_alias_used: set[str] = set()
+
+    def _extract_set_param_names(expr: ast.expr) -> Optional[List[str]]:
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "set"
+            and len(expr.args) == 1
+            and not expr.keywords
+            and isinstance(expr.args[0], ast.Name)
+            and expr.args[0].id in param_set
+        ):
+            return [expr.args[0].id]
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.BitOr, ast.BitAnd, ast.Sub, ast.BitXor)):
+            lp = _extract_set_param_names(expr.left)
+            rp = _extract_set_param_names(expr.right)
+            if lp is not None and rp is not None:
+                return lp + rp
+        return None
+
+    def _extract_lookup_alias(expr: ast.expr) -> Optional[Tuple[str, Tuple[str, ...]]]:
+        sp = _extract_set_param_names(expr)
+        if sp is not None:
+            return ("set", tuple(sp))
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "dict"
+            and not expr.keywords
+            and len(expr.args) == 1
+            and isinstance(zc := expr.args[0], ast.Call)
+            and isinstance(zc.func, ast.Name)
+            and zc.func.id == "zip"
+            and not zc.keywords
+            and len(zc.args) == 2
+            and isinstance(zc.args[0], ast.Name)
+            and isinstance(zc.args[1], ast.Name)
+            and zc.args[0].id in param_set
+            and zc.args[1].id in param_set
+        ):
+            return ("dict", (zc.args[0].id, zc.args[1].id))
+        return None
 
     def _collect_set_aliases(stmts: List[ast.stmt]) -> None:
         for st in stmts:
             if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
                 tgt = st.targets[0].id
-                if (
-                    tgt not in param_set
-                    and isinstance(st.value, ast.Call)
-                    and isinstance(st.value.func, ast.Name)
-                    and st.value.func.id == "set"
-                    and len(st.value.args) == 1
-                    and not st.value.keywords
-                    and isinstance(st.value.args[0], ast.Name)
-                    and st.value.args[0].id in param_set
-                ):
+                ext = _extract_lookup_alias(st.value)
+                if tgt not in param_set and ext is not None:
+                    kind, pnames = ext
                     if tgt in set_alias_source:
                         set_alias_bad.add(tgt)
                     else:
-                        set_alias_source[tgt] = st.value.args[0].id
+                        set_alias_source[tgt] = pnames
+                        lookup_alias_kind[tgt] = kind
             elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
             for child in ast.iter_child_nodes(st):
@@ -680,6 +717,18 @@ def _prove_collection_arg_roles(fn: Callable) -> int:
                 return
 
         if isinstance(expr, ast.Call):
+            if (
+                isinstance(expr.func, ast.Attribute)
+                and isinstance(expr.func.value, ast.Name)
+                and lookup_alias_kind.get(expr.func.value.id) == "dict"
+                and expr.func.attr == "get"
+                and not expr.keywords
+                and 1 <= len(expr.args) <= 2
+            ):
+                set_alias_used.add(expr.func.value.id)
+                for ca in expr.args:
+                    _visit_expr(ca, enclosing_drivers)
+                return
             if isinstance(expr.func, ast.Name):
                 if expr.func.id == "len" and len(expr.args) == 1 and not expr.keywords and isinstance(expr.args[0], ast.Name):
                     pname = expr.args[0].id
@@ -755,17 +804,14 @@ def _prove_collection_arg_roles(fn: Callable) -> int:
                 and len(st.targets) == 1
                 and isinstance(st.targets[0], ast.Name)
                 and st.targets[0].id in set_alias_source
-                and isinstance(st.value, ast.Call)
-                and isinstance(st.value.func, ast.Name)
-                and st.value.func.id == "set"
-                and len(st.value.args) == 1
-                and isinstance(st.value.args[0], ast.Name)
+                and _extract_lookup_alias(st.value) is not None
             ):
                 sname = st.targets[0].id
-                pname = st.value.args[0].id
-                if sname not in set_alias_bad and pname in param_set:
-                    accounted_loads[pname].add(id(st.value.args[0]))
-                    all_loads[pname].add(id(st.value.args[0]))
+                if sname not in set_alias_bad:
+                    for sub_n in ast.walk(st.value):
+                        if isinstance(sub_n, ast.Name) and sub_n.id in param_set:
+                            accounted_loads[sub_n.id].add(id(sub_n))
+                            all_loads[sub_n.id].add(id(sub_n))
                     continue
             if isinstance(st, ast.For):
                 d_names, is_multi = _extract_iter_drivers(st.iter)
@@ -827,11 +873,11 @@ def _prove_collection_arg_roles(fn: Callable) -> int:
 
     _visit_stmts(fdef.body, ())
 
-    for sname, pname in set_alias_source.items():
+    for sname, pnames in set_alias_source.items():
         if sname in set_alias_bad:
-            disqualified.add(pname)
+            disqualified.update(pnames)
         elif sname in set_alias_used:
-            aux_used.add(pname)
+            aux_used.update(pnames)
 
     aux_mask = 0
     for p in param_names:

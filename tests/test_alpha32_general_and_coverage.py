@@ -12,6 +12,7 @@ import pytest
 
 from hotloop.ast_transpiler import ASTTranspileError, transpile_python_to_mojo
 from hotloop.backends.mojo import MojoBackend
+from hotloop.decorator import _prove_collection_arg_roles
 
 
 def _has_native_def(src: str, fn_name: str) -> bool:
@@ -390,3 +391,97 @@ def test_alpha32_cold_import_skips_heavy_stdlib() -> None:
     )
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True)
     assert "LAZY_OK" in res.stdout
+
+
+A32_ROLE_SRC = """
+from __future__ import annotations
+from hotloop import hotloop
+
+@hotloop
+def score_weighted_rows(rows: list[str], tag_keys: list[str], tag_vals: list[int]) -> int:
+    weights = dict(zip(tag_keys, tag_vals))
+    tot: int = 0
+    for r in rows:
+        rs = r.strip()
+        if not rs:
+            continue
+        parts = rs.split(",")
+        if len(parts) >= 2:
+            tot += weights.get(parts[0].strip(), 0) * int(parts[1].strip())
+    return tot
+
+@hotloop
+def filter_union_rows(rows: list[str], allow_a: list[str], allow_b: list[str]) -> int:
+    allowed = set(allow_a) | set(allow_b)
+    tot: int = 0
+    for r in rows:
+        rs = r.strip()
+        if not rs:
+            continue
+        parts = rs.split(",")
+        if len(parts) >= 2 and parts[0].strip() in allowed:
+            tot += int(parts[1].strip())
+    return tot
+"""
+
+
+def _neg_only_dict_zip(ks: list[str], vs: list[int], q: str) -> int:
+    weights = dict(zip(ks, vs))
+    return weights.get(q, 0)
+
+
+def _neg_iter_dict_zip(rows: list[str], ks: list[str], vs: list[int]) -> int:
+    weights = dict(zip(ks, vs))
+    tot = 0
+    for k in weights:
+        tot += len(k)
+    return tot + len(rows)
+
+
+def _neg_escaped_set_union(rows: list[str], a: list[str], b: list[str]):
+    allowed = set(a) | set(b)
+    c = 0
+    for r in rows:
+        if r in allowed:
+            c += 1
+    return allowed, c
+
+
+def _neg_strict_dict_zip(rows: list[str], ks: list[str], vs: list[int]) -> int:
+    weights = dict(zip(ks, vs, strict=True))
+    tot = 0
+    for r in rows:
+        tot += weights.get(r, 0)
+    return tot
+
+
+def test_alpha32_default_aux_set_algebra_and_dict_zip_roles(tmp_path) -> None:
+    assert _prove_collection_arg_roles(_neg_only_dict_zip) == 0
+    assert _prove_collection_arg_roles(_neg_iter_dict_zip) == 0
+    assert _prove_collection_arg_roles(_neg_escaped_set_union) == 0
+    assert _prove_collection_arg_roles(_neg_strict_dict_zip) == 0
+
+    p = tmp_path / "a32_roles.py"
+    p.write_text(A32_ROLE_SRC, encoding="utf-8")
+    subprocess.run([sys.executable, "-m", "hotloop.cli", "build", str(p), "--no-verify"], check=True)
+    sp = importlib.util.spec_from_file_location("a32_roles_mod", p)
+    m = importlib.util.module_from_spec(sp)
+    sys.modules["a32_roles_mod"] = m
+    assert sp.loader is not None
+    sp.loader.exec_module(m)
+
+    assert _prove_collection_arg_roles(m.score_weighted_rows._original) == 0b110
+    assert _prove_collection_arg_roles(m.filter_union_rows._original) == 0b110
+
+    rows = [" OK , 10 ", " ERR , 25 ", " WARN , -3 ", " SKIP , 99 "] * 16
+    assert m.score_weighted_rows(rows, ["OK", "ERR"], [2, 5]) == m.score_weighted_rows._original(rows, ["OK", "ERR"], [2, 5])
+    assert m.score_weighted_rows._last_backend == "native"
+    assert m.filter_union_rows(rows, ["OK"], ["ERR", "WARN"]) == m.filter_union_rows._original(rows, ["OK"], ["ERR", "WARN"])
+    assert m.filter_union_rows._last_backend == "native"
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert m.score_weighted_rows(rows, [], [1]) == 0
+        assert m.score_weighted_rows._last_backend == "python_fallback_slower"
+        assert m.filter_union_rows(rows[:4], ["OK"], ["ERR"]) == m.filter_union_rows._original(rows[:4], ["OK"], ["ERR"])
+        assert m.filter_union_rows._last_backend == "python_fallback_slower"
