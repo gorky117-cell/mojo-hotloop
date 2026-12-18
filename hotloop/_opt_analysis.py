@@ -74,6 +74,9 @@ def fast_iter_children(node: ast.AST) -> List[ast.AST]:
 
 def fast_walk(node: ast.AST) -> List[ast.AST]:
     """Iterative non-generator AST traversal matching `ast.walk` BFS node order."""
+    nt = type(node)
+    if nt in _ZERO_FIELD_AST_TYPES or (nt is _AST_CONST_TYPE and type(node.value) in _AST_CONST_PRIMS):  # type: ignore[attr-defined]
+        return [node]
     q: List[ast.AST] = [node]
     i = 0
     ast_cls = _AST_NODE_CLS
@@ -2626,18 +2629,51 @@ def collect_pystr_params_and_lists(
 
 def collect_assigned_names(stmt: ast.AST) -> Set[str]:
     """Collect all variable names mutated/reassigned anywhere inside a statement subtree."""
+    st_type = type(stmt)
+    if st_type is _AST_CONST_TYPE:
+        return set()
+    if st_type is ast.Name:
+        return {stmt.id} if isinstance(stmt.ctx, ast.Store) else set()  # type: ignore[attr-defined]
     names: Set[str] = set()
-    for node in fast_walk(stmt):
-        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
-            names.add(node.id)
-        elif isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name):
-            names.add(node.target.id)
-        elif isinstance(node, ast.Delete):
-            for tgt in node.targets:
+    stack: List[ast.AST] = [stmt]
+    ast_cls = _AST_NODE_CLS
+    concrete = _CONCRETE_AST_TYPES
+    zero_t = _ZERO_FIELD_AST_TYPES
+    const_t = _AST_CONST_TYPE
+    const_prims = _AST_CONST_PRIMS
+    while stack:
+        node = stack.pop()
+        ct = type(node)
+        if ct is const_t and type(node.value) in const_prims:  # type: ignore[attr-defined]
+            continue
+        if ct in zero_t:
+            continue
+        if ct is ast.Name:
+            if isinstance(node.ctx, ast.Store):  # type: ignore[attr-defined]
+                names.add(node.id)  # type: ignore[attr-defined]
+            continue
+        if ct is ast.AugAssign and isinstance(node.target, ast.Name):  # type: ignore[attr-defined]
+            names.add(node.target.id)  # type: ignore[attr-defined]
+        elif ct is ast.Delete:
+            for tgt in node.targets:  # type: ignore[attr-defined]
                 if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
                     names.add(tgt.value.id)
                 elif isinstance(tgt, ast.Name):
                     names.add(tgt.id)
+        d = node.__dict__
+        for f in node._fields:
+            val = d.get(f)
+            if val is None:
+                continue
+            vt = type(val)
+            if vt in concrete:
+                stack.append(val)
+            elif vt is list:
+                for item in val:
+                    if type(item) in concrete or isinstance(item, ast_cls):
+                        stack.append(item)
+            elif vt not in const_prims and isinstance(val, ast_cls):
+                stack.append(val)
     return names
 
 
@@ -2960,6 +2996,373 @@ def analyze_fixed_dp_lists(func_def: ast.FunctionDef) -> Optional[Dict[str, Any]
         "stack_safe": stack_safe,
         "outer_row_loop_idx": outer_row_loop_idx,
         "outer_row_bound": outer_row_bound,
+    }
+
+
+def analyze_edit_distance_dp(
+    func_def: ast.FunctionDef,
+    dp_plan: Optional[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """
+    Detect canonical unit-cost Wagner-Fischer Levenshtein edit-distance DP over two
+    immutable `str` parameters, enabling exact Myers bit-parallel execution for ASCII
+    inputs when `1 <= min(len(s1), len(s2)) <= 64`.
+    """
+    if not dp_plan or not dp_plan.get("stack_safe"):
+        return None
+    if len(dp_plan["list_vars"]) != 2 or len(dp_plan["swap_loops"]) != 1:
+        return None
+    prev_var, curr_var = next(iter(dp_plan["swap_loops"].values()))
+    if prev_var == curr_var:
+        return None
+    init_idx = dp_plan["init_loop_idx"]
+    outer_idx = dp_plan["outer_row_loop_idx"]
+    if outer_idx != init_idx + 1:
+        return None
+
+    # Trailing statements after outer_loop must be a single `return prev[n]`
+    tail_after = func_def.body[outer_idx + 1 :]
+    if len(tail_after) != 1 or not isinstance(tail_after[0], ast.Return):
+        return None
+    ret_val = tail_after[0].value
+    if not (
+        isinstance(ret_val, ast.Subscript)
+        and isinstance(ret_val.value, ast.Name)
+        and ret_val.value.id == prev_var
+        and not isinstance(ret_val.slice, ast.Slice)
+    ):
+        return None
+
+    str_params: Set[str] = set()
+    for arg in func_def.args.args:
+        if arg.annotation is not None and ast.unparse(arg.annotation).strip() == "str":
+            str_params.add(arg.arg)
+    if len(str_params) < 2:
+        return None
+
+    body_mutated = collect_assigned_names(ast.Module(body=func_def.body, type_ignores=[]))
+    tail_mutated = collect_assigned_names(ast.Module(body=func_def.body[init_idx:], type_ignores=[]))
+    pre_assign_counts: Dict[str, int] = {}
+    for st_p in func_def.body[:init_idx]:
+        for vn in collect_assigned_names(st_p):
+            pre_assign_counts[vn] = pre_assign_counts.get(vn, 0) + 1
+    ro_str_params = {p for p in str_params if p not in body_mutated}
+    if len(ro_str_params) < 2:
+        return None
+
+    # Verify init loop: prev.append(iv), curr.append(0)
+    init_loop = func_def.body[init_idx]
+    assert isinstance(init_loop, ast.For) and isinstance(init_loop.target, ast.Name)
+    init_iv = init_loop.target.id
+    init_map: Dict[str, ast.expr] = {}
+    for b in init_loop.body:
+        assert isinstance(b, ast.Expr) and isinstance(b.value, ast.Call)
+        assert isinstance(b.value.func, ast.Attribute) and isinstance(b.value.func.value, ast.Name)
+        init_map[b.value.func.value.id] = b.value.args[0]
+    p_init = init_map.get(prev_var)
+    c_init = init_map.get(curr_var)
+    if not (isinstance(p_init, ast.Name) and p_init.id == init_iv and _is_exact_int_const(c_init) == 0):
+        return None
+
+    # Track `var = len(str_param)` assigned cleanly before init_idx and never mutated
+    len_locals: Dict[str, str] = {}
+    for st in func_def.body[:init_idx]:
+        if isinstance(st, (ast.AnnAssign, ast.Assign)):
+            tgt = st.target if isinstance(st, ast.AnnAssign) else (st.targets[0] if len(st.targets) == 1 else None)
+            val = st.value
+            if (
+                isinstance(tgt, ast.Name)
+                and tgt.id not in tail_mutated
+                and pre_assign_counts.get(tgt.id, 0) == 1
+                and isinstance(val, ast.Call)
+                and isinstance(val.func, ast.Name)
+                and val.func.id == "len"
+                and not val.keywords
+                and len(val.args) == 1
+                and isinstance(val.args[0], ast.Name)
+                and val.args[0].id in ro_str_params
+            ):
+                len_locals[tgt.id] = val.args[0].id
+
+    def _as_str_len_expr(expr: ast.expr) -> Optional[Tuple[str, ast.expr]]:
+        if (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "len"
+            and not expr.keywords
+            and len(expr.args) == 1
+            and isinstance(expr.args[0], ast.Name)
+            and expr.args[0].id in ro_str_params
+        ):
+            return expr.args[0].id, expr
+        if isinstance(expr, ast.Name) and expr.id in len_locals:
+            return len_locals[expr.id], expr
+        return None
+
+    def _extract_plus1_len(expr: Optional[ast.expr]) -> Optional[Tuple[str, ast.expr]]:
+        if not isinstance(expr, ast.BinOp) or not isinstance(expr.op, ast.Add):
+            return None
+        if _is_exact_int_const(expr.right) == 1:
+            return _as_str_len_expr(expr.left)
+        if _is_exact_int_const(expr.left) == 1:
+            return _as_str_len_expr(expr.right)
+        return None
+
+    row_spec = _extract_plus1_len(dp_plan["outer_row_bound"])
+    col_spec = _extract_plus1_len(dp_plan["bound_expr"])
+    if row_spec is None or col_spec is None:
+        return None
+    s1_param, m_expr = row_spec
+    s2_param, n_expr = col_spec
+    if s1_param == s2_param:
+        return None
+
+    ret_sl = _as_str_len_expr(ret_val.slice)
+    if ret_sl is None or ret_sl[0] != s2_param:
+        return None
+
+    outer_loop = func_def.body[outer_idx]
+    assert isinstance(outer_loop, ast.For) and isinstance(outer_loop.target, ast.Name)
+    i_var = outer_loop.target.id
+
+    def _is_var_minus1(expr: ast.expr, v: str) -> bool:
+        return (
+            isinstance(expr, ast.BinOp)
+            and isinstance(expr.op, ast.Sub)
+            and isinstance(expr.left, ast.Name)
+            and expr.left.id == v
+            and _is_exact_int_const(expr.right) == 1
+        )
+
+    def _is_idx_var_minus1(expr: ast.expr, seq_name: str, iv: str) -> bool:
+        return (
+            isinstance(expr, ast.Subscript)
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id == seq_name
+            and _is_var_minus1(expr.slice, iv)
+        )
+
+    def _is_subscript_var(expr: ast.expr, list_name: str, idx_kind: str, iv: str) -> bool:
+        if not (isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Name) and expr.value.id == list_name):
+            return False
+        if idx_kind == "exact":
+            return isinstance(expr.slice, ast.Name) and expr.slice.id == iv
+        return _is_var_minus1(expr.slice, iv)
+
+    # body[0] must be `curr[0] = i_var`
+    b0 = outer_loop.body[0]
+    if not (
+        isinstance(b0, ast.Assign)
+        and len(b0.targets) == 1
+        and isinstance(b0.targets[0], ast.Subscript)
+        and isinstance(b0.targets[0].value, ast.Name)
+        and b0.targets[0].value.id == curr_var
+        and _is_exact_int_const(b0.targets[0].slice) == 0
+        and isinstance(b0.value, ast.Name)
+        and b0.value.id == i_var
+    ):
+        return None
+
+    # Locate the single inner `for` before trailing swap
+    inner_idxs = [k for k in range(1, len(outer_loop.body) - 1) if isinstance(outer_loop.body[k], ast.For)]
+    if len(inner_idxs) != 1:
+        return None
+    inner_idx = inner_idxs[0]
+    inner_loop = outer_loop.body[inner_idx]
+    assert isinstance(inner_loop, ast.For)
+    if inner_loop.orelse or not isinstance(inner_loop.target, ast.Name):
+        return None
+    if not (
+        isinstance(inner_loop.iter, ast.Call)
+        and isinstance(inner_loop.iter.func, ast.Name)
+        and inner_loop.iter.func.id == "range"
+        and not inner_loop.iter.keywords
+        and len(inner_loop.iter.args) == 2
+        and _is_exact_int_const(inner_loop.iter.args[0]) == 1
+        and ast.dump(inner_loop.iter.args[1]) == ast.dump(dp_plan["bound_expr"])
+    ):
+        return None
+    j_var = inner_loop.target.id
+
+    ch1_vars: Set[str] = set()
+    min_vars: Set[str] = set()
+    for st in outer_loop.body[1:inner_idx]:
+        if isinstance(st, (ast.AnnAssign, ast.Assign)):
+            tgt = st.target if isinstance(st, ast.AnnAssign) else (st.targets[0] if len(st.targets) == 1 else None)
+            if not isinstance(tgt, ast.Name) or st.value is None:
+                return None
+            if isinstance(st.value, ast.Name) and st.value.id == i_var:
+                min_vars.add(tgt.id)
+            elif _is_idx_var_minus1(st.value, s1_param, i_var):
+                ch1_vars.add(tgt.id)
+            else:
+                return None
+        else:
+            return None
+
+    def _is_c1(expr: ast.expr) -> bool:
+        return (isinstance(expr, ast.Name) and expr.id in ch1_vars) or _is_idx_var_minus1(expr, s1_param, i_var)
+
+    def _is_c2(expr: ast.expr) -> bool:
+        return _is_idx_var_minus1(expr, s2_param, j_var)
+
+    def _is_char_eq_cmp(expr: ast.expr) -> bool:
+        if not (isinstance(expr, ast.Compare) and len(expr.ops) == 1 and isinstance(expr.ops[0], ast.Eq)):
+            return False
+        lhs, rhs = expr.left, expr.comparators[0]
+        return (_is_c1(lhs) and _is_c2(rhs)) or (_is_c2(lhs) and _is_c1(rhs))
+
+    # Symbolically analyze inner_loop.body
+    sym: Dict[str, Any] = {}
+
+    def _eval_term(expr: ast.expr) -> Any:
+        if isinstance(expr, ast.Name):
+            return sym.get(expr.id)
+        if _is_exact_int_const(expr) == 1:
+            return ("const", 1)
+        if _is_exact_int_const(expr) == 0:
+            return ("const", 0)
+        if isinstance(expr, ast.IfExp) and _is_char_eq_cmp(expr.test):
+            if _is_exact_int_const(expr.body) == 0 and _is_exact_int_const(expr.orelse) == 1:
+                return "eq_cost"
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            for a, b in ((expr.left, expr.right), (expr.right, expr.left)):
+                if _is_subscript_var(a, prev_var, "exact", j_var) and _is_exact_int_const(b) == 1:
+                    return "del"
+                if _is_subscript_var(a, curr_var, "minus1", j_var) and _is_exact_int_const(b) == 1:
+                    return "ins"
+                if _is_subscript_var(a, prev_var, "minus1", j_var) and _eval_term(b) == "eq_cost":
+                    return "sub"
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name) and expr.func.id == "min" and not expr.keywords and expr.args:
+            tags: Set[str] = set()
+            for a in expr.args:
+                t = _eval_term(a)
+                if t in ("del", "ins", "sub"):
+                    tags.add(t)
+                elif isinstance(t, tuple) and t[0] == "min_of":
+                    tags |= t[1]
+                else:
+                    return None
+            return ("min_of", frozenset(tags))
+        return None
+
+    wrote_curr_j = False
+    val_var_name: Optional[str] = None
+    saw_min_row = False
+    min_row_var: Optional[str] = None
+
+    for st in inner_loop.body:
+        if isinstance(st, (ast.AnnAssign, ast.Assign)):
+            tgt = st.target if isinstance(st, ast.AnnAssign) else (st.targets[0] if len(st.targets) == 1 else None)
+            if tgt is None or st.value is None:
+                return None
+            if isinstance(tgt, ast.Name):
+                t = _eval_term(st.value)
+                if t is None:
+                    return None
+                if t in ("del", "ins", "sub"):
+                    sym[tgt.id] = ("min_of", frozenset({t}))
+                else:
+                    sym[tgt.id] = t
+                if tgt.id not in min_vars:
+                    val_var_name = tgt.id
+            elif _is_subscript_var(tgt, curr_var, "exact", j_var):
+                t = _eval_term(st.value)
+                if t != ("min_of", frozenset({"del", "ins", "sub"})):
+                    return None
+                wrote_curr_j = True
+                if isinstance(st.value, ast.Name):
+                    val_var_name = st.value.id
+            else:
+                return None
+        elif isinstance(st, ast.If) and not st.orelse and len(st.body) == 1 and isinstance(st.body[0], ast.Assign):
+            sub_a = st.body[0]
+            if len(sub_a.targets) != 1 or not isinstance(sub_a.targets[0], ast.Name):
+                return None
+            dt = sub_a.targets[0].id
+            dv = sub_a.value
+            if _is_char_eq_cmp(st.test) and sym.get(dt) == ("const", 1) and _is_exact_int_const(dv) == 0:
+                sym[dt] = "eq_cost"
+            elif isinstance(st.test, ast.Compare) and len(st.test.ops) == 1 and isinstance(st.test.ops[0], (ast.Lt, ast.Gt)):
+                cmp_l, cmp_r = st.test.left, st.test.comparators[0]
+                if isinstance(st.test.ops[0], ast.Gt):
+                    cmp_l, cmp_r = cmp_r, cmp_l
+                # `if cand < cur: cur = cand`
+                if isinstance(cmp_r, ast.Name) and cmp_r.id == dt and isinstance(dv, ast.Name) and dv.id == getattr(cmp_l, "id", None) or (
+                    isinstance(cmp_r, ast.Name) and cmp_r.id == dt and ast.dump(cmp_l) == ast.dump(dv)
+                ):
+                    cand_sym = _eval_term(dv)
+                    cur_sym = sym.get(dt)
+                    if dt in min_vars and cur_sym is None and cand_sym == ("min_of", frozenset({"del", "ins", "sub"})):
+                        saw_min_row = True
+                        min_row_var = dt
+                    elif (
+                        isinstance(cur_sym, tuple)
+                        and cur_sym[0] == "min_of"
+                        and isinstance(cand_sym, tuple)
+                        and cand_sym[0] == "min_of"
+                    ):
+                        sym[dt] = ("min_of", cur_sym[1] | cand_sym[1])
+                    elif isinstance(cur_sym, tuple) and cur_sym[0] == "min_of" and cand_sym in ("del", "ins", "sub"):
+                        sym[dt] = ("min_of", cur_sym[1] | {cand_sym})
+                    else:
+                        return None
+                else:
+                    return None
+            else:
+                return None
+        else:
+            return None
+
+    if not wrote_curr_j:
+        return None
+
+    # Check post-inner statements before row swap: empty or `if min_row > max_dist: return max_dist + 1`
+    post_inner = outer_loop.body[inner_idx + 1 : -1]
+    max_dist_expr: Optional[ast.expr] = None
+    if not post_inner:
+        max_dist_expr = None
+    elif (
+        len(post_inner) == 1
+        and saw_min_row
+        and min_row_var is not None
+        and isinstance(post_inner[0], ast.If)
+        and not post_inner[0].orelse
+        and len(post_inner[0].body) == 1
+        and isinstance(post_inner[0].body[0], ast.Return)
+        and isinstance(post_inner[0].test, ast.Compare)
+        and len(post_inner[0].test.ops) == 1
+        and isinstance(post_inner[0].test.ops[0], (ast.Gt, ast.Lt))
+    ):
+        tl, tr = post_inner[0].test.left, post_inner[0].test.comparators[0]
+        if isinstance(post_inner[0].test.ops[0], ast.Lt):
+            tl, tr = tr, tl
+        if not (isinstance(tl, ast.Name) and tl.id == min_row_var):
+            return None
+        rv = post_inner[0].body[0].value
+        if not (
+            isinstance(rv, ast.BinOp)
+            and isinstance(rv.op, ast.Add)
+            and (
+                (ast.dump(rv.left) == ast.dump(tr) and _is_exact_int_const(rv.right) == 1)
+                or (ast.dump(rv.right) == ast.dump(tr) and _is_exact_int_const(rv.left) == 1)
+            )
+        ):
+            return None
+        tr_names = {n.id for n in fast_walk(tr) if isinstance(n, ast.Name)}
+        outer_mut = collect_assigned_names(outer_loop)
+        if tr_names & (outer_mut | {prev_var, curr_var, i_var, j_var, min_row_var}):
+            return None
+        max_dist_expr = tr
+    else:
+        return None
+
+    return {
+        "s1_param": s1_param,
+        "s2_param": s2_param,
+        "m_expr": m_expr,
+        "n_expr": n_expr,
+        "max_dist_expr": max_dist_expr,
     }
 
 

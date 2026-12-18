@@ -8281,6 +8281,10 @@ class MojoASTTranspiler:
             self.var_min_val[var_name] = 0
 
     def _is_nonfloat_cmp_expr(self, expr: ast.expr) -> bool:
+        if isinstance(expr, ast.Constant):
+            return not isinstance(expr.value, (float, complex))
+        if isinstance(expr, ast.Name):
+            return self.var_types.get(expr.id) not in ("Float64", "Float32")
         for node in _opt_analysis.fast_walk(expr):
             if isinstance(node, ast.Constant) and isinstance(node.value, (float, complex)):
                 return False
@@ -8610,9 +8614,16 @@ class MojoASTTranspiler:
     def _same_pure_compare_subject(self, exprs: List[ast.expr]) -> bool:
         names: Set[str] = set()
         for e in exprs:
-            for nd in _opt_analysis.fast_walk(e):
-                if isinstance(nd, ast.Name):
-                    names.add(self._resolve_var_name(nd.id))
+            if isinstance(e, ast.Name):
+                names.add(self._resolve_var_name(e.id))
+            elif isinstance(e, ast.Constant):
+                continue
+            else:
+                for nd in _opt_analysis.fast_walk(e):
+                    if isinstance(nd, ast.Name):
+                        names.add(self._resolve_var_name(nd.id))
+            if len(names) > 1:
+                return False
         return len(names) == 1
 
     def _is_pure_scalar_cmp_or_bool(self, node: ast.expr) -> bool:
@@ -10008,13 +10019,21 @@ class MojoASTTranspiler:
         slice_list_spec = None if ptr_coll_names else (plan_fn.slice_list_str if plan_fn is not None else None)
         self.slice_list_ret_var = slice_list_spec[0] if slice_list_spec is not None else None
         self.unicode_ptr_vars = set(slice_list_spec[1]) if slice_list_spec is not None else set()
+        def _get_utf8_bs() -> Optional[Dict[str, Any]]:
+            _ubs_ck = ("utf8_bs", func_def.name, getattr(func_def, "lineno", 0), getattr(func_def, "col_offset", 0))
+            if _ubs_ck not in self._fn_analysis_cache:
+                self._fn_analysis_cache[_ubs_ck] = _opt_analysis.analyze_utf8_byte_stream(
+                    func_def, self.bytespan_helpers, parse_type_annotation
+                )
+            return self._fn_analysis_cache[_ubs_ck]
+
         if (
             not ptr_coll_names
             and bytespan_param is None
             and slice_list_spec is None
             and func_def.name not in self.called_funcs
         ):
-            _bs_pre = _opt_analysis.analyze_utf8_byte_stream(func_def, self.bytespan_helpers, parse_type_annotation)
+            _bs_pre = _get_utf8_bs()
             _excl_uptr = {_bs_pre["str_param"]} if _bs_pre is not None else set()
             self.unicode_ptr_vars |= self._collect_ro_unicode_ptr_params(func_def, args, _excl_uptr)
         else:
@@ -10030,10 +10049,7 @@ class MojoASTTranspiler:
             if _bb_ck not in self._fn_analysis_cache:
                 self._fn_analysis_cache[_bb_ck] = _opt_analysis.analyze_byte_builder_var(func_def, parse_type_annotation)
             self.byte_builder_var = self._fn_analysis_cache[_bb_ck]
-            self.byte_stream_plan = (
-                _bs_pre if (_bs_pre is not None or (func_def.name not in self.called_funcs))
-                else _opt_analysis.analyze_utf8_byte_stream(func_def, self.bytespan_helpers, parse_type_annotation)
-            )
+            self.byte_stream_plan = _bs_pre if _bs_pre is not None else _get_utf8_bs()
         self.byte_stream_vars = set()
         self.byte_ord_vars = set()
         self.byte_span_vars = set()
@@ -10479,8 +10495,74 @@ class MojoASTTranspiler:
                     self.dp_ptr_base = None
                     self.dp_ptr_slots = {}
 
+            edit_plan = _opt_analysis.analyze_edit_distance_dp(func_def, dp_plan)
+            _myers_emitted = False
+            if (
+                edit_plan is not None
+                and edit_plan["s1_param"] in dp_ascii_params
+                and edit_plan["s2_param"] in dp_ascii_params
+            ):
+                _ep_s1 = edit_plan["s1_param"]
+                _ep_s2 = edit_plan["s2_param"]
+                _my_m_code = self.visit_expr(edit_plan["m_expr"])
+                _my_n_code = self.visit_expr(edit_plan["n_expr"])
+                _my_md_expr = edit_plan["max_dist_expr"]
+                _my_md_code = self.visit_expr(_my_md_expr) if _my_md_expr is not None else None
+                _my_asc_parts = [
+                    f"({p}._blen == {p}._cplen)" if self.var_types.get(p) == "_StrView" else f"({p}._is_ascii and Bool({p}._ext_ptr))"
+                    for p in (_ep_s1, _ep_s2)
+                ]
+                _my_ptr1 = f"{_ep_s1}._ptr" if self.var_types.get(_ep_s1) == "_StrView" else f"{_ep_s1}._ext_ptr.unsafe_value()"
+                _my_ptr2 = f"{_ep_s2}._ptr" if self.var_types.get(_ep_s2) == "_StrView" else f"{_ep_s2}._ext_ptr.unsafe_value()"
+                body_lines.extend([
+                    f"    var _my_m0: Int = {_my_m_code}",
+                    f"    var _my_n0: Int = {_my_n_code}",
+                    f"    if {' and '.join(_my_asc_parts)} and (((_my_m0 >= 1) and (_my_m0 <= 64)) or ((_my_n0 >= 1) and (_my_n0 <= 64))):",
+                    f"        var _my_p1 = {_my_ptr1}",
+                    f"        var _my_p2 = {_my_ptr2}",
+                    f"        var _my_m: Int = _my_m0",
+                    f"        var _my_n: Int = _my_n0",
+                    f"        if not ((_my_m >= 1) and (_my_m <= 64)):",
+                    f"            var _my_tp = _my_p1",
+                    f"            _my_p1 = _my_p2",
+                    f"            _my_p2 = _my_tp",
+                    f"            _my_m = _my_n0",
+                    f"            _my_n = _my_m0",
+                    f"        var _my_peq = stack_allocation[128, UInt64]()",
+                    f"        for _mz in range(128):",
+                    f"            _my_peq[unsafe_offset=_mz] = 0",
+                    f"        for _mi in range(_my_m):",
+                    f"            _my_peq[unsafe_offset=Int(_my_p1[unsafe_offset=_mi]) & 127] |= (UInt64(1) << UInt64(_mi))",
+                    f"        var _my_pv: UInt64 = ~UInt64(0)",
+                    f"        var _my_mv: UInt64 = 0",
+                    f"        var _my_score: Int = _my_m",
+                    f"        var _my_hi: UInt64 = UInt64(1) << UInt64(_my_m - 1)",
+                    f"        for _mj in range(_my_n):",
+                    f"            var _my_eq = _my_peq[unsafe_offset=Int(_my_p2[unsafe_offset=_mj]) & 127]",
+                    f"            var _my_xv = _my_eq | _my_mv",
+                    f"            var _my_xh = (((_my_eq & _my_pv) + _my_pv) ^ _my_pv) | _my_eq",
+                    f"            var _my_ph = _my_mv | ~(_my_xh | _my_pv)",
+                    f"            var _my_mh = _my_pv & _my_xh",
+                    f"            if (_my_ph & _my_hi) != 0:",
+                    f"                _my_score += 1",
+                    f"            elif (_my_mh & _my_hi) != 0:",
+                    f"                _my_score -= 1",
+                    f"            _my_ph = (_my_ph << 1) | 1",
+                    f"            _my_mh = _my_mh << 1",
+                    f"            _my_pv = _my_mh | ~(_my_xv | _my_ph)",
+                    f"            _my_mv = _my_ph & _my_xv",
+                ])
+                if _my_md_code is not None:
+                    body_lines.extend([
+                        f"        var _my_md: Int = {_my_md_code}",
+                        f"        if _my_score > _my_md:",
+                        f"            return _checked_add(_my_md, 1)",
+                    ])
+                body_lines.append("        return _my_score")
+                _myers_emitted = True
+
             for _tier_i, _stack_sz in enumerate((32, 128)):
-                _kw = "if" if _tier_i == 0 else "elif"
+                _kw = "if" if (_tier_i == 0 and not _myers_emitted) else "elif"
                 body_lines.append(f"    {_kw} ({bnd_tmp} > 0) and ({bnd_tmp} <= {_stack_sz}) and ({m_tmp} < 1000000000):")
                 self.indent_level += 1
                 if dp_ascii_params:
@@ -20717,6 +20799,12 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         restricted_funcs=restricted,
         helper_names=helper_names_set,
     )
+    for _fn_bs in all_nodes_list:
+        _ro_bs = return_origins.get(_fn_bs.name)
+        _has_sl_bs = getattr(_ro_bs, "slice_list_str", None) is not None if _ro_bs is not None else False
+        if not _has_sl_bs and _fn_bs.name not in restricted:
+            _k_bs = ("utf8_bs", _fn_bs.name, getattr(_fn_bs, "lineno", 0), getattr(_fn_bs, "col_offset", 0))
+            transpiler._fn_analysis_cache[_k_bs] = byte_stream_plans.get(_fn_bs.name)
     export_regs = []
     wrappers = []
     native_funcs = []

@@ -1041,7 +1041,47 @@ def _native_levenshtein_distance_slow(s1: _StrView, s2: _StrView, max_dist: Int)
         return _checked_add(max_dist, 1)
     var _dp_bnd_1: Int = (n + 1)
     var _dp_m_2: Int = (m + 1)
-    if (_dp_bnd_1 > 0) and (_dp_bnd_1 <= 32) and (_dp_m_2 < 1000000000):
+    var _my_m0: Int = m
+    var _my_n0: Int = n
+    if (s1._blen == s1._cplen) and (s2._blen == s2._cplen) and (((_my_m0 >= 1) and (_my_m0 <= 64)) or ((_my_n0 >= 1) and (_my_n0 <= 64))):
+        var _my_p1 = s1._ptr
+        var _my_p2 = s2._ptr
+        var _my_m: Int = _my_m0
+        var _my_n: Int = _my_n0
+        if not ((_my_m >= 1) and (_my_m <= 64)):
+            var _my_tp = _my_p1
+            _my_p1 = _my_p2
+            _my_p2 = _my_tp
+            _my_m = _my_n0
+            _my_n = _my_m0
+        var _my_peq = stack_allocation[128, UInt64]()
+        for _mz in range(128):
+            _my_peq[unsafe_offset=_mz] = 0
+        for _mi in range(_my_m):
+            _my_peq[unsafe_offset=Int(_my_p1[unsafe_offset=_mi]) & 127] |= (UInt64(1) << UInt64(_mi))
+        var _my_pv: UInt64 = ~UInt64(0)
+        var _my_mv: UInt64 = 0
+        var _my_score: Int = _my_m
+        var _my_hi: UInt64 = UInt64(1) << UInt64(_my_m - 1)
+        for _mj in range(_my_n):
+            var _my_eq = _my_peq[unsafe_offset=Int(_my_p2[unsafe_offset=_mj]) & 127]
+            var _my_xv = _my_eq | _my_mv
+            var _my_xh = (((_my_eq & _my_pv) + _my_pv) ^ _my_pv) | _my_eq
+            var _my_ph = _my_mv | ~(_my_xh | _my_pv)
+            var _my_mh = _my_pv & _my_xh
+            if (_my_ph & _my_hi) != 0:
+                _my_score += 1
+            elif (_my_mh & _my_hi) != 0:
+                _my_score -= 1
+            _my_ph = (_my_ph << 1) | 1
+            _my_mh = _my_mh << 1
+            _my_pv = _my_mh | ~(_my_xv | _my_ph)
+            _my_mv = _my_ph & _my_xv
+        var _my_md: Int = max_dist
+        if _my_score > _my_md:
+            return _checked_add(_my_md, 1)
+        return _my_score
+    elif (_dp_bnd_1 > 0) and (_dp_bnd_1 <= 32) and (_dp_m_2 < 1000000000):
         if (s1._blen == s1._cplen) and (s2._blen == s2._cplen):
             var _dp_base_32_a = stack_allocation[64, Int]()
             var _dp_aptr_s1_32 = s1._ptr
@@ -1223,7 +1263,47 @@ def _native_levenshtein_distance(s1: _StrView, s2: _StrView, max_dist: Int) rais
         return _checked_add(max_dist, 1)
     var _dp_bnd_1: Int = (n + 1)
     var _dp_m_2: Int = (m + 1)
-    if (_dp_bnd_1 > 0) and (_dp_bnd_1 <= 32) and (_dp_m_2 < 1000000000):
+    var _my_m0: Int = m
+    var _my_n0: Int = n
+    if (s1._blen == s1._cplen) and (s2._blen == s2._cplen) and (((_my_m0 >= 1) and (_my_m0 <= 64)) or ((_my_n0 >= 1) and (_my_n0 <= 64))):
+        var _my_p1 = s1._ptr
+        var _my_p2 = s2._ptr
+        var _my_m: Int = _my_m0
+        var _my_n: Int = _my_n0
+        if not ((_my_m >= 1) and (_my_m <= 64)):
+            var _my_tp = _my_p1
+            _my_p1 = _my_p2
+            _my_p2 = _my_tp
+            _my_m = _my_n0
+            _my_n = _my_m0
+        var _my_peq = stack_allocation[128, UInt64]()
+        for _mz in range(128):
+            _my_peq[unsafe_offset=_mz] = 0
+        for _mi in range(_my_m):
+            _my_peq[unsafe_offset=Int(_my_p1[unsafe_offset=_mi]) & 127] |= (UInt64(1) << UInt64(_mi))
+        var _my_pv: UInt64 = ~UInt64(0)
+        var _my_mv: UInt64 = 0
+        var _my_score: Int = _my_m
+        var _my_hi: UInt64 = UInt64(1) << UInt64(_my_m - 1)
+        for _mj in range(_my_n):
+            var _my_eq = _my_peq[unsafe_offset=Int(_my_p2[unsafe_offset=_mj]) & 127]
+            var _my_xv = _my_eq | _my_mv
+            var _my_xh = (((_my_eq & _my_pv) + _my_pv) ^ _my_pv) | _my_eq
+            var _my_ph = _my_mv | ~(_my_xh | _my_pv)
+            var _my_mh = _my_pv & _my_xh
+            if (_my_ph & _my_hi) != 0:
+                _my_score += 1
+            elif (_my_mh & _my_hi) != 0:
+                _my_score -= 1
+            _my_ph = (_my_ph << 1) | 1
+            _my_mh = _my_mh << 1
+            _my_pv = _my_mh | ~(_my_xv | _my_ph)
+            _my_mv = _my_ph & _my_xv
+        var _my_md: Int = max_dist
+        if _my_score > _my_md:
+            return _checked_add(_my_md, 1)
+        return _my_score
+    elif (_dp_bnd_1 > 0) and (_dp_bnd_1 <= 32) and (_dp_m_2 < 1000000000):
         if (s1._blen == s1._cplen) and (s2._blen == s2._cplen):
             var _dp_base_32_a = stack_allocation[64, Int]()
             var _dp_aptr_s1_32 = s1._ptr
