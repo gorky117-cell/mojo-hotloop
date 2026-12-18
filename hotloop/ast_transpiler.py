@@ -10653,13 +10653,18 @@ class MojoASTTranspiler:
                     f"            _my_pv = _my_mh | ~(_my_xv | _my_ph)",
                     f"            _my_mv = _my_ph & _my_xv",
                 ])
+                def _myers_ret(val_expr: str) -> str:
+                    if self.origin_plan is not None:
+                        return f"({val_expr}, -1, -1)"
+                    return val_expr
+
                 if _my_md_code is not None:
                     body_lines.extend([
                         f"        var _my_md: Int = {_my_md_code}",
                         f"        if _my_score > _my_md:",
-                        f"            return _checked_add(_my_md, 1)",
+                        f"            return {_myers_ret('_checked_add(_my_md, 1)')}",
                     ])
-                body_lines.append("        return _my_score")
+                body_lines.append(f"        return {_myers_ret('_my_score')}")
                 _myers_emitted = True
 
             for _tier_i, _stack_sz in enumerate((32, 128)):
@@ -17723,8 +17728,16 @@ def _fc_mx_{func_def.name}(
 
         elif isinstance(node, ast.Name):
             rn = self._resolve_var_name(node.id)
+            _is_unproven_fb = bool(
+                self._in_restricted_fn
+                or (
+                    self._cur_func_def
+                    and self.return_origins.get(self._cur_func_def.name)
+                    and self.return_origins[self._cur_func_def.name].reason
+                )
+            )
             if (
-                not self._in_restricted_fn
+                not _is_unproven_fb
                 and rn in self._popped_out_of_scope_vars
                 and rn not in self.var_types
                 and not any(rn in sc for sc in self.scopes)
@@ -20771,6 +20784,66 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
             if arg.annotation and parse_type_annotation(arg.annotation)[2] is not None:
                 if not _borrowed_list_is_read_only(node, arg.arg):
                     restricted.add(node.name)
+        # Functions reading a `for`-loop target outside the loop without outer initialization
+        # rely on Python's function-scoped loop variable semantics rather than Mojo block scope.
+        def _for_target_names(tgt: ast.AST) -> Set[str]:
+            return {s.id for s in _opt_analysis.fast_walk(tgt) if isinstance(s, ast.Name)}
+
+        def _expr_loads(expr: Optional[ast.AST]) -> Set[str]:
+            if expr is None:
+                return set()
+            comp_t: Set[str] = set()
+            loads: Set[str] = set()
+            for sub in _opt_analysis.fast_walk(expr):
+                if isinstance(sub, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                    for gen in sub.generators:
+                        comp_t |= _for_target_names(gen.target)
+                elif isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                    loads.add(sub.id)
+            return loads - comp_t
+
+        def _has_escaped_for_target(stmts: List[ast.stmt], outer_b: Set[str], leaked: Set[str]) -> bool:
+            cur_bound = set(outer_b)
+            cur_leaked = set(leaked)
+            for st in stmts:
+                if isinstance(st, ast.For):
+                    if _expr_loads(st.iter) & cur_leaked:
+                        return True
+                    t_names = _for_target_names(st.target)
+                    if _has_escaped_for_target(st.body, cur_bound | t_names, cur_leaked - t_names):
+                        return True
+                    if st.orelse and _has_escaped_for_target(st.orelse, cur_bound, cur_leaked):
+                        return True
+                    cur_leaked |= (t_names - cur_bound)
+                elif isinstance(st, ast.While):
+                    if _expr_loads(st.test) & cur_leaked:
+                        return True
+                    if _has_escaped_for_target(st.body, cur_bound, cur_leaked):
+                        return True
+                    if st.orelse and _has_escaped_for_target(st.orelse, cur_bound, cur_leaked):
+                        return True
+                elif isinstance(st, ast.If):
+                    if _expr_loads(st.test) & cur_leaked:
+                        return True
+                    if _has_escaped_for_target(st.body, cur_bound, cur_leaked):
+                        return True
+                    if st.orelse and _has_escaped_for_target(st.orelse, cur_bound, cur_leaked):
+                        return True
+                else:
+                    if _expr_loads(st) & cur_leaked:
+                        return True
+                    if isinstance(st, ast.Assign):
+                        for t in st.targets:
+                            if isinstance(t, ast.Name):
+                                cur_bound.add(t.id)
+                                cur_leaked.discard(t.id)
+                    elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
+                        cur_bound.add(st.target.id)
+                        cur_leaked.discard(st.target.id)
+            return False
+
+        if _has_escaped_for_target(node.body, {a.arg for a in node.args.args}, set()):
+            restricted.add(node.name)
 
     while callers := {name for name, targets in calls.items() if targets & restricted} - restricted:
         restricted.update(callers)
