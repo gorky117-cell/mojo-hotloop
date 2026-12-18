@@ -25,26 +25,83 @@ _MAX_MEM_LEN = 1 << 46
 _AST_NODE_CLS = ast.AST
 
 
+def _build_ast_walk_tables() -> Tuple[FrozenSet[type], FrozenSet[type]]:
+    concrete: Set[type] = set()
+    zero_field: Set[type] = set()
+    stack = [ast.AST]
+    while stack:
+        cls = stack.pop()
+        for sub in cls.__subclasses__():
+            if sub not in concrete:
+                concrete.add(sub)
+                if not getattr(sub, "_fields", ()):
+                    zero_field.add(sub)
+                stack.append(sub)
+    return frozenset(concrete), frozenset(zero_field)
+
+
+_CONCRETE_AST_TYPES, _ZERO_FIELD_AST_TYPES = _build_ast_walk_tables()
+_AST_CONST_TYPE = ast.Constant
+_AST_CONST_PRIMS = frozenset((int, float, str, bool, bytes, type(None), type(...)))
+
+
+def fast_iter_children(node: ast.AST) -> List[ast.AST]:
+    """Return direct child AST nodes of `node`, matching `ast.iter_child_nodes(node)`."""
+    t = type(node)
+    if t in _ZERO_FIELD_AST_TYPES or (t is _AST_CONST_TYPE and type(node.value) in _AST_CONST_PRIMS):  # type: ignore[attr-defined]
+        return []
+    out: List[ast.AST] = []
+    append = out.append
+    d = node.__dict__
+    ast_cls = _AST_NODE_CLS
+    concrete = _CONCRETE_AST_TYPES
+    for f in node._fields:
+        val = d.get(f)
+        if val is None:
+            continue
+        vt = type(val)
+        if vt in concrete:
+            append(val)
+        elif vt is list:
+            for item in val:
+                it = type(item)
+                if it in concrete or isinstance(item, ast_cls):
+                    append(item)
+        elif vt not in _AST_CONST_PRIMS and isinstance(val, ast_cls):
+            append(val)
+    return out
+
+
 def fast_walk(node: ast.AST) -> List[ast.AST]:
     """Iterative non-generator AST traversal matching `ast.walk` BFS node order."""
     q: List[ast.AST] = [node]
     i = 0
     ast_cls = _AST_NODE_CLS
+    concrete = _CONCRETE_AST_TYPES
+    zero_t = _ZERO_FIELD_AST_TYPES
+    const_t = _AST_CONST_TYPE
+    const_prims = _AST_CONST_PRIMS
     append = q.append
     while i < len(q):
         cur = q[i]
         i += 1
+        ct = type(cur)
+        if ct in zero_t or (ct is const_t and type(cur.value) in const_prims):  # type: ignore[attr-defined]
+            continue
         d = cur.__dict__
         for f in cur._fields:
             val = d.get(f)
             if val is None:
                 continue
-            if isinstance(val, ast_cls):
+            vt = type(val)
+            if vt in concrete:
                 append(val)
-            elif type(val) is list:
+            elif vt is list:
                 for item in val:
-                    if isinstance(item, ast_cls):
+                    if type(item) in concrete or isinstance(item, ast_cls):
                         append(item)
+            elif vt not in const_prims and isinstance(val, ast_cls):
+                append(val)
     return q
 
 
@@ -54,23 +111,34 @@ def fast_walk_with_parents(node: ast.AST) -> Tuple[List[ast.AST], Dict[int, ast.
     parent_map: Dict[int, ast.AST] = {}
     i = 0
     ast_cls = _AST_NODE_CLS
+    concrete = _CONCRETE_AST_TYPES
+    zero_t = _ZERO_FIELD_AST_TYPES
+    const_t = _AST_CONST_TYPE
+    const_prims = _AST_CONST_PRIMS
     append = q.append
     while i < len(q):
         cur = q[i]
         i += 1
+        ct = type(cur)
+        if ct in zero_t or (ct is const_t and type(cur.value) in const_prims):  # type: ignore[attr-defined]
+            continue
         d = cur.__dict__
         for f in cur._fields:
             val = d.get(f)
             if val is None:
                 continue
-            if isinstance(val, ast_cls):
+            vt = type(val)
+            if vt in concrete:
                 parent_map[id(val)] = cur
                 append(val)
-            elif type(val) is list:
+            elif vt is list:
                 for item in val:
-                    if isinstance(item, ast_cls):
+                    if type(item) in concrete or isinstance(item, ast_cls):
                         parent_map[id(item)] = cur
                         append(item)
+            elif vt not in const_prims and isinstance(val, ast_cls):
+                parent_map[id(val)] = cur
+                append(val)
     return q, parent_map
 
 
@@ -603,12 +671,9 @@ def _is_non_escaping_subscript_only(
     func_def: ast.FunctionDef, vname: str, decl_stmt: ast.stmt
 ) -> bool:
     """Return True iff `vname` is only defined in `decl_stmt` and used solely via `len(v)` or non-slice `v[idx]`."""
-    parent_map: Dict[int, ast.AST] = {}
     body_mod = ast.Module(body=func_def.body, type_ignores=[])
-    for parent in fast_walk(body_mod):
-        for child in ast.iter_child_nodes(parent):
-            parent_map[id(child)] = parent
-    for n in fast_walk(body_mod):
+    body_nodes, parent_map = fast_walk_with_parents(body_mod)
+    for n in body_nodes:
         if isinstance(n, ast.Name) and n.id == vname:
             par = parent_map.get(id(n))
             if par is decl_stmt and isinstance(n.ctx, ast.Store):
@@ -1113,7 +1178,7 @@ def prove_bounded_int_ops(
                             min_slen = liv[0]
                 i_ok = (siv[0] is not None and siv[1] is not None and 0 <= siv[0] and siv[1] < min_slen)
                 inbounds_map[sloc] = inbounds_map.get(sloc, True) and i_ok
-        for ch in ast.iter_child_nodes(expr):
+        for ch in fast_iter_children(expr):
             _check_expr_ops(ch, env, in_loop)
 
     def _infer_linear_dp_loops(stmts: List[ast.stmt], trips: int, entry_env: Dict[str, Tuple[Optional[int], Optional[int]]]) -> Dict[str, Tuple[int, int]]:
@@ -1958,7 +2023,7 @@ def prove_bounded_int_ops(
                                     le_hi_ok = (ltok == utok) or ((ltok, utok) in rels)
                                     lo_ok = nonneg_ok and le_hi_ok
                     exact_map[loc] = exact_map.get(loc, True) and lo_ok
-            for ch in ast.iter_child_nodes(expr):
+            for ch in fast_iter_children(expr):
                 _record_slices(ch, st)
 
         def _assign_rs(old_ev, new_ev, rels, tgt: str, rhs: Optional[ast.expr]):
@@ -2461,16 +2526,19 @@ def collect_pystr_params_and_lists(
     - func_pystr_list_params: {fn_name: {arg_idx}} read-only list[str] lowered to List[_PyStr]
     """
     func_map = {fn.name: fn for fn in all_nodes}
+    fn_nodes_map: Dict[str, List[ast.AST]] = {fn.name: fast_walk(fn) for fn in all_nodes}
     func_pystr_params: Dict[str, Set[int]] = {}
     for fn in all_nodes:
         ps: Set[int] = set()
+        fn_nodes = fn_nodes_map[fn.name]
+        sub_names = {
+            n.value.id for n in fn_nodes
+            if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name)
+        }
         for idx, arg in enumerate(fn.args.args):
-            if arg.annotation:
+            if arg.annotation and arg.arg in sub_names:
                 _, m_t, _ = parse_type_annotation(arg.annotation)
-                if m_t == "String" and any(
-                    isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == arg.arg
-                    for n in fast_walk(fn)
-                ):
+                if m_t == "String":
                     ps.add(idx)
         func_pystr_params[fn.name] = ps
 
@@ -2479,7 +2547,7 @@ def collect_pystr_params_and_lists(
         changed = False
         for fn in all_nodes:
             arg_idx_by_name = {a.arg: i for i, a in enumerate(fn.args.args)}
-            for node in fast_walk(fn):
+            for node in fn_nodes_map[fn.name]:
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in func_pystr_params:
                     callee_ps = func_pystr_params[node.func.id]
                     for c_i, c_arg in enumerate(node.args):
@@ -2499,6 +2567,8 @@ def collect_pystr_params_and_lists(
         body_mod = ast.Module(body=fn.body, type_ignores=[])
         plan = return_origins.get(fn.name)
         ret_set = getattr(plan, "returned", set()) if plan is not None else set()
+        body_nodes: Optional[List[ast.AST]] = None
+        parent_map: Optional[Dict[int, ast.AST]] = None
         for arg_idx, arg in enumerate(fn.args.args):
             if not arg.annotation:
                 continue
@@ -2508,10 +2578,13 @@ def collect_pystr_params_and_lists(
             if arg_idx in ret_set or not borrowed_list_is_read_only(fn, arg.arg):
                 continue
 
+            if body_nodes is None:
+                body_nodes, parent_map = fast_walk_with_parents(body_mod)
+
             # Track local vars holding an element from arg.arg: `cand = candidates[i]`
             item_vars: Set[str] = set()
             ok = True
-            for node in fast_walk(body_mod):
+            for node in body_nodes:
                 if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
                     if isinstance(node.value, ast.Subscript) and isinstance(node.value.value, ast.Name) and node.value.value.id == arg.arg:
                         item_vars.add(node.target.id)
@@ -2527,12 +2600,8 @@ def collect_pystr_params_and_lists(
                 continue
 
             # Verify every use of item_vars is safe as _PyStr (passed to _PyStr param, len(), or subscript)
-            parent_map: Dict[int, ast.AST] = {}
-            for p in fast_walk(body_mod):
-                for c in ast.iter_child_nodes(p):
-                    parent_map[id(c)] = p
-
-            for node in fast_walk(body_mod):
+            assert parent_map is not None
+            for node in body_nodes:
                 if isinstance(node, ast.Name) and node.id in item_vars:
                     if isinstance(node.ctx, ast.Store):
                         # Only allowed at defining assignment from candidates[...] or for target
@@ -2603,12 +2672,9 @@ def find_repeated_pystr_ord(
     """
     if not pystr_vars:
         return None
-    parent_map: Dict[int, ast.AST] = {}
-    for p in fast_walk(expr):
-        for c in ast.iter_child_nodes(p):
-            parent_map[id(c)] = p
+    expr_nodes, parent_map = fast_walk_with_parents(expr)
     counts: Dict[Tuple[str, str], Tuple[int, ast.expr]] = {}
-    for node in fast_walk(expr):
+    for node in expr_nodes:
         if isinstance(node, ast.Call):
             if not (isinstance(node.func, ast.Name) and node.func.id in ("len", "ord")):
                 return None
@@ -3799,12 +3865,6 @@ def analyze_byte_builder_var(
     if ret_py != "str":
         return None
 
-    parent_map: Dict[int, ast.AST] = {}
-    body_mod = ast.Module(body=func_def.body, type_ignores=[])
-    for par in fast_walk(body_mod):
-        for ch in ast.iter_child_nodes(par):
-            parent_map[id(ch)] = par
-
     cand: Optional[str] = None
     decl_idx = -1
     for idx, st in enumerate(func_def.body):
@@ -3820,6 +3880,9 @@ def analyze_byte_builder_var(
             break
     if cand is None:
         return None
+
+    body_mod = ast.Module(body=func_def.body, type_ignores=[])
+    _, parent_map = fast_walk_with_parents(body_mod)
 
     has_aug_add = False
     for idx, st in enumerate(func_def.body):
@@ -3987,7 +4050,7 @@ def _expr_uses_char_subj_safely(
             return True
         if is_char_subj(e):
             return False
-        for ch in ast.iter_child_nodes(e):
+        for ch in fast_iter_children(e):
             if not _walk(ch, None, None, None, None):
                 return False
         return True
@@ -4085,36 +4148,30 @@ def collect_bytespan_bool_helpers(
 
         char_locals: Set[str] = set()
         tail_mod = ast.Module(body=fn.body[1:], type_ignores=[])
-        tail_parents: Dict[int, ast.AST] = {}
-        for p in fast_walk(tail_mod):
-            for c in ast.iter_child_nodes(p):
-                tail_parents[id(c)] = p
+        tail_nodes, tail_parents = fast_walk_with_parents(tail_mod)
 
         ok = True
-        for st in fn.body[1:]:
-            for n in fast_walk(st):
-                if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
-                    if n.func.id not in ("range",):
-                        ok = False
-                        break
-                elif isinstance(n, ast.Attribute):
+        for n in tail_nodes:
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Name):
+                if n.func.id not in ("range",):
                     ok = False
                     break
-                elif isinstance(n, (ast.AnnAssign, ast.Assign)):
-                    tgt = n.target if isinstance(n, ast.AnnAssign) else (n.targets[0] if len(n.targets) == 1 else None)
-                    if (
-                        isinstance(tgt, ast.Name)
-                        and isinstance(n.value, ast.Subscript)
-                        and isinstance(n.value.value, ast.Name)
-                        and n.value.value.id == pname
-                        and not isinstance(n.value.slice, ast.Slice)
-                    ):
-                        char_locals.add(tgt.id)
-                    elif isinstance(tgt, ast.Name) and tgt.id == pname:
-                        ok = False
-                        break
-            if not ok:
+            elif isinstance(n, ast.Attribute):
+                ok = False
                 break
+            elif isinstance(n, (ast.AnnAssign, ast.Assign)):
+                tgt = n.target if isinstance(n, ast.AnnAssign) else (n.targets[0] if len(n.targets) == 1 else None)
+                if (
+                    isinstance(tgt, ast.Name)
+                    and isinstance(n.value, ast.Subscript)
+                    and isinstance(n.value.value, ast.Name)
+                    and n.value.value.id == pname
+                    and not isinstance(n.value.slice, ast.Slice)
+                ):
+                    char_locals.add(tgt.id)
+                elif isinstance(tgt, ast.Name) and tgt.id == pname:
+                    ok = False
+                    break
         if not ok:
             continue
 
@@ -4124,7 +4181,7 @@ def collect_bytespan_bool_helpers(
                 or (isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and e.value.id == pname and not isinstance(e.slice, ast.Slice))
             )
 
-        for n in fast_walk(tail_mod):
+        for n in tail_nodes:
             if isinstance(n, ast.Name) and n.id == pname:
                 par = tail_parents.get(id(n))
                 if not (isinstance(par, ast.Subscript) and par.value is n and not isinstance(par.slice, ast.Slice)):
@@ -4777,15 +4834,12 @@ def analyze_reusable_loop_lists(
     can be hoisted once before the outer loop and reset with `.clear()`.
     Returns `({outer_loop_stmt_id: [(var_name, mojo_list_type)]}, all_var_names)`.
     """
-    parent_map: Dict[int, ast.AST] = {}
-    body_mod = ast.Module(body=func_def.body, type_ignores=[])
-    for par in fast_walk(body_mod):
-        for ch in ast.iter_child_nodes(par):
-            parent_map[id(ch)] = par
-
     top_loops = [st for st in func_def.body if isinstance(st, (ast.For, ast.While))]
     if not top_loops:
         return {}, set()
+
+    body_mod = ast.Module(body=func_def.body, type_ignores=[])
+    _, parent_map = fast_walk_with_parents(body_mod)
 
     hoisted: Dict[int, List[Tuple[str, str]]] = {}
     reused_vars: Set[str] = set()
@@ -5218,10 +5272,7 @@ def collect_strview_params(
 
     for fn in all_nodes:
         body_mod = ast.Module(body=fn.body, type_ignores=[])
-        parent_map: Dict[int, ast.AST] = {}
-        for p in fast_walk(body_mod):
-            for c in ast.iter_child_nodes(p):
-                parent_map[id(c)] = p
+        body_nodes, parent_map = fast_walk_with_parents(body_mod)
         assigned = collect_assigned_names(body_mod)
         ps = func_pystr_params.get(fn.name, set())
         bs_param = byte_stream_plans[fn.name]["str_param"] if fn.name in byte_stream_plans else None
@@ -5240,7 +5291,7 @@ def collect_strview_params(
 
             ok = True
             deps: List[Tuple[str, int]] = []
-            for node in fast_walk(body_mod):
+            for node in body_nodes:
                 if isinstance(node, ast.Name) and node.id == arg.arg:
                     if not isinstance(node.ctx, ast.Load):
                         ok = False
@@ -5319,10 +5370,8 @@ def collect_strview_list_params(
         plan = return_origins.get(fn.name)
         ret_set = getattr(plan, "returned", set()) if plan is not None else set()
         ps_lists = func_pystr_list_params.get(fn.name, set())
-        parent_map: Dict[int, ast.AST] = {}
-        for p in fast_walk(body_mod):
-            for c in ast.iter_child_nodes(p):
-                parent_map[id(c)] = p
+        body_nodes: Optional[List[ast.AST]] = None
+        parent_map: Optional[Dict[int, ast.AST]] = None
 
         for idx, arg in enumerate(fn.args.args):
             if not arg.annotation:
@@ -5333,8 +5382,11 @@ def collect_strview_list_params(
             if idx in ret_set or idx in ps_lists or not borrowed_list_is_read_only(fn, arg.arg):
                 continue
 
+            if body_nodes is None:
+                body_nodes, parent_map = fast_walk_with_parents(body_mod)
+            assert parent_map is not None
             ok = True
-            for node in fast_walk(body_mod):
+            for node in body_nodes:
                 if isinstance(node, ast.Name) and node.id == arg.arg:
                     if not isinstance(node.ctx, ast.Load):
                         ok = False

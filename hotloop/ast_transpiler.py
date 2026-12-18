@@ -6985,13 +6985,9 @@ def _is_ro_seq_iter_consumer(
 
 def _is_ptr_safe_arg(func_def: ast.FunctionDef, arg_name: str) -> bool:
     """Returns True iff every occurrence of arg_name in func_def.body is read-only len/sub/in/iter."""
-    parent_map: Dict[int, ast.AST] = {}
-    for parent in _opt_analysis.fast_walk(func_def):
-        for child in ast.iter_child_nodes(parent):
-            parent_map[id(child)] = parent
-
     body_nodes = ast.Module(body=func_def.body, type_ignores=[])
-    for node in _opt_analysis.fast_walk(body_nodes):
+    walked, parent_map = _opt_analysis.fast_walk_with_parents(body_nodes)
+    for node in walked:
         if isinstance(node, ast.Name) and node.id == arg_name:
             parent = parent_map.get(id(node))
             if (
@@ -7153,16 +7149,13 @@ def _np_ptr_has_unsafe_ops(
 
 def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> bool:
     """Only admit uses that cannot mutate, retain, alias or return the input list."""
-    parent_map: Dict[int, ast.AST] = {}
-    for parent in _opt_analysis.fast_walk(func_def):
-        for child in ast.iter_child_nodes(parent):
-            parent_map[id(child)] = parent
+    body_nodes = ast.Module(body=func_def.body, type_ignores=[])
+    walked, parent_map = _opt_analysis.fast_walk_with_parents(body_nodes)
 
     def _is_ro_iter_consumer(iter_expr: ast.AST) -> bool:
         return _is_ro_seq_iter_consumer(iter_expr, parent_map, arg_name, allow_sorted_and_minmax=True)
 
-    body_nodes = ast.Module(body=func_def.body, type_ignores=[])
-    for node in _opt_analysis.fast_walk(body_nodes):
+    for node in walked:
         if isinstance(node, ast.Name) and node.id == arg_name:
             parent = parent_map.get(id(node))
             if isinstance(parent, ast.UnaryOp) and isinstance(parent.op, ast.Not):
@@ -7341,11 +7334,8 @@ def _collect_codepoint_vars(func_def: ast.FunctionDef, pystr_vars: Set[str]) -> 
         return set()
 
     param_names = {a.arg for a in func_def.args.args}
-    parent_map: Dict[int, ast.AST] = {}
     body_mod = ast.Module(body=func_def.body, type_ignores=[])
-    for parent in _opt_analysis.fast_walk(body_mod):
-        for child in ast.iter_child_nodes(parent):
-            parent_map[id(child)] = parent
+    _, parent_map = _opt_analysis.fast_walk_with_parents(body_mod)
 
     def _is_pystr_single_sub(n: Optional[ast.expr]) -> bool:
         return (
@@ -9729,7 +9719,7 @@ class MojoASTTranspiler:
                         seen_dumps.add(dk)
                         found.append((node, dk))
                     return
-            for child in ast.iter_child_nodes(node):
+            for child in _opt_analysis.fast_iter_children(node):
                 _visit(child)
 
         for st in stmts:
@@ -9764,10 +9754,7 @@ class MojoASTTranspiler:
         if not str_names:
             return set()
         body_mod = ast.Module(body=func_def.body, type_ignores=[])
-        parent_map: Dict[int, ast.AST] = {}
-        for par in _opt_analysis.fast_walk(body_mod):
-            for ch in ast.iter_child_nodes(par):
-                parent_map[id(ch)] = par
+        body_nodes, parent_map = _opt_analysis.fast_walk_with_parents(body_mod)
         def _is_1char_str(node: ast.expr) -> bool:
             return isinstance(node, ast.Constant) and isinstance(node.value, str) and len(node.value) == 1
 
@@ -9958,11 +9945,8 @@ class MojoASTTranspiler:
             # Only keep vars that are NOT concatenated into String (i.e. pure compares/ord/int)
             bad_ord: Set[str] = set()
             body_mod_ord = ast.Module(body=func_def.body, type_ignores=[])
-            parent_map_ord: Dict[int, ast.AST] = {}
-            for _p in _opt_analysis.fast_walk(body_mod_ord):
-                for _c in ast.iter_child_nodes(_p):
-                    parent_map_ord[id(_c)] = _p
-            for _n in _opt_analysis.fast_walk(body_mod_ord):
+            ord_nodes, parent_map_ord = _opt_analysis.fast_walk_with_parents(body_mod_ord)
+            for _n in ord_nodes:
                 if isinstance(_n, ast.Name) and _n.id in self.unicode_ord_vars and isinstance(_n.ctx, ast.Load):
                     _par = parent_map_ord.get(id(_n))
                     if isinstance(_par, ast.Compare):
@@ -9998,7 +9982,10 @@ class MojoASTTranspiler:
             self.pystr_unmutated_locals = {
                 _tn for _tn in self.pystr_local_vars if _pystr_assign_counts.get(_tn, 0) == 1
             }
-        self.static_tuple_lists = _opt_analysis.collect_static_tuple_lists(func_def)
+        _stl_ck = ("static_tuple_lists", id(func_def), func_def.name, len(func_def.body))
+        if _stl_ck not in self._fn_analysis_cache:
+            self._fn_analysis_cache[_stl_ck] = (func_def, _opt_analysis.collect_static_tuple_lists(func_def))
+        self.static_tuple_lists = self._fn_analysis_cache[_stl_ck][1]
         self.static_tuple_lens = {k: v[1] for k, v in self.static_tuple_lists.items()}
         self.compact_u8_static_tuples = {}
         self.guarded_ascii_digits = set()
@@ -10088,7 +10075,7 @@ class MojoASTTranspiler:
             if isinstance(nd, ast.Name) and nd.id not in active:
                 _unsafe_elem.add(nd.id)
                 return
-            for _ch in ast.iter_child_nodes(nd):
+            for _ch in _opt_analysis.fast_iter_children(nd):
                 _walk_elem_loops(_ch, active)
         for _bs in func_def.body:
             _walk_elem_loops(_bs, set())
@@ -10453,9 +10440,13 @@ class MojoASTTranspiler:
                 raise ASTTranspileError(f"Argument '{arg_name}' must have explicit type annotation (e.g. int, float, list[float])")
             py_type, mojo_type, elem_type = parse_type_annotation(arg.annotation)
             args.append((arg_name, py_type, mojo_type, elem_type))
-        for n in _opt_analysis.fast_walk(func_def):
+        fn_nodes = _opt_analysis.fast_walk(func_def)
+        _sub_names: Set[str] = set()
+        for n in fn_nodes:
             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id in MOJO_RESERVED_IDENTIFIERS:
                 raise ASTTranspileError(f"Variable name '{n.id}' conflicts with a Mojo reserved keyword")
+            elif isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name):
+                _sub_names.add(n.value.id)
 
         # 2. Validate return type
         if not func_def.returns:
@@ -10472,15 +10463,14 @@ class MojoASTTranspiler:
         self.ret_elem_type = ret_elem_type
 
         # 2b. Analyze subscripted str arguments and reassigned/mutated variables
-        subscripted_args = set()
-        for arg in func_def.args.args:
-            arg_name = arg.arg
-            if any(isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == arg_name for n in _opt_analysis.fast_walk(func_def)):
-                subscripted_args.add(arg_name)
+        subscripted_args = {arg.arg for arg in func_def.args.args if arg.arg in _sub_names}
         reassigned_vars = _collect_reassigned_vars(func_def)
 
         # 3. Transpile standard native implementation (with bounded-int fast path if proven)
-        fn_st_lists = _opt_analysis.collect_static_tuple_lists(func_def)
+        _stl_ck = ("static_tuple_lists", id(func_def), func_def.name, len(func_def.body))
+        if _stl_ck not in self._fn_analysis_cache:
+            self._fn_analysis_cache[_stl_ck] = (func_def, _opt_analysis.collect_static_tuple_lists(func_def))
+        fn_st_lists = self._fn_analysis_cache[_stl_ck][1]
         fn_exact_slices: Set[Tuple[int, int]] = set()
         fn_param_limit: List[int] = []
         bounded_info = _opt_analysis.prove_bounded_int_ops(
@@ -10510,10 +10500,10 @@ class MojoASTTranspiler:
         )
         _ascii_bb_safe = bool(has_bb_ret and _has_compact_ascii_str0 and self._is_ascii_only_bytebuf_fn(func_def))
         is_str_kernel = bool(self.byte_stream_plans.get(func_def.name) is not None)
-        _st_list_nodes = sum(sum(1 for _ in _opt_analysis.fast_walk(lst)) for _, _, lst in fn_st_lists.values())
+        _st_list_nodes = sum(len(_opt_analysis.fast_walk(lst)) for _, _, lst in fn_st_lists.values())
         is_small_helper = (
             func_def.name in self.called_funcs
-            and (sum(1 for _ in _opt_analysis.fast_walk(func_def)) - _st_list_nodes) <= 120
+            and (len(fn_nodes) - _st_list_nodes) <= 120
         )
         slow_native_code = ""
         self.direct_pystr_ret = use_direct_pystr_native
@@ -11873,13 +11863,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
         sv_list_names = set(root_sv_lists) if root_sv_lists else set()
         def_count: Dict[str, int] = {}
         bad_vars: Set[str] = set()
-        parent_map: Dict[int, ast.AST] = {}
-        for parent in _opt_analysis.fast_walk(func_def):
-            for child in ast.iter_child_nodes(parent):
-                parent_map[id(child)] = parent
+        walked_fn, parent_map = _opt_analysis.fast_walk_with_parents(func_def)
 
         load_names = {
-            n.id for n in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[]))
+            n.id for n in walked_fn
             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)
         }
         discard_ok = "_" not in load_names
@@ -20283,10 +20270,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
             continue
         _min_decl = min(_dp_p["decl_indices"])
         _fmod = ast.Module(body=_fn.body, type_ignores=[])
-        _fpm: Dict[int, ast.AST] = {}
-        for _pp in _opt_analysis.fast_walk(_fmod):
-            for _cc in ast.iter_child_nodes(_pp):
-                _fpm[id(_cc)] = _pp
+        _fmod_nodes, _fpm = _opt_analysis.fast_walk_with_parents(_fmod)
         _mut_all = _collect_reassigned_vars(_fn)
         _cp_cands = _collect_codepoint_vars(_fn, {arg.arg for arg in _fn.args.args})
         for _pi in list(_ps_p):
@@ -20297,7 +20281,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
                 continue
             _ok_dp_sv = True
             _has_sub_dp = False
-            for _nd in _opt_analysis.fast_walk(_fmod):
+            for _nd in _fmod_nodes:
                 if not (isinstance(_nd, ast.Name) and _nd.id == _pnm and isinstance(_nd.ctx, ast.Load)):
                     continue
                 _par = _fpm.get(id(_nd))
@@ -20319,7 +20303,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
                         _ch_ok = all(
                             isinstance(_fpm.get(id(_cn)), ast.Compare)
                             or (isinstance(_fpm.get(id(_cn)), ast.Call) and isinstance(_fpm.get(id(_cn)).func, ast.Name) and _fpm.get(id(_cn)).func.id in ("ord", "int"))
-                            for _cn in _opt_analysis.fast_walk(_fmod)
+                            for _cn in _fmod_nodes
                             if isinstance(_cn, ast.Name) and _cn.id == _tgnm and isinstance(_cn.ctx, ast.Load)
                         )
                         if _ch_ok:
@@ -20342,10 +20326,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
             _ps_c = func_pystr_params.get(_fn.name, set())
             _sv_c = func_strview_params.setdefault(_fn.name, set())
             _cmod = ast.Module(body=_fn.body, type_ignores=[])
-            _cpm: Dict[int, ast.AST] = {}
-            for _pp in _opt_analysis.fast_walk(_cmod):
-                for _cc in ast.iter_child_nodes(_pp):
-                    _cpm[id(_cc)] = _pp
+            _cmod_nodes, _cpm = _opt_analysis.fast_walk_with_parents(_cmod)
             for _ci, _carg in enumerate(_fn.args.args):
                 if not _carg.annotation or _ci in _sv_c or _carg.arg in _sl_names or _carg.arg in _mut_c:
                     continue
@@ -20354,7 +20335,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
                     continue
                 _uses_ok = True
                 _calls_promo = False
-                for _nd in _opt_analysis.fast_walk(_cmod):
+                for _nd in _cmod_nodes:
                     if not (isinstance(_nd, ast.Name) and _nd.id == _carg.arg):
                         continue
                     if not isinstance(_nd.ctx, ast.Load):
@@ -20389,16 +20370,13 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         if _has_slice_list_sv:
             continue
         _pmod = ast.Module(body=_fn.body, type_ignores=[])
-        _pmap: Dict[int, ast.AST] = {}
-        for _pp in _opt_analysis.fast_walk(_pmod):
-            for _cc in ast.iter_child_nodes(_pp):
-                _pmap[id(_cc)] = _pp
+        _pmod_nodes, _pmap = _opt_analysis.fast_walk_with_parents(_pmod)
         for _a_idx in list(_ps_idxs):
             if _a_idx >= len(_fn.args.args):
                 continue
             _pnm = _fn.args.args[_a_idx].arg
             _ok_sv = True
-            for _nd in _opt_analysis.fast_walk(_pmod):
+            for _nd in _pmod_nodes:
                 if not (isinstance(_nd, ast.Name) and _nd.id == _pnm and isinstance(_nd.ctx, ast.Load)):
                     continue
                 _par = _pmap.get(id(_nd))

@@ -1,6 +1,6 @@
 """Conservative input-object provenance for generated native return metadata."""
 import ast
-from ._opt_analysis import fast_walk
+from ._opt_analysis import fast_iter_children, fast_walk, fast_walk_with_parents
 from ._provenance import INTRINSICS
 
 UNKNOWN = -(1 << 62)
@@ -109,13 +109,10 @@ def is_slice_list_str_eligible(fn):
         return None
     ret_var = next(iter(ret_vars))
 
-    parent_map = {}
-    for parent in fast_walk(fn):
-        for child in ast.iter_child_nodes(parent):
-            parent_map[id(child)] = parent
+    fn_nodes, parent_map = fast_walk_with_parents(fn)
 
     sliced_params = set()
-    for node in fast_walk(fn):
+    for node in fn_nodes:
         if isinstance(node, (ast.For, ast.While)) and node.orelse:
             return None
         if isinstance(node, ast.Call):
@@ -170,7 +167,7 @@ def is_slice_list_str_eligible(fn):
     if not sliced_params:
         return None
 
-    for node in fast_walk(fn):
+    for node in fn_nodes:
         if isinstance(node, ast.Name) and node.id in sliced_params:
             if isinstance(node.ctx, ast.Store):
                 return None
@@ -200,13 +197,31 @@ class ReturnOrigin:
     def __init__(self, fn, summaries, layout):
         self.fn = fn
         self.layout = layout
+        fn_nodes = fast_walk(fn)
         self.arguments = {a.arg: i for i, a in enumerate(fn.args.args)}
         self.types = {a.arg: ast.unparse(a.annotation) for a in fn.args.args if a.annotation}
-        self.types.update({n.target.id: ast.unparse(n.annotation) for n in fast_walk(fn)
+        self.types.update({n.target.id: ast.unparse(n.annotation) for n in fn_nodes
                            if isinstance(n, ast.AnnAssign) and isinstance(n.target, ast.Name)})
         self.sources = {name: {index} for name, index in self.arguments.items()}
         self.summaries = summaries
-        self.assignments = [n for n in fast_walk(fn) if isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign))]
+        self.assignments = [n for n in fn_nodes if isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign))]
+        sub_dict_assigns = [
+            n for n in fn_nodes
+            if isinstance(n, ast.Assign) and len(n.targets) == 1
+            and isinstance(n.targets[0], ast.Subscript)
+            and isinstance(n.targets[0].value, ast.Name)
+        ]
+        coll_mut_calls = [
+            n for n in fn_nodes
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and n.func.attr in ("append", "add", "insert", "extend", "update")
+            and isinstance(n.func.value, ast.Name)
+        ]
+        str_aug_assigns = [
+            n for n in self.assignments
+            if isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name)
+        ]
+        for_nodes = [n for n in fn_nodes if isinstance(n, ast.For)]
         changed = True
         while changed:
             previous = {name: set(items) for name, items in self.sources.items()}
@@ -241,28 +256,24 @@ class ReturnOrigin:
                     if isinstance(node.value, ast.Name) and name not in self.types and not (isinstance(node, ast.Assign) and isinstance(node.targets[0], (ast.Tuple, ast.List))):
                         if node.value.id in self.types:
                             self.types[name] = self.types[node.value.id]
-            for node in fast_walk(fn):
-                if (isinstance(node, ast.Assign) and len(node.targets) == 1
-                        and isinstance(node.targets[0], ast.Subscript)
-                        and isinstance(node.targets[0].value, ast.Name)):
-                    dn = node.targets[0].value.id
-                    if self.types.get(dn, "").startswith("dict[") or self.types.get(dn, "").startswith("Dict["):
-                        self.sources.setdefault(dn, set()).update(self.origins(node.value))
-                if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-                        and node.func.attr in ("append", "add", "insert", "extend", "update") and isinstance(node.func.value, ast.Name)):
-                    self.sources.setdefault(node.func.value.id, set()).update(
-                        set().union(*(self.origins(arg) for arg in node.args)))
-                    if node.func.attr == "append" and node.args and node.func.value.id not in self.types:
-                        et = self.expression_type(node.args[0])
-                        if et in ("int", "float", "bool", "str"):
-                            self.types[node.func.value.id] = f"list[{et}]"
-                if (isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name)
-                        and self.types.get(node.target.id) == "str"):
-                    self.sources.setdefault(node.target.id, set()).update(self.origins(node.value))
-                if isinstance(node, ast.For):
-                    self._update_for_target_sources_and_types(node.target, node.iter)
+            for node in sub_dict_assigns:
+                dn = node.targets[0].value.id  # type: ignore[union-attr]
+                if self.types.get(dn, "").startswith("dict[") or self.types.get(dn, "").startswith("Dict["):
+                    self.sources.setdefault(dn, set()).update(self.origins(node.value))
+            for node in coll_mut_calls:
+                self.sources.setdefault(node.func.value.id, set()).update(  # type: ignore[union-attr]
+                    set().union(*(self.origins(arg) for arg in node.args)))
+                if node.func.attr == "append" and node.args and node.func.value.id not in self.types:  # type: ignore[union-attr]
+                    et = self.expression_type(node.args[0])
+                    if et in ("int", "float", "bool", "str"):
+                        self.types[node.func.value.id] = f"list[{et}]"  # type: ignore[union-attr]
+            for node in str_aug_assigns:
+                if self.types.get(node.target.id) == "str":  # type: ignore[union-attr]
+                    self.sources.setdefault(node.target.id, set()).update(self.origins(node.value))  # type: ignore[union-attr]
+            for node in for_nodes:
+                self._update_for_target_sources_and_types(node.target, node.iter)
             changed = self.sources != previous
-        self.returns = [n.value for n in fast_walk(fn) if isinstance(n, ast.Return) and n.value is not None]
+        self.returns = [n.value for n in fn_nodes if isinstance(n, ast.Return) and n.value is not None]
         self.returned = set().union(*(self.origins(n) for n in self.returns))
         self.needed = {n.id for value in self.returns for n in self._alias_names(value)}
         changed = True
@@ -280,13 +291,13 @@ class ReturnOrigin:
                     self.needed.update(n.id for n in self._alias_names(node.value))
             changed = previous != self.needed
         self.needed = {name for name in self.needed if self.sources.get(name)}
-        self.assigned = {name for node in fast_walk(fn) for name in _targets(node)}
+        self.assigned = {name for node in fn_nodes for name in _targets(node)}
         self.slice_list_str = is_slice_list_str_eligible(fn)
         self.ptr_buffer_only = False
         self.ptr_buf_req_ids = set()
         self.reason = self._restriction()
         self.scalar = (self.fn.returns is not None and not ast.unparse(self.fn.returns).startswith("list[")) and (self.slice_list_str is None)
-        occupied = {n.id for n in fast_walk(fn) if isinstance(n, ast.Name)} | set(self.arguments)
+        occupied = {n.id for n in fn_nodes if isinstance(n, ast.Name)} | set(self.arguments)
         prefix = "_hotloop_origin"
         while any(name.startswith(prefix) for name in occupied):
             prefix += "_"
@@ -1142,7 +1153,7 @@ class ReturnOrigin:
     def _container_aliases_safe(self):
         parents={}
         for parent in fast_walk(self.fn):
-            for child in ast.iter_child_nodes(parent): parents[child]=parent
+            for child in fast_iter_children(parent): parents[child]=parent
         groups={}
         def root(name):
             while groups.get(name,name)!=name: name=groups[name]
