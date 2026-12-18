@@ -823,10 +823,15 @@ hl_materialize_slices_u4_avx2(
 )
 {
     Py_ssize_t w4 = -1;
+    Py_ssize_t w2 = -1;
     Py_ssize_t asc_s = 0, asc_e = 0;
+    Py_ssize_t no4_s = 0, no4_e = 0;
     const __m256i hi16 = _mm256_set1_epi32((int)0xFFFF0000u);
     const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
     for (Py_ssize_t k = 0; k < cnt; k++, bp += 2) {
+        if (k + 1 < cnt && (uint64_t)bp[2] < (uint64_t)src_len) {
+            __builtin_prefetch(base + bp[2], 0, 1);
+        }
         int64_t raw_s = bp[0];
         int64_t raw_e = bp[1];
         PyObject *sub = NULL;
@@ -857,6 +862,14 @@ hl_materialize_slices_u4_avx2(
                     } else {
                         scan_off = asc_e - (Py_ssize_t)raw_s;
                         scan_len = (Py_ssize_t)raw_e - asc_e;
+                    }
+                } else if ((Py_ssize_t)raw_s >= no4_s && (Py_ssize_t)raw_s < no4_e && w2 >= (Py_ssize_t)raw_s && w2 < (Py_ssize_t)raw_e) {
+                    acc = 256u;
+                    if ((Py_ssize_t)raw_e <= no4_e) {
+                        scan_len = 0;
+                    } else {
+                        scan_off = no4_e - (Py_ssize_t)raw_s;
+                        scan_len = (Py_ssize_t)raw_e - no4_e;
                     }
                 }
                 if (scan_len > 0) {
@@ -901,7 +914,7 @@ hl_materialize_slices_u4_avx2(
                         __m128i r = _mm_or_si128(lo, hi);
                         r = _mm_or_si128(r, _mm_srli_si128(r, 8));
                         r = _mm_or_si128(r, _mm_srli_si128(r, 4));
-                        acc = (uint32_t)_mm_cvtsi128_si32(r);
+                        acc |= (uint32_t)_mm_cvtsi128_si32(r);
                         for (Py_ssize_t j = i - 1; j >= 0; j--) {
                             uint32_t c = sp[j];
                             acc |= c;
@@ -955,6 +968,22 @@ hl_materialize_slices_u4_avx2(
                         }
                     }
                 } else {
+                    if ((Py_ssize_t)raw_s >= no4_s && (Py_ssize_t)raw_s <= no4_e) {
+                        if ((Py_ssize_t)raw_e > no4_e) {
+                            no4_e = (Py_ssize_t)raw_e;
+                        }
+                    } else {
+                        no4_s = (Py_ssize_t)raw_s;
+                        no4_e = (Py_ssize_t)raw_e;
+                    }
+                    if (!(w2 >= (Py_ssize_t)raw_s && w2 < (Py_ssize_t)raw_e)) {
+                        for (Py_ssize_t wi = len - 1; wi >= 0; wi--) {
+                            if (p[wi] >= 256u) {
+                                w2 = (Py_ssize_t)raw_s + wi;
+                                break;
+                            }
+                        }
+                    }
                     sub = PyUnicode_New(len, 65535);
                     if (sub) {
                         Py_UCS2 *dst = (Py_UCS2 *)(((PyCompactUnicodeObject *)sub) + 1);
@@ -997,6 +1026,9 @@ hl_materialize_slices_u2_avx2(
     Py_ssize_t asc_s = 0, asc_e = 0;
     const __m256i hi8 = _mm256_set1_epi16((short)0xFF00);
     for (Py_ssize_t k = 0; k < cnt; k++, bp += 2) {
+        if (k + 1 < cnt && (uint64_t)bp[2] < (uint64_t)src_len) {
+            __builtin_prefetch(base + bp[2], 0, 1);
+        }
         int64_t raw_s = bp[0];
         int64_t raw_e = bp[1];
         PyObject *sub = NULL;
@@ -1148,6 +1180,9 @@ hl_materialize_slices_u1_avx2(
     Py_ssize_t asc_s = 0, asc_e = 0;
     const __m256i hi7 = _mm256_set1_epi8((char)0x80);
     for (Py_ssize_t k = 0; k < cnt; k++, bp += 2) {
+        if (k + 1 < cnt && (uint64_t)bp[2] < (uint64_t)src_len) {
+            __builtin_prefetch(base + bp[2], 0, 1);
+        }
         int64_t raw_s = bp[0];
         int64_t raw_e = bp[1];
         PyObject *sub = NULL;
@@ -1433,6 +1468,32 @@ hl_fast_unicode_substr_any(
     return PyUnicode_Substring(src, (Py_ssize_t)raw_s, (Py_ssize_t)raw_e);
 }
 
+static inline int
+hl_materialize_ascii_slice_loop(
+    PyObject *src,
+    const Py_UCS1 *data,
+    Py_ssize_t src_len,
+    int exact,
+    Py_ssize_t cnt,
+    const int64_t *bp,
+    PyObject **out_items
+)
+{
+    for (Py_ssize_t k = 0; k < cnt; k++, bp += 2) {
+        if (k + 1 < cnt && (uint64_t)bp[2] < (uint64_t)src_len) {
+            __builtin_prefetch(data + bp[2], 0, 1);
+        }
+        PyObject *sub = hl_fast_unicode_substr_ascii(
+            src, data, src_len, exact, bp[0], bp[1]
+        );
+        if (HL_UNLIKELY(!sub)) {
+            return -1;
+        }
+        out_items[k] = sub;
+    }
+    return 0;
+}
+
 static PyObject *
 hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
 {
@@ -1450,17 +1511,10 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
         int exact = PyUnicode_CheckExact(src);
         if (PyUnicode_IS_COMPACT_ASCII(src)) {
             const Py_UCS1 *data = PyUnicode_1BYTE_DATA(src);
-            const int64_t *bp = buf;
-            for (Py_ssize_t k = 0; k < (Py_ssize_t)cnt; k++, bp += 2) {
-                PyObject *sub = hl_fast_unicode_substr_ascii(
-                    src, data, src_len, exact, bp[0], bp[1]
-                );
-                if (!sub) {
-                    Py_DECREF(out);
-                    PyErr_Clear();
-                    return NULL;
-                }
-                out_items[k] = sub;
+            if (HL_UNLIKELY(hl_materialize_ascii_slice_loop(src, data, src_len, exact, (Py_ssize_t)cnt, buf, out_items) != 0)) {
+                Py_DECREF(out);
+                PyErr_Clear();
+                return NULL;
             }
             return out;
         }
@@ -1468,17 +1522,10 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
         const void *data = PyUnicode_DATA(src);
         if (HL_LIKELY(data != NULL && kind == PyUnicode_1BYTE_KIND && PyUnicode_IS_ASCII(src))) {
             const Py_UCS1 *cdata = (const Py_UCS1 *)data;
-            const int64_t *bp = buf;
-            for (Py_ssize_t k = 0; k < (Py_ssize_t)cnt; k++, bp += 2) {
-                PyObject *sub = hl_fast_unicode_substr_ascii(
-                    src, cdata, src_len, exact, bp[0], bp[1]
-                );
-                if (!sub) {
-                    Py_DECREF(out);
-                    PyErr_Clear();
-                    return NULL;
-                }
-                out_items[k] = sub;
+            if (HL_UNLIKELY(hl_materialize_ascii_slice_loop(src, cdata, src_len, exact, (Py_ssize_t)cnt, buf, out_items) != 0)) {
+                Py_DECREF(out);
+                PyErr_Clear();
+                return NULL;
             }
             return out;
         }
@@ -2353,7 +2400,7 @@ hl_check_stale_slow(
     return NULL;
 }
 
-static HL_NOINLINE PyObject *
+static inline PyObject *
 hl_dispatch_check_coll(
     HotloopDispatcherObject *d,
     PyObject *const *args,

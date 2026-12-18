@@ -191,6 +191,8 @@ def _checked_sqrt(x: Float64) raises -> Float64:
 
 @always_inline
 def _hl_gather4_f64(ptr: UnsafePointer[Float64, ImmUntrackedOrigin], idx: Int, stride: Int) -> SIMD[DType.float64, 4]:
+    if stride == 1:
+        return ptr.unsafe_load[width=4](idx)
     var base = idx * stride
     return SIMD[DType.float64, 4](
         ptr[unsafe_offset=base],

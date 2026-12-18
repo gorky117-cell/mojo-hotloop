@@ -5842,3 +5842,361 @@ def collect_strview_list_params(
     return result
 
 
+_PURE_READ_LIST_BUILTINS: FrozenSet[str] = frozenset({
+    "len",
+    "bool",
+    "sorted",
+    "enumerate",
+    "zip",
+    "reversed",
+    "any",
+    "all",
+    "min",
+    "max",
+    "sum",
+    "tuple",
+    "set",
+})
+
+
+def collect_immutable_nonaliased_seq_vars(
+    func_def: ast.FunctionDef,
+    param_names: Set[str],
+) -> Tuple[Set[str], Dict[str, int]]:
+    """
+    Identify parameters and top-level local sequence variables that are never
+    mutated, reassigned, escaped, or aliased anywhere in ``func_def``.
+    """
+    nodes, parent_map = fast_walk_with_parents(func_def)
+    top_defs: Dict[str, int] = {}
+    disqualified: Set[str] = set()
+    store_counts: Dict[str, int] = {}
+
+    for stmt_idx, st in enumerate(func_def.body):
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+            nm = st.targets[0].id
+            if nm not in top_defs:
+                top_defs[nm] = stmt_idx
+        elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
+            nm = st.target.id
+            if nm not in top_defs:
+                top_defs[nm] = stmt_idx
+
+    for nd in nodes:
+        if isinstance(nd, ast.Name):
+            nm = nd.id
+            if isinstance(nd.ctx, (ast.Store, ast.Del)):
+                store_counts[nm] = store_counts.get(nm, 0) + 1
+        elif isinstance(nd, ast.AugAssign) and isinstance(nd.target, ast.Name):
+            disqualified.add(nd.target.id)
+        elif isinstance(nd, ast.Delete):
+            for dt in nd.targets:
+                if isinstance(dt, ast.Name):
+                    disqualified.add(dt.id)
+                elif isinstance(dt, ast.Subscript) and isinstance(dt.value, ast.Name):
+                    disqualified.add(dt.value.id)
+        elif isinstance(nd, ast.Attribute) and isinstance(nd.value, ast.Name):
+            if nd.attr not in ("count", "index"):
+                disqualified.add(nd.value.id)
+
+    candidates: Set[str] = set()
+    for nm in param_names:
+        if nm not in disqualified and store_counts.get(nm, 0) == 0:
+            candidates.add(nm)
+    for nm, def_idx in top_defs.items():
+        if nm in param_names or nm in disqualified or store_counts.get(nm, 0) != 1:
+            continue
+        def_stmt = func_def.body[def_idx]
+        def_target = def_stmt.targets[0] if isinstance(def_stmt, ast.Assign) else def_stmt.target  # type: ignore[union-attr]
+        if any(isinstance(sub, ast.Name) and sub is def_target for sub in fast_walk(def_stmt)):
+            # Verify nm is not read before or inside its own defining statement.
+            pre_nodes = []
+            for pre_st in func_def.body[:def_idx]:
+                pre_nodes.extend(fast_walk(pre_st))
+            rhs_val = def_stmt.value  # type: ignore[union-attr]
+            rhs_nodes = fast_walk(rhs_val) if rhs_val is not None else []
+            if any(isinstance(sub, ast.Name) and sub.id == nm for sub in (*pre_nodes, *rhs_nodes)):
+                continue
+            candidates.add(nm)
+
+    if not candidates:
+        return set(), {}
+
+    for nd in nodes:
+        if not isinstance(nd, ast.Name) or not isinstance(nd.ctx, ast.Load) or nd.id not in candidates:
+            continue
+        nm = nd.id
+        p = parent_map.get(id(nd))
+        if isinstance(p, ast.Subscript) and p.value is nd:
+            gp = parent_map.get(id(p))
+            if isinstance(p.slice, ast.Slice) or not isinstance(p.ctx, ast.Load) or isinstance(gp, ast.Delete):
+                disqualified.add(nm)
+            continue
+        if isinstance(p, (ast.For, ast.comprehension)) and p.iter is nd:
+            continue
+        if (
+            isinstance(p, ast.Compare)
+            and p.left is not nd
+            and len(p.ops) == len(p.comparators)
+            and all(c is not nd or isinstance(op, (ast.In, ast.NotIn)) for op, c in zip(p.ops, p.comparators))
+        ):
+            continue
+        if isinstance(p, ast.UnaryOp) and isinstance(p.op, ast.Not):
+            continue
+        if isinstance(p, ast.BoolOp):
+            continue
+        if isinstance(p, (ast.If, ast.While, ast.IfExp)) and p.test is nd:
+            continue
+        if isinstance(p, ast.Call) and isinstance(p.func, ast.Name) and p.func.id in _PURE_READ_LIST_BUILTINS:
+            # Builtin read calls do not alias or mutate the sequence.
+            continue
+        if isinstance(p, ast.Attribute) and p.value is nd and p.attr in ("count", "index"):
+            gp = parent_map.get(id(p))
+            if isinstance(gp, ast.Call) and gp.func is p and not gp.keywords:
+                continue
+        if isinstance(p, ast.Return) and p.value is nd:
+            continue
+        disqualified.add(nm)
+
+    valid = candidates - disqualified
+    def_map = {nm: (-1 if nm in param_names else top_defs[nm]) for nm in valid}
+    return valid, def_map
+
+
+def collect_loop_membership_candidates(
+    for_node: ast.For,
+    immutable_seqs: Set[str],
+) -> List[str]:
+    """Return sorted immutable sequence variable names queried by `in`/`not in` in ``for_node``."""
+    if not immutable_seqs:
+        return []
+    found: Set[str] = set()
+    for st in for_node.body:
+        for nd in fast_walk(st):
+            if (
+                isinstance(nd, ast.Compare)
+                and len(nd.ops) == 1
+                and isinstance(nd.ops[0], (ast.In, ast.NotIn))
+                and len(nd.comparators) == 1
+                and isinstance(nd.comparators[0], ast.Name)
+                and nd.comparators[0].id in immutable_seqs
+            ):
+                found.add(nd.comparators[0].id)
+    return sorted(found)
+
+
+def collect_loop_invariant_len_vars(
+    stmts: List[ast.stmt],
+    loop_mutated: Set[str],
+    candidate_str_vars: Set[str],
+) -> List[str]:
+    """
+    Return sorted loop-invariant string variables whose `len(s)` is evaluated inside ``stmts``.
+    """
+    if not candidate_str_vars:
+        return []
+    inv_vars = candidate_str_vars - loop_mutated
+    if not inv_vars:
+        return []
+    found: Set[str] = set()
+    for st in stmts:
+        for nd in fast_walk(st):
+            if (
+                isinstance(nd, ast.Call)
+                and isinstance(nd.func, ast.Name)
+                and nd.func.id == "len"
+                and len(nd.args) == 1
+                and not nd.keywords
+                and isinstance(nd.args[0], ast.Name)
+                and nd.args[0].id in inv_vars
+            ):
+                found.add(nd.args[0].id)
+    return sorted(found)
+
+
+def _is_pure_invariant_int_expr(expr: ast.expr, forbidden: Set[str], pure_ints: Set[str]) -> bool:
+    for nd in fast_walk(expr):
+        if isinstance(nd, ast.Name):
+            if nd.id in forbidden or nd.id not in pure_ints:
+                return False
+        elif isinstance(nd, ast.Constant):
+            if type(nd.value) is not int or abs(nd.value) > _INT62_MAX:
+                return False
+        elif isinstance(nd, ast.BinOp):
+            if not isinstance(nd.op, (ast.Add, ast.Sub, ast.Mult)):
+                return False
+        elif isinstance(nd, ast.UnaryOp):
+            if not isinstance(nd.op, (ast.USub, ast.UAdd)):
+                return False
+        elif isinstance(nd, (ast.expr_context, ast.operator, ast.unaryop)):
+            continue
+        else:
+            return False
+    return True
+
+
+def analyze_sliding_window_int_sum(
+    for_node: ast.For,
+    immutable_seqs: Set[str],
+    pure_int_vars: Set[str],
+    int_seq_vars: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """
+    Recognize an inner contiguous `O(W)` integer summation loop inside a unit-step
+    outer `range` loop (`O(N * W) -> O(N)` sliding update when safe at runtime).
+    """
+    eligible_seqs = immutable_seqs & int_seq_vars
+    if not eligible_seqs or for_node.orelse or len(for_node.body) < 2:
+        return None
+    if not isinstance(for_node.target, ast.Name):
+        return None
+    ivar = for_node.target.id
+    if ivar not in pure_int_vars:
+        return None
+    if not (
+        isinstance(for_node.iter, ast.Call)
+        and isinstance(for_node.iter.func, ast.Name)
+        and for_node.iter.func.id == "range"
+        and not for_node.iter.keywords
+        and len(for_node.iter.args) in (1, 2, 3)
+    ):
+        return None
+    if len(for_node.iter.args) == 3 and _is_exact_int_const(for_node.iter.args[2]) != 1:
+        return None
+    start_expr: ast.expr = (
+        ast.Constant(value=0) if len(for_node.iter.args) == 1 else for_node.iter.args[0]
+    )
+    stop_expr: ast.expr = (
+        for_node.iter.args[0] if len(for_node.iter.args) == 1 else for_node.iter.args[1]
+    )
+
+    outer_mut: Set[str] = set()
+    for st in for_node.body:
+        outer_mut |= collect_assigned_names(st)
+    if ivar in outer_mut:
+        return None
+    if not (
+        _is_pure_invariant_int_expr(start_expr, outer_mut | {ivar}, pure_int_vars)
+        and _is_pure_invariant_int_expr(stop_expr, outer_mut | {ivar}, pure_int_vars)
+    ):
+        return None
+
+    for idx in range(len(for_node.body) - 1):
+        st_acc = for_node.body[idx]
+        st_loop = for_node.body[idx + 1]
+        acc_var: Optional[str] = None
+        if (
+            isinstance(st_acc, ast.Assign)
+            and len(st_acc.targets) == 1
+            and isinstance(st_acc.targets[0], ast.Name)
+            and _is_exact_int_const(st_acc.value) == 0
+        ):
+            acc_var = st_acc.targets[0].id
+        elif (
+            isinstance(st_acc, ast.AnnAssign)
+            and isinstance(st_acc.target, ast.Name)
+            and st_acc.value is not None
+            and _is_exact_int_const(st_acc.value) == 0
+            and isinstance(st_acc.annotation, ast.Name)
+            and st_acc.annotation.id == "int"
+        ):
+            acc_var = st_acc.target.id
+        if acc_var is None or acc_var not in pure_int_vars or acc_var == ivar:
+            continue
+
+        if (
+            not isinstance(st_loop, ast.For)
+            or st_loop.orelse
+            or not isinstance(st_loop.target, ast.Name)
+            or len(st_loop.body) != 1
+        ):
+            continue
+        jvar = st_loop.target.id
+        if jvar in (ivar, acc_var):
+            continue
+        # Reject if Python's leaked loop variable `jvar` is read outside `st_loop`.
+        leaked = False
+        for o_idx, ost in enumerate(for_node.body):
+            if o_idx == idx + 1:
+                continue
+            if any(isinstance(nd, ast.Name) and isinstance(nd.ctx, ast.Load) and nd.id == jvar for nd in fast_walk(ost)):
+                leaked = True
+                break
+        if leaked:
+            continue
+
+        if not (
+            isinstance(st_loop.iter, ast.Call)
+            and isinstance(st_loop.iter.func, ast.Name)
+            and st_loop.iter.func.id == "range"
+            and not st_loop.iter.keywords
+            and len(st_loop.iter.args) in (1, 2, 3)
+        ):
+            continue
+        if len(st_loop.iter.args) == 3 and _is_exact_int_const(st_loop.iter.args[2]) != 1:
+            continue
+
+        s1 = st_loop.body[0]
+        rhs_sub: Optional[ast.expr] = None
+        if isinstance(s1, ast.AugAssign) and isinstance(s1.target, ast.Name) and s1.target.id == acc_var and isinstance(s1.op, ast.Add):
+            rhs_sub = s1.value
+        elif (
+            isinstance(s1, ast.Assign)
+            and len(s1.targets) == 1
+            and isinstance(s1.targets[0], ast.Name)
+            and s1.targets[0].id == acc_var
+            and isinstance(s1.value, ast.BinOp)
+            and isinstance(s1.value.op, ast.Add)
+        ):
+            if isinstance(s1.value.left, ast.Name) and s1.value.left.id == acc_var:
+                rhs_sub = s1.value.right
+            elif isinstance(s1.value.right, ast.Name) and s1.value.right.id == acc_var:
+                rhs_sub = s1.value.left
+        if (
+            not isinstance(rhs_sub, ast.Subscript)
+            or isinstance(rhs_sub.slice, ast.Slice)
+            or not isinstance(rhs_sub.value, ast.Name)
+            or rhs_sub.value.id not in eligible_seqs
+        ):
+            continue
+        seq_var = rhs_sub.value.id
+        sl = rhs_sub.slice
+
+        w_expr: Optional[ast.expr] = None
+        if len(st_loop.iter.args) >= 2 and isinstance(st_loop.iter.args[0], ast.Name) and st_loop.iter.args[0].id == ivar:
+            # Form A: for j in range(i, i + w): acc += seq[j]
+            stop_j = st_loop.iter.args[1]
+            if isinstance(sl, ast.Name) and sl.id == jvar and isinstance(stop_j, ast.BinOp) and isinstance(stop_j.op, ast.Add):
+                if isinstance(stop_j.left, ast.Name) and stop_j.left.id == ivar:
+                    w_expr = stop_j.right
+                elif isinstance(stop_j.right, ast.Name) and stop_j.right.id == ivar:
+                    w_expr = stop_j.left
+        elif len(st_loop.iter.args) == 1 or _is_exact_int_const(st_loop.iter.args[0]) == 0:
+            # Form B: for j in range(w): acc += seq[i + j]
+            cand_w = st_loop.iter.args[0] if len(st_loop.iter.args) == 1 else st_loop.iter.args[1]
+            if isinstance(sl, ast.BinOp) and isinstance(sl.op, ast.Add):
+                if (
+                    isinstance(sl.left, ast.Name) and sl.left.id == ivar
+                    and isinstance(sl.right, ast.Name) and sl.right.id == jvar
+                ) or (
+                    isinstance(sl.right, ast.Name) and sl.right.id == ivar
+                    and isinstance(sl.left, ast.Name) and sl.left.id == jvar
+                ):
+                    w_expr = cand_w
+        if w_expr is None or not _is_pure_invariant_int_expr(w_expr, outer_mut | {ivar, jvar, acc_var}, pure_int_vars):
+            continue
+        return {
+            "stmt_idx": idx,
+            "ivar": ivar,
+            "start_expr": start_expr,
+            "stop_expr": stop_expr,
+            "acc_var": acc_var,
+            "seq_var": seq_var,
+            "w_expr": w_expr,
+            "inner_stmt": st_loop,
+            "acc_stmt": st_acc,
+        }
+    return None
+
+
+
