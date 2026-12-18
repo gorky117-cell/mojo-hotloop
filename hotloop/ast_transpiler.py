@@ -10121,7 +10121,7 @@ class MojoASTTranspiler:
         self.slice_list_ret_var = slice_list_spec[0] if slice_list_spec is not None else None
         self.unicode_ptr_vars = set(slice_list_spec[1]) if slice_list_spec is not None else set()
         def _get_utf8_bs() -> Optional[Dict[str, Any]]:
-            _ubs_ck = ("utf8_bs", func_def.name, getattr(func_def, "lineno", 0), getattr(func_def, "col_offset", 0))
+            _ubs_ck = ("utf8_bs", id(func_def), func_def.name, getattr(func_def, "lineno", 0), getattr(func_def, "col_offset", 0))
             if _ubs_ck not in self._fn_analysis_cache:
                 self._fn_analysis_cache[_ubs_ck] = _opt_analysis.analyze_utf8_byte_stream(
                     func_def, self.bytespan_helpers, parse_type_annotation
@@ -21091,7 +21091,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         _ro_bs = return_origins.get(_fn_bs.name)
         _has_sl_bs = getattr(_ro_bs, "slice_list_str", None) is not None if _ro_bs is not None else False
         if not _has_sl_bs and _fn_bs.name not in restricted:
-            _k_bs = ("utf8_bs", _fn_bs.name, getattr(_fn_bs, "lineno", 0), getattr(_fn_bs, "col_offset", 0))
+            _k_bs = ("utf8_bs", id(_fn_bs), _fn_bs.name, getattr(_fn_bs, "lineno", 0), getattr(_fn_bs, "col_offset", 0))
             transpiler._fn_analysis_cache[_k_bs] = byte_stream_plans.get(_fn_bs.name)
     export_regs = []
     wrappers = []

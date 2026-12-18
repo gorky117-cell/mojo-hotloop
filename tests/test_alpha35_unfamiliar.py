@@ -407,3 +407,8 @@ def test_alpha35_phase_e_syntax_holdouts_and_negative_controls(tmp_path: Path):
         mod.neg35_isqrt_float_fallback(4.0)
     with pytest.raises(TypeError):
         mod.neg35_prod_positional_start(4)
+
+    # Regression check: byte-stream SIMD triggers must survive cloned _transpile_body cache keys
+    from hotloop.ast_transpiler import transpile_python_to_mojo
+    _pdf_src = (Path(__file__).resolve().parent.parent / "examples" / "pdf_cleaner" / "original.py").read_text(encoding="utf-8")
+    assert "_bs_find_first_lane(" in transpile_python_to_mojo(_pdf_src, "pdf_simd_reg_check")

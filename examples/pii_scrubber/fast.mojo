@@ -1,12 +1,14 @@
 from std.python import Python, PythonObject
 from std.python._cpython import PyObjectPtr
 from std.python.bindings import PythonModuleBuilder
+from std.bit import count_trailing_zeros
 from std.collections import List
 from std.utils import StaticTuple
 from std.ffi import c_int, c_double, external_call
-from std.memory import Pointer, UnsafePointer, stack_allocation
+from std.memory import Pointer, UnsafePointer, bitcast, stack_allocation
 from std.os import abort
 from std.sys import llvm_intrinsic
+from std.sys.info import CompilationTarget
 
 # Checked Arithmetic and Error Signaling Helpers (Mojo 1.2.0)
 @no_inline
@@ -898,6 +900,33 @@ struct _ByteSpan(Sized, ImplicitlyCopyable, Copyable, Movable):
         return String(unsafe_from_utf8=Span(unsafe_ptr=self._ptr.unsafe_offset(self._start), length=self._len))
 
 @always_inline
+def _bs_find_first_lane(m: SIMD[DType.bool, 32]) -> Int:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = m.select(SIMD[DType.int8, 32](-1), SIMD[DType.int8, 32](0))
+        var mask = llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+        return Int(count_trailing_zeros(mask))
+    else:
+        return Int(m.select(SIMD[DType.uint8, 32](0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31), SIMD[DType.uint8, 32](32)).reduce_min())
+
+@always_inline
+def _bs_find_first_lane8(m: SIMD[DType.bool, 8]) -> Int:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = bitcast[DType.int8, 32](m.select(SIMD[DType.int32, 8](-1), SIMD[DType.int32, 8](0)))
+        var mask = llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+        return Int(count_trailing_zeros(mask)) >> 2
+    else:
+        return Int(m.select(SIMD[DType.uint8, 8](0, 1, 2, 3, 4, 5, 6, 7), SIMD[DType.uint8, 8](8)).reduce_min())
+
+@always_inline
+def _bs_find_first_lane16(m: SIMD[DType.bool, 16]) -> Int:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = bitcast[DType.int8, 32](m.select(SIMD[DType.int16, 16](-1), SIMD[DType.int16, 16](0)))
+        var mask = llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+        return Int(count_trailing_zeros(mask)) >> 1
+    else:
+        return Int(m.select(SIMD[DType.uint8, 16](0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15), SIMD[DType.uint8, 16](16)).reduce_min())
+
+@always_inline
 def _py_bool(x: _ByteSpan) -> Bool:
     return x._len > 0
 
@@ -1713,14 +1742,61 @@ def _native_scrub_pii(text: _ByteSpan) raises -> String:
     var _rl_hp_digits = List[Int]()
     var _rl_cnt_digits: Int = 0
     while (i < n):
+        if (i + 32) <= n:
+            var _bs_b0_1 = text._ptr[unsafe_offset=text._start + i]
+            if not ((_bs_b0_1 == UInt8(43)) or ((_bs_b0_1 - UInt8(48)) <= UInt8(9)) or ((_bs_b0_1 - UInt8(65)) <= UInt8(25))):
+                while (i + 32) <= n:
+                    var _bs_v_2 = text._ptr.unsafe_load[width=32](text._start + i)
+                    var _bs_m_3 = _bs_v_2.eq(43) | (_bs_v_2 - 48).le(9) | (_bs_v_2 - 65).le(25)
+                    if any(_bs_m_3):
+                        var _bs_k_4 = _bs_find_first_lane(_bs_m_3)
+                        if _bs_k_4 > 0:
+                            result.write_simd32_prefix(_bs_v_2, _bs_k_4)
+                            i += _bs_k_4
+                        break
+                    result.write_simd32_prefix(_bs_v_2, 32)
+                    i += 32
+                if i >= n:
+                    break
+        else:
+            if (i + 16) <= n:
+                var _bs_b0_16_5 = text._ptr[unsafe_offset=text._start + i]
+                if not ((_bs_b0_16_5 == UInt8(43)) or ((_bs_b0_16_5 - UInt8(48)) <= UInt8(9)) or ((_bs_b0_16_5 - UInt8(65)) <= UInt8(25))):
+                    var _bs_v16_6 = text._ptr.unsafe_load[width=16](text._start + i)
+                    var _bs_m16_7 = _bs_v16_6.eq(43) | (_bs_v16_6 - 48).le(9) | (_bs_v16_6 - 65).le(25)
+                    if any(_bs_m16_7):
+                        var _bs_k16_8 = _bs_find_first_lane16(_bs_m16_7)
+                        if _bs_k16_8 > 0:
+                            result.write_simd16_prefix(_bs_v16_6, _bs_k16_8)
+                            i += _bs_k16_8
+                    else:
+                        result.write_simd16_prefix(_bs_v16_6, 16)
+                        i += 16
+                        if i >= n:
+                            break
+            elif (i + 8) <= n:
+                var _bs8_b0 = text._ptr[unsafe_offset=text._start + i]
+                if not ((_bs8_b0 == UInt8(43)) or ((_bs8_b0 - UInt8(48)) <= UInt8(9)) or ((_bs8_b0 - UInt8(65)) <= UInt8(25))):
+                    var _bs8_v = text._ptr.unsafe_load[width=8](text._start + i)
+                    var _bs8_m = _bs8_v.eq(43) | (_bs8_v - 48).le(9) | (_bs8_v - 65).le(25)
+                    if any(_bs8_m):
+                        var _bs8_k = _bs_find_first_lane8(_bs8_m)
+                        if _bs8_k > 0:
+                            result.write_simd8_prefix(_bs8_v, _bs8_k)
+                            i += _bs8_k
+                    else:
+                        result.write_simd8_prefix(_bs8_v, 8)
+                        i += 8
+                        if i >= n:
+                            break
         var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
         if (((UInt64(ch) - UInt64(65)) <= UInt64(25)) and ((i == 0) or (not (((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 65) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 90)) or ((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 57)))))):
             if ((i + 10) <= n):
                 var candidate: _ByteSpan = text.subspan_nonneg(i, (i + 10))
                 var boundary_after: Bool = True
                 if not (((i + 10) == n)):
-                    var _cse_ord_1: Int = text.get_ord_unchecked((i + 10))
-                    boundary_after = (not (((UInt64(_cse_ord_1) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_1) - UInt64(48)) <= UInt64(9))))
+                    var _cse_ord_9: Int = text.get_ord_unchecked((i + 10))
+                    boundary_after = (not (((UInt64(_cse_ord_9) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_9) - UInt64(48)) <= UInt64(9))))
                 if (boundary_after and _py_bool(_bs_check_pan(candidate))):
                     result.write_lit('[REDACTED_PAN]'.as_bytes().unsafe_ptr(), 14)
                     i += 10
@@ -1728,8 +1804,8 @@ def _native_scrub_pii(text: _ByteSpan) raises -> String:
         var is_num_start: Bool = (((UInt64(ch) - UInt64(48)) <= UInt64(9)) or ((ch == 43) and ((i + 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57)))
         var boundary_before: Bool = True
         if not ((i == 0)):
-            var _cse_ord_2: Int = text.get_ord_unchecked((i - 1))
-            boundary_before = (not (((UInt64(_cse_ord_2) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_2) - UInt64(97)) <= UInt64(25)) | ((UInt64(_cse_ord_2) - UInt64(48)) <= UInt64(9))))
+            var _cse_ord_10: Int = text.get_ord_unchecked((i - 1))
+            boundary_before = (not (((UInt64(_cse_ord_10) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_10) - UInt64(97)) <= UInt64(25)) | ((UInt64(_cse_ord_10) - UInt64(48)) <= UInt64(9))))
         if (is_num_start and boundary_before):
             var start_idx: Int = i
             _rl_cnt_digits = 0
@@ -1749,8 +1825,8 @@ def _native_scrub_pii(text: _ByteSpan) raises -> String:
             var candidate_num: _ByteSpan = text.subspan_nonneg(start_idx, i)
             var boundary_after_num: Bool = True
             if not ((i == n)):
-                var _cse_ord_3: Int = text.get_ord_unchecked(i)
-                boundary_after_num = (not (((UInt64(_cse_ord_3) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_3) - UInt64(97)) <= UInt64(25)) | ((UInt64(_cse_ord_3) - UInt64(48)) <= UInt64(9))))
+                var _cse_ord_11: Int = text.get_ord_unchecked(i)
+                boundary_after_num = (not (((UInt64(_cse_ord_11) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_11) - UInt64(97)) <= UInt64(25)) | ((UInt64(_cse_ord_11) - UInt64(48)) <= UInt64(9))))
             if (boundary_after_num and _py_bool(_ptr_check_luhn(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
                 result.write_lit('[REDACTED_CC]'.as_bytes().unsafe_ptr(), 13)
             elif (boundary_after_num and _py_bool(_ptr_check_verhoeff(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
@@ -1779,14 +1855,73 @@ def _native_return_origin_scrub_pii(text: _ByteSpan, _hl_ascii_fn: Int = 0) rais
     var _rl_hp_digits = List[Int]()
     var _rl_cnt_digits: Int = 0
     while (i < n):
+        if (i + 32) <= n:
+            var _bs_b0_1 = text._ptr[unsafe_offset=text._start + i]
+            if not ((_bs_b0_1 == UInt8(43)) or ((_bs_b0_1 - UInt8(48)) <= UInt8(9)) or ((_bs_b0_1 - UInt8(65)) <= UInt8(25))):
+                while (i + 32) <= n:
+                    var _bs_v_2 = text._ptr.unsafe_load[width=32](text._start + i)
+                    var _bs_m_3 = _bs_v_2.eq(43) | (_bs_v_2 - 48).le(9) | (_bs_v_2 - 65).le(25)
+                    if any(_bs_m_3):
+                        var _bs_k_4 = _bs_find_first_lane(_bs_m_3)
+                        if _bs_k_4 > 0:
+                            result.write_simd32_prefix(_bs_v_2, _bs_k_4)
+                            i += _bs_k_4
+                            _hotloop_origin_1 = -1
+                            _hotloop_origin_1_item = -1
+                        break
+                    result.write_simd32_prefix(_bs_v_2, 32)
+                    i += 32
+                    _hotloop_origin_1 = -1
+                    _hotloop_origin_1_item = -1
+                if i >= n:
+                    break
+        else:
+            if (i + 16) <= n:
+                var _bs_b0_16_5 = text._ptr[unsafe_offset=text._start + i]
+                if not ((_bs_b0_16_5 == UInt8(43)) or ((_bs_b0_16_5 - UInt8(48)) <= UInt8(9)) or ((_bs_b0_16_5 - UInt8(65)) <= UInt8(25))):
+                    var _bs_v16_6 = text._ptr.unsafe_load[width=16](text._start + i)
+                    var _bs_m16_7 = _bs_v16_6.eq(43) | (_bs_v16_6 - 48).le(9) | (_bs_v16_6 - 65).le(25)
+                    if any(_bs_m16_7):
+                        var _bs_k16_8 = _bs_find_first_lane16(_bs_m16_7)
+                        if _bs_k16_8 > 0:
+                            result.write_simd16_prefix(_bs_v16_6, _bs_k16_8)
+                            i += _bs_k16_8
+                            _hotloop_origin_1 = -1
+                            _hotloop_origin_1_item = -1
+                    else:
+                        result.write_simd16_prefix(_bs_v16_6, 16)
+                        i += 16
+                        _hotloop_origin_1 = -1
+                        _hotloop_origin_1_item = -1
+                        if i >= n:
+                            break
+            elif (i + 8) <= n:
+                var _bs8_b0 = text._ptr[unsafe_offset=text._start + i]
+                if not ((_bs8_b0 == UInt8(43)) or ((_bs8_b0 - UInt8(48)) <= UInt8(9)) or ((_bs8_b0 - UInt8(65)) <= UInt8(25))):
+                    var _bs8_v = text._ptr.unsafe_load[width=8](text._start + i)
+                    var _bs8_m = _bs8_v.eq(43) | (_bs8_v - 48).le(9) | (_bs8_v - 65).le(25)
+                    if any(_bs8_m):
+                        var _bs8_k = _bs_find_first_lane8(_bs8_m)
+                        if _bs8_k > 0:
+                            result.write_simd8_prefix(_bs8_v, _bs8_k)
+                            i += _bs8_k
+                            _hotloop_origin_1 = -1
+                            _hotloop_origin_1_item = -1
+                    else:
+                        result.write_simd8_prefix(_bs8_v, 8)
+                        i += 8
+                        _hotloop_origin_1 = -1
+                        _hotloop_origin_1_item = -1
+                        if i >= n:
+                            break
         var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
         if (((UInt64(ch) - UInt64(65)) <= UInt64(25)) and ((i == 0) or (not (((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 65) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 90)) or ((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 57)))))):
             if ((i + 10) <= n):
                 var candidate: _ByteSpan = text.subspan_nonneg(i, (i + 10))
                 var boundary_after: Bool = True
                 if not (((i + 10) == n)):
-                    var _cse_ord_1: Int = text.get_ord_unchecked((i + 10))
-                    boundary_after = (not (((UInt64(_cse_ord_1) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_1) - UInt64(48)) <= UInt64(9))))
+                    var _cse_ord_9: Int = text.get_ord_unchecked((i + 10))
+                    boundary_after = (not (((UInt64(_cse_ord_9) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_9) - UInt64(48)) <= UInt64(9))))
                 if (boundary_after and _py_bool(_bs_check_pan(candidate))):
                     if result.is_empty():
                         _hotloop_origin_1 = -2
@@ -1800,8 +1935,8 @@ def _native_return_origin_scrub_pii(text: _ByteSpan, _hl_ascii_fn: Int = 0) rais
         var is_num_start: Bool = (((UInt64(ch) - UInt64(48)) <= UInt64(9)) or ((ch == 43) and ((i + 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57)))
         var boundary_before: Bool = True
         if not ((i == 0)):
-            var _cse_ord_2: Int = text.get_ord_unchecked((i - 1))
-            boundary_before = (not (((UInt64(_cse_ord_2) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_2) - UInt64(97)) <= UInt64(25)) | ((UInt64(_cse_ord_2) - UInt64(48)) <= UInt64(9))))
+            var _cse_ord_10: Int = text.get_ord_unchecked((i - 1))
+            boundary_before = (not (((UInt64(_cse_ord_10) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_10) - UInt64(97)) <= UInt64(25)) | ((UInt64(_cse_ord_10) - UInt64(48)) <= UInt64(9))))
         if (is_num_start and boundary_before):
             var start_idx: Int = i
             _rl_cnt_digits = 0
@@ -1833,8 +1968,8 @@ def _native_return_origin_scrub_pii(text: _ByteSpan, _hl_ascii_fn: Int = 0) rais
             _hotloop_origin_0_item = _hotloop_origin_index_6
             var boundary_after_num: Bool = True
             if not ((i == n)):
-                var _cse_ord_3: Int = text.get_ord_unchecked(i)
-                boundary_after_num = (not (((UInt64(_cse_ord_3) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_3) - UInt64(97)) <= UInt64(25)) | ((UInt64(_cse_ord_3) - UInt64(48)) <= UInt64(9))))
+                var _cse_ord_11: Int = text.get_ord_unchecked(i)
+                boundary_after_num = (not (((UInt64(_cse_ord_11) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_11) - UInt64(97)) <= UInt64(25)) | ((UInt64(_cse_ord_11) - UInt64(48)) <= UInt64(9))))
             if (boundary_after_num and _py_bool(_ptr_check_luhn(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
                 if result.is_empty():
                     _hotloop_origin_1 = -2
