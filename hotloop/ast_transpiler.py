@@ -483,6 +483,35 @@ def _checked_mod(a: Int, b: Float64) raises -> Float64:
     return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
 
 @always_inline
+def _py_mod_i128(a: Int128, m: Int128) -> Int128:
+    var r = a % m
+    if r != 0 and ((r < 0) != (m < 0)):
+        r += m
+    return r
+
+@always_inline
+def _py_pow_mod(base: Int, exp: Int, mod: Int) raises -> Int:
+    if mod == 0:
+        raise Error("HOTLOOP_VALUE_ERROR: pow() 3rd argument cannot be 0")
+    if exp < 0:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: negative integer exponent requires Python")
+    if mod == 1 or mod == -1:
+        return 0
+    var m128 = Int128(mod)
+    var acc = _py_mod_i128(Int128(1), m128)
+    if exp == 0:
+        return Int(acc)
+    var b128 = _py_mod_i128(Int128(base), m128)
+    var e = exp
+    while e > 0:
+        if (e & 1) != 0:
+            acc = _py_mod_i128(acc * b128, m128)
+        e >>= 1
+        if e > 0:
+            b128 = _py_mod_i128(b128 * b128, m128)
+    return Int(acc)
+
+@always_inline
 def _checked_pow(base: Int, exp: Int) raises -> Int:
     if exp == 2:
         return _checked_mul(base, base)
@@ -3552,6 +3581,49 @@ def _utf8_contains_raw(
     sub_blen: Int,
 ) -> Bool:
     return _utf8_find_bytes(s_ptr, 0, s_blen, sub_ptr, sub_blen) >= 0
+
+@always_inline
+def _utf8_starts_ends_raw(
+    is_end: Bool,
+    s_ptr: UnsafePointer[UInt8, _],
+    s_blen: Int,
+    s_cplen_in: Int,
+    sub_ptr: UnsafePointer[UInt8, _],
+    sub_blen: Int,
+    sub_cplen_in: Int,
+    has_s: Bool,
+    s_in: Int,
+    has_e: Bool,
+    e_in: Int,
+) -> Bool:
+    var lo_b: Int = 0
+    var hi_b: Int = s_blen
+    if has_s or has_e:
+        var s_cp = s_cplen_in if s_cplen_in >= 0 else (s_blen if _bytes_is_ascii(s_ptr, s_blen) else _utf8_count_cps(s_ptr, 0, s_blen))
+        var b = _py_adj_bounds(has_s, s_in, has_e, e_in, s_cp)
+        var s_c = b[0]
+        var e_c = b[1]
+        if s_c > e_c:
+            return False
+        if sub_blen == 0:
+            return True
+        if s_cp == s_blen:
+            if sub_cplen_in >= 0 and sub_cplen_in != sub_blen:
+                return False
+            lo_b = s_c
+            hi_b = e_c
+        else:
+            lo_b = 0 if s_c == 0 else _utf8_advance_cps(s_ptr, s_blen, s_c)
+            hi_b = s_blen if e_c == s_cp else _utf8_advance_cps(s_ptr, s_blen, e_c)
+    if sub_blen == 0:
+        return True
+    if hi_b - lo_b < sub_blen:
+        return False
+    var off = (hi_b - sub_blen) if is_end else lo_b
+    for k in range(sub_blen):
+        if s_ptr[unsafe_offset=off + k] != sub_ptr[unsafe_offset=k]:
+            return False
+    return True
 
 @always_inline
 def _utf8_find_raw(
@@ -7243,7 +7315,7 @@ def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> boo
                         )
                     ):
                         continue
-                    if parent.func.id == "set" and len(parent.args) == 1 and not parent.keywords:
+                    if parent.func.id in ("set", "list") and len(parent.args) == 1 and not parent.keywords:
                         continue
                     if (
                         parent.func.id in ("min", "max")
@@ -9112,19 +9184,40 @@ class MojoASTTranspiler:
                     return "Float64"
                 if fn_id in ("str", "chr", "hex", "bin", "oct"):
                     return "String"
-                if fn_id == "set" and len(node.args) == 1 and not node.keywords:
+                if fn_id in ("set", "list") and len(node.args) == 1 and not node.keywords:
                     a0 = node.args[0]
                     if isinstance(a0, ast.GeneratorExp):
                         et = self._with_comp_type_bindings(a0.generators, lambda: self._normalize_list_elem_type(self._infer_expr_mojo_type(a0.elt)))
                     else:
                         et = self._normalize_list_elem_type(self._iter_elem_mojo_type(a0, self._infer_expr_mojo_type(a0)))
-                    if et in ("Int", "String"):
-                        return f"Set[{et}]"
+                    if fn_id == "set":
+                        if et in ("Int", "String"):
+                            return f"Set[{et}]"
+                        return None
+                    if et in ("Int", "Float64", "Bool", "String"):
+                        return f"List[{et}]"
                     return None
                 if fn_id == "divmod":
                     return "Tuple[Int, Int]"
-                if fn_id == "pow" and len(node.args) == 2 and not node.keywords:
-                    return self._infer_expr_mojo_type(ast.BinOp(left=node.args[0], op=ast.Pow(), right=node.args[1]))
+                if fn_id == "pow":
+                    p_args = len(node.args) + len(node.keywords)
+                    if p_args == 2 and not node.keywords:
+                        return self._infer_expr_mojo_type(ast.BinOp(left=node.args[0], op=ast.Pow(), right=node.args[1]))
+                    if p_args in (2, 3):
+                        arg_map: Dict[str, ast.expr] = {}
+                        pnames = ("base", "exp", "mod")
+                        ok_p = len(node.args) <= 3
+                        for i_p, a_p in enumerate(node.args):
+                            arg_map[pnames[i_p]] = a_p
+                        for kw in node.keywords:
+                            if kw.arg in pnames[:p_args] and kw.arg not in arg_map:
+                                arg_map[kw.arg] = kw.value
+                            else:
+                                ok_p = False
+                        if ok_p and p_args == 2 and "base" in arg_map and "exp" in arg_map:
+                            return self._infer_expr_mojo_type(ast.BinOp(left=arg_map["base"], op=ast.Pow(), right=arg_map["exp"]))
+                        if ok_p and p_args == 3 and "base" in arg_map and "exp" in arg_map and "mod" in arg_map:
+                            return "Int"
                 if fn_id == "abs" and node.args:
                     arg_ts = [self._infer_expr_mojo_type(a) for a in node.args]
                     return "Float64" if "Float64" in arg_ts else "Int"
@@ -13890,7 +13983,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         elt_mt = self._infer_expr_mojo_type(elt_node)
                         if elt_code in self._owned_tmps:
                             append_arg = f"{elt_code}^"
-                        elif elt_mt == "_PyStr":
+                        elif elt_mt in ("_PyStr", "_ByteSpan", "_StrView"):
                             append_arg = f"{elt_code}.to_string()"
                         elif elt_mt == "Codepoint":
                             append_arg = f"String({elt_code})"
@@ -18803,6 +18896,19 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                                 )
                             return self._emit_iter_lowered("dictcomp", dz_comp.generators, dz_comp.key, acc_type=dt, val_node=dz_comp.value)
                     raise ASTTranspileError("dict() call outside dict(zip(ks, vs)) or dict((k, v) for ...) requires Python")
+                if fn_name == "list":
+                    if node.keywords or len(node.args) != 1:
+                        raise ASTTranspileError("list() call expects 1 positional iterable argument")
+                    l_vt = self._infer_expr_mojo_type(node)
+                    if not (l_vt and l_vt.startswith("List[") and l_vt.endswith("]")):
+                        raise ASTTranspileError("Unsupported iterable element type for list()")
+                    l_et = l_vt[5:-1]
+                    src_l = node.args[0]
+                    if isinstance(src_l, ast.GeneratorExp):
+                        return self._emit_iter_lowered("listcomp", src_l.generators, src_l.elt, acc_type=l_et)
+                    v_el = self._next_tmp("_list_el")
+                    comp_l = ast.comprehension(target=ast.Name(id=v_el, ctx=ast.Store()), iter=src_l, ifs=[], is_async=0)
+                    return self._emit_iter_lowered("listcomp", [comp_l], ast.Name(id=v_el, ctx=ast.Load()), acc_type=l_et)
                 if fn_name == "set":
                     if node.keywords or len(node.args) != 1:
                         raise ASTTranspileError("set() call outside annotation requires 1 positional iterable argument")
@@ -18909,9 +19015,36 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     base = {"hex": 16, "bin": 2, "oct": 8}[fn_name]
                     return f"_capi_format_int_spec({vi}, {base}, False, True, 0, 1, UInt8(32), 0)"
                 elif fn_name == "pow":
-                    if node.keywords or len(node.args) != 2:
-                        raise ASTTranspileError("pow() expects 2 positional arguments")
-                    return self.visit_expr(ast.BinOp(left=node.args[0], op=ast.Pow(), right=node.args[1]))
+                    pnames = ("base", "exp", "mod")
+                    p_map: Dict[str, ast.expr] = {}
+                    if len(node.args) > 3:
+                        raise ASTTranspileError("pow() takes at most 3 arguments")
+                    for i_p, a_p in enumerate(node.args):
+                        p_map[pnames[i_p]] = a_p
+                    for kw in node.keywords:
+                        if kw.arg in pnames and kw.arg not in p_map:
+                            p_map[kw.arg] = kw.value
+                        else:
+                            raise ASTTranspileError(f"Unsupported keyword argument '{kw.arg}' in pow()")
+                    if "base" not in p_map or "exp" not in p_map:
+                        raise ASTTranspileError("pow() requires base and exp arguments")
+                    if "mod" not in p_map:
+                        return self.visit_expr(ast.BinOp(left=p_map["base"], op=ast.Pow(), right=p_map["exp"]))
+                    if len(node.args) + len(node.keywords) != 3:
+                        raise ASTTranspileError("pow() missing required argument")
+                    b_n, e_n, m_n = p_map["base"], p_map["exp"], p_map["mod"]
+                    bt = self._infer_expr_mojo_type(b_n)
+                    et = self._infer_expr_mojo_type(e_n)
+                    mt = self._infer_expr_mojo_type(m_n)
+                    if bt not in ("Int", "Bool") or et not in ("Int", "Bool") or mt not in ("Int", "Bool"):
+                        raise ASTTranspileError("pow() 3-arg form requires integer/bool operands")
+                    bc = self.visit_expr(b_n)
+                    ec = self.visit_expr(e_n)
+                    mc = self.visit_expr(m_n)
+                    bi = f"(1 if {bc} else 0)" if bt == "Bool" else bc
+                    ei = f"(1 if {ec} else 0)" if et == "Bool" else ec
+                    mi = f"(1 if {mc} else 0)" if mt == "Bool" else mc
+                    return f"_py_pow_mod({bi}, {ei}, {mi})"
                 elif fn_name == "abs":
                     return f"_checked_abs({', '.join(args)})"
                 elif fn_name == "bool":
@@ -19417,9 +19550,48 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     arg = self.visit_expr(node.args[0])
                     return f"{obj}.write({arg})"
                 elif node.func.attr in ("startswith", "endswith"):
+                    attr_sw = node.func.attr
                     if len(node.args) < 1 or len(node.args) > 3:
-                        raise ASTTranspileError(f"{node.func.attr}() expects 1 to 3 arguments")
+                        raise ASTTranspileError(f"{attr_sw}() expects 1 to 3 arguments")
                     obj_t = self._infer_expr_mojo_type(node.func.value)
+                    if obj_t not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                        raise ASTTranspileError(f"{attr_sw}() unsupported receiver type '{obj_t}'")
+
+                    def _sw_opt_bound(arg_n: ast.expr) -> Tuple[str, str]:
+                        if isinstance(arg_n, ast.Constant) and arg_n.value is None:
+                            return "False", "0"
+                        at = self._infer_expr_mojo_type(arg_n)
+                        if at not in ("Int", "Bool"):
+                            raise ASTTranspileError(f"{attr_sw}() slice indices must be integer or None")
+                        ac = self.visit_expr(arg_n)
+                        return "True", (f"(1 if {ac} else 0)" if at == "Bool" else ac)
+
+                    has_range = len(node.args) >= 2
+                    if has_range:
+                        hs_sw, sv_sw = _sw_opt_bound(node.args[1])
+                        he_sw, ev_sw = _sw_opt_bound(node.args[2]) if len(node.args) >= 3 else ("False", "0")
+                        is_end_flag = "True" if attr_sw == "endswith" else "False"
+                        sp_r, sbl_r, scp_r = self._emit_utf8_span_args(node.func.value)
+                        if isinstance(node.args[0], ast.Tuple):
+                            tuple_elts = node.args[0].elts
+                            if not tuple_elts:
+                                return "False"
+                            for elt_c in tuple_elts:
+                                if self._infer_expr_mojo_type(elt_c) not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                                    raise ASTTranspileError(f"{attr_sw}() tuple elements must be str")
+                            recv_c = self._next_tmp("_sw_recv")
+                            # Materialize bounds safely when tuple has >= 1 items
+                            disjuncts = []
+                            for elt in tuple_elts:
+                                ep, ebl, ecp = self._emit_utf8_span_args(elt)
+                                disjuncts.append(f"_utf8_starts_ends_raw({is_end_flag}, {sp_r}, {sbl_r}, {scp_r}, {ep}, {ebl}, {ecp}, {hs_sw}, {sv_sw}, {he_sw}, {ev_sw})")
+                            return f"({' or '.join(disjuncts)})"
+                        sub_t0 = self._infer_expr_mojo_type(node.args[0])
+                        if sub_t0 not in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"):
+                            raise ASTTranspileError(f"{attr_sw}() prefix/suffix must be str")
+                        ep, ebl, ecp = self._emit_utf8_span_args(node.args[0])
+                        return f"_utf8_starts_ends_raw({is_end_flag}, {sp_r}, {sbl_r}, {scp_r}, {ep}, {ebl}, {ecp}, {hs_sw}, {sv_sw}, {he_sw}, {ev_sw})"
+
                     obj = self.visit_expr(node.func.value)
                     if obj_t == "Codepoint":
                         obj = f"String({obj})"
@@ -19428,13 +19600,11 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         tuple_elts = node.args[0].elts
                         if not tuple_elts:
                             return "False"
-                        rest_args = [self.visit_expr(a) for a in node.args[1:]]
-                        rest_suffix = (", " + ", ".join(rest_args)) if rest_args else ""
                         disjuncts = []
                         for elt in tuple_elts:
-                            if obj_t == "_StrView" and not rest_args and isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                            if obj_t == "_StrView" and isinstance(elt, ast.Constant) and isinstance(elt.value, str):
                                 bl = len(elt.value.encode("utf-8"))
-                                disjuncts.append(f"{obj}.{node.func.attr}_lit({repr(elt.value)}.as_bytes().unsafe_ptr(), {bl})")
+                                disjuncts.append(f"{obj}.{attr_sw}_lit({repr(elt.value)}.as_bytes().unsafe_ptr(), {bl})")
                                 continue
                             elt_expr = self.visit_expr(elt)
                             elt_type = self._infer_expr_mojo_type(elt)
@@ -19442,29 +19612,30 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                                 elt_expr = f"{elt_expr}.to_string()"
                             elif elt_type == "Codepoint":
                                 elt_expr = f"String({elt_expr})"
-                            disjuncts.append(f"{obj}.{node.func.attr}({elt_expr}{rest_suffix})")
+                            elif elt_type != "String":
+                                raise ASTTranspileError(f"{attr_sw}() tuple elements must be str")
+                            disjuncts.append(f"{obj}.{attr_sw}({elt_expr})")
                         return f"({' or '.join(disjuncts)})"
 
-                    if obj_t == "_StrView" and len(node.args) == 1:
+                    if obj_t == "_StrView":
                         a0 = node.args[0]
                         if isinstance(a0, ast.Constant) and isinstance(a0.value, str):
                             bl = len(a0.value.encode("utf-8"))
-                            return f"{obj}.{node.func.attr}_lit({repr(a0.value)}.as_bytes().unsafe_ptr(), {bl})"
+                            return f"{obj}.{attr_sw}_lit({repr(a0.value)}.as_bytes().unsafe_ptr(), {bl})"
                         a0_t = self._infer_expr_mojo_type(a0)
                         a0_c = self.visit_expr(a0)
                         if a0_t == "_StrView":
-                            return f"{obj}.{node.func.attr}({a0_c})"
-                    arg_strs = []
-                    for idx_a, a in enumerate(node.args):
-                        a_expr = self.visit_expr(a)
-                        a_type = self._infer_expr_mojo_type(a)
-                        if idx_a == 0:
-                            if a_type in ("_PyStr", "_ByteSpan", "_StrView"):
-                                a_expr = f"{a_expr}.to_string()"
-                            elif a_type == "Codepoint":
-                                a_expr = f"String({a_expr})"
-                        arg_strs.append(a_expr)
-                    return f"{obj}.{node.func.attr}({', '.join(arg_strs)})"
+                            return f"{obj}.{attr_sw}({a0_c})"
+                    a0_n = node.args[0]
+                    a0_expr = self.visit_expr(a0_n)
+                    a0_type = self._infer_expr_mojo_type(a0_n)
+                    if a0_type in ("_PyStr", "_ByteSpan", "_StrView"):
+                        a0_expr = f"{a0_expr}.to_string()"
+                    elif a0_type == "Codepoint":
+                        a0_expr = f"String({a0_expr})"
+                    elif a0_type != "String":
+                        raise ASTTranspileError(f"{attr_sw}() prefix/suffix must be str")
+                    return f"{obj}.{attr_sw}({a0_expr})"
                 elif node.func.attr == "join":
                     if len(node.args) != 1 or node.keywords:
                         raise ASTTranspileError("str.join() expects a single positional sequence argument")

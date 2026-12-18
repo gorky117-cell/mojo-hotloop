@@ -989,7 +989,7 @@ class ReturnOrigin:
                     return set()
                 if name == "round" and len(node.args) == 1 and not node.keywords:
                     return self.origins(node.args[0]) if self.expression_type(node.args[0]) == "int" else set()
-                if name in {"len", "range", "ord", "chr", "bool", "any", "all", "divmod", "hex", "bin", "oct"}:
+                if name in {"len", "range", "ord", "chr", "bool", "any", "all", "divmod", "hex", "bin", "oct", "pow", "list"}:
                     return set()
                 if name == "sum":
                     if len(node.args) <= 1:

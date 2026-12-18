@@ -323,8 +323,8 @@ def _c_str_matches_i64(fmt_addr: Int) -> Bool:
         return (c1 == 113 or c1 == 108) and p[unsafe_offset=2] == 0
     return False
 
-@always_inline
-def _capi_try_acquire_buffer_ptr(
+@no_inline
+def _capi_try_acquire_buffer_ptr_fb(
     p: PyObjectPtr,
     is_float64: Bool,
     list_tp: Int,
@@ -430,6 +430,53 @@ def _capi_try_acquire_buffer_ptr(
     stride_elems_out = stride_elems
     is_np_out = is_nd
     return length
+
+@always_inline
+def _capi_try_acquire_buffer_ptr(
+    p: PyObjectPtr,
+    is_float64: Bool,
+    list_tp: Int,
+    ndarray_tp: Int,
+    array_tp: Int,
+    mv_tp: Int,
+    mut pb: _PyCBuffer,
+    mut is_np_out: Bool,
+    mut stride_elems_out: Int,
+    allow_writable_strided: Bool = False,
+    acq_fn_addr: Int = 0,
+    buf_mod: PyObjectPtr = PyObjectPtr(),
+) raises -> Int:
+    if acq_fn_addr != 0:
+        if _raw_ob_type_addr(p) == list_tp:
+            stride_elems_out = 1
+            is_np_out = False
+            return -1
+        var _np_i: Int = 0
+        var _st_i: Int = 1
+        var _acq_fn = Pointer(to=acq_fn_addr).unsafe_bitcast[
+            def(PyObjectPtr, Int, Int, Int, Int, Int, Pointer[_PyCBuffer, MutAnyOrigin], Pointer[Int, MutAnyOrigin], Pointer[Int, MutAnyOrigin], Int, PyObjectPtr) thin abi("C") -> Int
+        ]()[]
+        var _rlen = _acq_fn(
+            p,
+            Int(is_float64),
+            list_tp,
+            ndarray_tp,
+            array_tp,
+            mv_tp,
+            Pointer(to=pb).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](),
+            Pointer(to=_np_i).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](),
+            Pointer(to=_st_i).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](),
+            Int(allow_writable_strided),
+            buf_mod,
+        )
+        is_np_out = (_np_i != 0)
+        stride_elems_out = _st_i
+        if _rlen >= 0:
+            pb.active = True
+        return _rlen
+    return _capi_try_acquire_buffer_ptr_fb(
+        p, is_float64, list_tp, ndarray_tp, array_tp, mv_tp, pb, is_np_out, stride_elems_out, allow_writable_strided
+    )
 
 @always_inline
 def _capi_try_acquire_buffer(
@@ -716,6 +763,7 @@ def _fc_find_closest_point_to_ray(
         var _fc_tp_array_tp = types_ptr[unsafe_offset=5]
         var _fc_tp_mv_tp = types_ptr[unsafe_offset=6]
         var _fc_tp_ndarray_tp = types_ptr[unsafe_offset=7]
+        var _fc_tp_acq_fn = types_ptr[unsafe_offset=16]
         if _raw_ob_type_addr(args_ptr[unsafe_offset=0]) == _fc_tp_list_tp and _raw_ob_type_addr(args_ptr[unsafe_offset=1]) == _fc_tp_list_tp and _raw_ob_type_addr(args_ptr[unsafe_offset=2]) == _fc_tp_list_tp:
             var _bx_st_xs = stack_allocation[256, Float64]()
             var _bx_hp_xs = List[Float64]()
@@ -762,9 +810,9 @@ def _fc_find_closest_point_to_ray(
         var _pstride_zs: Int = 1
         var _pnp_zs: Bool = False
         try:
-            _plen_xs = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=0], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_xs, _pnp_xs, _pstride_xs, True)
-            _plen_ys = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=1], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_ys, _pnp_ys, _pstride_ys, True)
-            _plen_zs = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=2], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_zs, _pnp_zs, _pstride_zs, True)
+            _plen_xs = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=0], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_xs, _pnp_xs, _pstride_xs, True, _fc_tp_acq_fn, buf_mod)
+            _plen_ys = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=1], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_ys, _pnp_ys, _pstride_ys, True, _fc_tp_acq_fn, buf_mod)
+            _plen_zs = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset=2], True, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_zs, _pnp_zs, _pstride_zs, True, _fc_tp_acq_fn, buf_mod)
             if _plen_xs >= 0 and _plen_ys >= 0 and _plen_zs >= 0:
                 var _dummy_xs: Float64 = 0.0
                 var _ptr_xs: UnsafePointer[Float64, ImmUntrackedOrigin] = Pointer(to=_dummy_xs).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[] if _plen_xs == 0 else Pointer(to=_pb_xs.buf).unsafe_bitcast[UnsafePointer[Float64, ImmUntrackedOrigin]]()[]

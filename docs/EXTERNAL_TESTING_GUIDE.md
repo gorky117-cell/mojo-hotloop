@@ -44,9 +44,12 @@ git log --oneline -1
 python3 -m venv .venv
 .venv/bin/pip install -e .
 
-# Verify install
-.venv/bin/python -c "from hotloop import hotloop; print('Import OK')"
+# Verify install & environment readiness
+.venv/bin/hotloop doctor
+.venv/bin/python -c "from hotloop import hotloop, explain_fallback; print('Import OK')"
 ```
+
+Use `.venv/bin/hotloop explain path/to/your_kernel.py` to inspect per-function AST eligibility and profitability hints before running `.venv/bin/hotloop build`.
 
 ---
 

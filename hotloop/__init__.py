@@ -21,6 +21,8 @@ from .decorator import (
     HotloopNativeExecutionError,
     HotloopFallbackWarning,
     inspect_dispatch,
+    explain_fallback,
+    why,
 )
 
 __all__ = [
@@ -30,5 +32,7 @@ __all__ = [
     "HotloopNativeExecutionError",
     "HotloopFallbackWarning",
     "inspect_dispatch",
+    "explain_fallback",
+    "why",
 ]
 

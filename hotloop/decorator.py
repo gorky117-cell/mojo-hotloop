@@ -1649,3 +1649,64 @@ def inspect_dispatch(fn: Callable) -> Dict[str, Any]:
         "module_loaded": getattr(fn, "_module", None) is not None,
     }
 
+
+def explain_fallback(fn: Callable) -> Dict[str, Any]:
+    """
+    Explain why a @hotloop function used Python fallback or native execution,
+    including a normalized `reason_code`, human `summary`, and `actionable_hint`.
+    """
+    info = inspect_dispatch(fn)
+    if not info["is_hotloop"]:
+        return {
+            **info,
+            "reason_code": "not_hotloop",
+            "summary": "Target is not wrapped with @hotloop.",
+            "actionable_hint": "Decorate the function with @hotloop and run 'hotloop build <file.py>'.",
+        }
+
+    backend = info["last_backend"]
+    reason = info["fallback_reason"] or ""
+    low = reason.lower()
+
+    if backend == "native":
+        return {
+            **info,
+            "reason_code": "native",
+            "summary": f"Last call ran natively via {info['binary_path'] or 'compiled extension'}.",
+            "actionable_hint": "No action needed.",
+        }
+
+    if "stale" in low or backend == "python_fallback_stale_cache":
+        code = "stale_cache"
+        hint = "Source, compiler, or ABI changed since fast.so was built. Run 'hotloop build <file.py>' to refresh."
+    elif "incompatible" in low or backend == "python_fallback_incompatible_layout":
+        code = "incompatible_layout"
+        hint = "Use contiguous or 1D native-endian float64/int64 NumPy ndarray/array.array/memoryview inputs without mixing unsupported types."
+    elif backend == "python_fallback_slower" or "unprofitable" in low or "overhead" in low:
+        code = "unprofitable"
+        hint = "Input size or C-builtin workload was below profitability crossover; use NumPy ndarray or @hotloop(force_native=True) if benchmarking native."
+    elif backend == "python_fallback_semantics" or "semantics" in low or "provenance" in low or "ownership" in low or "surrogate" in low:
+        code = "semantics"
+        hint = "Preserving Python semantics (e.g., object identity, lone surrogates, NaN/neg-zero, or mutable aliasing). Avoid aliasing mutable locals or use @hotloop(strict=True) to reject fallback."
+    elif "no native binary" in low or "missing" in low or not info["backend_available"]:
+        code = "unbuilt"
+        hint = "No compiled fast.so found for this module. Run 'hotloop build <file.py>' or run 'hotloop explain <file.py>' to check compatibility."
+    elif "platform" in low or "unsupported" in low:
+        code = "disabled_platform"
+        hint = "Native execution requires Linux x86-64 / WSL2 with GIL-enabled CPython 3.12."
+    else:
+        code = "fallback"
+        hint = "Run 'hotloop explain <file.py>' and 'hotloop doctor' to inspect syntax and toolchain readiness."
+
+    summary = f"Fallback ({code})" + (f": {reason}" if reason else f" [{backend}]")
+    return {
+        **info,
+        "reason_code": code,
+        "summary": summary,
+        "actionable_hint": hint,
+    }
+
+
+why = explain_fallback
+
+

@@ -2,6 +2,12 @@
 
 Mojo Hotloop guarantees safe Python-equivalent behavior: whenever native execution cannot be compiled, qualified, or proven profitable, it falls back cleanly to the original Python function (or raises `HotloopNativeExecutionError` under `@hotloop(strict=True)`).
 
+## Quick CLI & Runtime Diagnostics
+
+- `hotloop doctor` (`--json`, `--strict`): Verifies OS/architecture, GIL-enabled CPython 3.12 ABI, C `_fast_dispatch` extension, AVX2/`libmvec` readiness, Mojo compiler version, NumPy availability, and active environment overrides.
+- `hotloop explain <file.py>` (`--json`, `--strict`): Checks every `@hotloop` function in a file independently and reports whether each qualifies cleanly (`NATIVE_QUALIFIED`), requires Python semantic fallback (`SEMANTIC_FALLBACK`), or uses unsupported syntax (`UNSUPPORTED_SYNTAX`) with actionable suggestions.
+- `hotloop.explain_fallback(fn)` / `hotloop.why(fn)`: Inspects live per-function dispatch status, normalized `reason_code`, and actionable resolution hints in Python.
+
 ---
 
 ## Diagnostic Categories
