@@ -1760,8 +1760,8 @@ def _c_str_matches_i64(fmt_addr: Int) -> Bool:
         return (c1 == 113 or c1 == 108) and p[unsafe_offset=2] == 0
     return False
 
-@always_inline
-def _capi_try_acquire_buffer_ptr(
+@no_inline
+def _capi_try_acquire_buffer_ptr_fb(
     p: PyObjectPtr,
     is_float64: Bool,
     list_tp: Int,
@@ -1867,6 +1867,53 @@ def _capi_try_acquire_buffer_ptr(
     stride_elems_out = stride_elems
     is_np_out = is_nd
     return length
+
+@always_inline
+def _capi_try_acquire_buffer_ptr(
+    p: PyObjectPtr,
+    is_float64: Bool,
+    list_tp: Int,
+    ndarray_tp: Int,
+    array_tp: Int,
+    mv_tp: Int,
+    mut pb: _PyCBuffer,
+    mut is_np_out: Bool,
+    mut stride_elems_out: Int,
+    allow_writable_strided: Bool = False,
+    acq_fn_addr: Int = 0,
+    buf_mod: PyObjectPtr = PyObjectPtr(),
+) raises -> Int:
+    if acq_fn_addr != 0:
+        if _raw_ob_type_addr(p) == list_tp:
+            stride_elems_out = 1
+            is_np_out = False
+            return -1
+        var _np_i: Int = 0
+        var _st_i: Int = 1
+        var _acq_fn = Pointer(to=acq_fn_addr).unsafe_bitcast[
+            def(PyObjectPtr, Int, Int, Int, Int, Int, Pointer[_PyCBuffer, MutAnyOrigin], Pointer[Int, MutAnyOrigin], Pointer[Int, MutAnyOrigin], Int, PyObjectPtr) thin abi("C") -> Int
+        ]()[]
+        var _rlen = _acq_fn(
+            p,
+            Int(is_float64),
+            list_tp,
+            ndarray_tp,
+            array_tp,
+            mv_tp,
+            Pointer(to=pb).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](),
+            Pointer(to=_np_i).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](),
+            Pointer(to=_st_i).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](),
+            Int(allow_writable_strided),
+            buf_mod,
+        )
+        is_np_out = (_np_i != 0)
+        stride_elems_out = _st_i
+        if _rlen >= 0:
+            pb.active = True
+        return _rlen
+    return _capi_try_acquire_buffer_ptr_fb(
+        p, is_float64, list_tp, ndarray_tp, array_tp, mv_tp, pb, is_np_out, stride_elems_out, allow_writable_strided
+    )
 
 @always_inline
 def _capi_try_acquire_buffer(
@@ -11009,6 +11056,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             "        var _fc_tp_mv_tp = types_ptr[unsafe_offset=6]",
             "        var _fc_tp_ndarray_tp = types_ptr[unsafe_offset=7]",
             "        var _fc_tp_true_ptr = types_ptr[unsafe_offset=8]",
+            "        var _fc_tp_acq_fn = types_ptr[unsafe_offset=16]",
         ]
 
         def _prune_fc_tp(decls: List[str], *chunks: str) -> str:
@@ -11039,7 +11087,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     f"            _plen_{name} = _capi_try_acquire_buffer(arg{idx}, {is_f64}, _htp, _pb_{name}, _pnp_{name}, _pstride_{name}, {ws_flag})"
                 )
                 fc_lease_acq.append(
-                    f"            _plen_{name} = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset={idx}], {is_f64}, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_{name}, _pnp_{name}, _pstride_{name}, {ws_flag})"
+                    f"            _plen_{name} = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset={idx}], {is_f64}, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_{name}, _pnp_{name}, _pstride_{name}, {ws_flag}, _fc_tp_acq_fn, buf_mod)"
                 )
                 finally_rel.append(
                     f'            if _pb_{name}.active: external_call["PyBuffer_Release", NoneType](Pointer(to=_pb_{name}))'
