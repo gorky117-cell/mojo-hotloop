@@ -19,7 +19,7 @@ import functools
 import math as _math_mod
 import os
 import sys
-import threading
+import _thread
 import time
 import types
 import warnings
@@ -55,7 +55,7 @@ class HotloopFallbackWarning(UserWarning):
     """Warning issued when execution falls back to the original Python implementation."""
     pass
 
-_STATE_LOCK = threading.Lock()
+_STATE_LOCK = _thread.allocate_lock()
 
 # Global cache of loaded native modules keyed by canonical absolute .so path
 _LOADED_MODULES: Dict[Tuple[str, str], types.ModuleType] = {}

@@ -10343,9 +10343,11 @@ class MojoASTTranspiler:
         self.licm_expr_map = {}
         self.len_licm_map = {}
         self.hoisted_membership_sets = {}
-        self.immutable_seq_vars, _ = _opt_analysis.collect_immutable_nonaliased_seq_vars(
-            func_def, {nm for nm, _, _, _ in args}
-        )
+        _arg_names_set = {nm for nm, _, _, _ in args}
+        _imm_ck = ("imm_seq", func_def.name, getattr(func_def, "lineno", 0), getattr(func_def, "col_offset", 0), tuple(sorted(_arg_names_set)))
+        if _imm_ck not in self._fn_analysis_cache:
+            self._fn_analysis_cache[_imm_ck] = _opt_analysis.collect_immutable_nonaliased_seq_vars(func_def, _arg_names_set)
+        self.immutable_seq_vars = set(self._fn_analysis_cache[_imm_ck][0])
 
         if ptr_coll_names or slice_list_spec is not None or bytespan_param is not None:
             self.byte_builder_var = None
@@ -17277,16 +17279,22 @@ def _fc_mx_{func_def.name}(
                         if vt:
                             self.var_types[vn] = vt
                     try:
-                        _mh_has_compat = any(
-                            isinstance(nd, ast.Compare)
-                            and len(nd.ops) == 1
-                            and isinstance(nd.ops[0], (ast.In, ast.NotIn))
-                            and len(nd.comparators) == 1
-                            and isinstance(nd.comparators[0], ast.Name)
-                            and nd.comparators[0].id == _mh_nm
-                            and self._infer_expr_mojo_type(nd.left) in ("Int", "Bool", "String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint")
+                        _mh_cmps = [
+                            nd
                             for st_c in node.body
                             for nd in _opt_analysis.fast_walk(st_c)
+                            if (
+                                isinstance(nd, ast.Compare)
+                                and len(nd.ops) == 1
+                                and isinstance(nd.ops[0], (ast.In, ast.NotIn))
+                                and len(nd.comparators) == 1
+                                and isinstance(nd.comparators[0], ast.Name)
+                                and nd.comparators[0].id == _mh_nm
+                            )
+                        ]
+                        _mh_has_compat = bool(_mh_cmps) and all(
+                            self._infer_expr_mojo_type(nd.left) in ("Int", "Bool", "String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint")
+                            for nd in _mh_cmps
                         )
                     finally:
                         for vn, pt in _saved_bt.items():

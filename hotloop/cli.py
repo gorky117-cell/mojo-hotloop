@@ -302,7 +302,13 @@ def main():
 
     # hotloop build <file.py>
     build_parser = subparsers.add_parser("build", help="Transpile and build a hot loop shared library")
-    build_parser.add_argument("file", help="Python source file containing the @hotloop function")
+    build_parser.add_argument("files", nargs="+", help="One or more Python source files containing @hotloop functions")
+    build_parser.add_argument(
+        "-j", "--jobs",
+        type=int,
+        default=0,
+        help="Parallel workers when building multiple files (default: auto up to min(files, cpu, 4))"
+    )
     build_parser.add_argument(
         "--engine",
         choices=["ast", "auto"],
@@ -351,7 +357,7 @@ def main():
         sys.exit(_run_explain(args.file, as_json=args.json, strict=args.strict))
 
     if args.command == "check" or (args.command == "build" and getattr(args, "check_syntax", False)):
-        target_file = os.path.abspath(args.file)
+        target_file = os.path.abspath(args.file if args.command == "check" else args.files[0])
         if not os.path.isfile(target_file):
             print(f"Error: File '{target_file}' not found.")
             sys.exit(1)
@@ -375,40 +381,61 @@ def main():
             sys.exit(1)
 
     if args.command == "build":
-        target_file = os.path.abspath(args.file)
-        if not os.path.isfile(target_file):
-            print(f"Error: File '{target_file}' not found.")
-            sys.exit(1)
+        target_files = [os.path.abspath(f) for f in args.files]
+        for tf in target_files:
+            if not os.path.isfile(tf):
+                print(f"Error: File '{tf}' not found.")
+                sys.exit(1)
 
-        print(f"[*] mojo-hotloop building '{target_file}' using engine='{args.engine}', backend='{args.backend}'")
-
-        if args.backend == "mojo":
-            backend = MojoBackend()
-        else:
+        if args.backend != "mojo":
             print(f"Error: Unsupported backend '{args.backend}'")
             sys.exit(1)
 
-        ok, msg, so_path = backend.build(target_file, engine=args.engine)
-        if not ok:
-            print(f"[-] Build FAILED:\n{msg}")
-            sys.exit(1)
+        def _build_one(tf: str):
+            b = MojoBackend()
+            return tf, b.build(tf, engine=args.engine)
 
-        print(f"[+] Build SUCCESS: {msg}")
-        if so_path:
-            print(f"    Artifact: {so_path}")
+        if len(target_files) == 1:
+            target_file = target_files[0]
+            print(f"[*] mojo-hotloop building '{target_file}' using engine='{args.engine}', backend='{args.backend}'")
+            _, (ok, msg, so_path) = _build_one(target_file)
+            if not ok:
+                print(f"[-] Build FAILED:\n{msg}")
+                sys.exit(1)
+            print(f"[+] Build SUCCESS: {msg}")
+            if so_path:
+                print(f"    Artifact: {so_path}")
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            jobs = args.jobs if args.jobs > 0 else min(len(target_files), max(1, os.cpu_count() or 1), 4)
+            print(f"[*] mojo-hotloop building {len(target_files)} files with {jobs} worker(s) (engine='{args.engine}', backend='{args.backend}')")
+            with ThreadPoolExecutor(max_workers=jobs) as pool:
+                build_results = list(pool.map(_build_one, target_files))
+            failed = False
+            for target_file, (ok, msg, so_path) in build_results:
+                if not ok:
+                    print(f"[-] Build FAILED for '{target_file}':\n{msg}")
+                    failed = True
+                else:
+                    print(f"[+] Build SUCCESS ({target_file}): {msg}")
+                    if so_path:
+                        print(f"    Artifact: {so_path}")
+            if failed:
+                sys.exit(1)
 
         # Verification step if verify.py is present
         if not args.no_verify:
-            target_dir = os.path.dirname(target_file)
-            verify_script = os.path.join(target_dir, "verify.py")
-            if os.path.isfile(verify_script):
-                print(f"[*] Running isolated verification suite: {verify_script}")
-                v_proc = subprocess.run([sys.executable, verify_script], capture_output=False)
-                if v_proc.returncode != 0:
-                    print(f"[-] Verification FAILED (exit code {v_proc.returncode})")
-                    sys.exit(v_proc.returncode)
-                else:
-                    print("[+] Verification PASSED (0 mismatches)")
+            for target_file in target_files:
+                target_dir = os.path.dirname(target_file)
+                verify_script = os.path.join(target_dir, "verify.py")
+                if os.path.isfile(verify_script):
+                    print(f"[*] Running isolated verification suite: {verify_script}")
+                    v_proc = subprocess.run([sys.executable, verify_script], capture_output=False)
+                    if v_proc.returncode != 0:
+                        print(f"[-] Verification FAILED (exit code {v_proc.returncode})")
+                        sys.exit(v_proc.returncode)
+                    else:
+                        print("[+] Verification PASSED (0 mismatches)")
 
         print("[✓] Done.")
 

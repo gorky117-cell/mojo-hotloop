@@ -5498,8 +5498,9 @@ def collect_caller_list_elem_bounds(
     # Reject helpers referenced outside direct `helper(...)` calls
     non_direct_helpers: Set[str] = set()
     for fn in all_funcs:
-        call_func_ids = {id(n.func) for n in fast_walk(fn) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-        for n in fast_walk(fn):
+        fn_nodes = fast_walk(fn)
+        call_func_ids = {id(n.func) for n in fn_nodes if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
+        for n in fn_nodes:
             if isinstance(n, ast.Name) and n.id in helper_int_params and id(n) not in call_func_ids:
                 non_direct_helpers.add(n.id)
 
@@ -5910,12 +5911,15 @@ def collect_immutable_nonaliased_seq_vars(
         def_target = def_stmt.targets[0] if isinstance(def_stmt, ast.Assign) else def_stmt.target  # type: ignore[union-attr]
         if any(isinstance(sub, ast.Name) and sub is def_target for sub in fast_walk(def_stmt)):
             # Verify nm is not read before or inside its own defining statement.
-            pre_nodes = []
+            def_node_ids = {id(sub) for sub in fast_walk(def_stmt)}
+            if any(isinstance(sub, ast.Name) and sub.id == nm and sub is not def_target for sub in nodes if id(sub) in def_node_ids):
+                continue
+            read_before = False
             for pre_st in func_def.body[:def_idx]:
-                pre_nodes.extend(fast_walk(pre_st))
-            rhs_val = def_stmt.value  # type: ignore[union-attr]
-            rhs_nodes = fast_walk(rhs_val) if rhs_val is not None else []
-            if any(isinstance(sub, ast.Name) and sub.id == nm for sub in (*pre_nodes, *rhs_nodes)):
+                if any(isinstance(sub, ast.Name) and sub.id == nm for sub in fast_walk(pre_st)):
+                    read_before = True
+                    break
+            if read_before:
                 continue
             candidates.add(nm)
 
