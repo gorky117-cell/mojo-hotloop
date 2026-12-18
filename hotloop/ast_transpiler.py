@@ -21569,6 +21569,8 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
                         return True
                     if st.orelse and _has_escaped_for_target(st.orelse, cur_bound, cur_leaked):
                         return True
+                elif isinstance(st, ast.Return):
+                    continue
                 else:
                     if _expr_loads(st) & cur_leaked:
                         return True
