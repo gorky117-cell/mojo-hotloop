@@ -11435,10 +11435,20 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         dummy_val = "0" if elem_type == "int" else "0.0"
                         unbox_fn = "_capi_unbox_int_buf_ptr" if elem_type == "int" else "_capi_unbox_float_buf_ptr"
                         tp_fld = "int_tp" if elem_type == "int" else "float_tp"
-                        for dst_l, arg_expr, list_tp_n, elem_tp_n in (
-                            (mx_prep, f"arg{j}._obj_ptr", "_htp.list_tp", f"_htp.{tp_fld}"),
-                            (fc_mx_prep, f"args_ptr[unsafe_offset={j}]", "_fc_tp_list_tp", f"_fc_tp_{tp_fld}"),
+                        for dst_l, arg_expr, list_tp_n, elem_tp_n, is_fc_mx in (
+                            (mx_prep, f"arg{j}._obj_ptr", "_htp.list_tp", f"_htp.{tp_fld}", False),
+                            (fc_mx_prep, f"args_ptr[unsafe_offset={j}]", "_fc_tp_list_tp", f"_fc_tp_{tp_fld}", True),
                         ):
+                            buf_ptr_lines = (
+                                [
+                                    f"                    var _mx_buf_{name}: Int = _pbuf_{name}",
+                                    f"                    _mx_ptr_{name} = Pointer(to=_mx_buf_{name}).unsafe_bitcast[UnsafePointer[{inner_mojo}, ImmUntrackedOrigin]]()[]",
+                                ]
+                                if is_fc_mx
+                                else [
+                                    f"                    _mx_ptr_{name} = Pointer(to=_pb_{name}.buf).unsafe_bitcast[UnsafePointer[{inner_mojo}, ImmUntrackedOrigin]]()[]",
+                                ]
+                            )
                             dst_l.extend([
                                 f"                var _mx_st_{name} = stack_allocation[256, {inner_mojo}]()",
                                 f"                var _mx_hp_{name} = List[{inner_mojo}]()",
@@ -11448,7 +11458,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                                 f"                if _plen_{name} == 0:",
                                 f"                    _mx_ptr_{name} = Pointer(to=_mx_dum_{name}).unsafe_bitcast[UnsafePointer[{inner_mojo}, ImmUntrackedOrigin]]()[]",
                                 f"                elif _plen_{name} > 0:",
-                                f"                    _mx_ptr_{name} = Pointer(to=_pb_{name}.buf).unsafe_bitcast[UnsafePointer[{inner_mojo}, ImmUntrackedOrigin]]()[]",
+                                *buf_ptr_lines,
                                 f"                else:",
                                 f"                    var _mx_ub_{name} = {unbox_fn}({arg_expr}, {list_tp_n}, {elem_tp_n}, _mx_st_{name}.unsafe_origin_cast[MutAnyOrigin](), 256, _mx_hp_{name}, _mx_len_{name})",
                                 f"                    _mx_ptr_{name} = _mx_ub_{name}.unsafe_origin_cast[ImmUntrackedOrigin]()",
@@ -11506,6 +11516,14 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 {chr(10).join(finally_rel)}
 {chr(10).join(legacy_convs)}
 {legacy_call_block}"""
+            def _dedent_fc_helper(line: str) -> str:
+                if not line.strip():
+                    return ""
+                stripped = line.lstrip(" ")
+                lead = len(line) - len(stripped)
+                return (" " * max(4, lead - 12)) + stripped
+
+            _fc_helpers: List[str] = []
             _fc_fast_list_block = ""
             _fc_list_fast_cond = ""
             if not ptr_buf_only and safe_coll_args:
@@ -11513,14 +11531,29 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     f"_raw_ob_type_addr(args_ptr[unsafe_offset={idx}]) == _fc_tp_list_tp"
                     for _, _, _, _, idx in safe_coll_args
                 )
-                _fast_list_lines = [
-                    line[4:] if line.startswith("    ") else line
-                    for line in [*fc_capi_boxed_convs, *fc_boxed_call.splitlines()]
-                ]
+                _bx_helper_body = "\n".join(
+                    _dedent_fc_helper(sub)
+                    for item in [*fc_capi_boxed_convs, fc_boxed_call]
+                    for sub in item.splitlines()
+                )
+                _bx_tp = "\n".join(
+                    ("    " + d[8:] if d.startswith("        ") else d)
+                    for d in _prune_fc_tp(fc_tp_decl, _bx_helper_body).splitlines()
+                    if d.strip()
+                )
+                _bx_parts = [_bx_tp, _bx_helper_body] if _bx_tp else [_bx_helper_body]
+                _fc_helpers.append(
+                    f"""@no_inline
+def _fc_bx_{func_def.name}(
+    pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
+) raises -> PyObjectPtr:
+{chr(10).join(_bx_parts)}"""
+                )
                 _fc_fast_list_block = (
                     f"        if {_fc_list_fast_cond}:\n"
-                    + "\n".join(_fast_list_lines)
-                    + "\n"
+                    f"            return _fc_bx_{func_def.name}(pool_ptr, args_ptr, types_ptr)\n"
                 )
             _fc_boxed_branch = ""
             if not _fc_fast_list_block:
@@ -11529,10 +11562,54 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     f"{chr(10).join(fc_capi_boxed_convs)}\n"
                     f"{fc_boxed_call}\n"
                 )
+            _fc_mixed_call_branch = ""
+            if _fc_mixed_branch:
+                _mx_params = [
+                    "pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin]",
+                    "args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin]",
+                    "types_ptr: UnsafePointer[Int, ImmutAnyOrigin]",
+                ]
+                _mx_cargs = ["pool_ptr", "args_ptr", "types_ptr"]
+                for _mname, *_ in safe_coll_args:
+                    _mx_params.extend([
+                        f"_pbuf_{_mname}: Int",
+                        f"_plen_{_mname}: Int",
+                        f"_pstride_{_mname}: Int",
+                        f"_pnp_{_mname}: Bool",
+                    ])
+                    _mx_cargs.extend([
+                        f"_pb_{_mname}.buf",
+                        f"_plen_{_mname}",
+                        f"_pstride_{_mname}",
+                        f"_pnp_{_mname}",
+                    ])
+                _mx_helper_body = "\n".join(
+                    _dedent_fc_helper(sub)
+                    for item in _fc_mx_lines
+                    for sub in item.splitlines()
+                )
+                _mx_tp = "\n".join(
+                    ("    " + d[8:] if d.startswith("        ") else d)
+                    for d in _prune_fc_tp(fc_tp_decl, _mx_helper_body).splitlines()
+                    if d.strip()
+                )
+                _mx_parts = [_mx_tp, _mx_helper_body] if _mx_tp else [_mx_helper_body]
+                _mx_sig = ",\n    ".join(_mx_params)
+                _fc_helpers.append(
+                    f"""@no_inline
+def _fc_mx_{func_def.name}(
+    {_mx_sig},
+) raises -> PyObjectPtr:
+{chr(10).join(_mx_parts)}"""
+                )
+                _fc_mixed_call_branch = (
+                    f"            elif {mixed_ptr_cond}:\n"
+                    f"                return _fc_mx_{func_def.name}({', '.join(_mx_cargs)})\n"
+                )
             _fc_body_str = "\n".join([
                 _fc_fast_list_block,
                 *lease_decl, *fc_lease_acq, ptr_cond, *fc_ptr_prep, *fc_ptr_ret_lines,
-                _fc_boxed_branch, _fc_mixed_branch, fc_incompat_cond, *finally_rel,
+                _fc_boxed_branch, _fc_mixed_call_branch, fc_incompat_cond, *finally_rel,
             ])
             fc_code = f"""def _fc_{func_def.name}(
     pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
@@ -11550,7 +11627,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             if {ptr_cond}:
 {chr(10).join(fc_ptr_prep)}
 {chr(10).join(fc_ptr_ret_lines)}
-{_fc_boxed_branch}{_fc_mixed_branch}            elif {fc_incompat_cond}:
+{_fc_boxed_branch}{_fc_mixed_call_branch}            elif {fc_incompat_cond}:
                 raise Error("HOTLOOP_INCOMPATIBLE_LAYOUT: incompatible buffer or mixed layout")
             else:
                 raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
@@ -11558,7 +11635,8 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 {chr(10).join(finally_rel)}
     except e:
         return _capi_set_err_out(e, err_out)"""
-            wrapper_code = wrapper_code + "\n\n" + fc_code
+            _fc_prefix = ("\n\n".join(_fc_helpers) + "\n\n") if _fc_helpers else ""
+            wrapper_code = wrapper_code + "\n\n" + _fc_prefix + fc_code
             native_code = ptr_native_code + "\n\n" + native_code
         else:
             if not args:
