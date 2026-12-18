@@ -1676,9 +1676,18 @@ def explain_fallback(fn: Callable) -> Dict[str, Any]:
             "actionable_hint": "No action needed.",
         }
 
-    if "stale" in low or backend == "python_fallback_stale_cache":
+    if backend == "none" and not reason:
+        code = "uncalled"
+        hint = "Function has not been invoked yet. Call it once to inspect live routing or run 'hotloop explain <file.py>'."
+    elif "stale" in low or backend == "python_fallback_stale_cache":
         code = "stale_cache"
         hint = "Source, compiler, or ABI changed since fast.so was built. Run 'hotloop build <file.py>' to refresh."
+    elif backend == "python_fallback_overflow" or "overflow" in low:
+        code = "integer_overflow"
+        hint = "Value exceeded signed int64 bounds; automatically fell back to arbitrary-precision Python integer arithmetic."
+    elif "defining source file" in low:
+        code = "dynamic_source"
+        hint = "Function was defined dynamically (exec/eval/<string>) rather than in an importable .py file; place it in a module and run 'hotloop build <file.py>'."
     elif "incompatible" in low or backend == "python_fallback_incompatible_layout":
         code = "incompatible_layout"
         hint = "Use contiguous or 1D native-endian float64/int64 NumPy ndarray/array.array/memoryview inputs without mixing unsupported types."

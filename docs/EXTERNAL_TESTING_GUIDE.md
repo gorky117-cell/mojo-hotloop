@@ -1,4 +1,4 @@
-# External Testing Guide — mojo-hotloop (`v0.3.0a30`)
+# External Testing Guide — mojo-hotloop (`v0.3.0a30` public / `v0.3.0-alpha.35` engineering)
 
 This guide explains how to independently verify the mojo-hotloop project
 from scratch on your own machine.
@@ -239,7 +239,31 @@ detection, adversarial transpiler tests) can be verified without Mojo.
 
 ---
 
+## Measuring Time-to-First-Native Execution
+
+To measure developer cold onboarding time in a clean environment:
+
+```bash
+python3 - << 'EOF'
+import time
+from hotloop import hotloop, explain_fallback
+
+t0 = time.perf_counter()
+@hotloop
+def dot_diff(a: list[float], b: list[float]) -> float:
+    return sum((x - y) * (x - y) for x, y in zip(a, b))
+
+import numpy as np
+x = np.linspace(0.0, 1.0, 1024)
+y = np.linspace(0.0, 0.5, 1024)
+_ = dot_diff(x, y)
+print("First native call elapsed:", round(time.perf_counter() - t0, 3), "s", explain_fallback(dot_diff))
+EOF
+```
+
 ## M1 Independent External Evaluation Protocol (Non-Maintainers)
+
+> **Milestone M1 Status:** Remains **incomplete** until at least two unaffiliated external developers submit independent evaluations under this protocol. Internal holdouts and synthetic benchmarks do not substitute for M1.
 
 Internal project holdouts test compiler coverage but **do not** count as independent external validation (`M1`). Before advancing beyond `M1`, at least **two distinct non-maintainers** must independently install Hotloop and evaluate their own unfamiliar Python functions without maintainer source edits.
 

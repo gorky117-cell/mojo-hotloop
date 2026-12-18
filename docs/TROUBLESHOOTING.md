@@ -40,3 +40,11 @@ Mojo Hotloop guarantees safe Python-equivalent behavior: whenever native executi
 
 - **Qualified:** Native compilation and execution are tested on **Linux x86-64, little-endian, GIL-enabled CPython 3.12.16 (`PyLong` 30-bit digits) with Mojo 1.2.0 (`2016d0cd`)**, including Ubuntu 24.04 LTS natively and under **Windows WSL2 (Ubuntu Linux VM)**.
 - **Unqualified:** Native Windows (outside WSL2), macOS, ARM64, free-threaded CPython (`3.13t+`), and unverified Python patch versions do not execute compiled native binaries and fall back cleanly to Python.
+
+---
+
+## Diagnostic Tools (`hotloop doctor` & `hotloop explain` & `explain_fallback`)
+
+- `hotloop doctor --json`: Inspects Linux/WSL2 qualification, Python 3.12 GIL status, C `_fast_dispatch` availability, AVX2/`libmvec` slots, and Mojo `1.2.x` toolchain readiness (`READY`, `MOJO_VERSION_MISMATCH`, `PYTHON_FALLBACK_ONLY`, `UNSUPPORTED_PLATFORM`).
+- `hotloop explain <file.py> [--json] [--strict]`: Static dry-run per `@hotloop` function distinguishing `NATIVE_QUALIFIED` (with detected `SIMD/buffer-ptr` / `UTF-8 byte-stream` / profitability notes), `SEMANTIC_FALLBACK` (provenance, mutable alias, or unqualified math such as `math.ceil` or `math.isqrt(float)`), and `UNSUPPORTED_SYNTAX`.
+- `hotloop.explain_fallback(fn)` (alias `hotloop.why(fn)`): Reports live dispatch state (`reason_code`: `native`, `uncalled`, `unbuilt`, `stale_cache`, `unprofitable`, `incompatible_layout`, `integer_overflow`, `semantics`, `dynamic_source`) alongside `summary` and `actionable_hint`.

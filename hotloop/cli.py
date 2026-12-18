@@ -84,13 +84,23 @@ def _run_doctor(as_json: bool = False, strict: bool = False) -> int:
         if k in os.environ
     }
 
+    mojo_ver_ok = bool(mojo_ver and mojo_ver != "unknown" and ("1.2." in mojo_ver or mojo_ver.startswith("mojo 1.2")))
     platform_qualified = is_linux and is_x86_64 and py_ok and gil_enabled
+    guidance: List[str] = []
     if not platform_qualified:
         status = "UNSUPPORTED_PLATFORM"
-    elif c_ext_loaded and mojo_bin and mojo_ver and mojo_ver != "unknown":
-        status = "READY"
-    else:
+        guidance.append("Native execution requires Linux x86-64 (or WSL2), CPython 3.12, with GIL enabled.")
+    elif not c_ext_loaded:
         status = "PYTHON_FALLBACK_ONLY"
+        guidance.append("Compiled _fast_dispatch C extension is missing; reinstall from sdist/wheel or check build logs.")
+    elif not mojo_bin or not mojo_ver or mojo_ver == "unknown":
+        status = "PYTHON_FALLBACK_ONLY"
+        guidance.append("Mojo toolchain not found on PATH/MOJO_BIN. Install mojo==1.2.0 or prebuild artifacts with 'hotloop build <file.py>'.")
+    elif not mojo_ver_ok:
+        status = "MOJO_VERSION_MISMATCH"
+        guidance.append(f"Detected '{mojo_ver}', whereas Alpha.35 is qualified on Mojo 1.2.0; verify toolchain compatibility before shipping artifacts.")
+    else:
+        status = "READY"
 
     report: Dict[str, Any] = {
         "version": __version__,
@@ -112,7 +122,9 @@ def _run_doctor(as_json: bool = False, strict: bool = False) -> int:
         "toolchain": {
             "mojo_bin": mojo_bin,
             "mojo_version": mojo_ver,
+            "mojo_version_qualified": mojo_ver_ok,
         },
+        "guidance": guidance,
         "optional": {
             "numpy_version": np_ver,
         },
@@ -130,8 +142,8 @@ def _run_doctor(as_json: bool = False, strict: bool = False) -> int:
         print(f"  NumPy           : {np_ver or 'not installed'}")
         if env_overrides:
             print(f"  Env Overrides   : {env_overrides}")
-        if status != "READY":
-            print("  Guidance        : Native builds require Linux x86-64 (or WSL2), CPython 3.12, and mojo on PATH/MOJO_BIN; Python fallback remains active.")
+        for g_line in guidance:
+            print(f"  Guidance        : {g_line}")
 
     if strict and status != "READY":
         return 1
@@ -198,10 +210,20 @@ def _run_explain(target_file: str, as_json: bool = False, strict: bool = False) 
                 mojo_src = transpile_python_to_mojo(sub_src, mod_name=f"explain_{fn.name}")
                 has_ptr = f"def _ptr_{fn.name}(" in mojo_src
                 has_byte_stream = "_ByteSpan" in mojo_src and f"def _native_{fn.name}(" in mojo_src
-                # Check if wrapper immediately refuses to semantic fallback
+                # Check if _native_ / _pywrap_ / _fc_ immediately refuses to semantic fallback
                 fc_idx = mojo_src.find(f"def _fc_{fn.name}(")
                 fc_slice = mojo_src[fc_idx:fc_idx + 1200] if fc_idx >= 0 else ""
-                if "HOTLOOP_PYTHON_SEMANTICS" in fc_slice and f"_native_{fn.name}(" not in fc_slice and not has_ptr:
+                nat_idx = mojo_src.find(f"def _native_{fn.name}(")
+                nat_slice = mojo_src[nat_idx:nat_idx + 600] if nat_idx >= 0 else ""
+                pyw_idx = mojo_src.find(f"def _pywrap_{fn.name}(")
+                pyw_slice = mojo_src[pyw_idx:pyw_idx + 600] if pyw_idx >= 0 else ""
+                is_unproven_nat = (
+                    "return-object provenance is unproven" in nat_slice
+                    or ("HOTLOOP_PYTHON_SEMANTICS" in pyw_slice and f"_native_{fn.name}(" not in pyw_slice)
+                ) and not has_ptr
+                if is_unproven_nat or (
+                    "HOTLOOP_PYTHON_SEMANTICS" in fc_slice and f"_native_{fn.name}(" not in fc_slice and not has_ptr
+                ):
                     any_non_native = True
                     item["status"] = "SEMANTIC_FALLBACK"
                     item["reason"] = "Transpiled wrapper refuses native execution to preserve Python semantics (provenance/aliasing/math domain)."
