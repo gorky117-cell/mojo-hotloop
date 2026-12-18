@@ -6204,3 +6204,182 @@ def analyze_sliding_window_int_sum(
 
 
 
+
+
+def collect_loop_invariant_reductions(
+    stmts: List[ast.stmt],
+    immutable_seqs: Set[str],
+    eligible_seq_vars: Set[str],
+) -> List[Tuple[str, str]]:
+    """
+    Identify sorted `(fn_name, seq_var)` pairs where single-argument `min(s)`,
+    `max(s)`, or `sum(s)` (no keywords, no start argument) is called inside a
+    loop over a proven immutable, non-aliased int/float sequence `s`.
+    """
+    allowed = immutable_seqs & eligible_seq_vars
+    if not allowed:
+        return []
+    found: Set[Tuple[str, str]] = set()
+    for st in stmts:
+        for nd in fast_walk(st):
+            if (
+                isinstance(nd, ast.Call)
+                and isinstance(nd.func, ast.Name)
+                and nd.func.id in ("min", "max", "sum")
+                and not nd.keywords
+                and len(nd.args) == 1
+                and isinstance(nd.args[0], ast.Name)
+                and nd.args[0].id in allowed
+            ):
+                found.add((nd.func.id, nd.args[0].id))
+    return sorted(found)
+
+
+def analyze_prefix_int_sum(
+    for_node: ast.For,
+    immutable_seqs: Set[str],
+    pure_int_vars: Set[str],
+    int_seq_vars: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """
+    Recognize an inner prefix integer summation loop inside a unit-step outer
+    `range` loop:
+      - `for j in range(i): acc += seq[j]`         (delta = 0)
+      - `for j in range(0, i): acc += seq[j]`      (delta = 0)
+      - `for j in range(i + 1): acc += seq[j]`     (delta = 1)
+      - `for j in range(0, i + 1): acc += seq[j]`  (delta = 1)
+    Transforms O(N^2) cumulative recalculation into O(N) Int128 running accumulation.
+    """
+    eligible_seqs = immutable_seqs & int_seq_vars
+    if not eligible_seqs or for_node.orelse or not isinstance(for_node.target, ast.Name):
+        return None
+    ivar = for_node.target.id
+    if ivar not in pure_int_vars:
+        return None
+    if not (
+        isinstance(for_node.iter, ast.Call)
+        and isinstance(for_node.iter.func, ast.Name)
+        and for_node.iter.func.id == "range"
+        and not for_node.iter.keywords
+        and len(for_node.iter.args) in (1, 2, 3)
+    ):
+        return None
+    if len(for_node.iter.args) == 3 and _is_exact_int_const(for_node.iter.args[2]) != 1:
+        return None
+    start_expr: ast.expr = ast.Constant(value=0) if len(for_node.iter.args) == 1 else for_node.iter.args[0]
+    stop_expr: ast.expr = for_node.iter.args[0] if len(for_node.iter.args) == 1 else for_node.iter.args[1]
+
+    outer_mut: Set[str] = set()
+    for st in for_node.body:
+        outer_mut |= collect_assigned_names(st)
+    if ivar in outer_mut:
+        return None
+    if not (
+        _is_pure_invariant_int_expr(start_expr, outer_mut | {ivar}, pure_int_vars)
+        and _is_pure_invariant_int_expr(stop_expr, outer_mut | {ivar}, pure_int_vars)
+    ):
+        return None
+
+    for idx in range(len(for_node.body) - 1):
+        st_acc = for_node.body[idx]
+        st_loop = for_node.body[idx + 1]
+        acc_var: Optional[str] = None
+        if (
+            isinstance(st_acc, ast.Assign)
+            and len(st_acc.targets) == 1
+            and isinstance(st_acc.targets[0], ast.Name)
+            and _is_exact_int_const(st_acc.value) == 0
+        ):
+            acc_var = st_acc.targets[0].id
+        elif (
+            isinstance(st_acc, ast.AnnAssign)
+            and isinstance(st_acc.target, ast.Name)
+            and st_acc.value is not None
+            and _is_exact_int_const(st_acc.value) == 0
+            and isinstance(st_acc.annotation, ast.Name)
+            and st_acc.annotation.id == "int"
+        ):
+            acc_var = st_acc.target.id
+        if acc_var is None or acc_var not in pure_int_vars or acc_var == ivar:
+            continue
+        if (
+            not isinstance(st_loop, ast.For)
+            or st_loop.orelse
+            or not isinstance(st_loop.target, ast.Name)
+            or len(st_loop.body) != 1
+        ):
+            continue
+        jvar = st_loop.target.id
+        if jvar in (ivar, acc_var):
+            continue
+        # Reject if Python's leaked inner loop var `jvar` is read outside `st_loop`.
+        if any(
+            any(isinstance(nd, ast.Name) and isinstance(nd.ctx, ast.Load) and nd.id == jvar for nd in fast_walk(ost))
+            for o_idx, ost in enumerate(for_node.body)
+            if o_idx != idx + 1
+        ):
+            continue
+        if not (
+            isinstance(st_loop.iter, ast.Call)
+            and isinstance(st_loop.iter.func, ast.Name)
+            and st_loop.iter.func.id == "range"
+            and not st_loop.iter.keywords
+            and len(st_loop.iter.args) in (1, 2, 3)
+        ):
+            continue
+        if len(st_loop.iter.args) == 3 and _is_exact_int_const(st_loop.iter.args[2]) != 1:
+            continue
+        if len(st_loop.iter.args) == 1:
+            stop_j = st_loop.iter.args[0]
+        elif _is_exact_int_const(st_loop.iter.args[0]) == 0:
+            stop_j = st_loop.iter.args[1]
+        else:
+            continue
+
+        delta: Optional[int] = None
+        if isinstance(stop_j, ast.Name) and stop_j.id == ivar:
+            delta = 0
+        elif isinstance(stop_j, ast.BinOp) and isinstance(stop_j.op, ast.Add):
+            if isinstance(stop_j.left, ast.Name) and stop_j.left.id == ivar and _is_exact_int_const(stop_j.right) == 1:
+                delta = 1
+            elif isinstance(stop_j.right, ast.Name) and stop_j.right.id == ivar and _is_exact_int_const(stop_j.left) == 1:
+                delta = 1
+        if delta is None:
+            continue
+
+        s1 = st_loop.body[0]
+        rhs_sub: Optional[ast.expr] = None
+        if isinstance(s1, ast.AugAssign) and isinstance(s1.target, ast.Name) and s1.target.id == acc_var and isinstance(s1.op, ast.Add):
+            rhs_sub = s1.value
+        elif (
+            isinstance(s1, ast.Assign)
+            and len(s1.targets) == 1
+            and isinstance(s1.targets[0], ast.Name)
+            and s1.targets[0].id == acc_var
+            and isinstance(s1.value, ast.BinOp)
+            and isinstance(s1.value.op, ast.Add)
+        ):
+            if isinstance(s1.value.left, ast.Name) and s1.value.left.id == acc_var:
+                rhs_sub = s1.value.right
+            elif isinstance(s1.value.right, ast.Name) and s1.value.right.id == acc_var:
+                rhs_sub = s1.value.left
+        if (
+            not isinstance(rhs_sub, ast.Subscript)
+            or isinstance(rhs_sub.slice, ast.Slice)
+            or not isinstance(rhs_sub.value, ast.Name)
+            or rhs_sub.value.id not in eligible_seqs
+            or not (isinstance(rhs_sub.slice, ast.Name) and rhs_sub.slice.id == jvar)
+        ):
+            continue
+        return {
+            "stmt_idx": idx,
+            "ivar": ivar,
+            "start_expr": start_expr,
+            "stop_expr": stop_expr,
+            "acc_var": acc_var,
+            "seq_var": rhs_sub.value.id,
+            "delta": delta,
+            "inner_stmt": st_loop,
+            "acc_stmt": st_acc,
+        }
+    return None

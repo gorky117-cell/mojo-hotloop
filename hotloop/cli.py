@@ -255,6 +255,10 @@ def _run_explain(target_file: str, as_json: bool = False, strict: bool = False) 
                         modes.append("loop-invariant-len")
                     if "var _my_m0: Int =" in fn_scope:
                         modes.append("myers-dp-fast-path")
+                    if "var _rlicm_done" in fn_scope:
+                        modes.append("loop-invariant-reduction")
+                    if "var _pf_val" in fn_scope:
+                        modes.append("prefix-sum-O(N)")
                     if any("list[" in p.lower() for p in params):
                         modes.append("profitability-gated for small list inputs (use ndarray or force_native=True)")
                     item["status"] = "NATIVE_QUALIFIED"

@@ -7961,6 +7961,7 @@ class MojoASTTranspiler:
         self._direct_pystr_tmps: Set[str] = set()
         self.licm_expr_map: Dict[str, str] = {}
         self.len_licm_map: Dict[str, str] = {}
+        self.red_licm_map: Dict[Tuple[str, str], Tuple[str, str, str, str]] = {}
         self.immutable_seq_vars: Set[str] = set()
         self.hoisted_membership_sets: Dict[str, Tuple[str, str, str, str]] = {}
         self._ptr_uses_vmath: bool = False
@@ -10342,6 +10343,7 @@ class MojoASTTranspiler:
         self.unicode_ord_vars = set()
         self.licm_expr_map = {}
         self.len_licm_map = {}
+        self.red_licm_map = {}
         self.hoisted_membership_sets = {}
         _arg_names_set = {nm for nm, _, _, _ in args}
         _imm_ck = ("imm_seq", func_def.name, getattr(func_def, "lineno", 0), getattr(func_def, "col_offset", 0), tuple(sorted(_arg_names_set)))
@@ -10721,6 +10723,7 @@ class MojoASTTranspiler:
                 self.dp_stack_mode = True
                 self.licm_expr_map = {}
                 self.len_licm_map = {}
+                self.red_licm_map = {}
                 self.hoisted_membership_sets = {}
                 self.dp_stack_size = stack_sz
                 self.dp_ascii_ptrs = {p: f"_dp_aptr_{p}_{stack_sz}" for p in dp_ascii_params} if use_ascii else {}
@@ -17204,6 +17207,24 @@ def _fc_mx_{func_def.name}(
                 if (self.dp_stack_mode or self._no_pre_stmt_depth > 0)
                 else _opt_analysis.collect_loop_membership_candidates(node, self.immutable_seq_vars)
             )
+            _int_seq_avail = {
+                k
+                for k, vt in self.var_types.items()
+                if vt == "List[Int]" or (k in self.active_ptr_lens and vt == "UnsafePointer[Int, ImmUntrackedOrigin]")
+            }
+            _red_seq_avail = {
+                k
+                for k, vt in self.var_types.items()
+                if vt in ("List[Int]", "List[Float64]")
+                or (k in self.active_ptr_lens and vt in ("UnsafePointer[Int, ImmUntrackedOrigin]", "UnsafePointer[Float64, ImmUntrackedOrigin]"))
+            }
+            _red_licm_cands = (
+                []
+                if (self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                else _opt_analysis.collect_loop_invariant_reductions(
+                    node.body, self.immutable_seq_vars, _red_seq_avail
+                )
+            )
             _sw_plan = (
                 None
                 if (self.dp_stack_mode or self._no_pre_stmt_depth > 0)
@@ -17211,11 +17232,17 @@ def _fc_mx_{func_def.name}(
                     node,
                     self.immutable_seq_vars,
                     self.pure_int_vars,
-                    {
-                        k
-                        for k, vt in self.var_types.items()
-                        if vt == "List[Int]" or (k in self.active_ptr_lens and vt == "UnsafePointer[Int, ImmUntrackedOrigin]")
-                    },
+                    _int_seq_avail,
+                )
+            )
+            _pf_plan = (
+                None
+                if (_sw_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                else _opt_analysis.analyze_prefix_int_sum(
+                    node,
+                    self.immutable_seq_vars,
+                    self.pure_int_vars,
+                    _int_seq_avail,
                 )
             )
             _for_else_brk: Optional[str] = None
@@ -17229,6 +17256,7 @@ def _fc_mx_{func_def.name}(
             lines = [*hoist_decls, *_for_else_decl, *setup_l]
             prev_licm = dict(self.licm_expr_map)
             prev_len_licm = dict(self.len_licm_map)
+            prev_red_licm = dict(self.red_licm_map)
             prev_hsets = dict(self.hoisted_membership_sets)
             for l_node, l_dk in licm_cands:
                 l_val = self.visit_expr(l_node)
@@ -17242,6 +17270,23 @@ def _fc_mx_{func_def.name}(
                 self.var_types[_lsv_tmp] = "Int"
                 self.pure_int_vars.add(_lsv_tmp)
                 self.len_licm_map[_lsv] = _lsv_tmp
+            for _r_fn, _r_seq in _red_licm_cands:
+                if (_r_fn, _r_seq) in self.red_licm_map:
+                    continue
+                _r_vt = self.var_types.get(_r_seq, "")
+                _r_el_t = "Float64" if "Float64" in _r_vt else "Int"
+                _r_done = self._next_tmp("_rlicm_done")
+                _r_val = self._next_tmp("_rlicm_val")
+                _r_np = self._next_tmp("_rlicm_np")
+                _r_zero = "0.0" if _r_el_t == "Float64" else "0"
+                lines.append(f"{self.indent()}var {_r_done}: Bool = False")
+                lines.append(f"{self.indent()}var {_r_val}: {_r_el_t} = {_r_zero}")
+                if self.ptr_np_tracking:
+                    lines.append(f"{self.indent()}var {_r_np}: Bool = False")
+                self.var_types[_r_val] = _r_el_t
+                if _r_el_t == "Int":
+                    self.pure_int_vars.add(_r_val)
+                self.red_licm_map[(_r_fn, _r_seq)] = (_r_done, _r_val, _r_el_t, _r_np if self.ptr_np_tracking else "")
             _trip_est_c = self._estimate_for_trip_expr(node.iter, body_mutated | orig_names) if _mem_hoist_cands else None
             if _trip_est_c is not None:
                 for _mh_nm in _mem_hoist_cands:
@@ -17346,6 +17391,34 @@ def _fc_mx_{func_def.name}(
                     self.var_types[_sw_acc_v] = "Int"
                     lines.append(f"{_ind_sw}var {_sw_acc_v}: Int = 0")
                 _sw_meta = (_sw_plan["stmt_idx"], _sw_ok_tmp, _sw_val_tmp, _sw_last_tmp, _sw_sum_tmp, _sw_w_tmp, _sw_seq, _sw_acc_v, _sw_plan["ivar"], _sw_plan["acc_stmt"], _sw_plan["inner_stmt"])
+            _pf_meta = None
+            if _pf_plan is not None:
+                _pf_seq = _pf_plan["seq_var"]
+                _pf_acc_v = _pf_plan["acc_var"]
+                _pf_d = int(_pf_plan["delta"])
+                _pf_st_c = self.visit_expr(_pf_plan["start_expr"])
+                _pf_sp_c = self.visit_expr(_pf_plan["stop_expr"])
+                _pf_len_c = self.active_ptr_lens[_pf_seq] if _pf_seq in self.active_ptr_lens else f"len({_pf_seq})"
+                _pf_st_tmp = self._next_tmp("_pf_st")
+                _pf_sp_tmp = self._next_tmp("_pf_sp")
+                _pf_ok_tmp = self._next_tmp("_pf_ok")
+                _pf_val_tmp = self._next_tmp("_pf_val")
+                _pf_last_tmp = self._next_tmp("_pf_li")
+                _pf_sum_tmp = self._next_tmp("_pf_acc")
+                _ind_pf = self.indent()
+                lines.extend([
+                    f"{_ind_pf}var {_pf_st_tmp}: Int = {_pf_st_c}",
+                    f"{_ind_pf}var {_pf_sp_tmp}: Int = {_pf_sp_c}",
+                    f"{_ind_pf}var {_pf_ok_tmp}: Bool = (({_pf_st_tmp} >= 0) and ({_pf_sp_tmp} > {_pf_st_tmp}) and ((Int128({_pf_sp_tmp}) - 1 + {_pf_d}) <= Int128({_pf_len_c})))",
+                    f"{_ind_pf}var {_pf_val_tmp}: Bool = False",
+                    f"{_ind_pf}var {_pf_last_tmp}: Int = 0",
+                    f"{_ind_pf}var {_pf_sum_tmp}: Int128 = 0",
+                ])
+                if not any(_pf_acc_v in sc for sc in self.scopes):
+                    self.scopes[-1].add(_pf_acc_v)
+                    self.var_types[_pf_acc_v] = "Int"
+                    lines.append(f"{_ind_pf}var {_pf_acc_v}: Int = 0")
+                _pf_meta = (_pf_plan["stmt_idx"], _pf_ok_tmp, _pf_val_tmp, _pf_last_tmp, _pf_sum_tmp, _pf_d, _pf_seq, _pf_acc_v, _pf_plan["ivar"], _pf_plan["acc_stmt"], _pf_plan["inner_stmt"])
 
             lines.append(hdr_l)
             self.indent_level += 1
@@ -17410,6 +17483,47 @@ def _fc_mx_{func_def.name}(
                         else:
                             lines.append(self.visit_stmt(node.body[_bi]))
                             _bi += 1
+                elif _pf_meta is not None:
+                    _pf_idx, _pf_ok_t, _pf_val_t, _pf_last_t, _pf_sum_t, _pf_d_i, _pf_seq_n, _pf_acc_n, _pf_iv_n, _pf_ast, _pf_ist = _pf_meta
+                    _bi = 0
+                    while _bi < len(node.body):
+                        if _bi == _pf_idx:
+                            _ind_b = self.indent()
+                            def _pf_read(idx_expr: str) -> str:
+                                if _pf_seq_n in self.active_ptr_lens:
+                                    _st_e = self.active_ptr_strides.get(_pf_seq_n)
+                                    if _st_e:
+                                        return f"{_pf_seq_n}[unsafe_offset=({idx_expr}) * {_st_e}]"
+                                    return f"{_pf_seq_n}[unsafe_offset={idx_expr}]"
+                                return f"{_pf_seq_n}[{idx_expr}]"
+                            _pf_j_t = self._next_tmp("_pf_j")
+                            _pf_end_expr = f"{_pf_iv_n} + 1" if _pf_d_i == 1 else f"{_pf_iv_n}"
+                            _pf_step_idx = f"{_pf_iv_n}" if _pf_d_i == 1 else f"{_pf_iv_n} - 1"
+                            lines.append(f"{_ind_b}if {_pf_ok_t}:")
+                            lines.append(f"{_ind_b}    if {_pf_val_t} and ({_pf_iv_n} == ({_pf_last_t} + 1)):")
+                            lines.append(f"{_ind_b}        {_pf_sum_t} += Int128({_pf_read(_pf_step_idx)})")
+                            lines.append(f"{_ind_b}    else:")
+                            lines.append(f"{_ind_b}        {_pf_sum_t} = 0")
+                            lines.append(f"{_ind_b}        for {_pf_j_t} in range(0, {_pf_end_expr}):")
+                            lines.append(f"{_ind_b}            {_pf_sum_t} += Int128({_pf_read(_pf_j_t)})")
+                            lines.append(f"{_ind_b}    {_pf_val_t} = True")
+                            lines.append(f"{_ind_b}    {_pf_last_t} = {_pf_iv_n}")
+                            lines.append(f"{_ind_b}    {_pf_acc_n} = Int({_pf_sum_t})")
+                            lines.append(f'{_ind_b}    if Int128({_pf_acc_n}) != {_pf_sum_t}:')
+                            lines.append(f'{_ind_b}        _ = _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")')
+                            if self.ptr_np_tracking and _pf_acc_n in self.ptr_np_vars:
+                                lines.append(f"{_ind_b}    {self.ptr_np_prefix}{_pf_acc_n} = False")
+                            if self.origin_plan is not None and _pf_acc_n in self.origin_plan.tags:
+                                lines.append(f"{_ind_b}    {self.origin_plan.tags[_pf_acc_n]} = -1")
+                                lines.append(f"{_ind_b}    {self.origin_plan.slots[_pf_acc_n]} = -1")
+                            lines.append(f"{_ind_b}else:")
+                            self.indent_level += 1
+                            lines.extend(self._emit_stmt_block([_pf_ast, _pf_ist]))
+                            self.indent_level -= 1
+                            _bi += 2
+                        else:
+                            lines.append(self.visit_stmt(node.body[_bi]))
+                            _bi += 1
                 else:
                     lines.extend(self._emit_stmt_block(node.body))
             finally:
@@ -17424,6 +17538,7 @@ def _fc_mx_{func_def.name}(
             self.indent_level -= 1
             self.licm_expr_map = prev_licm
             self.len_licm_map = prev_len_licm
+            self.red_licm_map = prev_red_licm
             self.hoisted_membership_sets = prev_hsets
             self._restore_bounds(snap)
             self._invalidate_bounds(body_mutated | orig_names)
@@ -19430,6 +19545,29 @@ def _fc_mx_{func_def.name}(
                     arg0 = node.args[0]
                     start_arg = node.args[1] if len(node.args) == 2 else None
                     sum_t = self._infer_expr_mojo_type(node) or "Int"
+                    if start_arg is None and isinstance(arg0, ast.Name) and self._no_pre_stmt_depth == 0:
+                        _rk = ("sum", arg0.id)
+                        if _rk in self.red_licm_map:
+                            _r_done, _r_val, _r_et, _r_np = self.red_licm_map[_rk]
+                            _ind_r = self.indent()
+                            self._pre_stmt_lines.append(f"{_ind_r}if not {_r_done}:")
+                            self.indent_level += 1
+                            try:
+                                _v_el_r = self._next_tmp("_sum_el")
+                                _comp_r = ast.comprehension(target=ast.Name(id=_v_el_r, ctx=ast.Store()), iter=arg0, ifs=[], is_async=0)
+                                _sub_pre, _sub_res = self._capture_pre_stmt(
+                                    lambda: self._emit_iter_lowered("sum", [_comp_r], ast.Name(id=_v_el_r, ctx=ast.Load()), acc_type=_r_et, call_node=node)
+                                )
+                                self._pre_stmt_lines.extend(_sub_pre)
+                                self._pre_stmt_lines.append(f"{self.indent()}{_r_val} = {_sub_res}")
+                                if _r_np and id(node) in self.ptr_np_call_exprs:
+                                    self._pre_stmt_lines.append(f"{self.indent()}{_r_np} = {self.ptr_np_call_exprs[id(node)]}")
+                                self._pre_stmt_lines.append(f"{self.indent()}{_r_done} = True")
+                            finally:
+                                self.indent_level -= 1
+                            if _r_np:
+                                self.ptr_np_call_exprs[id(node)] = _r_np
+                            return _r_val
                     if isinstance(arg0, ast.GeneratorExp):
                         return self._emit_iter_lowered("sum", arg0.generators, arg0.elt, start_arg=start_arg, acc_type=sum_t, call_node=node)
                     v_el = self._next_tmp("_sum_el")
@@ -19510,6 +19648,30 @@ def _fc_mx_{func_def.name}(
                         return best_v
                     arg0 = node.args[0]
                     mm_t = self._infer_expr_mojo_type(node) or "Int"
+                    if def_arg is None and key_arg is None and isinstance(arg0, ast.Name) and self._no_pre_stmt_depth == 0:
+                        _rk = (fn_name, arg0.id)
+                        if _rk in self.red_licm_map:
+                            _r_done, _r_val, _r_et, _r_np = self.red_licm_map[_rk]
+                            _ind_r = self.indent()
+                            self._pre_stmt_lines.append(f"{_ind_r}if not {_r_done}:")
+                            self.indent_level += 1
+                            try:
+                                _v_el_r = self._next_tmp(f"_{fn_name}_el")
+                                _comp_r = ast.comprehension(target=ast.Name(id=_v_el_r, ctx=ast.Store()), iter=arg0, ifs=[], is_async=0)
+                                _sub_pre, _sub_res = self._capture_pre_stmt(
+                                    lambda: self._emit_iter_lowered(fn_name, [_comp_r], ast.Name(id=_v_el_r, ctx=ast.Load()), acc_type=_r_et)
+                                )
+                                self._pre_stmt_lines.extend(_sub_pre)
+                                self._pre_stmt_lines.append(f"{self.indent()}{_r_val} = {_sub_res}")
+                                if _r_np:
+                                    _np_src = f"_np_{arg0.id}" if arg0.id in self.active_ptr_lens else "False"
+                                    self._pre_stmt_lines.append(f"{self.indent()}{_r_np} = {_np_src}")
+                                self._pre_stmt_lines.append(f"{self.indent()}{_r_done} = True")
+                            finally:
+                                self.indent_level -= 1
+                            if _r_np:
+                                self.ptr_np_call_exprs[id(node)] = _r_np
+                            return _r_val
                     if isinstance(arg0, ast.GeneratorExp):
                         return self._emit_iter_lowered(fn_name, arg0.generators, arg0.elt, acc_type=mm_t, default_arg=def_arg, key_arg=key_arg)
                     v_el = self._next_tmp(f"_{fn_name}_el")
@@ -21299,7 +21461,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
                         return True
                     if st.orelse and _has_escaped_for_target(st.orelse, cur_bound, cur_leaked):
                         return True
-                    cur_leaked |= (t_names - cur_bound)
+                    cur_leaked |= t_names
                 elif isinstance(st, ast.While):
                     if _expr_loads(st.test) & cur_leaked:
                         return True
