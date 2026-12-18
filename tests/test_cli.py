@@ -104,3 +104,99 @@ def test_check_syntax_parse_error():
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
+
+
+def test_explain_optimization_modes_per_function(tmp_path):
+    import json
+    src = """
+from hotloop import hotloop
+
+@hotloop(strict=True)
+def allowlist_hits(xs: list[int], allow: list[int]) -> int:
+    hits = 0
+    for x in xs:
+        if x in allow:
+            hits += 1
+    return hits
+
+@hotloop(strict=True)
+def sliding_peak(xs: list[int], w: int) -> int:
+    best = 0
+    n = len(xs)
+    for i in range(n - w + 1):
+        s = 0
+        for j in range(i, i + w):
+            s += xs[j]
+        if s > best:
+            best = s
+    return best
+
+@hotloop(strict=True)
+def scan_header(text: str, reps: int) -> int:
+    s = text + "!"
+    acc = 0
+    for i in range(reps):
+        if i < len(s):
+            acc += len(s)
+    return acc
+
+def levenshtein_distance(s1: str, s2: str, max_dist: int) -> int:
+    m: int = len(s1)
+    n: int = len(s2)
+    diff: int = m - n
+    if diff < 0:
+        diff = -diff
+    if diff > max_dist:
+        return max_dist + 1
+    prev: list[int] = []
+    curr: list[int] = []
+    for j in range(n + 1):
+        prev.append(j)
+        curr.append(0)
+    for i in range(1, m + 1):
+        curr[0] = i
+        min_row: int = i
+        ch1: str = s1[i - 1]
+        for j in range(1, n + 1):
+            cost: int = 1
+            if ch1 == s2[j - 1]:
+                cost = 0
+            del_cost: int = prev[j] + 1
+            ins_cost: int = curr[j - 1] + 1
+            sub_cost: int = prev[j - 1] + cost
+            val: int = del_cost
+            if ins_cost < val:
+                val = ins_cost
+            if sub_cost < val:
+                val = sub_cost
+            curr[j] = val
+            if val < min_row:
+                min_row = val
+        if min_row > max_dist:
+            return max_dist + 1
+        for j in range(n + 1):
+            prev[j] = curr[j]
+    return prev[n]
+
+@hotloop(strict=True)
+def fuzzy_match(q: str, cands: list[str], md: int) -> int:
+    best = md + 1
+    best_idx = -1
+    for idx, c in enumerate(cands):
+        d = levenshtein_distance(q, c, md)
+        if d <= md and d < best:
+            best = d
+            best_idx = idx
+    return best_idx
+"""
+    mod_file = tmp_path / "ux_explain_demo.py"
+    mod_file.write_text(src, encoding="utf-8")
+    res = run_cli("explain", "--json", str(mod_file))
+    assert res.returncode == 0, res.stderr
+    data = json.loads(res.stdout)
+    by_name = {fn["name"]: fn for fn in data["functions"]}
+    assert "loop-invariant-membership-set" in by_name["allowlist_hits"]["modes"]
+    assert "myers-dp-fast-path" not in by_name["allowlist_hits"]["modes"]
+    assert "sliding-window-O(N)" in by_name["sliding_peak"]["modes"]
+    assert "loop-invariant-len" in by_name["scan_header"]["modes"]
+    assert "myers-dp-fast-path" in by_name["fuzzy_match"]["modes"]

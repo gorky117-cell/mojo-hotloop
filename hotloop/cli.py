@@ -229,11 +229,32 @@ def _run_explain(target_file: str, as_json: bool = False, strict: bool = False) 
                     item["reason"] = "Transpiled wrapper refuses native execution to preserve Python semantics (provenance/aliasing/math domain)."
                     item["hint"] = "Avoid escaping mutable local aliases or unsupported math rounding paths."
                 else:
+                    def _fn_block(prefix: str, mname: str) -> str:
+                        marker = f"def {prefix}{mname}("
+                        s_i = mojo_src.find(marker)
+                        if s_i < 0:
+                            return ""
+                        e_i = mojo_src.find("\ndef ", s_i + len(marker))
+                        return mojo_src[s_i:] if e_i < 0 else mojo_src[s_i:e_i]
+
+                    fn_scope = _fn_block("_native_", fn.name) + "\n" + _fn_block("_ptr_", fn.name)
+                    for hnode in shared_nodes:
+                        if isinstance(hnode, ast.FunctionDef) and f"_native_{hnode.name}(" in fn_scope:
+                            fn_scope += "\n" + _fn_block("_native_", hnode.name)
+
                     modes = []
                     if has_ptr:
                         modes.append("SIMD/buffer-ptr")
-                    if has_byte_stream:
+                    if has_byte_stream and ("_ByteSpan" in fn_scope or "_py_byte" in fn_scope):
                         modes.append("UTF-8 byte-stream")
+                    if "_py_build_set_from_" in fn_scope:
+                        modes.append("loop-invariant-membership-set")
+                    if "var _sw_val" in fn_scope:
+                        modes.append("sliding-window-O(N)")
+                    if "var _licm_len" in fn_scope:
+                        modes.append("loop-invariant-len")
+                    if "var _my_m0: Int =" in fn_scope:
+                        modes.append("myers-dp-fast-path")
                     if any("list[" in p.lower() for p in params):
                         modes.append("profitability-gated for small list inputs (use ndarray or force_native=True)")
                     item["status"] = "NATIVE_QUALIFIED"
