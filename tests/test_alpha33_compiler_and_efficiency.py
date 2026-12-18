@@ -358,3 +358,133 @@ def test_alpha33_mixed_list_and_unicode_ptr_wrapper(tmp_path):
         m.mixed_list_and_uptr_scan._force_native = False
         sys.modules.pop("mixed_ptr_uptr_mod", None)
         sys.modules.pop("mixed_ptr_uptr", None)
+
+
+AUDIT_HARDENING_SRC = """from hotloop import hotloop
+
+def _helper_cnt(do_fail: bool) -> int:
+    if do_fail:
+        return 1 // 0
+    return 3
+
+@hotloop
+def lc_edge_and_oom_safe(n: int, xs: list[int], ys: list[int]) -> int:
+    a = [i for i in range(-5)]
+    b = [i + 1 for i in range(True)]
+    if n < 0:
+        bad = [100 // i for i in range(10000000)]
+        return len(bad)
+    c = [p + q for p, q in zip(xs, ys, strict=True)]
+    return len(a) + len(b) + (c[len(c) - 1] if len(c) > 0 else 0)
+
+@hotloop
+def bw_delim_boundaries(text: str, start_idx: int, lb: int) -> int:
+    idx: int = start_idx
+    hit: int = -1
+    while idx > lb:
+        ch: str = text[idx]
+        if ch == "," or ch == "|":
+            hit = idx
+            break
+        idx -= 1
+    return hit
+
+@hotloop
+def dict_audit_semantics(ks: list[str], vals: list[float], do_fail: bool, search_v: float) -> int:
+    fk = dict.fromkeys(["k1", "k2", "k1"][:_helper_cnt(do_fail)], 7)
+    d = dict(zip(ks, vals))
+    sk = sorted(d)
+    sv = sorted(d.values(), reverse=True)
+    if len(sv) > 0:
+        sv[0] = 999.0
+    hit: int = 1 if search_v in d.values() else 0
+    return fk["k1"] + len(fk) + len(sk) + hit + len(d)
+"""
+
+
+def test_alpha33_closure_audit_clone_cache_reserve_unicode_dict(tmp_path):
+    # 1. _clone_ast non-prim constants (Ellipsis, bytes, complex, tuple) + deterministic output
+    t_ell = ast.parse("x = ...\nb = b'abc'\nc = (1, 2j)\n")
+    cl = _clone_ast(t_ell)
+    assert ast.dump(cl) == ast.dump(t_ell)
+
+    m1 = transpile_python_to_mojo(AUDIT_HARDENING_SRC, mod_name="audit33_det")
+    m2 = transpile_python_to_mojo(AUDIT_HARDENING_SRC, mod_name="audit33_det")
+    assert m1 == m2
+    assert "_lcc" in m1 and "65536" in m1
+    assert "16777216" not in m1
+
+    p = tmp_path / "audit33_hardening.py"
+    p.write_text(AUDIT_HARDENING_SRC, encoding="utf-8")
+    ok, diag, _ = MojoBackend().build_ast(p)
+    assert ok, diag
+    m = _load_mod(p, "audit33_hardening_mod")
+    try:
+        # Same-name function cache isolation across AST locations using shared MojoASTTranspiler
+        from hotloop.ast_transpiler import MojoASTTranspiler
+        from hotloop import _provenance, _return_origin
+        src_a = "def dup(x: int) -> int:\n    if x > 0:\n        return x + 1\n    return 0\n"
+        src_b = "\n\ndef dup(x: int) -> int:\n    if x > 5:\n        return x + 2\n    return 1\n"
+        fn_a = ast.parse(src_a).body[0]
+        fn_b = ast.parse(src_b).body[0]
+        ro_a = _return_origin.analyze([fn_a], _provenance.Layout(src_a, [fn_a]))
+        ro_b = _return_origin.analyze([fn_b], _provenance.Layout(src_b, [fn_b]))
+        tr = MojoASTTranspiler("shared_cache_chk", known_funcs={"dup"}, return_origins=ro_a)
+        _, _, na = tr.transpile_function_components(fn_a)
+        cnt_a = len(tr._fn_analysis_cache)
+        tr.return_origins = ro_b
+        _, _, nb = tr.transpile_function_components(fn_b)
+        assert "_checked_add(x, 1)" in na and "_checked_add(x, 2)" in nb and len(tr._fn_analysis_cache) > cnt_a
+
+        # 2. listcomp pre-reservation exceptions & range edge cases
+        m.lc_edge_and_oom_safe._force_native = True
+        assert m.lc_edge_and_oom_safe(0, [1, 2], [3, 4]) == 7
+        assert m.lc_edge_and_oom_safe._last_backend == "native"
+        try:
+            m.lc_edge_and_oom_safe(-1, [1], [1])
+            raise AssertionError("Expected ZeroDivisionError")
+        except ZeroDivisionError:
+            pass
+        try:
+            m.lc_edge_and_oom_safe(0, [1, 2], [3])
+            raise AssertionError("Expected ValueError for zip strict mismatch")
+        except ValueError:
+            pass
+
+        # 3. Backward Unicode delimiter SIMD exact lengths & boundaries (UCS-1/2/4, neg lb, surrogate)
+        for ch_base in ("a", "\u00e9", "\u2022", "\U0001f680"):
+            for L in (0, 1, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64):
+                if L == 0:
+                    s = ""
+                    assert m.bw_delim_boundaries(s, -1, -1) == -1
+                else:
+                    s = ("," if L > 2 else "") + (ch_base * max(0, L - (2 if L > 2 else 0))) + ("|" if L > 2 else ",")[: (1 if L > 2 else 1)]
+                    if len(s) > 2:
+                        s = ch_base + "," + (ch_base * (len(s) - 2))
+                    for lb in (-1, -3, 0):
+                        got = m.bw_delim_boundaries(s, len(s) - 1, lb)
+                        ref = m.bw_delim_boundaries._original(s, len(s) - 1, lb)
+                        assert got == ref, (ch_base, L, lb, got, ref)
+        # Lone surrogate in Py_UCS2 unicode_ptr executes natively with exact codepoint index parity
+        for s_sur in ("a,\ud800b", "a\ud800,b", "\ud800" * 20 + ",tail"):
+            assert m.bw_delim_boundaries(s_sur, len(s_sur) - 1, -1) == m.bw_delim_boundaries._original(s_sur, len(s_sur) - 1, -1)
+            assert m.bw_delim_boundaries._last_backend == "native"
+
+        # 4. Dict evaluation order, duplicate keys, aliasing, NaN fallback
+        m.dict_audit_semantics._force_native = True
+        assert m.dict_audit_semantics(["b", "a", "b"], [1.0, -0.0, 2.0], False, 0.0) == m.dict_audit_semantics._original(["b", "a", "b"], [1.0, -0.0, 2.0], False, 0.0)
+        assert m.dict_audit_semantics._last_backend == "native"
+        try:
+            m.dict_audit_semantics(["a"], [1.0], True, 1.0)
+            raise AssertionError("Expected ZeroDivisionError from seq_fk before val_fk")
+        except ZeroDivisionError:
+            pass
+        # NaN triggers clean Python fallback
+        res_n = m.dict_audit_semantics(["a", "b"], [float("nan"), 1.0], False, 1.0)
+        ref_n = m.dict_audit_semantics._original(["a", "b"], [float("nan"), 1.0], False, 1.0)
+        assert res_n == ref_n
+        assert "fallback" in m.dict_audit_semantics._last_backend
+    finally:
+        m.lc_edge_and_oom_safe._force_native = False
+        m.dict_audit_semantics._force_native = False
+        sys.modules.pop("audit33_hardening_mod", None)

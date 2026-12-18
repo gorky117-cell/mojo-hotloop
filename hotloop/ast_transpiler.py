@@ -55,6 +55,8 @@ def _clone_ast(node: Any) -> Any:
     tn = type(node)
     if tn is list:
         return [_clone_ast(x) for x in node]
+    if tn is tuple:
+        return tuple(_clone_ast(x) for x in node)
     if tn in _CLONE_PRIMS:
         return node
     if tn in _CLONE_SINGLETON_TYPES and not node.__dict__:
@@ -68,12 +70,14 @@ def _clone_ast(node: Any) -> Any:
                 nd[k] = v
             elif tv is list:
                 nd[k] = [_clone_ast(x) for x in v]
+            elif tv is tuple:
+                nd[k] = tuple(_clone_ast(x) for x in v)
             elif tv in _CLONE_AST_TYPES or isinstance(v, ast.AST):
                 nd[k] = _clone_ast(v)
             else:
                 nd[k] = _clone_ast(v)
         return nn
-    return _clone_ast(node)
+    return copy.deepcopy(node)
 
 TYPE_MAP = {
     "int": "Int",
@@ -9895,7 +9899,7 @@ class MojoASTTranspiler:
             self.byte_builder_var = None
             self.byte_stream_plan = None
         else:
-            _bb_ck = ("byte_builder", func_def.name)
+            _bb_ck = ("byte_builder", func_def.name, getattr(func_def, "lineno", 0), getattr(func_def, "col_offset", 0))
             if _bb_ck not in self._fn_analysis_cache:
                 self._fn_analysis_cache[_bb_ck] = _opt_analysis.analyze_byte_builder_var(func_def, parse_type_annotation)
             self.byte_builder_var = self._fn_analysis_cache[_bb_ck]
@@ -10004,14 +10008,16 @@ class MojoASTTranspiler:
             k: v for k, v in raw_fixed_stacks.items()
             if k not in self.static_tuple_lists and k not in self.reused_list_vars and k not in self.stack_reused_lists
         }
-        _ii_ck = ("int_intervals", func_def.name, tuple(args))
+        _fn_loc_k = (func_def.name, getattr(func_def, "lineno", 0), getattr(func_def, "col_offset", 0))
+        _stl_k = tuple(sorted((k, v[1]) for k, v in self.static_tuple_lists.items()))
+        _ii_ck = ("int_intervals", _fn_loc_k, tuple(args), _stl_k)
         if _ii_ck not in self._fn_analysis_cache:
             self._fn_analysis_cache[_ii_ck] = _opt_analysis.analyze_int_intervals(
                 func_def, args, self.static_tuple_lists
             )
         _piv, _iiv = self._fn_analysis_cache[_ii_ck]
         self.pure_int_vars, self.int_intervals = set(_piv), dict(_iiv)
-        _bc_ck = ("bounds_ctx", func_def.name, tuple(args), tuple(sorted(self.active_ptr_lens.items())))
+        _bc_ck = ("bounds_ctx", _fn_loc_k, tuple(args), tuple(sorted(self.active_ptr_lens.items())), _stl_k, tuple(sorted(self.pure_int_vars)))
         if _bc_ck not in self._fn_analysis_cache:
             self._fn_analysis_cache[_bc_ck] = _opt_analysis.analyze_bounds_context(
                 func_def, args, self.active_ptr_lens, self.static_tuple_lists, self.pure_int_vars, self.int_intervals
@@ -12481,22 +12487,26 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 for ra in seq_node.args:
                     if self._infer_expr_mojo_type(ra) == "Float64":
                         raise ASTTranspileError("range() integer step/bounds cannot be float")
+                _ra_c = [
+                    f"(1 if ({self.visit_expr(ra)}) else 0)" if self._infer_expr_mojo_type(ra) == "Bool" else self.visit_expr(ra)
+                    for ra in seq_node.args
+                ]
                 if len(seq_node.args) == 1:
                     stop_v = self._next_tmp("_zr_e")
-                    setup_lines.append(f"{ind}var {stop_v}: Int = {self.visit_expr(seq_node.args[0])}")
+                    setup_lines.append(f"{ind}var {stop_v}: Int = {_ra_c[0]}")
                     len_v = f"({stop_v} if {stop_v} > 0 else 0)"
                     return len_v, "Int", (lambda k: k), None
                 start_v = self._next_tmp("_zr_s")
                 stop_v = self._next_tmp("_zr_e")
-                setup_lines.append(f"{ind}var {start_v}: Int = {self.visit_expr(seq_node.args[0])}")
-                setup_lines.append(f"{ind}var {stop_v}: Int = {self.visit_expr(seq_node.args[1])}")
+                setup_lines.append(f"{ind}var {start_v}: Int = {_ra_c[0]}")
+                setup_lines.append(f"{ind}var {stop_v}: Int = {_ra_c[1]}")
                 if len(seq_node.args) == 2:
                     len_expr = f"_py_range_len({start_v}, {stop_v}, 1)"
                     len_v = self._next_tmp("_zr_l")
                     setup_lines.append(f"{ind}var {len_v}: Int = {len_expr}")
                     return len_v, "Int", (lambda k, sv=start_v: f"({sv} + {k})"), None
                 step_v = self._next_tmp("_zr_st")
-                setup_lines.append(f"{ind}var {step_v}: Int = {self.visit_expr(seq_node.args[2])}")
+                setup_lines.append(f"{ind}var {step_v}: Int = {_ra_c[2]}")
                 len_v = self._next_tmp("_zr_l")
                 setup_lines.append(f"{ind}var {len_v}: Int = _py_range_len({start_v}, {stop_v}, {step_v})")
                 return len_v, "Int", (lambda k, sv=start_v, stv=step_v: f"_checked_add({sv}, _checked_mul({k}, {stv}))"), None
@@ -12677,7 +12687,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     start_v = self._next_tmp("_en_s")
                     setup_lines.append(f"{ind}var {start_v}: Int = {self.visit_expr(start_node)}")
                 if is_range:
-                    r_args = ", ".join(self.visit_expr(a) for a in seq_node.args)  # type: ignore[attr-defined]
+                    r_args = ", ".join(
+                        f"(1 if ({self.visit_expr(a)}) else 0)" if self._infer_expr_mojo_type(a) == "Bool" else self.visit_expr(a)
+                        for a in seq_node.args  # type: ignore[attr-defined]
+                    )
                     iter_code = f"range({r_args})"
                     elem_t = "Int"
                 else:
@@ -12775,7 +12788,10 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
         t_bind = _emit_name(t_orig)
 
         if isinstance(iter_node, ast.Call) and isinstance(iter_node.func, ast.Name) and iter_node.func.id == "range":
-            range_args = [self.visit_expr(a) for a in iter_node.args]
+            range_args = [
+                f"(1 if ({self.visit_expr(a)}) else 0)" if self._infer_expr_mojo_type(a) == "Bool" else self.visit_expr(a)
+                for a in iter_node.args
+            ]
             header_line = f"{ind}for {t_bind} in range({', '.join(range_args)}):"
             bound_types.append((t_bind, "Int"))
             self._apply_range_bounds(t_bind, iter_node.args, t_orig not in body_mutated)
@@ -13783,7 +13799,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     self._pre_stmt_lines.append(f"{_res_ind}var {_cap_v}: Int = {_cap_e}")
                     self._pre_stmt_lines.append(f"{_res_ind}if {_cap_v} > 0:")
                     self._pre_stmt_lines.append(
-                        f"{_res_ind}    {res_v}.reserve({_cap_v} if {_cap_v} <= 16777216 else 16777216)"
+                        f"{_res_ind}    {res_v}.reserve({_cap_v} if {_cap_v} <= 65536 else 65536)"
                     )
             self._pre_stmt_lines.append(hdr_l)
             self.indent_level += 1
@@ -19014,6 +19030,43 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                         raise ASTTranspileError("Unsupported dict.fromkeys() key/value types")
                     fk_kt, fk_vt = fk_kv
                     ind_fk = self.indent()
+                    if not isinstance(seq_fk, (ast.Name, ast.Constant)):
+                        _seq_mt = self._infer_expr_mojo_type(seq_fk)
+                        if (
+                            isinstance(seq_fk, ast.Call)
+                            and isinstance(seq_fk.func, ast.Name)
+                            and seq_fk.func.id == "range"
+                            and not seq_fk.keywords
+                            and 1 <= len(seq_fk.args) <= 3
+                        ):
+                            _new_rargs: List[ast.expr] = []
+                            for _ra in seq_fk.args:
+                                if isinstance(_ra, (ast.Name, ast.Constant)):
+                                    _new_rargs.append(_ra)
+                                else:
+                                    _ra_c = self.visit_expr(_ra)
+                                    _ra_mt = self._infer_expr_mojo_type(_ra)
+                                    _ra_t = self._next_tmp("_fkr")
+                                    _ra_b = f"(1 if {_ra_c} else 0)" if _ra_mt == "Bool" else _ra_c
+                                    self._pre_stmt_lines.append(f"{ind_fk}var {_ra_t}: Int = {_ra_b}")
+                                    self.var_types[_ra_t] = "Int"
+                                    self.pure_int_vars.add(_ra_t)
+                                    self.scopes[-1].add(_ra_t)
+                                    _new_rargs.append(ast.Name(id=_ra_t, ctx=ast.Load()))
+                            seq_fk = ast.Call(func=seq_fk.func, args=_new_rargs, keywords=[])
+                        elif _seq_mt is not None and (_seq_mt.startswith(("List[", "Dict[", "Set[")) or _seq_mt in ("String", "_PyStr", "_ByteSpan", "_StrView")):
+                            _sq_c = self.visit_expr(seq_fk)
+                            _sq_mv = "^" if _sq_c in self._owned_tmps else (".copy()" if (_seq_mt in ("String", "_PyStr") or _seq_mt.startswith(("List[", "Dict[", "Set["))) else "")
+                            _sq_t = self._next_tmp("_fkseq")
+                            self._pre_stmt_lines.append(f"{ind_fk}var {_sq_t} = {_sq_c}{_sq_mv}")
+                            self.var_types[_sq_t] = _seq_mt
+                            self.scopes[-1].add(_sq_t)
+                            seq_fk = ast.Name(id=_sq_t, ctx=ast.Load())
+                        else:
+                            def _has_eff(ex: ast.AST) -> bool:
+                                return any(isinstance(nd, (ast.Call, ast.Subscript)) for nd in _opt_analysis.fast_walk(ex))
+                            if _has_eff(seq_fk) and _has_eff(val_fk):
+                                raise ASTTranspileError("dict.fromkeys() arg evaluation order requires Python fallback")
                     fk_v_raw = self.visit_expr(val_fk)
                     fk_v_mt = self._infer_expr_mojo_type(val_fk)
                     fk_v_c = self._coerce_typed_val(fk_v_raw, fk_v_mt, fk_vt)
