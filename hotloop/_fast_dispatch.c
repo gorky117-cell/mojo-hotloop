@@ -811,198 +811,447 @@ hl_env_no_avx2_disabled(void)
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 __attribute__((target("avx2"), noinline))
-static Py_ssize_t
-hl_scan_u4_avx2(const Py_UCS4 *p, Py_ssize_t len, uint32_t *acc_out)
+static int
+hl_materialize_slices_u4_avx2(
+    PyObject *src,
+    Py_ssize_t src_len,
+    int exact,
+    const Py_UCS4 *base,
+    Py_ssize_t cnt,
+    const int64_t *bp,
+    PyObject **out_items
+)
 {
-    __m256i vacc = _mm256_setzero_si256();
+    Py_ssize_t w4 = -1;
+    Py_ssize_t asc_s = 0, asc_e = 0;
     const __m256i hi16 = _mm256_set1_epi32((int)0xFFFF0000u);
-    Py_ssize_t i = len;
-    for (; i >= 32; i -= 32) {
-        __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i - 8));
-        __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i - 16));
-        __m256i v2 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i - 24));
-        __m256i v3 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i - 32));
-        __m256i comb = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
-        if (!_mm256_testz_si256(comb, hi16)) {
-            for (Py_ssize_t j = 31; j >= 0; j--) {
-                if (p[i - 32 + j] >= 65536u) {
-                    return i - 32 + j;
-                }
-            }
-        }
-        vacc = _mm256_or_si256(vacc, comb);
-    }
-    for (; i >= 8; i -= 8) {
-        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(p + i - 8));
-        if (!_mm256_testz_si256(v, hi16)) {
-            for (Py_ssize_t j = 7; j >= 0; j--) {
-                if (p[i - 8 + j] >= 65536u) {
-                    return i - 8 + j;
-                }
-            }
-        }
-        vacc = _mm256_or_si256(vacc, v);
-    }
-    __m128i lo = _mm256_castsi256_si128(vacc);
-    __m128i hi = _mm256_extracti128_si256(vacc, 1);
-    __m128i r = _mm_or_si128(lo, hi);
-    r = _mm_or_si128(r, _mm_srli_si128(r, 8));
-    r = _mm_or_si128(r, _mm_srli_si128(r, 4));
-    uint32_t acc = (uint32_t)_mm_cvtsi128_si32(r);
-    for (Py_ssize_t j = i - 1; j >= 0; j--) {
-        uint32_t c = p[j];
-        acc |= c;
-        if (c >= 65536u) {
-            return j;
-        }
-    }
-    *acc_out = acc;
-    return -1;
-}
-
-__attribute__((target("avx2"), noinline))
-static Py_ssize_t
-hl_scan_u2_avx2(const Py_UCS2 *p, Py_ssize_t len, uint32_t *acc_out)
-{
-    __m256i vacc = _mm256_setzero_si256();
-    const __m256i hi8 = _mm256_set1_epi16((short)0xFF00);
-    Py_ssize_t i = len;
-    for (; i >= 64; i -= 64) {
-        __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i - 16));
-        __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i - 32));
-        __m256i v2 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i - 48));
-        __m256i v3 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i - 64));
-        __m256i comb = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
-        if (!_mm256_testz_si256(comb, hi8)) {
-            for (Py_ssize_t j = 63; j >= 0; j--) {
-                if (p[i - 64 + j] >= 256u) {
-                    return i - 64 + j;
-                }
-            }
-        }
-        vacc = _mm256_or_si256(vacc, comb);
-    }
-    for (; i >= 16; i -= 16) {
-        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(p + i - 16));
-        if (!_mm256_testz_si256(v, hi8)) {
-            for (Py_ssize_t j = 15; j >= 0; j--) {
-                if (p[i - 16 + j] >= 256u) {
-                    return i - 16 + j;
-                }
-            }
-        }
-        vacc = _mm256_or_si256(vacc, v);
-    }
-    __m128i lo = _mm256_castsi256_si128(vacc);
-    __m128i hi = _mm256_extracti128_si256(vacc, 1);
-    __m128i r = _mm_or_si128(lo, hi);
-    r = _mm_or_si128(r, _mm_srli_si128(r, 8));
-    r = _mm_or_si128(r, _mm_srli_si128(r, 4));
-    r = _mm_or_si128(r, _mm_srli_epi32(r, 16));
-    uint32_t acc = (uint32_t)(uint16_t)_mm_cvtsi128_si32(r);
-    for (Py_ssize_t j = i - 1; j >= 0; j--) {
-        uint32_t c = p[j];
-        acc |= c;
-        if (c >= 256u) {
-            return j;
-        }
-    }
-    *acc_out = acc;
-    return -1;
-}
-
-__attribute__((target("avx2"), noinline))
-static Py_ssize_t
-hl_scan_u1_nonascii_avx2(const Py_UCS1 *p, Py_ssize_t len)
-{
-    const __m256i hi7 = _mm256_set1_epi8((char)0x80);
-    Py_ssize_t i = len;
-    for (; i >= 128; i -= 128) {
-        __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i - 32));
-        __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i - 64));
-        __m256i v2 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i - 96));
-        __m256i v3 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i - 128));
-        __m256i comb = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
-        if (!_mm256_testz_si256(comb, hi7)) {
-            for (Py_ssize_t j = 127; j >= 0; j--) {
-                if (p[i - 128 + j] & 0x80u) {
-                    return i - 128 + j;
-                }
-            }
-        }
-    }
-    for (; i >= 32; i -= 32) {
-        __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(p + i - 32));
-        if (!_mm256_testz_si256(v, hi7)) {
-            for (Py_ssize_t j = 31; j >= 0; j--) {
-                if (p[i - 32 + j] & 0x80u) {
-                    return i - 32 + j;
-                }
-            }
-        }
-    }
-    for (Py_ssize_t j = i - 1; j >= 0; j--) {
-        if (p[j] & 0x80u) {
-            return j;
-        }
-    }
-    return -1;
-}
-
-__attribute__((target("avx2"), noinline))
-static void
-hl_narrow_u4_to_u2_avx2(Py_UCS2 *dst, const Py_UCS4 *p, Py_ssize_t len)
-{
-    Py_ssize_t i = 0;
-    for (; i + 16 <= len; i += 16) {
-        __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i));
-        __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i + 8));
-        __m256i pk = _mm256_packus_epi32(v0, v1);
-        __m256i res = _mm256_permute4x64_epi64(pk, 0xD8);
-        _mm256_storeu_si256((__m256i *)(void *)(dst + i), res);
-    }
-    for (; i < len; i++) {
-        dst[i] = (Py_UCS2)p[i];
-    }
-}
-
-__attribute__((target("avx2"), noinline))
-static void
-hl_narrow_u4_to_u1_avx2(Py_UCS1 *dst, const Py_UCS4 *p, Py_ssize_t len)
-{
     const __m256i perm = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-    Py_ssize_t i = 0;
-    for (; i + 32 <= len; i += 32) {
-        __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i));
-        __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i + 8));
-        __m256i v2 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i + 16));
-        __m256i v3 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i + 24));
-        __m256i p0 = _mm256_packus_epi32(v0, v1);
-        __m256i p1 = _mm256_packus_epi32(v2, v3);
-        __m256i b = _mm256_packus_epi16(p0, p1);
-        __m256i res = _mm256_permutevar8x32_epi32(b, perm);
-        _mm256_storeu_si256((__m256i *)(void *)(dst + i), res);
+    for (Py_ssize_t k = 0; k < cnt; k++, bp += 2) {
+        int64_t raw_s = bp[0];
+        int64_t raw_e = bp[1];
+        PyObject *sub = NULL;
+        if (HL_UNLIKELY(!((uint64_t)raw_s <= (uint64_t)raw_e && (uint64_t)raw_e <= (uint64_t)src_len))) {
+            sub = PyUnicode_Substring(src, (Py_ssize_t)raw_s, (Py_ssize_t)raw_e);
+        } else {
+            Py_ssize_t len = (Py_ssize_t)(raw_e - raw_s);
+            if (HL_UNLIKELY(len == 0)) {
+                sub = g_str_empty ? Py_NewRef(g_str_empty) : PyUnicode_New(0, 0);
+            } else if (HL_UNLIKELY(len == src_len && exact)) {
+                sub = Py_NewRef(src);
+            } else if (HL_UNLIKELY(len == 1)) {
+                sub = PyUnicode_FromKindAndData(PyUnicode_4BYTE_KIND, base + raw_s, 1);
+            } else if (w4 >= (Py_ssize_t)raw_s && w4 < (Py_ssize_t)raw_e) {
+                sub = PyUnicode_New(len, 0x10FFFF);
+                if (sub) {
+                    memcpy((Py_UCS4 *)(((PyCompactUnicodeObject *)sub) + 1), base + raw_s, (size_t)len * 4);
+                }
+            } else {
+                const Py_UCS4 *p = base + raw_s;
+                uint32_t acc = 0;
+                Py_ssize_t hit4 = -1;
+                Py_ssize_t scan_off = 0;
+                Py_ssize_t scan_len = len;
+                if ((Py_ssize_t)raw_s >= asc_s && (Py_ssize_t)raw_s < asc_e) {
+                    if ((Py_ssize_t)raw_e <= asc_e) {
+                        scan_len = 0;
+                    } else {
+                        scan_off = asc_e - (Py_ssize_t)raw_s;
+                        scan_len = (Py_ssize_t)raw_e - asc_e;
+                    }
+                }
+                if (scan_len > 0) {
+                    const Py_UCS4 *sp = p + scan_off;
+                    __m256i vacc = _mm256_setzero_si256();
+                    Py_ssize_t i = scan_len;
+                    for (; i >= 32; i -= 32) {
+                        __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(sp + i - 8));
+                        __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(sp + i - 16));
+                        __m256i v2 = _mm256_loadu_si256((const __m256i *)(const void *)(sp + i - 24));
+                        __m256i v3 = _mm256_loadu_si256((const __m256i *)(const void *)(sp + i - 32));
+                        __m256i comb = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
+                        if (HL_UNLIKELY(!_mm256_testz_si256(comb, hi16))) {
+                            for (Py_ssize_t j = 31; j >= 0; j--) {
+                                if (sp[i - 32 + j] >= 65536u) {
+                                    hit4 = i - 32 + j;
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                        vacc = _mm256_or_si256(vacc, comb);
+                    }
+                    if (hit4 < 0) {
+                        for (; i >= 8; i -= 8) {
+                            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(sp + i - 8));
+                            if (HL_UNLIKELY(!_mm256_testz_si256(v, hi16))) {
+                                for (Py_ssize_t j = 7; j >= 0; j--) {
+                                    if (sp[i - 8 + j] >= 65536u) {
+                                        hit4 = i - 8 + j;
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                            vacc = _mm256_or_si256(vacc, v);
+                        }
+                    }
+                    if (hit4 < 0) {
+                        __m128i lo = _mm256_castsi256_si128(vacc);
+                        __m128i hi = _mm256_extracti128_si256(vacc, 1);
+                        __m128i r = _mm_or_si128(lo, hi);
+                        r = _mm_or_si128(r, _mm_srli_si128(r, 8));
+                        r = _mm_or_si128(r, _mm_srli_si128(r, 4));
+                        acc = (uint32_t)_mm_cvtsi128_si32(r);
+                        for (Py_ssize_t j = i - 1; j >= 0; j--) {
+                            uint32_t c = sp[j];
+                            acc |= c;
+                            if (HL_UNLIKELY(c >= 65536u)) {
+                                hit4 = j;
+                                break;
+                            }
+                        }
+                    }
+                    if (hit4 >= 0) {
+                        hit4 += scan_off;
+                    }
+                }
+                if (hit4 >= 0) {
+                    w4 = (Py_ssize_t)raw_s + hit4;
+                    sub = PyUnicode_New(len, 0x10FFFF);
+                    if (sub) {
+                        memcpy((Py_UCS4 *)(((PyCompactUnicodeObject *)sub) + 1), p, (size_t)len * 4);
+                    }
+                } else if (acc < 256u) {
+                    int is_a = acc < 128u;
+                    if (is_a) {
+                        if ((Py_ssize_t)raw_s >= asc_s && (Py_ssize_t)raw_s <= asc_e) {
+                            if ((Py_ssize_t)raw_e > asc_e) {
+                                asc_e = (Py_ssize_t)raw_e;
+                            }
+                        } else {
+                            asc_s = (Py_ssize_t)raw_s;
+                            asc_e = (Py_ssize_t)raw_e;
+                        }
+                    }
+                    sub = PyUnicode_New(len, is_a ? 127 : 255);
+                    if (sub) {
+                        Py_UCS1 *dst = is_a
+                            ? (Py_UCS1 *)(((PyASCIIObject *)sub) + 1)
+                            : (Py_UCS1 *)(((PyCompactUnicodeObject *)sub) + 1);
+                        Py_ssize_t ni = 0;
+                        for (; ni + 32 <= len; ni += 32) {
+                            __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(p + ni));
+                            __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + ni + 8));
+                            __m256i v2 = _mm256_loadu_si256((const __m256i *)(const void *)(p + ni + 16));
+                            __m256i v3 = _mm256_loadu_si256((const __m256i *)(const void *)(p + ni + 24));
+                            __m256i p0 = _mm256_packus_epi32(v0, v1);
+                            __m256i p1 = _mm256_packus_epi32(v2, v3);
+                            __m256i b = _mm256_packus_epi16(p0, p1);
+                            __m256i res = _mm256_permutevar8x32_epi32(b, perm);
+                            _mm256_storeu_si256((__m256i *)(void *)(dst + ni), res);
+                        }
+                        for (; ni < len; ni++) {
+                            dst[ni] = (Py_UCS1)p[ni];
+                        }
+                    }
+                } else {
+                    sub = PyUnicode_New(len, 65535);
+                    if (sub) {
+                        Py_UCS2 *dst = (Py_UCS2 *)(((PyCompactUnicodeObject *)sub) + 1);
+                        Py_ssize_t ni = 0;
+                        for (; ni + 16 <= len; ni += 16) {
+                            __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(p + ni));
+                            __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + ni + 8));
+                            __m256i pk = _mm256_packus_epi32(v0, v1);
+                            __m256i res = _mm256_permute4x64_epi64(pk, 0xD8);
+                            _mm256_storeu_si256((__m256i *)(void *)(dst + ni), res);
+                        }
+                        for (; ni < len; ni++) {
+                            dst[ni] = (Py_UCS2)p[ni];
+                        }
+                    }
+                }
+            }
+        }
+        if (HL_UNLIKELY(!sub)) {
+            return -1;
+        }
+        out_items[k] = sub;
     }
-    for (; i < len; i++) {
-        dst[i] = (Py_UCS1)p[i];
-    }
+    return 0;
 }
 
 __attribute__((target("avx2"), noinline))
-static void
-hl_narrow_u2_to_u1_avx2(Py_UCS1 *dst, const Py_UCS2 *p, Py_ssize_t len)
+static int
+hl_materialize_slices_u2_avx2(
+    PyObject *src,
+    Py_ssize_t src_len,
+    int exact,
+    const Py_UCS2 *base,
+    Py_ssize_t cnt,
+    const int64_t *bp,
+    PyObject **out_items
+)
 {
-    Py_ssize_t i = 0;
-    for (; i + 32 <= len; i += 32) {
-        __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i));
-        __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i + 16));
-        __m256i b = _mm256_packus_epi16(v0, v1);
-        __m256i res = _mm256_permute4x64_epi64(b, 0xD8);
-        _mm256_storeu_si256((__m256i *)(void *)(dst + i), res);
+    Py_ssize_t w2 = -1;
+    Py_ssize_t asc_s = 0, asc_e = 0;
+    const __m256i hi8 = _mm256_set1_epi16((short)0xFF00);
+    for (Py_ssize_t k = 0; k < cnt; k++, bp += 2) {
+        int64_t raw_s = bp[0];
+        int64_t raw_e = bp[1];
+        PyObject *sub = NULL;
+        if (HL_UNLIKELY(!((uint64_t)raw_s <= (uint64_t)raw_e && (uint64_t)raw_e <= (uint64_t)src_len))) {
+            sub = PyUnicode_Substring(src, (Py_ssize_t)raw_s, (Py_ssize_t)raw_e);
+        } else {
+            Py_ssize_t len = (Py_ssize_t)(raw_e - raw_s);
+            if (HL_UNLIKELY(len == 0)) {
+                sub = g_str_empty ? Py_NewRef(g_str_empty) : PyUnicode_New(0, 0);
+            } else if (HL_UNLIKELY(len == src_len && exact)) {
+                sub = Py_NewRef(src);
+            } else if (HL_UNLIKELY(len == 1)) {
+                sub = PyUnicode_FromKindAndData(PyUnicode_2BYTE_KIND, base + raw_s, 1);
+            } else if (w2 >= (Py_ssize_t)raw_s && w2 < (Py_ssize_t)raw_e) {
+                sub = PyUnicode_New(len, 65535);
+                if (sub) {
+                    memcpy((Py_UCS2 *)(((PyCompactUnicodeObject *)sub) + 1), base + raw_s, (size_t)len * 2);
+                }
+            } else {
+                const Py_UCS2 *p = base + raw_s;
+                uint32_t acc = 0;
+                Py_ssize_t hit2 = -1;
+                Py_ssize_t scan_off = 0;
+                Py_ssize_t scan_len = len;
+                if ((Py_ssize_t)raw_s >= asc_s && (Py_ssize_t)raw_s < asc_e) {
+                    if ((Py_ssize_t)raw_e <= asc_e) {
+                        scan_len = 0;
+                    } else {
+                        scan_off = asc_e - (Py_ssize_t)raw_s;
+                        scan_len = (Py_ssize_t)raw_e - asc_e;
+                    }
+                }
+                if (scan_len > 0) {
+                    const Py_UCS2 *sp = p + scan_off;
+                    __m256i vacc = _mm256_setzero_si256();
+                    Py_ssize_t i = scan_len;
+                    for (; i >= 64; i -= 64) {
+                        __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(sp + i - 16));
+                        __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(sp + i - 32));
+                        __m256i v2 = _mm256_loadu_si256((const __m256i *)(const void *)(sp + i - 48));
+                        __m256i v3 = _mm256_loadu_si256((const __m256i *)(const void *)(sp + i - 64));
+                        __m256i comb = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
+                        if (HL_UNLIKELY(!_mm256_testz_si256(comb, hi8))) {
+                            for (Py_ssize_t j = 63; j >= 0; j--) {
+                                if (sp[i - 64 + j] >= 256u) {
+                                    hit2 = i - 64 + j;
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                        vacc = _mm256_or_si256(vacc, comb);
+                    }
+                    if (hit2 < 0) {
+                        for (; i >= 16; i -= 16) {
+                            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(sp + i - 16));
+                            if (HL_UNLIKELY(!_mm256_testz_si256(v, hi8))) {
+                                for (Py_ssize_t j = 15; j >= 0; j--) {
+                                    if (sp[i - 16 + j] >= 256u) {
+                                        hit2 = i - 16 + j;
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                            vacc = _mm256_or_si256(vacc, v);
+                        }
+                    }
+                    if (hit2 < 0) {
+                        __m128i lo = _mm256_castsi256_si128(vacc);
+                        __m128i hi = _mm256_extracti128_si256(vacc, 1);
+                        __m128i r = _mm_or_si128(lo, hi);
+                        r = _mm_or_si128(r, _mm_srli_si128(r, 8));
+                        r = _mm_or_si128(r, _mm_srli_si128(r, 4));
+                        r = _mm_or_si128(r, _mm_srli_epi32(r, 16));
+                        acc = (uint32_t)(uint16_t)_mm_cvtsi128_si32(r);
+                        for (Py_ssize_t j = i - 1; j >= 0; j--) {
+                            uint32_t c = sp[j];
+                            acc |= c;
+                            if (HL_UNLIKELY(c >= 256u)) {
+                                hit2 = j;
+                                break;
+                            }
+                        }
+                    }
+                    if (hit2 >= 0) {
+                        hit2 += scan_off;
+                    }
+                }
+                if (hit2 >= 0) {
+                    w2 = (Py_ssize_t)raw_s + hit2;
+                    sub = PyUnicode_New(len, 65535);
+                    if (sub) {
+                        memcpy((Py_UCS2 *)(((PyCompactUnicodeObject *)sub) + 1), p, (size_t)len * 2);
+                    }
+                } else {
+                    int is_a = acc < 128u;
+                    if (is_a) {
+                        if ((Py_ssize_t)raw_s >= asc_s && (Py_ssize_t)raw_s <= asc_e) {
+                            if ((Py_ssize_t)raw_e > asc_e) {
+                                asc_e = (Py_ssize_t)raw_e;
+                            }
+                        } else {
+                            asc_s = (Py_ssize_t)raw_s;
+                            asc_e = (Py_ssize_t)raw_e;
+                        }
+                    }
+                    sub = PyUnicode_New(len, is_a ? 127 : 255);
+                    if (sub) {
+                        Py_UCS1 *dst = is_a
+                            ? (Py_UCS1 *)(((PyASCIIObject *)sub) + 1)
+                            : (Py_UCS1 *)(((PyCompactUnicodeObject *)sub) + 1);
+                        Py_ssize_t ni = 0;
+                        for (; ni + 32 <= len; ni += 32) {
+                            __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(p + ni));
+                            __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + ni + 16));
+                            __m256i b = _mm256_packus_epi16(v0, v1);
+                            __m256i res = _mm256_permute4x64_epi64(b, 0xD8);
+                            _mm256_storeu_si256((__m256i *)(void *)(dst + ni), res);
+                        }
+                        for (; ni < len; ni++) {
+                            dst[ni] = (Py_UCS1)p[ni];
+                        }
+                    }
+                }
+            }
+        }
+        if (HL_UNLIKELY(!sub)) {
+            return -1;
+        }
+        out_items[k] = sub;
     }
-    for (; i < len; i++) {
-        dst[i] = (Py_UCS1)p[i];
+    return 0;
+}
+
+__attribute__((target("avx2"), noinline))
+static int
+hl_materialize_slices_u1_avx2(
+    PyObject *src,
+    Py_ssize_t src_len,
+    int exact,
+    const Py_UCS1 *base,
+    Py_ssize_t cnt,
+    const int64_t *bp,
+    PyObject **out_items
+)
+{
+    Py_ssize_t w1 = -1;
+    Py_ssize_t asc_s = 0, asc_e = 0;
+    const __m256i hi7 = _mm256_set1_epi8((char)0x80);
+    for (Py_ssize_t k = 0; k < cnt; k++, bp += 2) {
+        int64_t raw_s = bp[0];
+        int64_t raw_e = bp[1];
+        PyObject *sub = NULL;
+        if (HL_UNLIKELY(!((uint64_t)raw_s <= (uint64_t)raw_e && (uint64_t)raw_e <= (uint64_t)src_len))) {
+            sub = PyUnicode_Substring(src, (Py_ssize_t)raw_s, (Py_ssize_t)raw_e);
+        } else {
+            Py_ssize_t len = (Py_ssize_t)(raw_e - raw_s);
+            if (HL_UNLIKELY(len == 0)) {
+                sub = g_str_empty ? Py_NewRef(g_str_empty) : PyUnicode_New(0, 0);
+            } else if (HL_UNLIKELY(len == src_len && exact)) {
+                sub = Py_NewRef(src);
+            } else if (HL_UNLIKELY(len == 1)) {
+                sub = PyUnicode_FromKindAndData(PyUnicode_1BYTE_KIND, base + raw_s, 1);
+            } else if (w1 >= (Py_ssize_t)raw_s && w1 < (Py_ssize_t)raw_e) {
+                sub = PyUnicode_New(len, 255);
+                if (sub) {
+                    memcpy((Py_UCS1 *)(((PyCompactUnicodeObject *)sub) + 1), base + raw_s, (size_t)len);
+                }
+            } else {
+                const Py_UCS1 *p = base + raw_s;
+                Py_ssize_t hit1 = -1;
+                Py_ssize_t scan_off = 0;
+                Py_ssize_t scan_len = len;
+                if ((Py_ssize_t)raw_s >= asc_s && (Py_ssize_t)raw_s < asc_e) {
+                    if ((Py_ssize_t)raw_e <= asc_e) {
+                        scan_len = 0;
+                    } else {
+                        scan_off = asc_e - (Py_ssize_t)raw_s;
+                        scan_len = (Py_ssize_t)raw_e - asc_e;
+                    }
+                }
+                if (scan_len > 0) {
+                    const Py_UCS1 *sp = p + scan_off;
+                    Py_ssize_t i = scan_len;
+                    for (; i >= 128; i -= 128) {
+                        __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(sp + i - 32));
+                        __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(sp + i - 64));
+                        __m256i v2 = _mm256_loadu_si256((const __m256i *)(const void *)(sp + i - 96));
+                        __m256i v3 = _mm256_loadu_si256((const __m256i *)(const void *)(sp + i - 128));
+                        __m256i comb = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
+                        if (HL_UNLIKELY(!_mm256_testz_si256(comb, hi7))) {
+                            for (Py_ssize_t j = 127; j >= 0; j--) {
+                                if (sp[i - 128 + j] & 0x80u) {
+                                    hit1 = i - 128 + j;
+                                    break;
+                                }
+                            }
+                            break;
+                        }
+                    }
+                    if (hit1 < 0) {
+                        for (; i >= 32; i -= 32) {
+                            __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(sp + i - 32));
+                            if (HL_UNLIKELY(!_mm256_testz_si256(v, hi7))) {
+                                for (Py_ssize_t j = 31; j >= 0; j--) {
+                                    if (sp[i - 32 + j] & 0x80u) {
+                                        hit1 = i - 32 + j;
+                                        break;
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if (hit1 < 0) {
+                        for (Py_ssize_t j = i - 1; j >= 0; j--) {
+                            if (sp[j] & 0x80u) {
+                                hit1 = j;
+                                break;
+                            }
+                        }
+                    }
+                    if (hit1 >= 0) {
+                        hit1 += scan_off;
+                    }
+                }
+                if (hit1 >= 0) {
+                    w1 = (Py_ssize_t)raw_s + hit1;
+                    sub = PyUnicode_New(len, 255);
+                    if (sub) {
+                        memcpy((Py_UCS1 *)(((PyCompactUnicodeObject *)sub) + 1), p, (size_t)len);
+                    }
+                } else {
+                    if ((Py_ssize_t)raw_s >= asc_s && (Py_ssize_t)raw_s <= asc_e) {
+                        if ((Py_ssize_t)raw_e > asc_e) {
+                            asc_e = (Py_ssize_t)raw_e;
+                        }
+                    } else {
+                        asc_s = (Py_ssize_t)raw_s;
+                        asc_e = (Py_ssize_t)raw_e;
+                    }
+                    sub = PyUnicode_New(len, 127);
+                    if (sub) {
+                        memcpy((Py_UCS1 *)(((PyASCIIObject *)sub) + 1), p, (size_t)len);
+                    }
+                }
+            }
+        }
+        if (HL_UNLIKELY(!sub)) {
+            return -1;
+        }
+        out_items[k] = sub;
     }
+    return 0;
 }
 #endif
 
@@ -1240,6 +1489,16 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
 #endif
             if (kind == PyUnicode_4BYTE_KIND) {
                 const Py_UCS4 *base = (const Py_UCS4 *)data;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (use_avx2) {
+                    if (HL_UNLIKELY(hl_materialize_slices_u4_avx2(src, src_len, exact, base, (Py_ssize_t)cnt, buf, out_items) != 0)) {
+                        Py_DECREF(out);
+                        PyErr_Clear();
+                        return NULL;
+                    }
+                    return out;
+                }
+#endif
                 Py_ssize_t w4 = -1;
                 Py_ssize_t asc_s = 0, asc_e = 0;
                 const int64_t *bp = buf;
@@ -1278,34 +1537,27 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
                             }
                             if (scan_len > 0) {
                                 const Py_UCS4 *sp = p + scan_off;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                                if (use_avx2 && scan_len >= 16) {
-                                    hit4 = hl_scan_u4_avx2(sp, scan_len, &acc);
-                                } else
-#endif
-                                {
-                                    Py_ssize_t i = scan_len;
-                                    for (; i >= 4; i -= 4) {
-                                        uint32_t m = (uint32_t)sp[i - 4] | (uint32_t)sp[i - 3] | (uint32_t)sp[i - 2] | (uint32_t)sp[i - 1];
-                                        acc |= m;
-                                        if (m >= 65536u) {
-                                            for (Py_ssize_t j = 3; j >= 0; j--) {
-                                                if (sp[i - 4 + j] >= 65536u) {
-                                                    hit4 = i - 4 + j;
-                                                    break;
-                                                }
-                                            }
-                                            break;
-                                        }
-                                    }
-                                    if (hit4 < 0) {
-                                        for (Py_ssize_t j = i - 1; j >= 0; j--) {
-                                            uint32_t c = sp[j];
-                                            acc |= c;
-                                            if (c >= 65536u) {
-                                                hit4 = j;
+                                Py_ssize_t i = scan_len;
+                                for (; i >= 4; i -= 4) {
+                                    uint32_t m = (uint32_t)sp[i - 4] | (uint32_t)sp[i - 3] | (uint32_t)sp[i - 2] | (uint32_t)sp[i - 1];
+                                    acc |= m;
+                                    if (m >= 65536u) {
+                                        for (Py_ssize_t j = 3; j >= 0; j--) {
+                                            if (sp[i - 4 + j] >= 65536u) {
+                                                hit4 = i - 4 + j;
                                                 break;
                                             }
+                                        }
+                                        break;
+                                    }
+                                }
+                                if (hit4 < 0) {
+                                    for (Py_ssize_t j = i - 1; j >= 0; j--) {
+                                        uint32_t c = sp[j];
+                                        acc |= c;
+                                        if (c >= 65536u) {
+                                            hit4 = j;
+                                            break;
                                         }
                                     }
                                 }
@@ -1336,30 +1588,16 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
                                     Py_UCS1 *dst = is_a
                                         ? (Py_UCS1 *)(((PyASCIIObject *)sub) + 1)
                                         : (Py_UCS1 *)(((PyCompactUnicodeObject *)sub) + 1);
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                                    if (use_avx2 && len >= 32) {
-                                        hl_narrow_u4_to_u1_avx2(dst, p, len);
-                                    } else
-#endif
-                                    {
-                                        for (Py_ssize_t i = 0; i < len; i++) {
-                                            dst[i] = (Py_UCS1)p[i];
-                                        }
+                                    for (Py_ssize_t i = 0; i < len; i++) {
+                                        dst[i] = (Py_UCS1)p[i];
                                     }
                                 }
                             } else {
                                 sub = PyUnicode_New(len, 65535);
                                 if (sub) {
                                     Py_UCS2 *dst = (Py_UCS2 *)(((PyCompactUnicodeObject *)sub) + 1);
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                                    if (use_avx2 && len >= 16) {
-                                        hl_narrow_u4_to_u2_avx2(dst, p, len);
-                                    } else
-#endif
-                                    {
-                                        for (Py_ssize_t i = 0; i < len; i++) {
-                                            dst[i] = (Py_UCS2)p[i];
-                                        }
+                                    for (Py_ssize_t i = 0; i < len; i++) {
+                                        dst[i] = (Py_UCS2)p[i];
                                     }
                                 }
                             }
@@ -1376,6 +1614,16 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
             }
             if (kind == PyUnicode_2BYTE_KIND) {
                 const Py_UCS2 *base = (const Py_UCS2 *)data;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (use_avx2) {
+                    if (HL_UNLIKELY(hl_materialize_slices_u2_avx2(src, src_len, exact, base, (Py_ssize_t)cnt, buf, out_items) != 0)) {
+                        Py_DECREF(out);
+                        PyErr_Clear();
+                        return NULL;
+                    }
+                    return out;
+                }
+#endif
                 Py_ssize_t w2 = -1;
                 Py_ssize_t asc_s = 0, asc_e = 0;
                 const int64_t *bp = buf;
@@ -1414,34 +1662,27 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
                             }
                             if (scan_len > 0) {
                                 const Py_UCS2 *sp = p + scan_off;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                                if (use_avx2 && scan_len >= 32) {
-                                    hit2 = hl_scan_u2_avx2(sp, scan_len, &acc);
-                                } else
-#endif
-                                {
-                                    Py_ssize_t i = scan_len;
-                                    for (; i >= 4; i -= 4) {
-                                        uint32_t m = (uint32_t)sp[i - 4] | (uint32_t)sp[i - 3] | (uint32_t)sp[i - 2] | (uint32_t)sp[i - 1];
-                                        acc |= m;
-                                        if (m >= 256u) {
-                                            for (Py_ssize_t j = 3; j >= 0; j--) {
-                                                if (sp[i - 4 + j] >= 256u) {
-                                                    hit2 = i - 4 + j;
-                                                    break;
-                                                }
-                                            }
-                                            break;
-                                        }
-                                    }
-                                    if (hit2 < 0) {
-                                        for (Py_ssize_t j = i - 1; j >= 0; j--) {
-                                            uint32_t c = sp[j];
-                                            acc |= c;
-                                            if (c >= 256u) {
-                                                hit2 = j;
+                                Py_ssize_t i = scan_len;
+                                for (; i >= 4; i -= 4) {
+                                    uint32_t m = (uint32_t)sp[i - 4] | (uint32_t)sp[i - 3] | (uint32_t)sp[i - 2] | (uint32_t)sp[i - 1];
+                                    acc |= m;
+                                    if (m >= 256u) {
+                                        for (Py_ssize_t j = 3; j >= 0; j--) {
+                                            if (sp[i - 4 + j] >= 256u) {
+                                                hit2 = i - 4 + j;
                                                 break;
                                             }
+                                        }
+                                        break;
+                                    }
+                                }
+                                if (hit2 < 0) {
+                                    for (Py_ssize_t j = i - 1; j >= 0; j--) {
+                                        uint32_t c = sp[j];
+                                        acc |= c;
+                                        if (c >= 256u) {
+                                            hit2 = j;
+                                            break;
                                         }
                                     }
                                 }
@@ -1472,15 +1713,8 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
                                     Py_UCS1 *dst = is_a
                                         ? (Py_UCS1 *)(((PyASCIIObject *)sub) + 1)
                                         : (Py_UCS1 *)(((PyCompactUnicodeObject *)sub) + 1);
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                                    if (use_avx2 && len >= 32) {
-                                        hl_narrow_u2_to_u1_avx2(dst, p, len);
-                                    } else
-#endif
-                                    {
-                                        for (Py_ssize_t j = 0; j < len; j++) {
-                                            dst[j] = (Py_UCS1)p[j];
-                                        }
+                                    for (Py_ssize_t j = 0; j < len; j++) {
+                                        dst[j] = (Py_UCS1)p[j];
                                     }
                                 }
                             }
@@ -1497,6 +1731,16 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
             }
             if (kind == PyUnicode_1BYTE_KIND) {
                 const Py_UCS1 *base = (const Py_UCS1 *)data;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+                if (use_avx2) {
+                    if (HL_UNLIKELY(hl_materialize_slices_u1_avx2(src, src_len, exact, base, (Py_ssize_t)cnt, buf, out_items) != 0)) {
+                        Py_DECREF(out);
+                        PyErr_Clear();
+                        return NULL;
+                    }
+                    return out;
+                }
+#endif
                 Py_ssize_t w1 = -1;
                 Py_ssize_t asc_s = 0, asc_e = 0;
                 const int64_t *bp = buf;
@@ -1534,32 +1778,25 @@ hl_materialize_slice_list_1(PyObject *src, int64_t cnt, const int64_t *buf)
                             }
                             if (scan_len > 0) {
                                 const Py_UCS1 *sp = p + scan_off;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-                                if (use_avx2 && scan_len >= 64) {
-                                    hit1 = hl_scan_u1_nonascii_avx2(sp, scan_len);
-                                } else
-#endif
-                                {
-                                    Py_ssize_t i = scan_len;
-                                    for (; i >= 8; i -= 8) {
-                                        uint64_t w;
-                                        memcpy(&w, sp + i - 8, 8);
-                                        if (w & 0x8080808080808080ULL) {
-                                            for (Py_ssize_t j = 7; j >= 0; j--) {
-                                                if (sp[i - 8 + j] & 0x80u) {
-                                                    hit1 = i - 8 + j;
-                                                    break;
-                                                }
-                                            }
-                                            break;
-                                        }
-                                    }
-                                    if (hit1 < 0) {
-                                        for (Py_ssize_t j = i - 1; j >= 0; j--) {
-                                            if (sp[j] & 0x80u) {
-                                                hit1 = j;
+                                Py_ssize_t i = scan_len;
+                                for (; i >= 8; i -= 8) {
+                                    uint64_t w;
+                                    memcpy(&w, sp + i - 8, 8);
+                                    if (w & 0x8080808080808080ULL) {
+                                        for (Py_ssize_t j = 7; j >= 0; j--) {
+                                            if (sp[i - 8 + j] & 0x80u) {
+                                                hit1 = i - 8 + j;
                                                 break;
                                             }
+                                        }
+                                        break;
+                                    }
+                                }
+                                if (hit1 < 0) {
+                                    for (Py_ssize_t j = i - 1; j >= 0; j--) {
+                                        if (sp[j] & 0x80u) {
+                                            hit1 = j;
+                                            break;
                                         }
                                     }
                                 }
