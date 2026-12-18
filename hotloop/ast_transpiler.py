@@ -15801,7 +15801,7 @@ def _fc_mx_{func_def.name}(
             prev_el_vts = {ev: self.var_types.get(ev) for ev, _ in iter_pairs}
             self.var_types[ivar] = "Int"
             self.scopes.append({ivar})
-            if not plan["buf_offsets"] or len(plan["buf_offsets"]) > 0:
+            if in_while:
                 _min_neg = min([0] + [mo for mo, _ in plan["buf_offsets"].values()])
                 self.var_min_val[ivar] = max(self.var_min_val.get(ivar, 0), -_min_neg)
                 for _bn, (_mo, _mx) in plan["buf_offsets"].items():
