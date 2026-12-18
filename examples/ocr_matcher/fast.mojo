@@ -1044,6 +1044,8 @@ def _native_levenshtein_distance_slow(s1: _StrView, s2: _StrView, max_dist: Int)
     var _my_m0: Int = m
     var _my_n0: Int = n
     if (s1._blen == s1._cplen) and (s2._blen == s2._cplen) and (((_my_m0 >= 1) and (_my_m0 <= 64)) or ((_my_n0 >= 1) and (_my_n0 <= 64))):
+        if _my_m0 == 0:
+            return _my_n0
         var _my_p1 = s1._ptr
         var _my_p2 = s2._ptr
         var _my_m: Int = _my_m0
@@ -1266,6 +1268,8 @@ def _native_levenshtein_distance(s1: _StrView, s2: _StrView, max_dist: Int) rais
     var _my_m0: Int = m
     var _my_n0: Int = n
     if (s1._blen == s1._cplen) and (s2._blen == s2._cplen) and (((_my_m0 >= 1) and (_my_m0 <= 64)) or ((_my_n0 >= 1) and (_my_n0 <= 64))):
+        if _my_m0 == 0:
+            return _my_n0
         var _my_p1 = s1._ptr
         var _my_p2 = s2._ptr
         var _my_m: Int = _my_m0

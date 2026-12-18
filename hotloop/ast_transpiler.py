@@ -7723,10 +7723,12 @@ class MojoASTTranspiler:
         helper_list_bounds: Optional[Dict[str, Dict[str, Tuple[int, int]]]] = None,
         restricted_funcs: Optional[Set[str]] = None,
         helper_names: Optional[Set[str]] = None,
+        band_clamped_helpers: Optional[Set[str]] = None,
     ):
         self.mod_name = mod_name
         self.restricted_funcs: Set[str] = restricted_funcs or set()
         self.helper_names: Set[str] = helper_names or set()
+        self.band_clamped_helpers: Set[str] = band_clamped_helpers or set()
         self._in_restricted_fn: bool = False
         self.return_origins = return_origins or {}
         self.meta_idx = meta_idx
@@ -10598,6 +10600,7 @@ class MojoASTTranspiler:
 
             edit_plan = _opt_analysis.analyze_edit_distance_dp(func_def, dp_plan)
             _myers_emitted = False
+            _myers_always_returns = False
             if (
                 edit_plan is not None
                 and edit_plan["s1_param"] in dp_ascii_params
@@ -10609,16 +10612,29 @@ class MojoASTTranspiler:
                 _my_n_code = self.visit_expr(edit_plan["n_expr"])
                 _my_md_expr = edit_plan["max_dist_expr"]
                 _my_md_code = self.visit_expr(_my_md_expr) if _my_md_expr is not None else None
+                _my_band_clamp = bool(_my_md_code is not None and func_def.name in self.band_clamped_helpers)
                 _my_asc_parts = [
                     f"({p}._blen == {p}._cplen)" if self.var_types.get(p) == "_StrView" else f"({p}._is_ascii and Bool({p}._ext_ptr))"
                     for p in (_ep_s1, _ep_s2)
                 ]
                 _my_ptr1 = f"{_ep_s1}._ptr" if self.var_types.get(_ep_s1) == "_StrView" else f"{_ep_s1}._ext_ptr.unsafe_value()"
                 _my_ptr2 = f"{_ep_s2}._ptr" if self.var_types.get(_ep_s2) == "_StrView" else f"{_ep_s2}._ext_ptr.unsafe_value()"
+                def _myers_ret(val_expr: str) -> str:
+                    if self.origin_plan is not None:
+                        return f"({val_expr}, -1, -1)"
+                    return val_expr
+
                 body_lines.extend([
                     f"    var _my_m0: Int = {_my_m_code}",
                     f"    var _my_n0: Int = {_my_n_code}",
                     f"    if {' and '.join(_my_asc_parts)} and (((_my_m0 >= 1) and (_my_m0 <= 64)) or ((_my_n0 >= 1) and (_my_n0 <= 64))):",
+                ])
+                if _my_md_code is not None:
+                    body_lines.extend([
+                        f"        if _my_m0 == 0:",
+                        f"            return {_myers_ret('_my_n0')}",
+                    ])
+                body_lines.extend([
                     f"        var _my_p1 = {_my_ptr1}",
                     f"        var _my_p2 = {_my_ptr2}",
                     f"        var _my_m: Int = _my_m0",
@@ -10653,22 +10669,28 @@ class MojoASTTranspiler:
                     f"            _my_pv = _my_mh | ~(_my_xv | _my_ph)",
                     f"            _my_mv = _my_ph & _my_xv",
                 ])
-                def _myers_ret(val_expr: str) -> str:
-                    if self.origin_plan is not None:
-                        return f"({val_expr}, -1, -1)"
-                    return val_expr
-
                 if _my_md_code is not None:
-                    body_lines.extend([
-                        f"        var _my_md: Int = {_my_md_code}",
-                        f"        if _my_score > _my_md:",
-                        f"            return {_myers_ret('_checked_add(_my_md, 1)')}",
-                    ])
-                body_lines.append(f"        return {_myers_ret('_my_score')}")
+                    body_lines.append(f"        var _my_md: Int = {_my_md_code}")
+                    if _my_band_clamp:
+                        body_lines.extend([
+                            f"        if _my_score > _my_md:",
+                            f"            return {_myers_ret('_checked_add(_my_md, 1)')}",
+                            f"        return {_myers_ret('_my_score')}",
+                        ])
+                        _myers_always_returns = True
+                    else:
+                        body_lines.extend([
+                            f"        if _my_score <= _my_md:",
+                            f"            return {_myers_ret('_my_score')}",
+                        ])
+                        _myers_always_returns = False
+                else:
+                    body_lines.append(f"        return {_myers_ret('_my_score')}")
+                    _myers_always_returns = True
                 _myers_emitted = True
 
             for _tier_i, _stack_sz in enumerate((32, 128)):
-                _kw = "if" if (_tier_i == 0 and not _myers_emitted) else "elif"
+                _kw = "if" if (_tier_i == 0 and (not _myers_emitted or not _myers_always_returns)) else "elif"
                 body_lines.append(f"    {_kw} ({bnd_tmp} > 0) and ({bnd_tmp} <= {_stack_sz}) and ({m_tmp} < 1000000000):")
                 self.indent_level += 1
                 if dp_ascii_params:
@@ -21070,6 +21092,82 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         all_nodes_list, helper_names_set, parse_type_annotation, _borrowed_list_is_read_only
     )
 
+    band_clamped_helpers: Set[str] = set()
+    for _hnode in helper_nodes:
+        if len(_hnode.args.args) < 3:
+            continue
+        _h_name = _hnode.name
+        _h_used = 0
+        _h_clamped = True
+
+        def _chk_helper_block(stmts: List[ast.stmt], outside_names: Set[str]) -> None:
+            nonlocal _h_used, _h_clamped
+            for _bi, _bst in enumerate(stmts):
+                if isinstance(_bst, (ast.For, ast.While)):
+                    _chk_helper_block(_bst.body, outside_names | {
+                        n.id for s_rest in stmts[_bi + 1:] for n in _opt_analysis.fast_walk(s_rest) if isinstance(n, ast.Name)
+                    })
+                    _chk_helper_block(_bst.orelse, outside_names)
+                elif isinstance(_bst, ast.If):
+                    _chk_helper_block(_bst.body, outside_names)
+                    _chk_helper_block(_bst.orelse, outside_names)
+                _calls_here = [
+                    n for n in _opt_analysis.fast_walk(_bst)
+                    if isinstance(n, ast.Name) and n.id == _h_name
+                ]
+                if not _calls_here or isinstance(_bst, (ast.For, ast.While, ast.If)):
+                    continue
+                _tgt_v: Optional[str] = None
+                _call_v: Optional[ast.Call] = None
+                if isinstance(_bst, ast.AnnAssign) and isinstance(_bst.target, ast.Name) and isinstance(_bst.value, ast.Call):
+                    _tgt_v, _call_v = _bst.target.id, _bst.value
+                elif isinstance(_bst, ast.Assign) and len(_bst.targets) == 1 and isinstance(_bst.targets[0], ast.Name) and isinstance(_bst.value, ast.Call):
+                    _tgt_v, _call_v = _bst.targets[0].id, _bst.value
+                if (
+                    _tgt_v is None
+                    or _call_v is None
+                    or not isinstance(_call_v.func, ast.Name)
+                    or _call_v.func.id != _h_name
+                    or _call_v.keywords
+                    or len(_call_v.args) != len(_hnode.args.args)
+                    or len(_calls_here) != 1
+                    or _bi + 1 >= len(stmts)
+                    or _tgt_v in outside_names
+                ):
+                    _h_clamped = False
+                    return
+                _bnd_arg = _call_v.args[-1]
+                _bnd_nm: Optional[str] = None
+                if isinstance(_bnd_arg, ast.BinOp) and isinstance(_bnd_arg.op, ast.Sub) and isinstance(_bnd_arg.left, ast.Name) and _opt_analysis._is_exact_int_const(_bnd_arg.right) == 1:
+                    _bnd_nm = _bnd_arg.left.id
+                _nxt_if = stmts[_bi + 1]
+                if not (
+                    isinstance(_nxt_if, ast.If)
+                    and not _nxt_if.orelse
+                    and isinstance(_nxt_if.test, ast.Compare)
+                    and len(_nxt_if.test.ops) == 1
+                    and isinstance(_nxt_if.test.ops[0], ast.Lt)
+                    and isinstance(_nxt_if.test.left, ast.Name)
+                    and _nxt_if.test.left.id == _tgt_v
+                    and isinstance(_nxt_if.test.comparators[0], ast.Name)
+                    and _bnd_nm is not None
+                    and _nxt_if.test.comparators[0].id == _bnd_nm
+                    and not any(
+                        isinstance(sn, ast.Name) and sn.id == _tgt_v
+                        for s_rest in stmts[_bi + 2:]
+                        for sn in _opt_analysis.fast_walk(s_rest)
+                    )
+                ):
+                    _h_clamped = False
+                    return
+                _h_used += 1
+
+        for _caller in all_nodes_list:
+            if _caller is not _hnode:
+                _chk_helper_block(_caller.body, set())
+        if _h_used > 0 and _h_clamped:
+            band_clamped_helpers.add(_h_name)
+
     transpiler = MojoASTTranspiler(
         mod_name,
         known_funcs=all_func_names,
@@ -21086,6 +21184,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         helper_list_bounds=helper_list_bounds,
         restricted_funcs=restricted,
         helper_names=helper_names_set,
+        band_clamped_helpers=band_clamped_helpers,
     )
     for _fn_bs in all_nodes_list:
         _ro_bs = return_origins.get(_fn_bs.name)

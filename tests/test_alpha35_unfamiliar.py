@@ -412,3 +412,205 @@ def test_alpha35_phase_e_syntax_holdouts_and_negative_controls(tmp_path: Path):
     from hotloop.ast_transpiler import transpile_python_to_mojo
     _pdf_src = (Path(__file__).resolve().parent.parent / "examples" / "pdf_cleaner" / "original.py").read_text(encoding="utf-8")
     assert "_bs_find_first_lane(" in transpile_python_to_mojo(_pdf_src, "pdf_simd_reg_check")
+
+
+def test_alpha35_myers_dp_soundness_and_negative_controls(tmp_path: Path):
+    """Comprehensive soundness & negative-control suite for generalized Myers edit-distance DP."""
+    from hotloop.ast_transpiler import transpile_python_to_mojo
+
+    src = """
+from hotloop import hotloop
+
+@hotloop
+def dp_unbounded(a: str, b: str) -> int:
+    m: int = len(a)
+    n: int = len(b)
+    prev: list[int] = []
+    curr: list[int] = []
+    for j in range(n + 1):
+        prev.append(j)
+        curr.append(0)
+    for i in range(1, m + 1):
+        curr[0] = i
+        c1: str = a[i - 1]
+        for j in range(1, n + 1):
+            cost: int = 1
+            if c1 == b[j - 1]:
+                cost = 0
+            d1: int = prev[j] + 1
+            d2: int = curr[j - 1] + 1
+            d3: int = prev[j - 1] + cost
+            v: int = d1
+            if d2 < v:
+                v = d2
+            if d3 < v:
+                v = d3
+            curr[j] = v
+        for k in range(n + 1):
+            prev[k] = curr[k]
+    return prev[n]
+
+@hotloop
+def dp_banded_exported(a: str, b: str, cap: int) -> int:
+    m: int = len(a)
+    n: int = len(b)
+    prev: list[int] = []
+    curr: list[int] = []
+    for j in range(n + 1):
+        prev.append(j)
+        curr.append(0)
+    for i in range(1, m + 1):
+        curr[0] = i
+        min_row: int = i
+        c1: str = a[i - 1]
+        for j in range(1, n + 1):
+            cost: int = 1
+            if c1 == b[j - 1]:
+                cost = 0
+            d1: int = prev[j] + 1
+            d2: int = curr[j - 1] + 1
+            d3: int = prev[j - 1] + cost
+            v: int = min(d1, d2, d3)
+            curr[j] = v
+            if v < min_row:
+                min_row = v
+        if min_row > cap:
+            return cap + 1
+        for k in range(n + 1):
+            prev[k] = curr[k]
+    return prev[n]
+
+@hotloop
+def dp_nonunit_costs(a: str, b: str) -> int:
+    m: int = len(a)
+    n: int = len(b)
+    prev: list[int] = []
+    curr: list[int] = []
+    for j in range(n + 1):
+        prev.append(j * 2)
+        curr.append(0)
+    for i in range(1, m + 1):
+        curr[0] = i
+        c1: str = a[i - 1]
+        for j in range(1, n + 1):
+            cost: int = 2
+            if c1 == b[j - 1]:
+                cost = 0
+            d1: int = prev[j] + 3
+            d2: int = curr[j - 1] + 2
+            d3: int = prev[j - 1] + cost
+            v: int = d1
+            if d2 < v:
+                v = d2
+            if d3 < v:
+                v = d3
+            curr[j] = v
+        for k in range(n + 1):
+            prev[k] = curr[k]
+    return prev[n]
+
+@hotloop
+def dp_altered_recurrence(a: str, b: str) -> int:
+    m: int = len(a)
+    n: int = len(b)
+    prev: list[int] = []
+    curr: list[int] = []
+    for j in range(n + 1):
+        prev.append(j)
+        curr.append(0)
+    for i in range(1, m + 1):
+        curr[0] = i
+        c1: str = a[i - 1]
+        for j in range(1, n + 1):
+            cost: int = 1
+            if c1 == b[j - 1]:
+                cost = 0
+            # Buggy substitution cell (uses prev[j] instead of prev[j - 1]): must NOT use Myers
+            v: int = min(prev[j] + 1, curr[j - 1] + 1, prev[j] + cost)
+            curr[j] = v
+        for k in range(n + 1):
+            prev[k] = curr[k]
+    return prev[n]
+
+@hotloop
+def dp_mutated_len_param(a: str, b: str) -> int:
+    m: int = len(a)
+    m = m - 1 if m > 0 else 0
+    n: int = len(b)
+    prev: list[int] = []
+    curr: list[int] = []
+    for j in range(n + 1):
+        prev.append(j)
+        curr.append(0)
+    for i in range(1, m + 1):
+        curr[0] = i
+        for j in range(1, n + 1):
+            cost: int = 0 if a[i - 1] == b[j - 1] else 1
+            curr[j] = min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost)
+        for k in range(n + 1):
+            prev[k] = curr[k]
+    return prev[n]
+"""
+    mojo_ir = transpile_python_to_mojo(src, "myers_audit_ir")
+    assert "_my_peq" in mojo_ir
+    # Ensure non-unit costs, altered recurrence, and mutated len local did NOT get Myers bit-parallel IR
+    for bad_fn in ("dp_nonunit_costs", "dp_altered_recurrence", "dp_mutated_len_param"):
+        idx_fn = mojo_ir.index(f"def _native_{bad_fn}(")
+        nxt_fn = mojo_ir.find("\ndef _native_", idx_fn + 10)
+        fn_chunk = mojo_ir[idx_fn : (len(mojo_ir) if nxt_fn == -1 else nxt_fn)]
+        assert "_my_peq" not in fn_chunk, f"Unexpected Myers trigger in {bad_fn}"
+
+    # Verify OCR helper retains band clamping internally
+    ocr_src = (Path(__file__).resolve().parent.parent / "examples" / "ocr_matcher" / "original.py").read_text(encoding="utf-8")
+    ocr_mojo = transpile_python_to_mojo(ocr_src, "ocr_clamp_check")
+    assert "return _checked_add(_my_md, 1)" in ocr_mojo
+
+    mod = _load_built_module(tmp_path, "myers_soundness_mod", src)
+
+    # Empty strings, self-aliasing f(x, x), NUL bytes, 63/64/65 ASCII boundaries, non-ASCII Latin-1 & astral
+    cases = [
+        ("", ""),
+        ("", "abcdef"),
+        ("abcdef", ""),
+        ("same_str", "same_str"),
+        ("a\x00b", "a\x01b"),
+        ("a" * 63, "a" * 30 + "b" + "a" * 32),
+        ("a" * 64, "a" * 64),
+        ("a" * 64, "a" * 40 + "XYZ" + "a" * 37),  # (64, 80) -> swap triggers Myers
+        ("a" * 80, "a" * 40 + "XYZ" + "a" * 21),  # (80, 64)
+        ("a" * 65, "a" * 32 + "W" + "a" * 32),    # (65, 65) -> falls through Myers cleanly
+        ("café" * 3, "cafe" * 3),                  # Latin-1 non-ASCII (must not enter Myers)
+        ("🚀" * 4 + "ab", "🚀" * 3 + "ac"),       # Astral UTF-8
+    ]
+    for a, b in cases:
+        same_ref = mod.dp_unbounded._original(a, a if a == b else b)
+        assert mod.dp_unbounded(a, b) == same_ref
+        assert mod.dp_unbounded._last_backend == "native"
+        assert mod.dp_nonunit_costs(a[:20], b[:20]) == mod.dp_nonunit_costs._original(a[:20], b[:20])
+        assert mod.dp_nonunit_costs._last_backend == "native"
+        assert mod.dp_altered_recurrence(a[:20], b[:20]) == mod.dp_altered_recurrence._original(a[:20], b[:20])
+        assert mod.dp_altered_recurrence._last_backend == "native"
+        assert mod.dp_mutated_len_param(a[:20], b[:20]) == mod.dp_mutated_len_param._original(a[:20], b[:20])
+        assert mod.dp_mutated_len_param._last_backend == "native"
+
+    # Self-aliasing object identity
+    s_alias = "alias_test_" + "z" * 40
+    assert mod.dp_unbounded(s_alias, s_alias) == 0
+    assert mod.dp_unbounded._last_backend == "native"
+
+    # Banded exported function: early exit exactness (never false-clamp when min_row <= cap or m == 0)
+    for a, b, cap in [
+        ("aaaa", "bbbbcccc", 4),
+        ("", "abcde", 2),
+        ("a", "a", -1),
+        ("", "", -1),
+        ("kitten", "sitting", 3),
+        ("kitten", "sitting", 2),
+        ("a" * 64, "b" * 64, 10),
+    ]:
+        assert mod.dp_banded_exported(a, b, cap) == mod.dp_banded_exported._original(a, b, cap)
+        assert mod.dp_banded_exported._last_backend == "native"
+
+    # Exception parity
+    with pytest.raises(TypeError):
+        mod.dp_unbounded(None, "abc")  # type: ignore[arg-type]
