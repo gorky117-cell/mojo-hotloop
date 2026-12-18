@@ -1547,6 +1547,85 @@ def _checked_math_trunc(x: Float64) raises -> Int:
     return Int(tr)
 
 @always_inline
+def _checked_math_isqrt(n: Int) raises -> Int:
+    if n < 0:
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: isqrt() argument must be nonnegative")
+    if n == 0:
+        return 0
+    var un = UInt64(n)
+    var bl: Int = 1
+    var v = un
+    if v >= (UInt64(1) << 32):
+        bl += 32
+        v >>= 32
+    if v >= (UInt64(1) << 16):
+        bl += 16
+        v >>= 16
+    if v >= (UInt64(1) << 8):
+        bl += 8
+        v >>= 8
+    if v >= (UInt64(1) << 4):
+        bl += 4
+        v >>= 4
+    if v >= (UInt64(1) << 2):
+        bl += 2
+        v >>= 2
+    if v >= UInt64(2):
+        bl += 1
+    var x: UInt64 = UInt64(1) << UInt64((bl + 1) >> 1)
+    while True:
+        var y = (x + (un // x)) >> 1
+        if y >= x:
+            return Int(x)
+        x = y
+
+@always_inline
+def _checked_math_factorial(n: Int) raises -> Int:
+    if n < 0:
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: factorial() not defined for negative values")
+    if n > 20:
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: factorial() exceeds int64 range")
+    var acc: Int = 1
+    for k in range(2, n + 1):
+        acc *= k
+    return acc
+
+@always_inline
+def _checked_u64_abs_i64(a: Int) -> UInt64:
+    if a >= 0:
+        return UInt64(a)
+    return UInt64(-1 - a) + UInt64(1)
+
+@always_inline
+def _checked_math_gcd2(a: Int, b: Int) raises -> Int:
+    var ua = _checked_u64_abs_i64(a)
+    var ub = _checked_u64_abs_i64(b)
+    while ub != 0:
+        var t = ua % ub
+        ua = ub
+        ub = t
+    if ua > UInt64(9223372036854775807):
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: math.gcd() exceeds int64 range")
+    return Int(ua)
+
+@always_inline
+def _checked_math_lcm2(a: Int, b: Int) raises -> Int:
+    if a == 0 or b == 0:
+        return 0
+    var ua = _checked_u64_abs_i64(a)
+    var ub = _checked_u64_abs_i64(b)
+    var x = ua
+    var y = ub
+    while y != 0:
+        var t = x % y
+        x = y
+        y = t
+    var q = ua // x
+    if q > UInt64(9223372036854775807) or ub > UInt64(9223372036854775807):
+        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: math.lcm() exceeds int64 range")
+    return _checked_mul(Int(q), Int(ub))
+
+@always_inline
 def _capi_format_float_spec(
     val: Float64,
     fmt_code: UInt8,
@@ -7373,6 +7452,17 @@ def _borrowed_list_is_read_only(func_def: ast.FunctionDef, arg_name: str) -> boo
             ):
                 continue
             if (
+                isinstance(parent, ast.Call)
+                and isinstance(parent.func, ast.Attribute)
+                and isinstance(parent.func.value, ast.Name)
+                and parent.func.value.id == "math"
+                and parent.func.attr == "prod"
+                and len(parent.args) == 1
+                and parent.args[0] is node
+                and (not parent.keywords or (len(parent.keywords) == 1 and parent.keywords[0].arg == "start"))
+            ):
+                continue
+            if (
                 isinstance(parent, ast.Attribute)
                 and parent.value is node
                 and parent.attr in ("count", "index")
@@ -9303,8 +9393,19 @@ class MojoASTTranspiler:
                 if isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
                     if node.func.attr in ("isnan", "isinf", "isfinite"):
                         return "Bool"
-                    if node.func.attr == "trunc":
+                    if node.func.attr in ("trunc", "isqrt", "factorial", "gcd", "lcm"):
                         return "Int"
+                    if node.func.attr == "prod" and node.args:
+                        a0 = node.args[0]
+                        if isinstance(a0, ast.GeneratorExp):
+                            et = self._with_comp_type_bindings(a0.generators, lambda: self._infer_expr_mojo_type(a0.elt))
+                        else:
+                            et = self._iter_elem_mojo_type(a0, self._infer_expr_mojo_type(a0))
+                        st = None
+                        for kw in node.keywords:
+                            if kw.arg == "start":
+                                st = self._infer_expr_mojo_type(kw.value)
+                        return "Float64" if "Float64" in (et, st) else "Int"
                     return "Float64"
                 if node.func.attr in ("union", "intersection", "difference", "symmetric_difference"):
                     rt_s = self._infer_expr_mojo_type(node.func.value)
@@ -13857,14 +13958,17 @@ def _fc_mx_{func_def.name}(
             init_b = "False" if kind == "any" else "True"
             self._pre_stmt_lines.append(f"{ind}var {res_v}: Bool = {init_b}")
             self.var_types[res_v] = "Bool"
-        elif kind == "sum":
+        elif kind in ("sum", "prod"):
             sum_t = acc_type or "Int"
             if start_arg is not None:
                 s_code = self.visit_expr(start_arg)
                 s_mt = self._infer_expr_mojo_type(start_arg)
                 s_code = self._coerce_typed_val(s_code, s_mt, sum_t)
             else:
-                s_code = "0.0" if sum_t == "Float64" else "0"
+                if kind == "prod":
+                    s_code = "1.0" if sum_t == "Float64" else "1"
+                else:
+                    s_code = "0.0" if sum_t == "Float64" else "0"
             self._pre_stmt_lines.append(f"{ind}var {res_v}: {sum_t} = {s_code}")
             self.var_types[res_v] = sum_t
             if self.active_ptr_lens and len(generators) == 1:
@@ -13918,12 +14022,13 @@ def _fc_mx_{func_def.name}(
                     self._pre_stmt_lines.append(f"{ind}var {sum_np_hit_v}: Bool = {_init_hit}")
                     self.var_types[sum_np_hit_v] = "Bool"
                     self.ptr_np_call_exprs[id(call_node)] = sum_np_hit_v
-            if sum_t == "Float64":
+            if kind == "sum" and sum_t == "Float64":
                 sum_comp_v = self._next_tmp("_sum_c")
                 self._pre_stmt_lines.append(f"{ind}var {sum_comp_v}: Float64 = -0.0")
                 self.var_types[sum_comp_v] = "Float64"
             if (
-                sum_t in ("Float64", "Int")
+                kind == "sum"
+                and sum_t in ("Float64", "Int")
                 and self.active_ptr_lens
                 and not self.dp_stack_mode
                 and not self._comp_var_map
@@ -14198,13 +14303,17 @@ def _fc_mx_{func_def.name}(
                         if broke_v is not None:
                             self._pre_stmt_lines.append(f"{cur_ind}    {broke_v} = True")
                         self._pre_stmt_lines.append(f"{cur_ind}    break")
-                    elif kind == "sum":
+                    elif kind in ("sum", "prod"):
                         elt_mt = self._infer_expr_mojo_type(elt_node)
                         sum_t = acc_type or "Int"
+                        if kind == "prod" and elt_mt not in ("Int", "Float64", "Bool"):
+                            raise ASTTranspileError(f"Unsupported element type '{elt_mt}' for math.prod()")
                         val_add = self._coerce_typed_val(elt_code, elt_mt, sum_t)
                         if sum_np_hit_v and sum_np_hit_expr:
                             self._pre_stmt_lines.append(f"{cur_ind}{sum_np_hit_v} = {sum_np_hit_v} or ({sum_np_hit_expr})")
-                        if sum_comp_v:
+                        if kind == "prod":
+                            self._pre_stmt_lines.append(f"{cur_ind}{res_v} = _checked_mul({res_v}, {val_add})")
+                        elif sum_comp_v:
                             if sum_np_cond:
                                 self._pre_stmt_lines.append(f"{cur_ind}if {sum_np_cond}:")
                                 self._pre_stmt_lines.append(f"{cur_ind}    {res_v} = _checked_add({res_v}, {val_add})")
@@ -16833,7 +16942,15 @@ def _fc_mx_{func_def.name}(
             )
             var_name = next(iter(orig_names)) if len(orig_names) == 1 else ""
             licm_cands = self._collect_float_licm(node.body, body_mutated | orig_names)
-            lines = [*hoist_decls, *setup_l]
+            _for_else_brk: Optional[str] = None
+            _for_else_decl: List[str] = []
+            if node.orelse:
+                if strict_info is not None:
+                    _for_else_brk = strict_info[0]
+                else:
+                    _for_else_brk = self._next_tmp("_lbrk")
+                    _for_else_decl.append(f"{self.indent()}var {_for_else_brk}: Bool = False")
+            lines = [*hoist_decls, *_for_else_decl, *setup_l]
             prev_licm = dict(self.licm_expr_map)
             for l_node, l_dk in licm_cands:
                 l_val = self.visit_expr(l_node)
@@ -16863,7 +16980,8 @@ def _fc_mx_{func_def.name}(
                 )
             ):
                 self._dp_init_ivar = var_name
-            self._loop_broke_vars.append(strict_info[0] if strict_info is not None else None)
+            _f_brk_slot = _for_else_brk if _for_else_brk is not None else (strict_info[0] if strict_info is not None else None)
+            self._loop_broke_vars.append(_f_brk_slot)
             try:
                 lines.extend(self._emit_stmt_block(node.body))
             finally:
@@ -16881,10 +16999,25 @@ def _fc_mx_{func_def.name}(
             self._invalidate_bounds(body_mutated | orig_names)
             if strict_info is not None:
                 lines.extend(strict_info[1])
+            if node.orelse and _for_else_brk is not None:
+                lines.append(f"{self.indent()}if not {_for_else_brk}:")
+                self.indent_level += 1
+                self.scopes.append(set())
+                try:
+                    lines.extend(self._emit_stmt_block(node.orelse))
+                finally:
+                    self._pop_block_scope()
+                    self.indent_level -= 1
+                _for_orelse_mut = _opt_analysis.collect_assigned_names(ast.Module(body=node.orelse, type_ignores=[]))
+                self._invalidate_bounds(_for_orelse_mut)
             return "\n".join(lines)
 
         elif isinstance(node, ast.While):
             hoist_w_decls: List[str] = []
+            _w_else_brk: Optional[str] = None
+            if node.orelse:
+                _w_else_brk = self._next_tmp("_lbrk")
+                hoist_w_decls.append(f"{self.indent()}var {_w_else_brk}: Bool = False")
             for _svl in self.hoisted_strview_lists.get(id(node), ()):
                 if _svl not in self.var_types:
                     self.scopes[-1].add(_svl)
@@ -16979,7 +17112,7 @@ def _fc_mx_{func_def.name}(
                     lines.append(f"{self.indent()}if not ({last_code}):")
                     lines.append(f"{self.indent()}    break")
                     self._add_cond_bounds(last_conj, self.bound_facts, self.var_min_val)
-                    self._loop_broke_vars.append(None)
+                    self._loop_broke_vars.append(_w_else_brk)
                     try:
                         for s in node.body:
                             lines.append(self.visit_stmt(s))
@@ -16990,6 +17123,16 @@ def _fc_mx_{func_def.name}(
                     self.licm_expr_map = prev_licm
                     self._restore_bounds(snap)
                     self._invalidate_bounds(body_mutated)
+                    if node.orelse and _w_else_brk is not None:
+                        lines.append(f"{self.indent()}if not {_w_else_brk}:")
+                        self.indent_level += 1
+                        self.scopes.append(set())
+                        try:
+                            lines.extend(self._emit_stmt_block(node.orelse))
+                        finally:
+                            self._pop_block_scope()
+                            self.indent_level -= 1
+                        self._invalidate_bounds(_opt_analysis.collect_assigned_names(ast.Module(body=node.orelse, type_ignores=[])))
                     return "\n".join(lines)
 
             lines = [*hoist_w_decls, *pre_licm_lines]
@@ -17002,7 +17145,7 @@ def _fc_mx_{func_def.name}(
                 lines.append(f"{self.indent()}if not ({test_code}):")
                 lines.append(f"{self.indent()}    break")
                 self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
-                self._loop_broke_vars.append(None)
+                self._loop_broke_vars.append(_w_else_brk)
                 try:
                     lines.extend(self._emit_stmt_block(node.body))
                 finally:
@@ -17012,6 +17155,16 @@ def _fc_mx_{func_def.name}(
                 self.licm_expr_map = prev_licm
                 self._restore_bounds(snap)
                 self._invalidate_bounds(body_mutated)
+                if node.orelse and _w_else_brk is not None:
+                    lines.append(f"{self.indent()}if not {_w_else_brk}:")
+                    self.indent_level += 1
+                    self.scopes.append(set())
+                    try:
+                        lines.extend(self._emit_stmt_block(node.orelse))
+                    finally:
+                        self._pop_block_scope()
+                        self.indent_level -= 1
+                    self._invalidate_bounds(_opt_analysis.collect_assigned_names(ast.Module(body=node.orelse, type_ignores=[])))
                 return "\n".join(lines)
             bs_simd = (
                 self.byte_stream_plan.get("simd_loops", {}).get(id(node))
@@ -17194,7 +17347,7 @@ def _fc_mx_{func_def.name}(
                     self.scopes.append(set())
                     self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
                     self.pinned_unicode_kinds[unswitch_uvar] = k_val if k_val is not None else 0
-                    self._loop_broke_vars.append(None)
+                    self._loop_broke_vars.append(_w_else_brk)
                     try:
                         for s in node.body:
                             lines.append(self.visit_stmt(s))
@@ -17209,6 +17362,16 @@ def _fc_mx_{func_def.name}(
                 self.licm_expr_map = prev_licm
                 self._restore_bounds(snap)
                 self._invalidate_bounds(body_mutated)
+                if node.orelse and _w_else_brk is not None:
+                    lines.append(f"{self.indent()}if not {_w_else_brk}:")
+                    self.indent_level += 1
+                    self.scopes.append(set())
+                    try:
+                        lines.extend(self._emit_stmt_block(node.orelse))
+                    finally:
+                        self._pop_block_scope()
+                        self.indent_level -= 1
+                    self._invalidate_bounds(_opt_analysis.collect_assigned_names(ast.Module(body=node.orelse, type_ignores=[])))
                 return "\n".join(lines)
 
             lines.append(f"{self.indent()}while {test_code}:")
@@ -17326,7 +17489,7 @@ def _fc_mx_{func_def.name}(
                 ])
             w_digs = {v for v in (self.byte_ord_vars | self.unicode_ord_vars) if v not in self.guarded_ascii_digits and _opt_analysis._cond_guards_ascii_digit(node.test, v)}
             self.guarded_ascii_digits |= w_digs
-            self._loop_broke_vars.append(None)
+            self._loop_broke_vars.append(_w_else_brk)
             try:
                 lines.extend(self._emit_stmt_block(node.body))
             finally:
@@ -17337,6 +17500,16 @@ def _fc_mx_{func_def.name}(
             self.licm_expr_map = prev_licm
             self._restore_bounds(snap)
             self._invalidate_bounds(body_mutated)
+            if node.orelse and _w_else_brk is not None:
+                lines.append(f"{self.indent()}if not {_w_else_brk}:")
+                self.indent_level += 1
+                self.scopes.append(set())
+                try:
+                    lines.extend(self._emit_stmt_block(node.orelse))
+                finally:
+                    self._pop_block_scope()
+                    self.indent_level -= 1
+                self._invalidate_bounds(_opt_analysis.collect_assigned_names(ast.Module(body=node.orelse, type_ignores=[])))
             return "\n".join(lines)
 
         elif isinstance(node, ast.Pass):
@@ -20226,6 +20399,49 @@ def _fc_mx_{func_def.name}(
                     if not _return_origin.native_math_call(node):
                         return "_unqualified_math()"
                     fn_name = node.func.attr
+                    if fn_name == "prod":
+                        arg0 = node.args[0]
+                        start_arg = node.keywords[0].value if node.keywords else None
+                        if start_arg is not None:
+                            st_t = self._infer_expr_mojo_type(start_arg)
+                            if st_t not in ("Int", "Float64", "Bool"):
+                                if self._in_restricted_fn or bool(self._cur_func_def and self.return_origins.get(self._cur_func_def.name) and self.return_origins[self._cur_func_def.name].reason):
+                                    return "_unqualified_math()"
+                                raise ASTTranspileError("Unsupported start type for math.prod()")
+                        prod_t = self._infer_expr_mojo_type(node) or "Int"
+                        if isinstance(arg0, ast.GeneratorExp):
+                            return self._emit_iter_lowered("prod", arg0.generators, arg0.elt, start_arg=start_arg, acc_type=prod_t, call_node=node)
+                        v_el = self._next_tmp("_prod_el")
+                        comp = ast.comprehension(target=ast.Name(id=v_el, ctx=ast.Store()), iter=arg0, ifs=[], is_async=0)
+                        return self._emit_iter_lowered("prod", [comp], ast.Name(id=v_el, ctx=ast.Load()), start_arg=start_arg, acc_type=prod_t, call_node=node)
+                    if fn_name in ("isqrt", "factorial"):
+                        a0 = node.args[0]
+                        at = self._infer_expr_mojo_type(a0)
+                        if at not in ("Int", "Bool"):
+                            if self._in_restricted_fn or bool(self._cur_func_def and self.return_origins.get(self._cur_func_def.name) and self.return_origins[self._cur_func_def.name].reason):
+                                return "_unqualified_math()"
+                            raise ASTTranspileError(f"math.{fn_name}() requires integer argument")
+                        vc = self.visit_expr(a0)
+                        vi = f"(1 if {vc} else 0)" if at == "Bool" else vc
+                        return f"_checked_math_{fn_name}({vi})"
+                    if fn_name in ("gcd", "lcm"):
+                        if not node.args:
+                            return "0" if fn_name == "gcd" else "1"
+                        i_args: List[str] = []
+                        for a in node.args:
+                            at = self._infer_expr_mojo_type(a)
+                            if at not in ("Int", "Bool"):
+                                if self._in_restricted_fn or bool(self._cur_func_def and self.return_origins.get(self._cur_func_def.name) and self.return_origins[self._cur_func_def.name].reason):
+                                    return "_unqualified_math()"
+                                raise ASTTranspileError(f"math.{fn_name}() requires integer arguments")
+                            vc = self.visit_expr(a)
+                            i_args.append(f"(1 if {vc} else 0)" if at == "Bool" else vc)
+                        if len(i_args) == 1:
+                            return f"_checked_math_gcd2({i_args[0]}, 0)"
+                        acc_c = i_args[0]
+                        for nxt_c in i_args[1:]:
+                            acc_c = f"_checked_math_{fn_name}2({acc_c}, {nxt_c})"
+                        return acc_c
                     if fn_name == "trunc":
                         args = [self.visit_expr(a) for a in node.args]
                     else:
@@ -20555,8 +20771,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
             if arg.annotation and parse_type_annotation(arg.annotation)[2] is not None:
                 if not _borrowed_list_is_read_only(node, arg.arg):
                     restricted.add(node.name)
-        if any(isinstance(item, (ast.For, ast.While)) and item.orelse for item in _opt_analysis.fast_walk(node)):
-            restricted.add(node.name)
+
     while callers := {name for name, targets in calls.items() if targets & restricted} - restricted:
         restricted.update(callers)
 

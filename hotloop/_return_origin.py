@@ -14,15 +14,24 @@ NATIVE_MATH_ARITIES = {
     "radians": 1, "degrees": 1, "fmod": 2,
     "atan2": 2, "hypot": 2, "copysign": 2, "isnan": 1, "isinf": 1, "isfinite": 1,
     "trunc": 1, "fabs": 1,
+    "isqrt": 1, "factorial": 1,
 }
 NATIVE_MATH_CONSTANTS = frozenset({"pi", "e", "tau", "inf", "nan"})
 
 def native_math_call(node):
-    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name) and node.func.value.id == "math"
-            and node.func.attr in NATIVE_MATH_ARITIES
-            and len(node.args) == NATIVE_MATH_ARITIES[node.func.attr]
-            and not node.keywords)
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name) and node.func.value.id == "math"):
+        return False
+    attr = node.func.attr
+    if attr in NATIVE_MATH_ARITIES:
+        return len(node.args) == NATIVE_MATH_ARITIES[attr] and not node.keywords
+    if attr in ("gcd", "lcm"):
+        return not node.keywords
+    if attr == "prod":
+        return len(node.args) == 1 and (
+            not node.keywords or (len(node.keywords) == 1 and node.keywords[0].arg == "start")
+        )
+    return False
 
 
 def _extract_target_names(target):
@@ -113,8 +122,6 @@ def is_slice_list_str_eligible(fn):
 
     sliced_params = set()
     for node in fn_nodes:
-        if isinstance(node, (ast.For, ast.While)) and node.orelse:
-            return None
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name) and node.func.id == "print":
                 return None
@@ -529,10 +536,6 @@ class ReturnOrigin:
                     cont |= t_cont | f_cont
                     continue
                 if isinstance(stmt, (ast.For, ast.While)):
-                    if isinstance(stmt, ast.For) and stmt.orelse:
-                        raise ValueError("loop orelse")
-                    if isinstance(stmt, ast.While) and stmt.orelse:
-                        raise ValueError("loop orelse")
                     head = set(cur)
                     all_brk = set()
                     t_names = _targets(stmt.target) if isinstance(stmt, ast.For) else []
@@ -551,10 +554,14 @@ class ReturnOrigin:
                         head = next_head
                     else:
                         raise ValueError("loop did not converge")
-                    if isinstance(stmt, ast.While):
-                        cur = filter_states(head, stmt.test, False) | all_brk
+                    normal_exit = filter_states(head, stmt.test, False) if isinstance(stmt, ast.While) else head
+                    if stmt.orelse:
+                        e_ft, e_brk, e_cont = exec_stmts(stmt.orelse, normal_exit) if normal_exit else (set(), set(), set())
+                        cur = e_ft | all_brk
+                        brk |= e_brk
+                        cont |= e_cont
                     else:
-                        cur = head | all_brk
+                        cur = normal_exit | all_brk
                     continue
                 raise ValueError(f"unsupported stmt {type(stmt).__name__}")
             return cur, brk, cont
@@ -863,8 +870,24 @@ class ReturnOrigin:
             return "bool"
         if isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute):
             if isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
-                if node.func.attr == "trunc":
+                if node.func.attr in ("trunc", "isqrt", "factorial", "gcd", "lcm"):
                     return "int"
+                if node.func.attr == "prod":
+                    pts = []
+                    if node.args:
+                        a0 = node.args[0]
+                        if isinstance(a0, ast.GeneratorExp):
+                            pts.append(self.expression_type(a0.elt))
+                        else:
+                            it_t = self.expression_type(a0)
+                            if it_t and it_t.startswith("list[") and it_t.endswith("]"):
+                                pts.append(it_t[5:-1])
+                            else:
+                                pts.append("int")
+                    for kw in node.keywords:
+                        if kw.arg == "start":
+                            pts.append(self.expression_type(kw.value))
+                    return "float" if "float" in pts else "int"
                 if node.func.attr in ("isnan", "isinf", "isfinite"):
                     return "bool"
                 return "float"
@@ -1288,9 +1311,16 @@ class ReturnOrigin:
             if isinstance(call,ast.Call) and isinstance(call.func,ast.Name) and call.func.id=="print":
                 return "Python stream effects require Python execution"
             if (isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute)
-                    and isinstance(call.func.value, ast.Name) and call.func.value.id == "math"
-                    and not native_math_call(call)):
-                return "unqualified math operation or signature requires Python"
+                    and isinstance(call.func.value, ast.Name) and call.func.value.id == "math"):
+                if not native_math_call(call):
+                    return "unqualified math operation or signature requires Python"
+                if call.func.attr in ("isqrt", "factorial", "gcd", "lcm"):
+                    if any(self.expression_type(a) not in ("int", "bool") for a in call.args):
+                        return "unqualified math operation or signature requires Python"
+                elif call.func.attr == "prod":
+                    for kw in call.keywords:
+                        if self.expression_type(kw.value) not in ("int", "float", "bool"):
+                            return "unqualified math operation or signature requires Python"
             if (isinstance(call,ast.Call) and isinstance(call.func,ast.Attribute)
                     and call.func.attr in {"startswith","endswith"}
                     and (len(call.args)>1 or call.keywords)):
