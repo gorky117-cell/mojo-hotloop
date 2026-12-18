@@ -1595,6 +1595,51 @@ def _checked_math_factorial(n: Int) raises -> Int:
     return acc
 
 @always_inline
+def _checked_math_comb(n: Int, k: Int) raises -> Int:
+    if n < 0:
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: n must be a non-negative integer")
+    if k < 0:
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: k must be a non-negative integer")
+    if k > n:
+        return 0
+    var r = k if k <= (n - k) else (n - k)
+    if r == 0:
+        return 1
+    var acc: Int128 = 1
+    for i in range(1, r + 1):
+        var num = Int128(n - r + i)
+        var den = Int128(i)
+        var ga = num
+        var gb = den
+        while gb != 0:
+            var t = ga % gb
+            ga = gb
+            gb = t
+        num //= ga
+        den //= ga
+        acc //= den
+        if acc > (Int128(9223372036854775807) // num):
+            return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: comb() exceeds int64 range")
+        acc *= num
+    return Int(acc)
+
+@always_inline
+def _checked_math_perm(n: Int, k: Int) raises -> Int:
+    if n < 0:
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: n must be a non-negative integer")
+    if k < 0:
+        return _raise_int_err("HOTLOOP_VALUE_ERROR: k must be a non-negative integer")
+    if k > n:
+        return 0
+    var acc: Int128 = 1
+    for i in range(k):
+        var f = Int128(n - i)
+        if acc > (Int128(9223372036854775807) // f):
+            return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: perm() exceeds int64 range")
+        acc *= f
+    return Int(acc)
+
+@always_inline
 def _checked_u64_abs_i64(a: Int) -> UInt64:
     if a >= 0:
         return UInt64(a)
@@ -5166,6 +5211,29 @@ def _utf8_ascii_pred(s: StringSlice, kind: Int) raises -> Bool:
                 has_lower = True
         _ = s
         return has_lower
+    elif kind == 7:
+        var has_cased: Bool = False
+        var prev_cased: Bool = False
+        for k in range(s_blen):
+            var b = Int(s_ptr[unsafe_offset=k])
+            var is_up = b >= 65 and b <= 90
+            var is_lo = b >= 97 and b <= 122
+            if is_up:
+                if prev_cased:
+                    _ = s
+                    return False
+                has_cased = True
+                prev_cased = True
+            elif is_lo:
+                if not prev_cased:
+                    _ = s
+                    return False
+                has_cased = True
+                prev_cased = True
+            else:
+                prev_cased = False
+        _ = s
+        return has_cased
     else:
         for k in range(s_blen):
             var b = Int(s_ptr[unsafe_offset=k])
@@ -9542,7 +9610,7 @@ class MojoASTTranspiler:
                 if isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
                     if node.func.attr in ("isnan", "isinf", "isfinite"):
                         return "Bool"
-                    if node.func.attr in ("trunc", "isqrt", "factorial", "gcd", "lcm"):
+                    if node.func.attr in ("trunc", "isqrt", "factorial", "gcd", "lcm", "comb", "perm"):
                         return "Int"
                     if node.func.attr == "prod" and node.args:
                         a0 = node.args[0]
@@ -9564,7 +9632,7 @@ class MojoASTTranspiler:
                     rt_s = self._infer_expr_mojo_type(node.func.value)
                     if self._parse_set_mojo_k(rt_s) is not None:
                         return "Bool"
-                if node.func.attr in ("startswith", "endswith", "isdigit", "isdecimal", "isnumeric", "isalpha", "isalnum", "isascii", "isspace", "isupper", "islower"):
+                if node.func.attr in ("startswith", "endswith", "isdigit", "isdecimal", "isnumeric", "isalpha", "isalnum", "isascii", "isspace", "isupper", "islower", "istitle"):
                     return "Bool"
                 if node.func.attr in ("count", "index", "find", "rfind", "rindex", "bit_length", "bit_count"):
                     return "Int"
@@ -20823,7 +20891,7 @@ def _fc_mx_{func_def.name}(
                             return f"_utf8_strip_ascii_case({inner_sl}, {do_l}, {do_r}, True, {c_sl}, {to_up})"
                     s_sl = self._emit_utf8_slice_expr(node.func.value)
                     return f"_utf8_ascii_case({s_sl}, {to_up})"
-                elif node.func.attr in ("isascii", "isdigit", "isdecimal", "isnumeric", "isalpha", "isalnum", "isspace", "isupper", "islower"):
+                elif node.func.attr in ("isascii", "isdigit", "isdecimal", "isnumeric", "isalpha", "isalnum", "isspace", "isupper", "islower", "istitle"):
                     if node.keywords or node.args:
                         raise ASTTranspileError(f"str.{node.func.attr}() takes no arguments")
                     recv_t = self._infer_expr_mojo_type(node.func.value)
@@ -20840,6 +20908,7 @@ def _fc_mx_{func_def.name}(
                         "isspace": 4,
                         "isupper": 5,
                         "islower": 6,
+                        "istitle": 7,
                     }[node.func.attr]
                     return f"_utf8_ascii_pred({s_sl}, {k_id})"
                 elif node.func.attr in ("bit_length", "bit_count"):
@@ -21084,6 +21153,30 @@ def _fc_mx_{func_def.name}(
                         vc = self.visit_expr(a0)
                         vi = f"(1 if {vc} else 0)" if at == "Bool" else vc
                         return f"_checked_math_{fn_name}({vi})"
+                    if fn_name == "comb":
+                        c_args: List[str] = []
+                        for a in node.args:
+                            at = self._infer_expr_mojo_type(a)
+                            if at not in ("Int", "Bool"):
+                                if self._in_restricted_fn or bool(self._cur_func_def and self.return_origins.get(self._cur_func_def.name) and self.return_origins[self._cur_func_def.name].reason):
+                                    return "_unqualified_math()"
+                                raise ASTTranspileError("math.comb() requires integer arguments")
+                            vc = self.visit_expr(a)
+                            c_args.append(f"(1 if {vc} else 0)" if at == "Bool" else vc)
+                        return f"_checked_math_comb({c_args[0]}, {c_args[1]})"
+                    if fn_name == "perm":
+                        p_args: List[str] = []
+                        for a in node.args:
+                            at = self._infer_expr_mojo_type(a)
+                            if at not in ("Int", "Bool"):
+                                if self._in_restricted_fn or bool(self._cur_func_def and self.return_origins.get(self._cur_func_def.name) and self.return_origins[self._cur_func_def.name].reason):
+                                    return "_unqualified_math()"
+                                raise ASTTranspileError("math.perm() requires integer arguments")
+                            vc = self.visit_expr(a)
+                            p_args.append(f"(1 if {vc} else 0)" if at == "Bool" else vc)
+                        if len(p_args) == 1:
+                            return f"_checked_math_factorial({p_args[0]})"
+                        return f"_checked_math_perm({p_args[0]}, {p_args[1]})"
                     if fn_name in ("gcd", "lcm"):
                         if not node.args:
                             return "0" if fn_name == "gcd" else "1"

@@ -200,3 +200,18 @@ def fuzzy_match(q: str, cands: list[str], md: int) -> int:
     assert "sliding-window-O(N)" in by_name["sliding_peak"]["modes"]
     assert "loop-invariant-len" in by_name["scan_header"]["modes"]
     assert "myers-dp-fast-path" in by_name["fuzzy_match"]["modes"]
+
+
+def test_multi_file_parallel_build_and_why(tmp_path):
+    import hotloop as hl
+    assert hl.why is hl.explain_fallback
+    f1 = tmp_path / "m1" / "k1.py"
+    f2 = tmp_path / "m2" / "k2.py"
+    f1.parent.mkdir()
+    f2.parent.mkdir()
+    f1.write_text("from hotloop import hotloop\n@hotloop\ndef sq(n: int) -> int:\n    return n * n\n", encoding="utf-8")
+    f2.write_text("from hotloop import hotloop\n@hotloop\ndef cb(n: int) -> int:\n    return n * n * n\n", encoding="utf-8")
+    res = run_cli("build", str(f1), str(f2), "--jobs", "2", "--no-verify")
+    assert res.returncode == 0, res.stderr
+    assert (f1.parent / "fast.so").is_file()
+    assert (f2.parent / "fast.so").is_file()

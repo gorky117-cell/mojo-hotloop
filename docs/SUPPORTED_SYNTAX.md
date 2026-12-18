@@ -132,3 +132,9 @@ Functions using any of the following safely fall back to pure Python (or raise `
 - `try` / `except` / `finally`, `with` context managers, `global` / `nonlocal`, `del x` / `del` on function parameters or slices, walrus `:=`, f-strings with dynamic/unsupported format specs (e.g. `,`/`_`, `%`, width > 512, prec > 50, `!s` with `:spec`) or non-trivial `!r`/`!a` conversions, 2-arg `round(x, ndigits)`, float `divmod()`, unproven `IfExp` object/container provenance
 - Bounded `s.startswith(p, start, end)` / `s.endswith(p, start, end)` (policy-routed to Python semantics while `s[start:end].startswith/endswith(p)` executes natively), mutating/escaping writable strided / custom-subclass / foreign non-owning / unaligned / 0-stride broadcast / multi-dimensional NumPy buffers, slice assignment (`xs[1:3] = ...`), slice augmented assignment (`xs[1:3] += ...`), slice deletion (`del xs[1:3]`), empty untyped `list()` outside annotation, and self-referencing generator `xs.extend(x for x in xs)`
 - Mojo reserved/convention keywords (`fn`, `var`, `struct`, `ref`, `trait`, `comptime`, `Self`, `out`, `mut`, `owned`, `borrowed`, `inout`, `read`) as identifiers
+
+
+## Alpha.37 Additions
+- **Exact Integer Combinatorics:** `math.comb(n, k)` and `math.perm(n, k)` (`perm(n)`) with `Int128` gcd-reduced arithmetic, `ValueError` domain checks, and arbitrary-precision `HOTLOOP_INTEGER_OVERFLOW` Python fallback.
+- **ASCII String Predicate:** `str.istitle()` (ASCII fast path; non-ASCII falls back safely to Python).
+- **Generalized Compiler Passes:** Lazy loop-invariant `min(s)` / `max(s)` / `sum(s)` hoisting (`loop-invariant-reduction`), `O(N)` prefix-sum transformation (`prefix-sum-O(N)`), and parallel multi-file `hotloop build f1.py f2.py ... --jobs N`.

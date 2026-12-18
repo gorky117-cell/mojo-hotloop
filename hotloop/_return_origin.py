@@ -14,7 +14,7 @@ NATIVE_MATH_ARITIES = {
     "radians": 1, "degrees": 1, "fmod": 2,
     "atan2": 2, "hypot": 2, "copysign": 2, "isnan": 1, "isinf": 1, "isfinite": 1,
     "trunc": 1, "fabs": 1,
-    "isqrt": 1, "factorial": 1,
+    "isqrt": 1, "factorial": 1, "comb": 2,
 }
 NATIVE_MATH_CONSTANTS = frozenset({"pi", "e", "tau", "inf", "nan"})
 
@@ -27,6 +27,8 @@ def native_math_call(node):
         return len(node.args) == NATIVE_MATH_ARITIES[attr] and not node.keywords
     if attr in ("gcd", "lcm"):
         return not node.keywords
+    if attr == "perm":
+        return not node.keywords and 1 <= len(node.args) <= 2
     if attr == "prod":
         return len(node.args) == 1 and (
             not node.keywords or (len(node.keywords) == 1 and node.keywords[0].arg == "start")
@@ -870,7 +872,7 @@ class ReturnOrigin:
             return "bool"
         if isinstance(node,ast.Call) and isinstance(node.func,ast.Attribute):
             if isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
-                if node.func.attr in ("trunc", "isqrt", "factorial", "gcd", "lcm"):
+                if node.func.attr in ("trunc", "isqrt", "factorial", "gcd", "lcm", "comb", "perm"):
                     return "int"
                 if node.func.attr == "prod":
                     pts = []
@@ -1314,7 +1316,7 @@ class ReturnOrigin:
                     and isinstance(call.func.value, ast.Name) and call.func.value.id == "math"):
                 if not native_math_call(call):
                     return "unqualified math operation or signature requires Python"
-                if call.func.attr in ("isqrt", "factorial", "gcd", "lcm"):
+                if call.func.attr in ("isqrt", "factorial", "gcd", "lcm", "comb", "perm"):
                     if any(self.expression_type(a) not in ("int", "bool") for a in call.args):
                         return "unqualified math operation or signature requires Python"
                 elif call.func.attr == "prod":

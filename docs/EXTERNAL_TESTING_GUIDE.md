@@ -1,4 +1,4 @@
-# External Testing Guide — mojo-hotloop (`v0.3.0a30` public / `v0.3.0-alpha.35` engineering)
+# External Testing Guide — mojo-hotloop (`v0.3.0a30` public / `v0.3.0-alpha.37` engineering)
 
 This guide explains how to independently verify the mojo-hotloop project
 from scratch on your own machine.

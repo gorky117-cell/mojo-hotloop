@@ -1,4 +1,4 @@
-# Milestone M1 — Independent Developer Evaluation Pack (`v0.3.0-alpha.36`)
+# Milestone M1 — Independent Developer Evaluation Pack (`v0.3.0-alpha.37`)
 
 > [!IMPORTANT]
 > **Milestone Status: `M1` REMAINS INCOMPLETE.**
@@ -43,15 +43,15 @@ hotloop explain --json path/to/your_kernel.py
 - `sliding-window-O(N)` — `O(N*W) -> O(N)` integer sliding-window strength reduction
 - `loop-invariant-len` — hoisted string `len(...)` outside invariant loops
 - `myers-dp-fast-path` — bit-parallel Myers edit-distance kernel (`<= 64` chars)
+- `loop-invariant-reduction` — lazy loop-invariant `min(s)` / `max(s)` / `sum(s)` hoisting
+- `prefix-sum-O(N)` — `O(N^2) -> O(N)` integer prefix-sum strength reduction
 - `profitability-gated for small list inputs` — automatic fallback threshold for small boxed Python lists
 
 ### Step 3: Build and Verify Bundled Reference Workloads
 
 ```bash
-for ex in ar_spatial geo_distance numpy_vector ocr_matcher pdf_cleaner pii_scrubber quant_backtest rag_chunker; do
-    hotloop build "examples/${ex}/original.py"
-    python "examples/${ex}/verify.py"
-done
+# Build all 8 reference workloads in parallel (--jobs 4) and run their verification suites
+hotloop build examples/*/original.py --jobs 4
 ```
 
 ### Step 4: Evaluate Unfamiliar Kernels & Inspect Runtime Routing
@@ -88,3 +88,13 @@ Independent evaluators should record and report (see [TROUBLESHOOTING.md](TROUBL
 2. `hotloop explain` output on at least one custom unfamiliar Python workload.
 3. Exact output from `examples/*/verify.py` (or `--no-mojo` Python fallback parity).
 4. Any unexpected `HotloopFallbackWarning`, `ASTTranspileError`, performance surprise, or unclear error message.
+
+---
+
+## 4. Technical Differentiation: What Mojo Provides vs. What Hotloop Adds
+
+| Layer | Provided Directly by Mojo (`Mojo 1.2.0`) | Added by `mojo-hotloop` |
+|---|---|---|
+| **Compilation & Codegen** | LLVM-backed native machine code, `SIMD`, `Dict`, `List`, explicit ownership, `--fp-mode contract=off` | Offline deterministic Python AST-to-Mojo transpilation (`@hotloop`) with zero manual Mojo authoring required for supported Python subsets |
+| **Algorithmic Optimization** | Low-level vector/pointer primitives when hand-written in Mojo | Automatic AST recognition & lowering: Myers bit-parallel edit distance (`<= 64` chars), hoisted `HashSet` membership (`in`/`not in`), `O(N)` sliding-window & prefix-sum strength reductions, lazy loop-invariant `min`/`max`/`sum` & `len` LICM |
+| **Python Interoperability & Safety** | `std.python` / C-API primitives | Sub-100ns C-extension vectorcall dispatcher (`_fast_dispatch`), zero-copy 1D contiguous & strided NumPy/buffer lease qualification, batch UTF-8/BMP/UCS-4 slice materializers, function-watcher invalidation, and automatic Python fallback (`hl.why(fn)`) on arbitrary-precision overflow, non-ASCII predicates, or unproven object provenance |
