@@ -10414,7 +10414,7 @@ class MojoASTTranspiler:
         self.red_licm_map = {}
         self.hoisted_membership_sets = {}
         _arg_names_set = {nm for nm, _, _, _ in args}
-        _imm_ck = ("imm_seq", func_def.name, getattr(func_def, "lineno", 0), getattr(func_def, "col_offset", 0), tuple(sorted(_arg_names_set)))
+        _imm_ck = ("imm_seq", id(func_def), func_def.name, getattr(func_def, "lineno", 0), getattr(func_def, "col_offset", 0), tuple(sorted(_arg_names_set)))
         if _imm_ck not in self._fn_analysis_cache:
             self._fn_analysis_cache[_imm_ck] = _opt_analysis.collect_immutable_nonaliased_seq_vars(func_def, _arg_names_set)
         self.immutable_seq_vars = set(self._fn_analysis_cache[_imm_ck][0])
@@ -10423,7 +10423,7 @@ class MojoASTTranspiler:
             self.byte_builder_var = None
             self.byte_stream_plan = None
         else:
-            _bb_ck = ("byte_builder", func_def.name, getattr(func_def, "lineno", 0), getattr(func_def, "col_offset", 0))
+            _bb_ck = ("byte_builder", id(func_def), func_def.name, getattr(func_def, "lineno", 0), getattr(func_def, "col_offset", 0))
             if _bb_ck not in self._fn_analysis_cache:
                 self._fn_analysis_cache[_bb_ck] = _opt_analysis.analyze_byte_builder_var(func_def, parse_type_annotation)
             self.byte_builder_var = self._fn_analysis_cache[_bb_ck]

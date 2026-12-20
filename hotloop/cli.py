@@ -385,11 +385,18 @@ def main():
             sys.exit(1)
 
     if args.command == "build":
-        target_files = [os.path.abspath(f) for f in args.files]
-        for tf in target_files:
+        # Normalize and deduplicate target paths while preserving order.
+        raw_targets = [os.path.abspath(f) for f in args.files]
+        target_files = []
+        _seen_real = set()
+        for tf in raw_targets:
             if not os.path.isfile(tf):
                 print(f"Error: File '{tf}' not found.")
                 sys.exit(1)
+            rp = os.path.realpath(tf)
+            if rp not in _seen_real:
+                _seen_real.add(rp)
+                target_files.append(tf)
 
         if args.backend != "mojo":
             print(f"Error: Unsupported backend '{args.backend}'")
@@ -411,10 +418,23 @@ def main():
                 print(f"    Artifact: {so_path}")
         else:
             from concurrent.futures import ThreadPoolExecutor
-            jobs = args.jobs if args.jobs > 0 else min(len(target_files), max(1, os.cpu_count() or 1), 4)
-            print(f"[*] mojo-hotloop building {len(target_files)} files with {jobs} worker(s) (engine='{args.engine}', backend='{args.backend}')")
+            # Group targets sharing the same parent directory so they build sequentially
+            # without racing on fast.mojo / fast.so / fast.hotloop_manifest.json.
+            dir_groups = {}
+            for tf in target_files:
+                dkey = os.path.dirname(os.path.realpath(tf))
+                dir_groups.setdefault(dkey, []).append(tf)
+            groups = list(dir_groups.values())
+            jobs = args.jobs if args.jobs > 0 else min(len(groups), max(1, os.cpu_count() or 1), 4)
+            print(f"[*] mojo-hotloop building {len(target_files)} files across {len(groups)} dir(s) with {jobs} worker(s) (engine='{args.engine}', backend='{args.backend}')")
+
+            def _build_group(grp):
+                return [_build_one(tf) for tf in grp]
+
             with ThreadPoolExecutor(max_workers=jobs) as pool:
-                build_results = list(pool.map(_build_one, target_files))
+                grouped_results = list(pool.map(_build_group, groups))
+            by_file = {tf: res for grp in grouped_results for tf, res in grp}
+            build_results = [(tf, by_file[tf]) for tf in target_files]
             failed = False
             for target_file, (ok, msg, so_path) in build_results:
                 if not ok:

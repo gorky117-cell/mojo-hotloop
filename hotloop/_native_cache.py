@@ -168,6 +168,86 @@ def _toolchain_files(launcher, env):
     return sorted({str(file.resolve()) for file in files})
 
 
+def _tc_cache_path():
+    from pathlib import Path
+    if os.environ.get("HOTLOOP_NO_TC_CACHE", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    override = os.environ.get("HOTLOOP_TC_CACHE_PATH", "").strip()
+    if override:
+        return Path(override).expanduser().absolute()
+    return Path.home() / ".cache" / "mojo-hotloop" / "toolchain_stamps_v1.json"
+
+
+def _load_tc_cache():
+    import json
+    cache_file = _tc_cache_path()
+    if cache_file is None:
+        return None, {"schema": 1, "files": {}, "versions": {}}
+    try:
+        root = cache_file.parent
+        if not root.exists():
+            return cache_file, {"schema": 1, "files": {}, "versions": {}}
+        verify_cache_directory(root)
+        if not cache_file.exists():
+            return cache_file, {"schema": 1, "files": {}, "versions": {}}
+        verify_cache_file(cache_file)
+        st = cache_file.lstat()
+        if st.st_uid != os.geteuid() or (st.st_mode & 0o077):
+            return None, {"schema": 1, "files": {}, "versions": {}}
+        data = json.loads(cache_file.read_text(encoding="utf-8"))
+        if (
+            not isinstance(data, dict)
+            or data.get("schema") != 1
+            or not isinstance(data.get("files"), dict)
+            or not isinstance(data.get("versions"), dict)
+        ):
+            return cache_file, {"schema": 1, "files": {}, "versions": {}}
+        return cache_file, data
+    except (OSError, ValueError, TypeError):
+        return None, {"schema": 1, "files": {}, "versions": {}}
+
+
+def _save_tc_cache(cache_file, data):
+    import json
+    import tempfile
+    if cache_file is None:
+        return
+    try:
+        root = cache_file.parent
+        root.mkdir(parents=True, mode=0o700, exist_ok=True)
+        verify_cache_directory(root)
+        if root.lstat().st_uid == os.geteuid() and (root.lstat().st_mode & 0o077):
+            os.chmod(root, 0o700)
+        # Bound cache size deterministically
+        if len(data["files"]) > 512:
+            data["files"] = dict(list(data["files"].items())[-256:])
+        if len(data["versions"]) > 64:
+            data["versions"] = dict(list(data["versions"].items())[-32:])
+        payload = json.dumps(data, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        fd, tmp = tempfile.mkstemp(dir=root, prefix=".tc-stamps-")
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(payload)
+            os.replace(tmp, cache_file)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+    except (OSError, ValueError, TypeError):
+        pass
+
+
+def _strict_file_stamp(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode, st.st_uid]
+
+
 @lru_cache(maxsize=256)
 def _stamped_hash(path, stamp):
     digest = file_hash(path) if stamp is not None else None
@@ -175,10 +255,37 @@ def _stamped_hash(path, stamp):
 
 
 def toolchain_fingerprint(launcher, env):
+    import time
     files = _toolchain_files(launcher, env)
-    contents = {path: _stamped_hash(path, file_stamp(path)) for path in files}
-    if any(digest is None for digest in contents.values()):
-        raise ValueError("Could not verify the selected Mojo toolchain files")
+    cache_file, cache_data = _load_tc_cache()
+    cached_files = cache_data["files"]
+    now_ns = time.time_ns()
+    dirty = False
+    contents = {}
+    for path in files:
+        s_stamp = _strict_file_stamp(path)
+        if s_stamp is None:
+            raise ValueError("Could not verify the selected Mojo toolchain files")
+        # Racy-timestamp guard: never trust cached digest for files touched in the last 2s.
+        racy = (now_ns - max(s_stamp[3], s_stamp[4])) < 2_000_000_000
+        entry = cached_files.get(path) if (cache_file is not None and not racy) else None
+        if (
+            isinstance(entry, dict)
+            and entry.get("stamp") == s_stamp
+            and isinstance(entry.get("sha256"), str)
+            and len(entry["sha256"]) == 64
+        ):
+            digest = entry["sha256"]
+        else:
+            digest = _stamped_hash(path, file_stamp(path))
+            if digest is None:
+                raise ValueError("Could not verify the selected Mojo toolchain files")
+            if cache_file is not None and not racy and _strict_file_stamp(path) == s_stamp:
+                cached_files[path] = {"stamp": s_stamp, "sha256": digest}
+                dirty = True
+        contents[path] = digest
+    if dirty:
+        _save_tc_cache(cache_file, cache_data)
     return _json_hash(contents)
 
 
@@ -199,6 +306,12 @@ def compilation_settings(env):
 @lru_cache(maxsize=16)
 def _version(launcher, fingerprint, settings, env):
     import subprocess
+    cache_file, cache_data = _load_tc_cache()
+    vkey = _json_hash([launcher, fingerprint, settings, env])
+    if cache_file is not None:
+        cached_v = cache_data["versions"].get(vkey)
+        if isinstance(cached_v, str) and cached_v:
+            return cached_v
     try:
         probe = subprocess.run(
             [launcher, "--version"], check=True, capture_output=True, text=True,
@@ -206,7 +319,11 @@ def _version(launcher, fingerprint, settings, env):
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    return probe.stdout.strip() or None
+    ver = probe.stdout.strip() or None
+    if ver and cache_file is not None:
+        cache_data["versions"][vkey] = ver
+        _save_tc_cache(cache_file, cache_data)
+    return ver
 
 
 def build_context(launcher, env):
