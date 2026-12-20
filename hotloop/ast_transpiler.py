@@ -1605,22 +1605,27 @@ def _checked_math_comb(n: Int, k: Int) raises -> Int:
     var r = k if k <= (n - k) else (n - k)
     if r == 0:
         return 1
-    var acc: Int128 = 1
-    for i in range(1, r + 1):
-        var num = Int128(n - r + i)
-        var den = Int128(i)
-        var ga = num
-        var gb = den
+    var acc: UInt64 = 1
+    var base: UInt64 = UInt64(n - r)
+    var i: UInt64 = 1
+    var ur: UInt64 = UInt64(r)
+    while i <= ur:
+        var num: UInt64 = base + i
+        var den: UInt64 = i
+        var ga: UInt64 = num
+        var gb: UInt64 = den
         while gb != 0:
-            var t = ga % gb
+            var t: UInt64 = ga % gb
             ga = gb
             gb = t
         num //= ga
         den //= ga
         acc //= den
-        if acc > (Int128(9223372036854775807) // num):
+        var prod: UInt128 = UInt128(acc) * UInt128(num)
+        if prod > UInt128(9223372036854775807):
             return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: comb() exceeds int64 range")
-        acc *= num
+        acc = UInt64(prod)
+        i += 1
     return Int(acc)
 
 @always_inline
@@ -1631,12 +1636,15 @@ def _checked_math_perm(n: Int, k: Int) raises -> Int:
         return _raise_int_err("HOTLOOP_VALUE_ERROR: k must be a non-negative integer")
     if k > n:
         return 0
-    var acc: Int128 = 1
-    for i in range(k):
-        var f = Int128(n - i)
-        if acc > (Int128(9223372036854775807) // f):
+    var acc: UInt64 = 1
+    var i: Int = 0
+    while i < k:
+        var f: UInt64 = UInt64(n - i)
+        var prod: UInt128 = UInt128(acc) * UInt128(f)
+        if prod > UInt128(9223372036854775807):
             return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: perm() exceeds int64 range")
-        acc *= f
+        acc = UInt64(prod)
+        i += 1
     return Int(acc)
 
 @always_inline
@@ -8030,6 +8038,7 @@ class MojoASTTranspiler:
         self.licm_expr_map: Dict[str, str] = {}
         self.len_licm_map: Dict[str, str] = {}
         self.red_licm_map: Dict[Tuple[str, str], Tuple[str, str, str, str]] = {}
+        self.strq_licm_map: Dict[Tuple[str, str, str], Tuple[str, str]] = {}
         self.immutable_seq_vars: Set[str] = set()
         self.hoisted_membership_sets: Dict[str, Tuple[str, str, str, str]] = {}
         self._ptr_uses_vmath: bool = False
@@ -10412,6 +10421,7 @@ class MojoASTTranspiler:
         self.licm_expr_map = {}
         self.len_licm_map = {}
         self.red_licm_map = {}
+        self.strq_licm_map = {}
         self.hoisted_membership_sets = {}
         _arg_names_set = {nm for nm, _, _, _ in args}
         _imm_ck = ("imm_seq", id(func_def), func_def.name, getattr(func_def, "lineno", 0), getattr(func_def, "col_offset", 0), tuple(sorted(_arg_names_set)))
@@ -10792,6 +10802,7 @@ class MojoASTTranspiler:
                 self.licm_expr_map = {}
                 self.len_licm_map = {}
                 self.red_licm_map = {}
+                self.strq_licm_map = {}
                 self.hoisted_membership_sets = {}
                 self.dp_stack_size = stack_sz
                 self.dp_ascii_ptrs = {p: f"_dp_aptr_{p}_{stack_sz}" for p in dp_ascii_params} if use_ascii else {}
@@ -13487,6 +13498,20 @@ def _fc_mx_{func_def.name}(
                 f"(1 if ({self.visit_expr(a)}) else 0)" if self._infer_expr_mojo_type(a) == "Bool" else self.visit_expr(a)
                 for a in iter_node.args
             ]
+            if len(range_args) == 3:
+                _s2 = iter_node.args[2]
+                _s2_const = (
+                    _s2.value if isinstance(_s2, ast.Constant) and isinstance(_s2.value, int) and not isinstance(_s2.value, bool)
+                    else (-_s2.operand.value if isinstance(_s2, ast.UnaryOp) and isinstance(_s2.op, ast.USub) and isinstance(_s2.operand, ast.Constant) and isinstance(_s2.operand.value, int) and not isinstance(_s2.operand.value, bool) else None)
+                )
+                if _s2_const == 0:
+                    setup_lines.append(f'{ind}_ = _raise_int_err("HOTLOOP_VALUE_ERROR: range() arg 3 must not be zero")')
+                elif _s2_const is None:
+                    _r_step_t = self._next_tmp("_rstp")
+                    setup_lines.append(f"{ind}var {_r_step_t}: Int = {range_args[2]}")
+                    setup_lines.append(f"{ind}if {_r_step_t} == 0:")
+                    setup_lines.append(f'{ind}    _ = _raise_int_err("HOTLOOP_VALUE_ERROR: range() arg 3 must not be zero")')
+                    range_args[2] = _r_step_t
             header_line = f"{ind}for {t_bind} in range({', '.join(range_args)}):"
             bound_types.append((t_bind, "Int"))
             self._apply_range_bounds(t_bind, iter_node.args, t_orig not in body_mutated)
@@ -17313,6 +17338,80 @@ def _fc_mx_{func_def.name}(
                     _int_seq_avail,
                 )
             )
+            _declared_in_scope = set()
+            for _sc in self.scopes:
+                _declared_in_scope |= _sc
+            _ar_plan = (
+                None
+                if (_sw_plan is not None or _pf_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                else _opt_analysis.analyze_arith_range_sum(
+                    node,
+                    self.pure_int_vars,
+                    _declared_in_scope,
+                )
+            )
+            if _ar_plan is not None and not node.orelse and not hoist_decls:
+                _ar_st_c = self.visit_expr(_ar_plan["start_expr"])
+                _ar_sp_c = self.visit_expr(_ar_plan["stop_expr"])
+                _ar_step_c = self.visit_expr(_ar_plan["step_expr"])
+                _ar_acc_n = _ar_plan["acc_var"]
+                _ar_st_t = self._next_tmp("_ar_st")
+                _ar_sp_t = self._next_tmp("_ar_sp")
+                _ar_dp_t = self._next_tmp("_ar_dp")
+                _ar_cnt_t = self._next_tmp("_ar_cnt")
+                _ar_last_t = self._next_tmp("_ar_last")
+                _ar_s2_t = self._next_tmp("_ar_s2")
+                _ar_sum_t = self._next_tmp("_ar_sum")
+                _ar_tot_t = self._next_tmp("_ar_tot")
+                _ind_ar = self.indent()
+                _ar_lines = [
+                    f"{_ind_ar}var {_ar_st_t}: Int = {_ar_st_c}",
+                    f"{_ind_ar}var {_ar_sp_t}: Int = {_ar_sp_c}",
+                    f"{_ind_ar}var {_ar_dp_t}: Int = {_ar_step_c}",
+                    f"{_ind_ar}if {_ar_dp_t} != 0:",
+                    f"{_ind_ar}    var {_ar_cnt_t}: Int128 = 0",
+                    f"{_ind_ar}    if {_ar_dp_t} > 0:",
+                    f"{_ind_ar}        if {_ar_st_t} < {_ar_sp_t}:",
+                    f"{_ind_ar}            {_ar_cnt_t} = ((Int128({_ar_sp_t}) - Int128({_ar_st_t}) - 1) // Int128({_ar_dp_t})) + 1",
+                    f"{_ind_ar}    else:",
+                    f"{_ind_ar}        if {_ar_st_t} > {_ar_sp_t}:",
+                    f"{_ind_ar}            {_ar_cnt_t} = ((Int128({_ar_st_t}) - Int128({_ar_sp_t}) - 1) // (-Int128({_ar_dp_t}))) + 1",
+                    f"{_ind_ar}    if {_ar_cnt_t} > 0:",
+                    f"{_ind_ar}        var {_ar_last_t}: Int128 = Int128({_ar_st_t}) + (({_ar_cnt_t} - 1) * Int128({_ar_dp_t}))",
+                    f"{_ind_ar}        var {_ar_s2_t}: Int128 = Int128({_ar_st_t}) + {_ar_last_t}",
+                    f"{_ind_ar}        var {_ar_sum_t}: Int128 = (({_ar_cnt_t} >> 1) * {_ar_s2_t}) if (({_ar_cnt_t} & 1) == 0) else ({_ar_cnt_t} * ({_ar_s2_t} >> 1))",
+                    f"{_ind_ar}        var {_ar_tot_t}: Int128 = Int128({_ar_acc_n}) + {_ar_sum_t}",
+                    f"{_ind_ar}        {_ar_acc_n} = Int({_ar_tot_t})",
+                    f'{_ind_ar}        if Int128({_ar_acc_n}) != {_ar_tot_t}:',
+                    f'{_ind_ar}            _ = _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")',
+                ]
+                if self.ptr_np_tracking and _ar_acc_n in self.ptr_np_vars:
+                    _ar_lines.append(f"{_ind_ar}        {self.ptr_np_prefix}{_ar_acc_n} = False")
+                if self.origin_plan is not None and _ar_acc_n in self.origin_plan.tags:
+                    _ar_lines.append(f"{_ind_ar}        {self.origin_plan.tags[_ar_acc_n]} = -1")
+                    _ar_lines.append(f"{_ind_ar}        {self.origin_plan.slots[_ar_acc_n]} = -1")
+                _ar_lines.extend([
+                    f"{_ind_ar}else:",
+                    f'{_ind_ar}    _ = _raise_int_err("HOTLOOP_VALUE_ERROR: range() arg 3 must not be zero")',
+                ])
+                self._restore_bounds(snap)
+                self._invalidate_bounds(body_mutated | orig_names)
+                return "\n".join(_ar_lines)
+            _strq_cands = (
+                []
+                if (self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                else _opt_analysis.collect_loop_invariant_str_queries(
+                    node.body,
+                    body_mutated | orig_names,
+                    {
+                        k
+                        for k, vt in self.var_types.items()
+                        if vt in ("String", "_PyStr", "_ByteSpan", "_StrView")
+                        and k not in self.unicode_ptr_vars
+                        and k not in self.stack_reused_lists
+                    },
+                )
+            )
             _for_else_brk: Optional[str] = None
             _for_else_decl: List[str] = []
             if node.orelse:
@@ -17325,6 +17424,7 @@ def _fc_mx_{func_def.name}(
             prev_licm = dict(self.licm_expr_map)
             prev_len_licm = dict(self.len_licm_map)
             prev_red_licm = dict(self.red_licm_map)
+            prev_strq_licm = dict(self.strq_licm_map)
             prev_hsets = dict(self.hoisted_membership_sets)
             for l_node, l_dk in licm_cands:
                 l_val = self.visit_expr(l_node)
@@ -17355,6 +17455,16 @@ def _fc_mx_{func_def.name}(
                 if _r_el_t == "Int":
                     self.pure_int_vars.add(_r_val)
                 self.red_licm_map[(_r_fn, _r_seq)] = (_r_done, _r_val, _r_el_t, _r_np if self.ptr_np_tracking else "")
+            for _sq_rv, _sq_attr, _sq_lit in _strq_cands:
+                if (_sq_rv, _sq_attr, _sq_lit) in self.strq_licm_map:
+                    continue
+                _sq_done = self._next_tmp("_slicm_done")
+                _sq_val = self._next_tmp("_slicm_val")
+                lines.append(f"{self.indent()}var {_sq_done}: Bool = False")
+                lines.append(f"{self.indent()}var {_sq_val}: Int = 0")
+                self.var_types[_sq_val] = "Int"
+                self.pure_int_vars.add(_sq_val)
+                self.strq_licm_map[(_sq_rv, _sq_attr, _sq_lit)] = (_sq_done, _sq_val)
             _trip_est_c = self._estimate_for_trip_expr(node.iter, body_mutated | orig_names) if _mem_hoist_cands else None
             if _trip_est_c is not None:
                 for _mh_nm in _mem_hoist_cands:
@@ -17607,6 +17717,7 @@ def _fc_mx_{func_def.name}(
             self.licm_expr_map = prev_licm
             self.len_licm_map = prev_len_licm
             self.red_licm_map = prev_red_licm
+            self.strq_licm_map = prev_strq_licm
             self.hoisted_membership_sets = prev_hsets
             self._restore_bounds(snap)
             self._invalidate_bounds(body_mutated | orig_names)
@@ -21063,7 +21174,25 @@ def _fc_mx_{func_def.name}(
                             "rfind": "_utf8_rfind_raw",
                             "rindex": "_utf8_rindex_raw",
                         }[attr]
-                        return f"{helper_nm}({sp}, {sbl}, {scp}, {np_}, {nbl}, {ncp}, {hs}, {sv}, {he}, {ev})"
+                        _sq_call_code = f"{helper_nm}({sp}, {sbl}, {scp}, {np_}, {nbl}, {ncp}, {hs}, {sv}, {he}, {ev})"
+                        if (
+                            attr in ("count", "find", "rfind")
+                            and len(node.args) == 1
+                            and not node.keywords
+                            and isinstance(recv_node, ast.Name)
+                            and isinstance(sub_node, ast.Constant)
+                            and isinstance(sub_node.value, str)
+                            and self._no_pre_stmt_depth == 0
+                        ):
+                            _sqk = (recv_node.id, attr, sub_node.value)
+                            if _sqk in self.strq_licm_map:
+                                _sq_done, _sq_val = self.strq_licm_map[_sqk]
+                                _ind_sq = self.indent()
+                                self._pre_stmt_lines.append(f"{_ind_sq}if not {_sq_done}:")
+                                self._pre_stmt_lines.append(f"{_ind_sq}    {_sq_val} = {_sq_call_code}")
+                                self._pre_stmt_lines.append(f"{_ind_sq}    {_sq_done} = True")
+                                return _sq_val
+                        return _sq_call_code
                     if attr in ("find", "rfind", "rindex"):
                         raise ASTTranspileError(f"{attr}() is only supported on str")
 

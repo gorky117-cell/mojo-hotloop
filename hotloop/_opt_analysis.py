@@ -6383,3 +6383,107 @@ def analyze_prefix_int_sum(
             "acc_stmt": st_acc,
         }
     return None
+
+
+def analyze_arith_range_sum(
+    for_node: ast.For,
+    pure_int_vars: Set[str],
+    declared_vars: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """
+    Recognize a pure arithmetic progression summation loop:
+      - `for i in range(stop): acc += i`
+      - `for i in range(start, stop): acc += i`
+      - `for i in range(start, stop, step): acc += i`
+      (or `acc = acc + i` / `acc = i + acc`)
+    Lowers O(N) iteration into O(1) exact Int128 Gauss summation with overflow
+    parity and exact runtime `step == 0` ValueError fallback.
+    """
+    if for_node.orelse or len(for_node.body) != 1 or not isinstance(for_node.target, ast.Name):
+        return None
+    ivar = for_node.target.id
+    if ivar not in pure_int_vars:
+        return None
+    if not (
+        isinstance(for_node.iter, ast.Call)
+        and isinstance(for_node.iter.func, ast.Name)
+        and for_node.iter.func.id == "range"
+        and not for_node.iter.keywords
+        and len(for_node.iter.args) in (1, 2, 3)
+    ):
+        return None
+    args = for_node.iter.args
+    start_expr: ast.expr = ast.Constant(value=0) if len(args) == 1 else args[0]
+    stop_expr: ast.expr = args[0] if len(args) == 1 else args[1]
+    step_expr: ast.expr = ast.Constant(value=1) if len(args) < 3 else args[2]
+    # Reject explicit constant step == 0 so original loop raises ValueError cleanly.
+    if _is_exact_int_const(step_expr) == 0:
+        return None
+
+    st0 = for_node.body[0]
+    acc_var: Optional[str] = None
+    if isinstance(st0, ast.AugAssign) and isinstance(st0.target, ast.Name) and isinstance(st0.op, ast.Add):
+        if isinstance(st0.value, ast.Name) and st0.value.id == ivar:
+            acc_var = st0.target.id
+    elif (
+        isinstance(st0, ast.Assign)
+        and len(st0.targets) == 1
+        and isinstance(st0.targets[0], ast.Name)
+        and isinstance(st0.value, ast.BinOp)
+        and isinstance(st0.value.op, ast.Add)
+    ):
+        lhs, rhs = st0.value.left, st0.value.right
+        tgt = st0.targets[0].id
+        if isinstance(lhs, ast.Name) and isinstance(rhs, ast.Name):
+            if lhs.id == tgt and rhs.id == ivar:
+                acc_var = tgt
+            elif rhs.id == tgt and lhs.id == ivar:
+                acc_var = tgt
+    if acc_var is None or acc_var == ivar or acc_var not in pure_int_vars or acc_var not in declared_vars:
+        return None
+    forbidden = {ivar, acc_var}
+    if not (
+        _is_pure_invariant_int_expr(start_expr, forbidden, pure_int_vars)
+        and _is_pure_invariant_int_expr(stop_expr, forbidden, pure_int_vars)
+        and _is_pure_invariant_int_expr(step_expr, forbidden, pure_int_vars)
+    ):
+        return None
+    return {
+        "ivar": ivar,
+        "acc_var": acc_var,
+        "start_expr": start_expr,
+        "stop_expr": stop_expr,
+        "step_expr": step_expr,
+    }
+
+
+def collect_loop_invariant_str_queries(
+    stmts: List[ast.stmt],
+    loop_mutated: Set[str],
+    candidate_str_vars: Set[str],
+) -> List[Tuple[str, str, str]]:
+    """
+    Identify sorted `(recv_var, attr, needle)` tuples where `recv.count(lit)`,
+    `recv.find(lit)`, or `recv.rfind(lit)` (1 constant str arg, no keywords) is
+    called inside a loop on a loop-invariant str variable.
+    """
+    inv_vars = candidate_str_vars - loop_mutated
+    if not inv_vars:
+        return []
+    found: Set[Tuple[str, str, str]] = set()
+    for st in stmts:
+        for nd in fast_walk(st):
+            if (
+                isinstance(nd, ast.Call)
+                and isinstance(nd.func, ast.Attribute)
+                and nd.func.attr in ("count", "find", "rfind")
+                and not nd.keywords
+                and len(nd.args) == 1
+                and isinstance(nd.func.value, ast.Name)
+                and nd.func.value.id in inv_vars
+                and isinstance(nd.args[0], ast.Constant)
+                and isinstance(nd.args[0].value, str)
+                and not any(0xD800 <= ord(ch) <= 0xDFFF for ch in nd.args[0].value)
+            ):
+                found.add((nd.func.value.id, nd.func.attr, nd.args[0].value))
+    return sorted(found)
