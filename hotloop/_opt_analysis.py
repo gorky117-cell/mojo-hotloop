@@ -6487,3 +6487,125 @@ def collect_loop_invariant_str_queries(
             ):
                 found.add((nd.func.value.id, nd.func.attr, nd.args[0].value))
     return sorted(found)
+
+
+def _is_int_square_expr(expr: ast.expr, ivar: str) -> bool:
+    """Return True if `expr` is strictly `ivar * ivar` or `ivar ** 2`."""
+    if (
+        isinstance(expr, ast.BinOp)
+        and isinstance(expr.op, ast.Mult)
+        and isinstance(expr.left, ast.Name)
+        and isinstance(expr.right, ast.Name)
+        and expr.left.id == ivar
+        and expr.right.id == ivar
+    ):
+        return True
+    if (
+        isinstance(expr, ast.BinOp)
+        and isinstance(expr.op, ast.Pow)
+        and isinstance(expr.left, ast.Name)
+        and expr.left.id == ivar
+        and _is_exact_int_const(expr.right) == 2
+    ):
+        return True
+    return False
+
+
+def analyze_arith_sum_squares(
+    for_node: ast.For,
+    pure_int_vars: Set[str],
+    declared_vars: Set[str],
+    int_typed_vars: Optional[Set[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Recognize a pure unit-step arithmetic sum-of-squares loop:
+      - `for i in range(stop): acc += i * i`
+      - `for i in range(start, stop): acc += i * i`
+      - `for i in range(start, stop, 1): acc += i ** 2`
+      (or `acc = acc + (i * i)` / `acc = (i * i) + acc`)
+    Lowers O(N) iteration into O(1) exact Int128 closed-form summation with
+    exact overflow parity for every `[lo, hi]` range.
+    """
+    if for_node.orelse or len(for_node.body) != 1 or not isinstance(for_node.target, ast.Name):
+        return None
+    ivar = for_node.target.id
+    if ivar not in pure_int_vars:
+        return None
+    if not (
+        isinstance(for_node.iter, ast.Call)
+        and isinstance(for_node.iter.func, ast.Name)
+        and for_node.iter.func.id == "range"
+        and not for_node.iter.keywords
+        and len(for_node.iter.args) in (1, 2, 3)
+    ):
+        return None
+    args = for_node.iter.args
+    if len(args) == 3 and _is_exact_int_const(args[2]) != 1:
+        return None
+    start_expr: ast.expr = ast.Constant(value=0) if len(args) == 1 else args[0]
+    stop_expr: ast.expr = args[0] if len(args) == 1 else args[1]
+
+    st0 = for_node.body[0]
+    acc_var: Optional[str] = None
+    if isinstance(st0, ast.AugAssign) and isinstance(st0.target, ast.Name) and isinstance(st0.op, ast.Add):
+        if _is_int_square_expr(st0.value, ivar):
+            acc_var = st0.target.id
+    elif (
+        isinstance(st0, ast.Assign)
+        and len(st0.targets) == 1
+        and isinstance(st0.targets[0], ast.Name)
+        and isinstance(st0.value, ast.BinOp)
+        and isinstance(st0.value.op, ast.Add)
+    ):
+        lhs, rhs = st0.value.left, st0.value.right
+        tgt = st0.targets[0].id
+        if isinstance(lhs, ast.Name) and lhs.id == tgt and _is_int_square_expr(rhs, ivar):
+            acc_var = tgt
+        elif isinstance(rhs, ast.Name) and rhs.id == tgt and _is_int_square_expr(lhs, ivar):
+            acc_var = tgt
+    _valid_acc = pure_int_vars | (int_typed_vars or set())
+    if acc_var is None or acc_var == ivar or acc_var not in _valid_acc or acc_var not in declared_vars:
+        return None
+    forbidden = {ivar, acc_var}
+    if not (
+        _is_pure_invariant_int_expr(start_expr, forbidden, pure_int_vars)
+        and _is_pure_invariant_int_expr(stop_expr, forbidden, pure_int_vars)
+    ):
+        return None
+    return {
+        "ivar": ivar,
+        "acc_var": acc_var,
+        "start_expr": start_expr,
+        "stop_expr": stop_expr,
+    }
+
+
+def collect_loop_invariant_count_hists(
+    stmts: List[ast.stmt],
+    loop_mutated: Set[str],
+    immutable_seqs: Set[str],
+    eligible_seq_vars: Set[str],
+) -> List[str]:
+    """
+    Identify sorted variable names `seq` where `seq.count(x)` (1 positional
+    arg, no keywords) is called inside a loop on a proven immutable,
+    non-aliased, loop-invariant sequence eligible for lazy O(N+M) histogram
+    hoisting.
+    """
+    allowed = (immutable_seqs & eligible_seq_vars) - loop_mutated
+    if not allowed:
+        return []
+    found: Set[str] = set()
+    for st in stmts:
+        for nd in fast_walk(st):
+            if (
+                isinstance(nd, ast.Call)
+                and isinstance(nd.func, ast.Attribute)
+                and nd.func.attr == "count"
+                and not nd.keywords
+                and len(nd.args) == 1
+                and isinstance(nd.func.value, ast.Name)
+                and nd.func.value.id in allowed
+            ):
+                found.add(nd.func.value.id)
+    return sorted(found)

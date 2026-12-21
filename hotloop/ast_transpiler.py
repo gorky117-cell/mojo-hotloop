@@ -6060,6 +6060,155 @@ def _py_build_set_from_strview(xs: _PyListStrView) raises -> Dict[String, UInt8]
     return out^
 
 @always_inline
+def _py_sum_sq_0_to(m: Int128) -> Int128:
+    if m <= 0:
+        return 0
+    var a: Int128 = m
+    var b: Int128 = m + 1
+    var c: Int128 = (m << 1) + 1
+    if (a & 1) == 0:
+        a >>= 1
+    else:
+        b >>= 1
+    if (a % 3) == 0:
+        a //= 3
+    elif (b % 3) == 0:
+        b //= 3
+    else:
+        c //= 3
+    return a * b * c
+
+@always_inline
+def _py_hist_inc_int(mut d: Dict[Int, Int], k: Int):
+    try:
+        ref v = d[k]
+        v += 1
+    except:
+        d[k] = 1
+
+@always_inline
+def _py_hist_inc_str(mut d: Dict[String, Int], k: String):
+    try:
+        ref v = d[k]
+        v += 1
+    except:
+        d[k] = 1
+
+@always_inline
+def _py_build_hist_from_list_int(xs: List[Int]) -> Dict[Int, Int]:
+    var out = Dict[Int, Int]()
+    for k in range(len(xs)):
+        _py_hist_inc_int(out, xs[k])
+    return out^
+
+@always_inline
+def _py_build_hist_from_ptr_int(xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int) -> Dict[Int, Int]:
+    var out = Dict[Int, Int]()
+    for k in range(n):
+        _py_hist_inc_int(out, xs[unsafe_offset=k])
+    return out^
+
+@always_inline
+def _py_build_hist_from_sptr_int(xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, stride: Int) -> Dict[Int, Int]:
+    var out = Dict[Int, Int]()
+    for k in range(n):
+        _py_hist_inc_int(out, xs[unsafe_offset=k * stride])
+    return out^
+
+@always_inline
+def _py_build_hist_from_list_bool(xs: List[Bool]) -> Dict[Int, Int]:
+    var out = Dict[Int, Int]()
+    for k in range(len(xs)):
+        _py_hist_inc_int(out, 1 if xs[k] else 0)
+    return out^
+
+@always_inline
+def _py_build_hist_from_list_str(xs: List[String]) -> Dict[String, Int]:
+    var out = Dict[String, Int]()
+    for k in range(len(xs)):
+        _py_hist_inc_str(out, xs[k].copy())
+    return out^
+
+@always_inline
+def _py_build_hist_from_list_pystr(xs: List[_PyStr]) -> Dict[String, Int]:
+    var out = Dict[String, Int]()
+    for k in range(len(xs)):
+        _py_hist_inc_str(out, xs[k].to_string())
+    return out^
+
+@always_inline
+def _py_build_hist_from_strview(xs: _PyListStrView) raises -> Dict[String, Int]:
+    var out = Dict[String, Int]()
+    for k in range(xs._len):
+        _py_hist_inc_str(out, xs[k].to_string())
+    return out^
+
+@always_inline
+def _py_fhist_count_int(hs: Dict[Int, Int], use_hs: Bool, xs: List[Int], v: Int) -> Int:
+    if use_hs:
+        try:
+            return hs[v]
+        except:
+            return 0
+    return _py_list_count_int(xs, v)
+
+@always_inline
+def _py_fhist_count_ptr_int(hs: Dict[Int, Int], use_hs: Bool, xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, v: Int) -> Int:
+    if use_hs:
+        try:
+            return hs[v]
+        except:
+            return 0
+    return _py_ptr_count_int(xs, n, v)
+
+@always_inline
+def _py_fhist_count_sptr_int(hs: Dict[Int, Int], use_hs: Bool, xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, stride: Int, v: Int) -> Int:
+    if use_hs:
+        try:
+            return hs[v]
+        except:
+            return 0
+    return _py_sptr_count_int(xs, n, stride, v)
+
+@always_inline
+def _py_fhist_count_bool(hs: Dict[Int, Int], use_hs: Bool, xs: List[Bool], v: Int) -> Int:
+    if use_hs:
+        try:
+            return hs[v]
+        except:
+            return 0
+    return _py_list_count_bool(xs, v)
+
+@always_inline
+def _py_fhist_count_str(hs: Dict[String, Int], use_hs: Bool, xs: List[String], v: String) -> Int:
+    if use_hs:
+        try:
+            return hs[v]
+        except:
+            return 0
+    return _py_list_count_str(xs, v)
+
+@always_inline
+def _py_fhist_count_pystr(hs: Dict[String, Int], use_hs: Bool, xs: List[_PyStr], v: String) -> Int:
+    if use_hs:
+        try:
+            return hs[v]
+        except:
+            return 0
+    return _py_list_count_pystr(xs, v)
+
+@always_inline
+def _py_fhist_count_strview(hs: Dict[String, Int], use_hs: Bool, xs: _PyListStrView, v: StringSlice) raises -> Int:
+    if use_hs:
+        var ks = String(v)
+        _ = v
+        try:
+            return hs[ks]
+        except:
+            return 0
+    return _py_list_count_strview(xs, v)
+
+@always_inline
 def _py_hset_contains_int(hs: Dict[Int, UInt8], use_hs: Bool, xs: List[Int], v: Int) -> Bool:
     if use_hs:
         return v in hs
@@ -8039,6 +8188,7 @@ class MojoASTTranspiler:
         self.len_licm_map: Dict[str, str] = {}
         self.red_licm_map: Dict[Tuple[str, str], Tuple[str, str, str, str]] = {}
         self.strq_licm_map: Dict[Tuple[str, str, str], Tuple[str, str]] = {}
+        self.count_hist_map: Dict[str, Tuple[str, str, str, str, str, str, str]] = {}
         self.immutable_seq_vars: Set[str] = set()
         self.hoisted_membership_sets: Dict[str, Tuple[str, str, str, str]] = {}
         self._ptr_uses_vmath: bool = False
@@ -10422,6 +10572,7 @@ class MojoASTTranspiler:
         self.len_licm_map = {}
         self.red_licm_map = {}
         self.strq_licm_map = {}
+        self.count_hist_map = {}
         self.hoisted_membership_sets = {}
         _arg_names_set = {nm for nm, _, _, _ in args}
         _imm_ck = ("imm_seq", id(func_def), func_def.name, getattr(func_def, "lineno", 0), getattr(func_def, "col_offset", 0), tuple(sorted(_arg_names_set)))
@@ -10803,6 +10954,7 @@ class MojoASTTranspiler:
                 self.len_licm_map = {}
                 self.red_licm_map = {}
                 self.strq_licm_map = {}
+                self.count_hist_map = {}
                 self.hoisted_membership_sets = {}
                 self.dp_stack_size = stack_sz
                 self.dp_ascii_ptrs = {p: f"_dp_aptr_{p}_{stack_sz}" for p in dp_ascii_params} if use_ascii else {}
@@ -17405,6 +17557,61 @@ def _fc_mx_{func_def.name}(
                 self._restore_bounds(snap)
                 self._invalidate_bounds(body_mutated | orig_names)
                 return "\n".join(_ar_lines)
+            _asq_plan = (
+                None
+                if (_sw_plan is not None or _pf_plan is not None or _ar_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                else _opt_analysis.analyze_arith_sum_squares(
+                    node,
+                    self.pure_int_vars,
+                    _declared_in_scope,
+                    {k for k, vt in self.var_types.items() if vt == "Int"},
+                )
+            )
+            if _asq_plan is not None and not node.orelse and not hoist_decls:
+                _asq_st_c = self.visit_expr(_asq_plan["start_expr"])
+                _asq_sp_c = self.visit_expr(_asq_plan["stop_expr"])
+                _asq_acc_n = _asq_plan["acc_var"]
+                _asq_st_t = self._next_tmp("_asq_st")
+                _asq_sp_t = self._next_tmp("_asq_sp")
+                _asq_lo_t = self._next_tmp("_asq_lo128")
+                _asq_hi_t = self._next_tmp("_asq_hi128")
+                _asq_al_t = self._next_tmp("_asq_alo")
+                _asq_ah_t = self._next_tmp("_asq_ahi")
+                _asq_mx_t = self._next_tmp("_asq_mx")
+                _asq_sum_t = self._next_tmp("_asq_sum")
+                _asq_tot_t = self._next_tmp("_asq_tot")
+                _ind_asq = self.indent()
+                _asq_lines = [
+                    f"{_ind_asq}var {_asq_st_t}: Int = {_asq_st_c}",
+                    f"{_ind_asq}var {_asq_sp_t}: Int = {_asq_sp_c}",
+                    f"{_ind_asq}if {_asq_st_t} < {_asq_sp_t}:",
+                    f"{_ind_asq}    var {_asq_lo_t}: Int128 = Int128({_asq_st_t})",
+                    f"{_ind_asq}    var {_asq_hi_t}: Int128 = Int128({_asq_sp_t}) - 1",
+                    f"{_ind_asq}    var {_asq_al_t}: Int128 = -{_asq_lo_t} if {_asq_lo_t} < 0 else {_asq_lo_t}",
+                    f"{_ind_asq}    var {_asq_ah_t}: Int128 = -{_asq_hi_t} if {_asq_hi_t} < 0 else {_asq_hi_t}",
+                    f"{_ind_asq}    var {_asq_mx_t}: Int128 = {_asq_al_t} if {_asq_al_t} >= {_asq_ah_t} else {_asq_ah_t}",
+                    f"{_ind_asq}    if {_asq_mx_t} > 3037000499:",
+                    f'{_ind_asq}        _ = _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer multiplication overflow")',
+                    f"{_ind_asq}    var {_asq_sum_t}: Int128 = 0",
+                    f"{_ind_asq}    if {_asq_lo_t} >= 0:",
+                    f"{_ind_asq}        {_asq_sum_t} = _py_sum_sq_0_to({_asq_hi_t}) - _py_sum_sq_0_to({_asq_lo_t} - 1)",
+                    f"{_ind_asq}    elif {_asq_hi_t} <= 0:",
+                    f"{_ind_asq}        {_asq_sum_t} = _py_sum_sq_0_to(-{_asq_lo_t}) - _py_sum_sq_0_to((-{_asq_hi_t}) - 1)",
+                    f"{_ind_asq}    else:",
+                    f"{_ind_asq}        {_asq_sum_t} = _py_sum_sq_0_to({_asq_hi_t}) + _py_sum_sq_0_to(-{_asq_lo_t})",
+                    f"{_ind_asq}    var {_asq_tot_t}: Int128 = Int128({_asq_acc_n}) + {_asq_sum_t}",
+                    f"{_ind_asq}    {_asq_acc_n} = Int({_asq_tot_t})",
+                    f"{_ind_asq}    if Int128({_asq_acc_n}) != {_asq_tot_t}:",
+                    f'{_ind_asq}        _ = _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")',
+                ]
+                if self.ptr_np_tracking and _asq_acc_n in self.ptr_np_vars:
+                    _asq_lines.append(f"{_ind_asq}    {self.ptr_np_prefix}{_asq_acc_n} = False")
+                if self.origin_plan is not None and _asq_acc_n in self.origin_plan.tags:
+                    _asq_lines.append(f"{_ind_asq}    {self.origin_plan.tags[_asq_acc_n]} = -1")
+                    _asq_lines.append(f"{_ind_asq}    {self.origin_plan.slots[_asq_acc_n]} = -1")
+                self._restore_bounds(snap)
+                self._invalidate_bounds(body_mutated | orig_names)
+                return "\n".join(_asq_lines)
             _strq_cands = (
                 []
                 if (self.dp_stack_mode or self._no_pre_stmt_depth > 0)
@@ -17433,6 +17640,7 @@ def _fc_mx_{func_def.name}(
             prev_len_licm = dict(self.len_licm_map)
             prev_red_licm = dict(self.red_licm_map)
             prev_strq_licm = dict(self.strq_licm_map)
+            prev_chist = dict(self.count_hist_map)
             prev_hsets = dict(self.hoisted_membership_sets)
             for l_node, l_dk in licm_cands:
                 l_val = self.visit_expr(l_node)
@@ -17547,6 +17755,62 @@ def _fc_mx_{func_def.name}(
                             f"{_ind_hs}    {_hs_var} = {_mk_build_c}",
                         ])
                         self.hoisted_membership_sets[_mh_nm] = (_hs_var, _hs_use, _mk_k, _mk_kind)
+            _chist_elig = {
+                k
+                for k, vt in self.var_types.items()
+                if vt in ("List[Int]", "List[Bool]", "List[String]", "List[_PyStr]", "_PyListStrView")
+                or (k in self.active_ptr_lens and vt == "UnsafePointer[Int, ImmUntrackedOrigin]")
+            }
+            _chist_cands = (
+                []
+                if (self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                else _opt_analysis.collect_loop_invariant_count_hists(
+                    node.body, body_mutated | orig_names, self.immutable_seq_vars, _chist_elig
+                )
+            )
+            if _chist_cands:
+                _chist_trip_c = _trip_est_c if _trip_est_c is not None else self._estimate_for_trip_expr(node.iter, body_mutated | orig_names)
+                if _chist_trip_c is not None:
+                    for _ch_nm in _chist_cands:
+                        if (
+                            _ch_nm in self.count_hist_map
+                            or _ch_nm in self.stack_reused_lists
+                            or _ch_nm in self.unicode_ptr_vars
+                            or _ch_nm in self.static_tuple_lens
+                        ):
+                            continue
+                        _ch_vt = self.var_types.get(_ch_nm, "")
+                        _ch_is_ptr = _ch_nm in self.active_ptr_lens
+                        _ch_spec = None
+                        if _ch_vt == "_PyListStrView":
+                            _ch_spec = ("String", "strview", f"len({_ch_nm})", f"_py_build_hist_from_strview({_ch_nm})")
+                        elif _ch_is_ptr and _ch_vt == "UnsafePointer[Int, ImmUntrackedOrigin]":
+                            _ch_n = self.active_ptr_lens[_ch_nm]
+                            if _ch_nm in self.active_ptr_strides:
+                                _ch_st = self.active_ptr_strides[_ch_nm]
+                                _ch_spec = ("Int", "sptr_int", _ch_n, f"_py_build_hist_from_sptr_int({_ch_nm}, {_ch_n}, {_ch_st})")
+                            else:
+                                _ch_spec = ("Int", "ptr_int", _ch_n, f"_py_build_hist_from_ptr_int({_ch_nm}, {_ch_n})")
+                        elif _ch_vt == "List[Int]":
+                            _ch_spec = ("Int", "list_int", f"len({_ch_nm})", f"_py_build_hist_from_list_int({_ch_nm})")
+                        elif _ch_vt == "List[Bool]":
+                            _ch_spec = ("Int", "list_bool", f"len({_ch_nm})", f"_py_build_hist_from_list_bool({_ch_nm})")
+                        elif _ch_vt == "List[String]":
+                            _ch_spec = ("String", "list_str", f"len({_ch_nm})", f"_py_build_hist_from_list_str({_ch_nm})")
+                        elif _ch_vt == "List[_PyStr]":
+                            _ch_spec = ("String", "list_pystr", f"len({_ch_nm})", f"_py_build_hist_from_list_pystr({_ch_nm})")
+                        if _ch_spec is not None:
+                            _ck_k, _ck_kind, _ck_len_c, _ck_build_c = _ch_spec
+                            _fh_done = self._next_tmp("_fhist_done")
+                            _fh_use = self._next_tmp("_fhist_use")
+                            _fh_map = self._next_tmp("_fhist_map")
+                            _ind_fh = self.indent()
+                            lines.extend([
+                                f"{_ind_fh}var {_fh_done}: Bool = False",
+                                f"{_ind_fh}var {_fh_use}: Bool = False",
+                                f"{_ind_fh}var {_fh_map} = Dict[{_ck_k}, Int]()",
+                            ])
+                            self.count_hist_map[_ch_nm] = (_fh_done, _fh_use, _fh_map, _ck_k, _ck_kind, f"(({_chist_trip_c}) >= 8) and (({_ck_len_c}) >= 16)", _ck_build_c)
             _sw_meta = None
             if _sw_plan is not None:
                 _sw_seq = _sw_plan["seq_var"]
@@ -17726,6 +17990,7 @@ def _fc_mx_{func_def.name}(
             self.len_licm_map = prev_len_licm
             self.red_licm_map = prev_red_licm
             self.strq_licm_map = prev_strq_licm
+            self.count_hist_map = prev_chist
             self.hoisted_membership_sets = prev_hsets
             self._restore_bounds(snap)
             self._invalidate_bounds(body_mutated | orig_names)
@@ -21217,6 +21482,16 @@ def _fc_mx_{func_def.name}(
                             v_sl = self._emit_utf8_slice_expr(val_node)
                             recv_code = self.visit_expr(recv_node)
                             if attr == "count":
+                                if recv_name and recv_name in self.count_hist_map and self._no_pre_stmt_depth == 0:
+                                    _fh_done, _fh_use, _fh_map, _, _fh_kind, _fh_cond, _fh_build = self.count_hist_map[recv_name]
+                                    if _fh_kind == "strview":
+                                        _ind_fh = self.indent()
+                                        self._pre_stmt_lines.append(f"{_ind_fh}if not {_fh_done}:")
+                                        self._pre_stmt_lines.append(f"{_ind_fh}    {_fh_use} = {_fh_cond}")
+                                        self._pre_stmt_lines.append(f"{_ind_fh}    if {_fh_use}:")
+                                        self._pre_stmt_lines.append(f"{_ind_fh}        {_fh_map} = {_fh_build}")
+                                        self._pre_stmt_lines.append(f"{_ind_fh}    {_fh_done} = True")
+                                        return f"_py_fhist_count_strview({_fh_map}, {_fh_use}, {recv_code}, {v_sl})"
                                 return f"_py_list_count_strview({recv_code}, {v_sl})"
                             return f"_py_list_index_strview({recv_code}, {v_sl}, {hs}, {sv}, {he}, {ev})"
                         elem_t = self._iter_elem_mojo_type(recv_node, recv_t)
@@ -21251,12 +21526,42 @@ def _fc_mx_{func_def.name}(
                             if recv_name in self.active_ptr_strides:
                                 st_e = self.active_ptr_strides[recv_name]
                                 if attr == "count":
+                                    if recv_name in self.count_hist_map and tag == "int" and self._no_pre_stmt_depth == 0:
+                                        _fh_done, _fh_use, _fh_map, _, _fh_kind, _fh_cond, _fh_build = self.count_hist_map[recv_name]
+                                        if _fh_kind == "sptr_int":
+                                            _ind_fh = self.indent()
+                                            self._pre_stmt_lines.append(f"{_ind_fh}if not {_fh_done}:")
+                                            self._pre_stmt_lines.append(f"{_ind_fh}    {_fh_use} = {_fh_cond}")
+                                            self._pre_stmt_lines.append(f"{_ind_fh}    if {_fh_use}:")
+                                            self._pre_stmt_lines.append(f"{_ind_fh}        {_fh_map} = {_fh_build}")
+                                            self._pre_stmt_lines.append(f"{_ind_fh}    {_fh_done} = True")
+                                            return f"_py_fhist_count_sptr_int({_fh_map}, {_fh_use}, {recv_code}, {ptr_len}, {st_e}, {v_code})"
                                     return f"_py_sptr_count_{tag}({recv_code}, {ptr_len}, {st_e}, {v_code})"
                                 return f"_py_sptr_index_{tag}({recv_code}, {ptr_len}, {st_e}, {v_code}, {hs}, {sv}, {he}, {ev})"
                             if attr == "count":
+                                if recv_name in self.count_hist_map and tag == "int" and self._no_pre_stmt_depth == 0:
+                                    _fh_done, _fh_use, _fh_map, _, _fh_kind, _fh_cond, _fh_build = self.count_hist_map[recv_name]
+                                    if _fh_kind == "ptr_int":
+                                        _ind_fh = self.indent()
+                                        self._pre_stmt_lines.append(f"{_ind_fh}if not {_fh_done}:")
+                                        self._pre_stmt_lines.append(f"{_ind_fh}    {_fh_use} = {_fh_cond}")
+                                        self._pre_stmt_lines.append(f"{_ind_fh}    if {_fh_use}:")
+                                        self._pre_stmt_lines.append(f"{_ind_fh}        {_fh_map} = {_fh_build}")
+                                        self._pre_stmt_lines.append(f"{_ind_fh}    {_fh_done} = True")
+                                        return f"_py_fhist_count_ptr_int({_fh_map}, {_fh_use}, {recv_code}, {ptr_len}, {v_code})"
                                 return f"_py_ptr_count_{tag}({recv_code}, {ptr_len}, {v_code})"
                             return f"_py_ptr_index_{tag}({recv_code}, {ptr_len}, {v_code}, {hs}, {sv}, {he}, {ev})"
                         if attr == "count":
+                            if recv_name and recv_name in self.count_hist_map and tag in ("int", "bool", "str", "pystr") and self._no_pre_stmt_depth == 0:
+                                _fh_done, _fh_use, _fh_map, _, _fh_kind, _fh_cond, _fh_build = self.count_hist_map[recv_name]
+                                if _fh_kind == f"list_{tag}":
+                                    _ind_fh = self.indent()
+                                    self._pre_stmt_lines.append(f"{_ind_fh}if not {_fh_done}:")
+                                    self._pre_stmt_lines.append(f"{_ind_fh}    {_fh_use} = {_fh_cond}")
+                                    self._pre_stmt_lines.append(f"{_ind_fh}    if {_fh_use}:")
+                                    self._pre_stmt_lines.append(f"{_ind_fh}        {_fh_map} = {_fh_build}")
+                                    self._pre_stmt_lines.append(f"{_ind_fh}    {_fh_done} = True")
+                                    return f"_py_fhist_count_{tag}({_fh_map}, {_fh_use}, {recv_code}, {v_code})"
                             return f"_py_list_count_{tag}({recv_code}, {v_code})"
                         return f"_py_list_index_{tag}({recv_code}, {v_code}, {hs}, {sv}, {he}, {ev})"
 

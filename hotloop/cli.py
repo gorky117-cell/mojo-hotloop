@@ -261,8 +261,12 @@ def _run_explain(target_file: str, as_json: bool = False, strict: bool = False) 
                         modes.append("prefix-sum-O(N)")
                     if "var _ar_cnt" in fn_scope:
                         modes.append("arith-range-sum-O(1)")
+                    if "var _asq_lo128" in fn_scope:
+                        modes.append("arith-sum-squares-O(1)")
                     if "var _slicm_done" in fn_scope:
                         modes.append("loop-invariant-str-query")
+                    if "var _fhist_done" in fn_scope:
+                        modes.append("loop-invariant-count-hist")
                     if any("list[" in p.lower() for p in params):
                         modes.append("profitability-gated for small list inputs (use ndarray or force_native=True)")
                     item["status"] = "NATIVE_QUALIFIED"
