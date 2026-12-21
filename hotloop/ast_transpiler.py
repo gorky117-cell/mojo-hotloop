@@ -20243,6 +20243,13 @@ def _fc_mx_{func_def.name}(
                     arg0 = node.args[0]
                     if isinstance(arg0, ast.GeneratorExp):
                         return self._emit_iter_lowered(fn_name, arg0.generators, arg0.elt)
+                    if (
+                        isinstance(arg0, ast.ListComp)
+                        and self._no_pre_stmt_depth == 0
+                        and _opt_analysis.can_fuse_listcomp_consumer(arg0, fn_name)
+                    ):
+                        self._pre_stmt_lines.append(f"{self.indent()}# hotloop:c15_fused_comp:{fn_name}")
+                        return self._emit_iter_lowered(fn_name, arg0.generators, arg0.elt)
                     v_el = self._next_tmp("_it_el")
                     comp = ast.comprehension(target=ast.Name(id=v_el, ctx=ast.Store()), iter=arg0, ifs=[], is_async=0)
                     return self._emit_iter_lowered(fn_name, [comp], ast.Name(id=v_el, ctx=ast.Load()))
@@ -20276,6 +20283,13 @@ def _fc_mx_{func_def.name}(
                                 self.ptr_np_call_exprs[id(node)] = _r_np
                             return _r_val
                     if isinstance(arg0, ast.GeneratorExp):
+                        return self._emit_iter_lowered("sum", arg0.generators, arg0.elt, start_arg=start_arg, acc_type=sum_t, call_node=node)
+                    if (
+                        isinstance(arg0, ast.ListComp)
+                        and self._no_pre_stmt_depth == 0
+                        and _opt_analysis.can_fuse_listcomp_consumer(arg0, "sum")
+                    ):
+                        self._pre_stmt_lines.append(f"{self.indent()}# hotloop:c15_fused_comp:sum")
                         return self._emit_iter_lowered("sum", arg0.generators, arg0.elt, start_arg=start_arg, acc_type=sum_t, call_node=node)
                     v_el = self._next_tmp("_sum_el")
                     comp = ast.comprehension(target=ast.Name(id=v_el, ctx=ast.Store()), iter=arg0, ifs=[], is_async=0)
@@ -20380,6 +20394,13 @@ def _fc_mx_{func_def.name}(
                                 self.ptr_np_call_exprs[id(node)] = _r_np
                             return _r_val
                     if isinstance(arg0, ast.GeneratorExp):
+                        return self._emit_iter_lowered(fn_name, arg0.generators, arg0.elt, acc_type=mm_t, default_arg=def_arg, key_arg=key_arg)
+                    if (
+                        isinstance(arg0, ast.ListComp)
+                        and self._no_pre_stmt_depth == 0
+                        and _opt_analysis.can_fuse_listcomp_consumer(arg0, fn_name)
+                    ):
+                        self._pre_stmt_lines.append(f"{self.indent()}# hotloop:c15_fused_comp:{fn_name}")
                         return self._emit_iter_lowered(fn_name, arg0.generators, arg0.elt, acc_type=mm_t, default_arg=def_arg, key_arg=key_arg)
                     v_el = self._next_tmp(f"_{fn_name}_el")
                     comp = ast.comprehension(target=ast.Name(id=v_el, ctx=ast.Store()), iter=arg0, ifs=[], is_async=0)
@@ -20597,9 +20618,27 @@ def _fc_mx_{func_def.name}(
                     src_s = node.args[0]
                     if isinstance(src_s, ast.GeneratorExp):
                         return self._emit_iter_lowered("set_from_iter", src_s.generators, src_s.elt, acc_type=s_vt)
+                    if (
+                        isinstance(src_s, ast.ListComp)
+                        and self._no_pre_stmt_depth == 0
+                        and _opt_analysis.can_fuse_listcomp_consumer(src_s, "set")
+                    ):
+                        self._pre_stmt_lines.append(f"{self.indent()}# hotloop:c15_fused_comp:set")
+                        return self._emit_iter_lowered("set_from_iter", src_s.generators, src_s.elt, acc_type=s_vt)
                     v_el = self._next_tmp("_set_el")
                     comp_s = ast.comprehension(target=ast.Name(id=v_el, ctx=ast.Store()), iter=src_s, ifs=[], is_async=0)
                     return self._emit_iter_lowered("set_from_iter", [comp_s], ast.Name(id=v_el, ctx=ast.Load()), acc_type=s_vt)
+                if (
+                    fn_name == "len"
+                    and not node.keywords
+                    and len(node.args) == 1
+                    and isinstance(node.args[0], ast.ListComp)
+                    and self._no_pre_stmt_depth == 0
+                    and _opt_analysis.can_fuse_listcomp_consumer(node.args[0], "len")
+                ):
+                    _lc_len = node.args[0]
+                    self._pre_stmt_lines.append(f"{self.indent()}# hotloop:c15_fused_comp:len")
+                    return self._emit_iter_lowered("sum", _lc_len.generators, ast.Constant(value=1), acc_type="Int", call_node=node)
                 args = [self.visit_expr(a) for a in node.args]
                 if fn_name == "len":
                     if len(node.args) == 1:
@@ -21861,6 +21900,13 @@ def _fc_mx_{func_def.name}(
                                 raise ASTTranspileError("Unsupported start type for math.prod()")
                         prod_t = self._infer_expr_mojo_type(node) or "Int"
                         if isinstance(arg0, ast.GeneratorExp):
+                            return self._emit_iter_lowered("prod", arg0.generators, arg0.elt, start_arg=start_arg, acc_type=prod_t, call_node=node)
+                        if (
+                            isinstance(arg0, ast.ListComp)
+                            and self._no_pre_stmt_depth == 0
+                            and _opt_analysis.can_fuse_listcomp_consumer(arg0, "prod")
+                        ):
+                            self._pre_stmt_lines.append(f"{self.indent()}# hotloop:c15_fused_comp:prod")
                             return self._emit_iter_lowered("prod", arg0.generators, arg0.elt, start_arg=start_arg, acc_type=prod_t, call_node=node)
                         v_el = self._next_tmp("_prod_el")
                         comp = ast.comprehension(target=ast.Name(id=v_el, ctx=ast.Store()), iter=arg0, ifs=[], is_async=0)

@@ -261,6 +261,8 @@ def _run_explain(target_file: str, as_json: bool = False, strict: bool = False) 
                         modes.append("prefix-sum-O(N)")
                     if "var _pfc_val" in fn_scope:
                         modes.append("prefix-count-O(N)")
+                    if "# hotloop:c15_fused_comp:" in fn_scope:
+                        modes.append("fused-comp-reduction")
                     if "var _ar_cnt" in fn_scope:
                         modes.append("arith-range-sum-O(1)")
                     if "var _asq_lo128" in fn_scope:

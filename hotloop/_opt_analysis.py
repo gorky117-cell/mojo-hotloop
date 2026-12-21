@@ -7054,3 +7054,57 @@ def collect_loop_invariant_dict_lookups(
                 if ktag is not None and dtag is not None:
                     found.add((nd.func.value.id, f"get|{ktag}|{dtag}"))
     return sorted(found)
+
+_COMP_MUT_METHODS = frozenset((
+    "append", "extend", "insert", "pop", "remove", "clear",
+    "sort", "reverse", "update", "setdefault", "popitem", "add", "discard",
+))
+
+
+def _is_pure_nonraising_comp_elt(expr: ast.expr) -> bool:
+    """
+    Strictly prove a comprehension element expression cannot raise, mutate state,
+    or produce observable side effects. Required before fusing consumers that
+    skip element evaluation (`len`) or short-circuit (`any`, `all`).
+    """
+    for nd in fast_walk(expr):
+        if isinstance(nd, (ast.Call, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom, ast.Lambda, ast.Subscript)):
+            return False
+        if isinstance(nd, ast.BinOp) and isinstance(nd.op, (ast.Div, ast.FloorDiv, ast.Mod, ast.Pow)):
+            return False
+        if isinstance(nd, ast.Attribute) and not isinstance(nd.ctx, ast.Load):
+            return False
+        if isinstance(nd, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            return False
+    return True
+
+
+def can_fuse_listcomp_consumer(lc: ast.ListComp, consumer: str) -> bool:
+    """
+    Pass C15 (`fused-comp-reduction`): decide whether an immediately consumed
+    `ast.ListComp` inside `sum/min/max/any/all/len/set/prod` can be fused into
+    a single-pass, zero-allocation loop without changing observable Python semantics.
+    """
+    if not isinstance(lc, ast.ListComp) or not lc.generators:
+        return False
+    if any(g.is_async for g in lc.generators):
+        return False
+    for nd in fast_walk(lc):
+        if isinstance(nd, ast.NamedExpr):
+            return False
+        if isinstance(nd, ast.Call) and isinstance(nd.func, ast.Attribute) and nd.func.attr in _COMP_MUT_METHODS:
+            return False
+    if consumer in ("len", "any", "all"):
+        if not _is_pure_nonraising_comp_elt(lc.elt):
+            return False
+        # Also ensure filter clauses do not contain mutating/walrus calls already rejected above;
+        # short-circuiting any/all must preserve exact left-to-right filter evaluation order,
+        # which could skip a raising filter in a later element.
+        if consumer in ("any", "all"):
+            for g in lc.generators:
+                for cond in g.ifs:
+                    if not _is_pure_nonraising_comp_elt(cond):
+                        return False
+    elif consumer not in ("sum", "min", "max", "set", "prod"):
+        return False
+    return True
