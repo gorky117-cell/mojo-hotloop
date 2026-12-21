@@ -8197,6 +8197,7 @@ class MojoASTTranspiler:
         self.red_licm_map: Dict[Tuple[str, str], Tuple[str, str, str, str]] = {}
         self.strq_licm_map: Dict[Tuple[str, str, str], Tuple[str, str]] = {}
         self.strp_licm_map: Dict[Tuple[str, str], Tuple[str, str]] = {}
+        self.dict_licm_map: Dict[Tuple[str, str], Tuple[str, str, str]] = {}
         self.count_hist_map: Dict[str, Tuple[str, str, str, str, str, str, str]] = {}
         self.immutable_seq_vars: Set[str] = set()
         self.hoisted_membership_sets: Dict[str, Tuple[str, str, str, str]] = {}
@@ -10582,6 +10583,7 @@ class MojoASTTranspiler:
         self.red_licm_map = {}
         self.strq_licm_map = {}
         self.strp_licm_map = {}
+        self.dict_licm_map = {}
         self.count_hist_map = {}
         self.hoisted_membership_sets = {}
         _arg_names_set = {nm for nm, _, _, _ in args}
@@ -10965,6 +10967,7 @@ class MojoASTTranspiler:
                 self.red_licm_map = {}
                 self.strq_licm_map = {}
                 self.strp_licm_map = {}
+                self.dict_licm_map = {}
                 self.count_hist_map = {}
                 self.hoisted_membership_sets = {}
                 self.dp_stack_size = stack_sz
@@ -17708,6 +17711,19 @@ def _fc_mx_{func_def.name}(
                     },
                 )
             )
+            _dlicm_cands = (
+                []
+                if (self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                else _opt_analysis.collect_loop_invariant_dict_lookups(
+                    node.body,
+                    body_mutated | orig_names,
+                    {
+                        k
+                        for k, vt in self.var_types.items()
+                        if (self._parse_dict_mojo_kv(vt) or (None, None))[1] in ("Int", "Float64", "Bool", "String")
+                    },
+                )
+            )
             _for_else_brk: Optional[str] = None
             _for_else_decl: List[str] = []
             if node.orelse:
@@ -17722,6 +17738,7 @@ def _fc_mx_{func_def.name}(
             prev_red_licm = dict(self.red_licm_map)
             prev_strq_licm = dict(self.strq_licm_map)
             prev_strp_licm = dict(self.strp_licm_map)
+            prev_dict_licm = dict(self.dict_licm_map)
             prev_chist = dict(self.count_hist_map)
             prev_hsets = dict(self.hoisted_membership_sets)
             for l_node, l_dk in licm_cands:
@@ -17772,6 +17789,22 @@ def _fc_mx_{func_def.name}(
                 lines.append(f"{self.indent()}var {_sp_val}: Bool = False")
                 self.var_types[_sp_val] = "Bool"
                 self.strp_licm_map[(_sp_rv, _sp_attr)] = (_sp_done, _sp_val)
+            for _dl_d, _dl_ktag in _dlicm_cands:
+                if (_dl_d, _dl_ktag) in self.dict_licm_map:
+                    continue
+                _dl_kv = self._parse_dict_mojo_kv(self.var_types.get(_dl_d, ""))
+                if _dl_kv is None:
+                    continue
+                _, _dl_vm = _dl_kv
+                if _dl_vm not in ("Int", "Float64", "Bool", "String"):
+                    continue
+                _dl_zero = "0" if _dl_vm == "Int" else ("0.0" if _dl_vm == "Float64" else ("False" if _dl_vm == "Bool" else '""'))
+                _dl_done = self._next_tmp("_dicm_done")
+                _dl_val = self._next_tmp("_dicm_val")
+                lines.append(f"{self.indent()}var {_dl_done}: Bool = False")
+                lines.append(f"{self.indent()}var {_dl_val}: {_dl_vm} = {_dl_zero}")
+                self.var_types[_dl_val] = _dl_vm
+                self.dict_licm_map[(_dl_d, _dl_ktag)] = (_dl_done, _dl_val, _dl_vm)
             _trip_est_c = self._estimate_for_trip_expr(node.iter, body_mutated | orig_names) if _mem_hoist_cands else None
             if _trip_est_c is not None:
                 for _mh_nm in _mem_hoist_cands:
@@ -18082,6 +18115,7 @@ def _fc_mx_{func_def.name}(
             self.red_licm_map = prev_red_licm
             self.strq_licm_map = prev_strq_licm
             self.strp_licm_map = prev_strp_licm
+            self.dict_licm_map = prev_dict_licm
             self.count_hist_map = prev_chist
             self.hoisted_membership_sets = prev_hsets
             self._restore_bounds(snap)
@@ -18390,7 +18424,37 @@ def _fc_mx_{func_def.name}(
                         if self.origin_plan is not None and _bw_idx in self.origin_plan.tags:
                             _ot_i, _os_i = self.origin_plan.reference(_bw_idx)
                             _bw_inv_orig = [f"{_ot_i} = -1", f"{_os_i} = -1"]
-                        lines.append(f"{_bw_bind}        while ({_bw_idx} - {_bw_min_v}) >= {_w_main - 1}:")
+                        _bw_peel_lim = 8
+                        _bw_pcnt = self._next_tmp("_bw_peel")
+                        _bw_pch = self._next_tmp("_bw_pch")
+                        _peel_cond = " | ".join(f"({_bw_pch} == {b})" for b in _bw_ords)
+                        lines.append(f"{_bw_bind}        var {_bw_pcnt}: Int = 0")
+                        lines.append(f"{_bw_bind}        while ({_bw_pcnt} < {_bw_peel_lim}) and ({_bw_idx} >= {_bw_min_v}):")
+                        lines.append(f"{_bw_bind}            var {_bw_pch}: Int = Int(_udata_{_bw_u}{_cast_fn}[unsafe_offset={_bw_idx}])")
+                        lines.append(f"{_bw_bind}            if ({_peel_cond}):")
+                        if _bw_hit_stmts:
+                            self.indent_level += 4
+                            self.scopes.append(set())
+                            self._add_cond_bounds(node.test, self.bound_facts, self.var_min_val)
+                            self.pinned_unicode_kinds[unswitch_uvar] = k_val
+                            try:
+                                for _hs in _bw_hit_stmts:
+                                    lines.append(self.visit_stmt(_hs))
+                            finally:
+                                self.pinned_unicode_kinds.pop(unswitch_uvar, None)
+                            self._pop_block_scope()
+                            self.indent_level -= 4
+                            self.scopes = [set(sc) for sc in snap_scopes_u]
+                            self.var_types = dict(snap_vt_u)
+                            self._restore_bounds(snap_u_b)
+                            self.guarded_ascii_digits = set(snap_digs_u) | w_digs
+                        lines.append(f"{_bw_bind}                {_bw_brk_v} = True")
+                        lines.append(f"{_bw_bind}                break")
+                        lines.append(f"{_bw_bind}            {_bw_idx} -= 1")
+                        for _iol in _bw_inv_orig:
+                            lines.append(f"{_bw_bind}            {_iol}")
+                        lines.append(f"{_bw_bind}            {_bw_pcnt} += 1")
+                        lines.append(f"{_bw_bind}        while (not {_bw_brk_v}) and (({_bw_idx} - {_bw_min_v}) >= {_w_main - 1}):")
                         lines.append(f"{_bw_bind}            var {_bw_v} = _udata_{_bw_u}{_cast_fn}.unsafe_load[width={_w_main}]({_bw_idx} - {_w_main - 1})")
                         lines.append(f"{_bw_bind}            var {_bw_m} = {_mask_expr}")
                         lines.append(f"{_bw_bind}            if any({_bw_m}):")
@@ -18966,7 +19030,23 @@ def _fc_mx_{func_def.name}(
                 d_expr = self.visit_expr(node.value)
                 kc = self._coerce_dict_key(node.slice, d_km, own=False)
                 get_fn = "_py_dict_get_req_str" if d_km == "String" else ("_py_dict_get_req_int" if d_km == "Int" else "_py_dict_get_req")
-                return f"{get_fn}({d_expr}, {kc})"
+                _dl_call = f"{get_fn}({d_expr}, {kc})"
+                if isinstance(node.value, ast.Name) and self._no_pre_stmt_depth == 0:
+                    _dl_ktag = None
+                    if isinstance(node.slice, ast.Name):
+                        _dl_ktag = f"name:{node.slice.id}"
+                    elif isinstance(node.slice, ast.Constant) and type(node.slice.value) is int:
+                        _dl_ktag = f"int:{node.slice.value}"
+                    elif isinstance(node.slice, ast.Constant) and type(node.slice.value) is str:
+                        _dl_ktag = f"str:{node.slice.value}"
+                    if _dl_ktag is not None and (node.value.id, _dl_ktag) in self.dict_licm_map:
+                        _dl_done, _dl_val, _dl_vm = self.dict_licm_map[(node.value.id, _dl_ktag)]
+                        _ind_dl = self.indent()
+                        self._pre_stmt_lines.append(f"{_ind_dl}if not {_dl_done}:")
+                        self._pre_stmt_lines.append(f"{_ind_dl}    {_dl_val} = {_dl_call}")
+                        self._pre_stmt_lines.append(f"{_ind_dl}    {_dl_done} = True")
+                        return f"{_dl_val}.copy()" if _dl_vm == "String" else _dl_val
+                return _dl_call
             val = self.visit_expr(node.value)
             val_type = self.var_types.get(node.value.id) if isinstance(node.value, ast.Name) else None
             if val_type == "_ByteSpan":

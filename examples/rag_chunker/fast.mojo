@@ -639,7 +639,16 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
             if (idx < _py_len_text) and (_bw_lb_6 < _py_len_text):
                 var _bw_min_7: Int = _bw_lb_6 + 1
                 if (_bw_min_7 >= 0) and (idx >= _bw_min_7):
-                    while (idx - _bw_min_7) >= 31:
+                    var _bw_peel_11: Int = 0
+                    while (_bw_peel_11 < 8) and (idx >= _bw_min_7):
+                        var _bw_pch_12: Int = Int(_udata_text[unsafe_offset=idx])
+                        if ((_bw_pch_12 == 32) | (_bw_pch_12 == 10) | (_bw_pch_12 == 9)):
+                            boundary = idx
+                            _bw_brk_8 = True
+                            break
+                        idx -= 1
+                        _bw_peel_11 += 1
+                    while (not _bw_brk_8) and ((idx - _bw_min_7) >= 31):
                         var _bw_v_9 = _udata_text.unsafe_load[width=32](idx - 31)
                         var _bw_m_10 = _bw_v_9.eq(UInt8(32)) | _bw_v_9.eq(UInt8(10)) | _bw_v_9.eq(UInt8(9))
                         if any(_bw_m_10):
@@ -649,10 +658,10 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
                             break
                         idx -= 32
                     if (not _bw_brk_8) and ((idx - _bw_min_7) >= 15):
-                        var _bw_v16_11 = _udata_text.unsafe_load[width=16](idx - 15)
-                        var _bw_m16_12 = _bw_v16_11.eq(UInt8(32)) | _bw_v16_11.eq(UInt8(10)) | _bw_v16_11.eq(UInt8(9))
-                        if any(_bw_m16_12):
-                            idx -= _bw_find_last_lane16_u8(_bw_m16_12)
+                        var _bw_v16_13 = _udata_text.unsafe_load[width=16](idx - 15)
+                        var _bw_m16_14 = _bw_v16_13.eq(UInt8(32)) | _bw_v16_13.eq(UInt8(10)) | _bw_v16_13.eq(UInt8(9))
+                        if any(_bw_m16_14):
+                            idx -= _bw_find_last_lane16_u8(_bw_m16_14)
                             boundary = idx
                             _bw_brk_8 = True
                         else:
@@ -665,21 +674,30 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
                         break
                     idx -= 1
         elif _ukind_text == 2:
-            var _bw_lb_13: Int = lookback_limit
-            var _bw_brk_15: Bool = False
-            if (idx < _py_len_text) and (_bw_lb_13 < _py_len_text):
-                var _bw_min_14: Int = _bw_lb_13 + 1
-                if (_bw_min_14 >= 0) and (idx >= _bw_min_14):
-                    while (idx - _bw_min_14) >= 15:
-                        var _bw_v_16 = _udata_text.unsafe_bitcast[UInt16]().unsafe_load[width=16](idx - 15)
-                        var _bw_m_17 = _bw_v_16.eq(UInt16(32)) | _bw_v_16.eq(UInt16(10)) | _bw_v_16.eq(UInt16(9))
-                        if any(_bw_m_17):
-                            idx -= _bw_find_last_lane16_u16(_bw_m_17)
+            var _bw_lb_15: Int = lookback_limit
+            var _bw_brk_17: Bool = False
+            if (idx < _py_len_text) and (_bw_lb_15 < _py_len_text):
+                var _bw_min_16: Int = _bw_lb_15 + 1
+                if (_bw_min_16 >= 0) and (idx >= _bw_min_16):
+                    var _bw_peel_20: Int = 0
+                    while (_bw_peel_20 < 8) and (idx >= _bw_min_16):
+                        var _bw_pch_21: Int = Int(_udata_text.unsafe_bitcast[UInt16]()[unsafe_offset=idx])
+                        if ((_bw_pch_21 == 32) | (_bw_pch_21 == 10) | (_bw_pch_21 == 9)):
                             boundary = idx
-                            _bw_brk_15 = True
+                            _bw_brk_17 = True
+                            break
+                        idx -= 1
+                        _bw_peel_20 += 1
+                    while (not _bw_brk_17) and ((idx - _bw_min_16) >= 15):
+                        var _bw_v_18 = _udata_text.unsafe_bitcast[UInt16]().unsafe_load[width=16](idx - 15)
+                        var _bw_m_19 = _bw_v_18.eq(UInt16(32)) | _bw_v_18.eq(UInt16(10)) | _bw_v_18.eq(UInt16(9))
+                        if any(_bw_m_19):
+                            idx -= _bw_find_last_lane16_u16(_bw_m_19)
+                            boundary = idx
+                            _bw_brk_17 = True
                             break
                         idx -= 16
-            if not _bw_brk_15:
+            if not _bw_brk_17:
                 while (idx > lookback_limit):
                     var ch: Int = Int(_udata_text.unsafe_bitcast[UInt16]()[unsafe_offset=idx])
                     if ((ch == 32) | (ch == 10) | (ch == 9)):
@@ -687,21 +705,30 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
                         break
                     idx -= 1
         elif _ukind_text == 4:
-            var _bw_lb_18: Int = lookback_limit
-            var _bw_brk_20: Bool = False
-            if (idx < _py_len_text) and (_bw_lb_18 < _py_len_text):
-                var _bw_min_19: Int = _bw_lb_18 + 1
-                if (_bw_min_19 >= 0) and (idx >= _bw_min_19):
-                    while (idx - _bw_min_19) >= 7:
-                        var _bw_v_21 = _udata_text.unsafe_bitcast[UInt32]().unsafe_load[width=8](idx - 7)
-                        var _bw_m_22 = _bw_v_21.eq(UInt32(32)) | _bw_v_21.eq(UInt32(10)) | _bw_v_21.eq(UInt32(9))
-                        if any(_bw_m_22):
-                            idx -= _bw_find_last_lane8_u32(_bw_m_22)
+            var _bw_lb_22: Int = lookback_limit
+            var _bw_brk_24: Bool = False
+            if (idx < _py_len_text) and (_bw_lb_22 < _py_len_text):
+                var _bw_min_23: Int = _bw_lb_22 + 1
+                if (_bw_min_23 >= 0) and (idx >= _bw_min_23):
+                    var _bw_peel_27: Int = 0
+                    while (_bw_peel_27 < 8) and (idx >= _bw_min_23):
+                        var _bw_pch_28: Int = Int(_udata_text.unsafe_bitcast[UInt32]()[unsafe_offset=idx])
+                        if ((_bw_pch_28 == 32) | (_bw_pch_28 == 10) | (_bw_pch_28 == 9)):
                             boundary = idx
-                            _bw_brk_20 = True
+                            _bw_brk_24 = True
+                            break
+                        idx -= 1
+                        _bw_peel_27 += 1
+                    while (not _bw_brk_24) and ((idx - _bw_min_23) >= 7):
+                        var _bw_v_25 = _udata_text.unsafe_bitcast[UInt32]().unsafe_load[width=8](idx - 7)
+                        var _bw_m_26 = _bw_v_25.eq(UInt32(32)) | _bw_v_25.eq(UInt32(10)) | _bw_v_25.eq(UInt32(9))
+                        if any(_bw_m_26):
+                            idx -= _bw_find_last_lane8_u32(_bw_m_26)
+                            boundary = idx
+                            _bw_brk_24 = True
                             break
                         idx -= 8
-            if not _bw_brk_20:
+            if not _bw_brk_24:
                 while (idx > lookback_limit):
                     var ch: Int = Int(_udata_text.unsafe_bitcast[UInt32]()[unsafe_offset=idx])
                     if ((ch == 32) | (ch == 10) | (ch == 9)):
@@ -719,14 +746,14 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
         if (boundary > start):
             end = boundary
         if _sl_cnt_chunks < 256:
-            var _slpos_24 = _sl_cnt_chunks * 2
-            _sl_st_chunks[unsafe_offset=_slpos_24] = start
-            _sl_st_chunks[unsafe_offset=_slpos_24 + 1] = end
+            var _slpos_30 = _sl_cnt_chunks * 2
+            _sl_st_chunks[unsafe_offset=_slpos_30] = start
+            _sl_st_chunks[unsafe_offset=_slpos_30 + 1] = end
         else:
             if _sl_cnt_chunks == 256:
                 _sl_hp_chunks.reserve(576)
-                for _slsp_25 in range(512):
-                    _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_25])
+                for _slsp_31 in range(512):
+                    _sl_hp_chunks.append(_sl_st_chunks[unsafe_offset=_slsp_31])
             _sl_hp_chunks.append(start)
             _sl_hp_chunks.append(end)
         _sl_cnt_chunks += 1
@@ -736,15 +763,15 @@ def _native_chunk_document(text: PyObjectPtr, chunk_size: Int, chunk_overlap: In
             if (next_start <= start):
                 next_start = (start + 1)
         start = next_start
-    var _slout_26: PyObjectPtr
+    var _slout_32: PyObjectPtr
     if _sl_cnt_chunks == 0:
-        _slout_26 = _capi_empty_list_ptr()
+        _slout_32 = _capi_empty_list_ptr()
     elif _sl_cnt_chunks <= 256:
-        _slout_26 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks, _hl_mat)
+        _slout_32 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_st_chunks, _hl_mat)
     else:
-        _slout_26 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr(), _hl_mat)
+        _slout_32 = _capi_materialize_slice_list_1(text, _sl_cnt_chunks, _sl_hp_chunks.unsafe_ptr(), _hl_mat)
         _ = _sl_hp_chunks
-    return _slout_26
+    return _slout_32
 
 @no_inline
 def _native_chunk_document_offsets_slow(text: PyObjectPtr, chunk_size: Int, chunk_overlap: Int, _hl_uraw: Int = 0) raises -> List[Int]:
@@ -824,7 +851,16 @@ def _native_chunk_document_offsets(text: PyObjectPtr, chunk_size: Int, chunk_ove
             if (idx < _py_len_text) and (_bw_lb_1 < _py_len_text):
                 var _bw_min_2: Int = _bw_lb_1 + 1
                 if (_bw_min_2 >= 0) and (idx >= _bw_min_2):
-                    while (idx - _bw_min_2) >= 31:
+                    var _bw_peel_6: Int = 0
+                    while (_bw_peel_6 < 8) and (idx >= _bw_min_2):
+                        var _bw_pch_7: Int = Int(_udata_text[unsafe_offset=idx])
+                        if ((_bw_pch_7 == 32) | (_bw_pch_7 == 10) | (_bw_pch_7 == 9)):
+                            boundary = idx
+                            _bw_brk_3 = True
+                            break
+                        idx -= 1
+                        _bw_peel_6 += 1
+                    while (not _bw_brk_3) and ((idx - _bw_min_2) >= 31):
                         var _bw_v_4 = _udata_text.unsafe_load[width=32](idx - 31)
                         var _bw_m_5 = _bw_v_4.eq(UInt8(32)) | _bw_v_4.eq(UInt8(10)) | _bw_v_4.eq(UInt8(9))
                         if any(_bw_m_5):
@@ -834,10 +870,10 @@ def _native_chunk_document_offsets(text: PyObjectPtr, chunk_size: Int, chunk_ove
                             break
                         idx -= 32
                     if (not _bw_brk_3) and ((idx - _bw_min_2) >= 15):
-                        var _bw_v16_6 = _udata_text.unsafe_load[width=16](idx - 15)
-                        var _bw_m16_7 = _bw_v16_6.eq(UInt8(32)) | _bw_v16_6.eq(UInt8(10)) | _bw_v16_6.eq(UInt8(9))
-                        if any(_bw_m16_7):
-                            idx -= _bw_find_last_lane16_u8(_bw_m16_7)
+                        var _bw_v16_8 = _udata_text.unsafe_load[width=16](idx - 15)
+                        var _bw_m16_9 = _bw_v16_8.eq(UInt8(32)) | _bw_v16_8.eq(UInt8(10)) | _bw_v16_8.eq(UInt8(9))
+                        if any(_bw_m16_9):
+                            idx -= _bw_find_last_lane16_u8(_bw_m16_9)
                             boundary = idx
                             _bw_brk_3 = True
                         else:
@@ -850,21 +886,30 @@ def _native_chunk_document_offsets(text: PyObjectPtr, chunk_size: Int, chunk_ove
                         break
                     idx -= 1
         elif _ukind_text == 2:
-            var _bw_lb_8: Int = lookback_limit
-            var _bw_brk_10: Bool = False
-            if (idx < _py_len_text) and (_bw_lb_8 < _py_len_text):
-                var _bw_min_9: Int = _bw_lb_8 + 1
-                if (_bw_min_9 >= 0) and (idx >= _bw_min_9):
-                    while (idx - _bw_min_9) >= 15:
-                        var _bw_v_11 = _udata_text.unsafe_bitcast[UInt16]().unsafe_load[width=16](idx - 15)
-                        var _bw_m_12 = _bw_v_11.eq(UInt16(32)) | _bw_v_11.eq(UInt16(10)) | _bw_v_11.eq(UInt16(9))
-                        if any(_bw_m_12):
-                            idx -= _bw_find_last_lane16_u16(_bw_m_12)
+            var _bw_lb_10: Int = lookback_limit
+            var _bw_brk_12: Bool = False
+            if (idx < _py_len_text) and (_bw_lb_10 < _py_len_text):
+                var _bw_min_11: Int = _bw_lb_10 + 1
+                if (_bw_min_11 >= 0) and (idx >= _bw_min_11):
+                    var _bw_peel_15: Int = 0
+                    while (_bw_peel_15 < 8) and (idx >= _bw_min_11):
+                        var _bw_pch_16: Int = Int(_udata_text.unsafe_bitcast[UInt16]()[unsafe_offset=idx])
+                        if ((_bw_pch_16 == 32) | (_bw_pch_16 == 10) | (_bw_pch_16 == 9)):
                             boundary = idx
-                            _bw_brk_10 = True
+                            _bw_brk_12 = True
+                            break
+                        idx -= 1
+                        _bw_peel_15 += 1
+                    while (not _bw_brk_12) and ((idx - _bw_min_11) >= 15):
+                        var _bw_v_13 = _udata_text.unsafe_bitcast[UInt16]().unsafe_load[width=16](idx - 15)
+                        var _bw_m_14 = _bw_v_13.eq(UInt16(32)) | _bw_v_13.eq(UInt16(10)) | _bw_v_13.eq(UInt16(9))
+                        if any(_bw_m_14):
+                            idx -= _bw_find_last_lane16_u16(_bw_m_14)
+                            boundary = idx
+                            _bw_brk_12 = True
                             break
                         idx -= 16
-            if not _bw_brk_10:
+            if not _bw_brk_12:
                 while (idx > lookback_limit):
                     var ch: Int = Int(_udata_text.unsafe_bitcast[UInt16]()[unsafe_offset=idx])
                     if ((ch == 32) | (ch == 10) | (ch == 9)):
@@ -872,21 +917,30 @@ def _native_chunk_document_offsets(text: PyObjectPtr, chunk_size: Int, chunk_ove
                         break
                     idx -= 1
         elif _ukind_text == 4:
-            var _bw_lb_13: Int = lookback_limit
-            var _bw_brk_15: Bool = False
-            if (idx < _py_len_text) and (_bw_lb_13 < _py_len_text):
-                var _bw_min_14: Int = _bw_lb_13 + 1
-                if (_bw_min_14 >= 0) and (idx >= _bw_min_14):
-                    while (idx - _bw_min_14) >= 7:
-                        var _bw_v_16 = _udata_text.unsafe_bitcast[UInt32]().unsafe_load[width=8](idx - 7)
-                        var _bw_m_17 = _bw_v_16.eq(UInt32(32)) | _bw_v_16.eq(UInt32(10)) | _bw_v_16.eq(UInt32(9))
-                        if any(_bw_m_17):
-                            idx -= _bw_find_last_lane8_u32(_bw_m_17)
+            var _bw_lb_17: Int = lookback_limit
+            var _bw_brk_19: Bool = False
+            if (idx < _py_len_text) and (_bw_lb_17 < _py_len_text):
+                var _bw_min_18: Int = _bw_lb_17 + 1
+                if (_bw_min_18 >= 0) and (idx >= _bw_min_18):
+                    var _bw_peel_22: Int = 0
+                    while (_bw_peel_22 < 8) and (idx >= _bw_min_18):
+                        var _bw_pch_23: Int = Int(_udata_text.unsafe_bitcast[UInt32]()[unsafe_offset=idx])
+                        if ((_bw_pch_23 == 32) | (_bw_pch_23 == 10) | (_bw_pch_23 == 9)):
                             boundary = idx
-                            _bw_brk_15 = True
+                            _bw_brk_19 = True
+                            break
+                        idx -= 1
+                        _bw_peel_22 += 1
+                    while (not _bw_brk_19) and ((idx - _bw_min_18) >= 7):
+                        var _bw_v_20 = _udata_text.unsafe_bitcast[UInt32]().unsafe_load[width=8](idx - 7)
+                        var _bw_m_21 = _bw_v_20.eq(UInt32(32)) | _bw_v_20.eq(UInt32(10)) | _bw_v_20.eq(UInt32(9))
+                        if any(_bw_m_21):
+                            idx -= _bw_find_last_lane8_u32(_bw_m_21)
+                            boundary = idx
+                            _bw_brk_19 = True
                             break
                         idx -= 8
-            if not _bw_brk_15:
+            if not _bw_brk_19:
                 while (idx > lookback_limit):
                     var ch: Int = Int(_udata_text.unsafe_bitcast[UInt32]()[unsafe_offset=idx])
                     if ((ch == 32) | (ch == 10) | (ch == 9)):

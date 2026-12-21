@@ -269,6 +269,8 @@ def _run_explain(target_file: str, as_json: bool = False, strict: bool = False) 
                         modes.append("loop-invariant-str-query")
                     if "var _spicm_done" in fn_scope:
                         modes.append("loop-invariant-str-pred")
+                    if "var _dicm_done" in fn_scope:
+                        modes.append("loop-invariant-dict-get")
                     if "var _fhist_done" in fn_scope:
                         modes.append("loop-invariant-count-hist")
                     if any("list[" in p.lower() for p in params):

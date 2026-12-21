@@ -6741,3 +6741,61 @@ def collect_loop_invariant_str_preds(
             ):
                 found.add((nd.func.value.id, nd.func.attr))
     return sorted(found)
+
+
+_DICT_MUT_METHODS = ("pop", "update", "clear", "setdefault", "popitem")
+
+
+def collect_loop_invariant_dict_lookups(
+    stmts: List[ast.stmt],
+    loop_mutated: Set[str],
+    candidate_dict_vars: Set[str],
+) -> List[Tuple[str, str]]:
+    """
+    Identify sorted `(dict_var, key_tag)` pairs where `d[k]` (Load context) is
+    called inside a loop on a proven loop-invariant, non-mutated mapping `d`
+    with a loop-invariant variable or exact int/str constant key `k`.
+    """
+    mutated_dicts: Set[str] = set(loop_mutated)
+    for st in stmts:
+        for nd in fast_walk(st):
+            if isinstance(nd, ast.Subscript) and isinstance(nd.ctx, (ast.Store, ast.Del)):
+                if isinstance(nd.value, ast.Name):
+                    mutated_dicts.add(nd.value.id)
+            elif (
+                isinstance(nd, ast.Call)
+                and isinstance(nd.func, ast.Attribute)
+                and nd.func.attr in _DICT_MUT_METHODS
+                and isinstance(nd.func.value, ast.Name)
+            ):
+                mutated_dicts.add(nd.func.value.id)
+            elif isinstance(nd, ast.Delete):
+                for tgt in nd.targets:
+                    if isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+                        mutated_dicts.add(tgt.value.id)
+    inv_dicts = candidate_dict_vars - mutated_dicts
+    if not inv_dicts:
+        return []
+    found: Set[Tuple[str, str]] = set()
+    for st in stmts:
+        for nd in fast_walk(st):
+            if (
+                isinstance(nd, ast.Subscript)
+                and isinstance(nd.ctx, ast.Load)
+                and isinstance(nd.value, ast.Name)
+                and nd.value.id in inv_dicts
+                and not isinstance(nd.slice, ast.Slice)
+            ):
+                d_var = nd.value.id
+                sl = nd.slice
+                if isinstance(sl, ast.Name) and sl.id not in loop_mutated:
+                    found.add((d_var, f"name:{sl.id}"))
+                elif isinstance(sl, ast.Constant) and type(sl.value) is int:
+                    found.add((d_var, f"int:{sl.value}"))
+                elif (
+                    isinstance(sl, ast.Constant)
+                    and type(sl.value) is str
+                    and not any(0xD800 <= ord(ch) <= 0xDFFF for ch in sl.value)
+                ):
+                    found.add((d_var, f"str:{sl.value}"))
+    return sorted(found)
