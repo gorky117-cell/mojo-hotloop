@@ -295,7 +295,6 @@ static PyObject *g_np_bool_cls = NULL;
 static int g_tsc_guard_enabled = 0;
 static uint64_t g_tsc_khz = 1000000ULL;
 static int g_hl_avx2_hw = 0;
-static int g_hl_no_avx2_cached = 0;
 static int g_hl_vmath_init = 0;
 static void *g_hl_mvec_handle = NULL;
 static int64_t g_hl_vmath[8] = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -871,6 +870,8 @@ hl_utf8_fill_u4_avx2(const uint8_t *p, int64_t len, Py_UCS4 *out)
 }
 #endif
 
+static inline int hl_env_no_avx2_disabled(void);
+
 static PyObject *
 hl_new_utf8_str_direct(const uint8_t *p, int64_t len)
 {
@@ -889,7 +890,7 @@ hl_new_utf8_str_direct(const uint8_t *p, int64_t len)
     int64_t i = 0;
     int use_avx2 = 0;
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    use_avx2 = (g_hl_avx2_hw && !g_hl_no_avx2_cached);
+    use_avx2 = (g_hl_avx2_hw && !hl_env_no_avx2_disabled());
     if (use_avx2) {
         int64_t res_len = hl_utf8_scan_avx2(p, len, &max_cp);
         if (HL_UNLIKELY(res_len < 0)) {
@@ -1239,7 +1240,9 @@ hl_try_acquire_buf1d(
 static inline int
 hl_env_no_avx2_disabled(void)
 {
-    return g_hl_no_avx2_cached;
+    const char *disable = getenv("HOTLOOP_NO_AVX2");
+    return (disable && (disable[0] == '1' || disable[0] == 't' || disable[0] == 'T' ||
+                        disable[0] == 'y' || disable[0] == 'Y'));
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
@@ -3977,10 +3980,6 @@ PyInit__fast_dispatch(void)
         g_tsc_khz = hl_calibrate_tsc_khz();
     }
     g_hl_avx2_hw = hl_detect_avx2_osxsave();
-    {
-        const char *no_avx2_env = getenv("HOTLOOP_NO_AVX2");
-        g_hl_no_avx2_cached = (no_avx2_env && (no_avx2_env[0] == '1' || no_avx2_env[0] == 't' || no_avx2_env[0] == 'T' || no_avx2_env[0] == 'y' || no_avx2_env[0] == 'Y'));
-    }
     if (!g_str_native) g_str_native = PyUnicode_InternFromString("native");
     if (!g_str_environ) g_str_environ = PyUnicode_InternFromString("environ");
     if (!g_str_data) g_str_data = PyUnicode_InternFromString("_data");
