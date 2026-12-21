@@ -263,8 +263,12 @@ def _run_explain(target_file: str, as_json: bool = False, strict: bool = False) 
                         modes.append("arith-range-sum-O(1)")
                     if "var _asq_lo128" in fn_scope:
                         modes.append("arith-sum-squares-O(1)")
+                    if "var _acb_lo128" in fn_scope:
+                        modes.append("arith-sum-cubes-O(1)")
                     if "var _slicm_done" in fn_scope:
                         modes.append("loop-invariant-str-query")
+                    if "var _spicm_done" in fn_scope:
+                        modes.append("loop-invariant-str-pred")
                     if "var _fhist_done" in fn_scope:
                         modes.append("loop-invariant-count-hist")
                     if any("list[" in p.lower() for p in params):

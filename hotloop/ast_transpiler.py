@@ -1557,25 +1557,7 @@ def _checked_math_isqrt(n: Int) raises -> Int:
     if n == 0:
         return 0
     var un = UInt64(n)
-    var bl: Int = 1
-    var v = un
-    if v >= (UInt64(1) << 32):
-        bl += 32
-        v >>= 32
-    if v >= (UInt64(1) << 16):
-        bl += 16
-        v >>= 16
-    if v >= (UInt64(1) << 8):
-        bl += 8
-        v >>= 8
-    if v >= (UInt64(1) << 4):
-        bl += 4
-        v >>= 4
-    if v >= (UInt64(1) << 2):
-        bl += 2
-        v >>= 2
-    if v >= UInt64(2):
-        bl += 1
+    var bl: Int = 64 - Int(count_leading_zeros(un))
     var x: UInt64 = UInt64(1) << UInt64((bl + 1) >> 1)
     while True:
         var y = (x + (un // x)) >> 1
@@ -1605,6 +1587,25 @@ def _checked_math_comb(n: Int, k: Int) raises -> Int:
     var r = k if k <= (n - k) else (n - k)
     if r == 0:
         return 1
+    if r == 1:
+        return n
+    if n <= 61:
+        # Mathematically proven: for all 0 <= n <= 61, every partial product
+        # C(n - r + i - 1, i - 1) * (n - r + i) fits in signed Int64 and is
+        # exactly divisible by i (zero GCD, zero UInt128).
+        var acc: UInt64 = 1
+        var base: UInt64 = UInt64(n - r)
+        var i: UInt64 = 1
+        var ur: UInt64 = UInt64(r)
+        while i <= ur:
+            acc = (acc * (base + i)) // i
+            i += 1
+        return Int(acc)
+    if r == 2:
+        var p2: UInt128 = (UInt128(n) * UInt128(n - 1)) >> 1
+        if p2 > UInt128(9223372036854775807):
+            return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: comb() exceeds int64 range")
+        return Int(p2)
     var acc: UInt64 = 1
     var base: UInt64 = UInt64(n - r)
     var i: UInt64 = 1
@@ -6079,6 +6080,13 @@ def _py_sum_sq_0_to(m: Int128) -> Int128:
     return a * b * c
 
 @always_inline
+def _py_sum_cb_0_to(m: Int128) -> Int128:
+    if m <= 0:
+        return 0
+    var t: Int128 = ((m >> 1) * (m + 1)) if ((m & 1) == 0) else (m * ((m + 1) >> 1))
+    return t * t
+
+@always_inline
 def _py_hist_inc_int(mut d: Dict[Int, Int], k: Int):
     try:
         ref v = d[k]
@@ -8188,6 +8196,7 @@ class MojoASTTranspiler:
         self.len_licm_map: Dict[str, str] = {}
         self.red_licm_map: Dict[Tuple[str, str], Tuple[str, str, str, str]] = {}
         self.strq_licm_map: Dict[Tuple[str, str, str], Tuple[str, str]] = {}
+        self.strp_licm_map: Dict[Tuple[str, str], Tuple[str, str]] = {}
         self.count_hist_map: Dict[str, Tuple[str, str, str, str, str, str, str]] = {}
         self.immutable_seq_vars: Set[str] = set()
         self.hoisted_membership_sets: Dict[str, Tuple[str, str, str, str]] = {}
@@ -10572,6 +10581,7 @@ class MojoASTTranspiler:
         self.len_licm_map = {}
         self.red_licm_map = {}
         self.strq_licm_map = {}
+        self.strp_licm_map = {}
         self.count_hist_map = {}
         self.hoisted_membership_sets = {}
         _arg_names_set = {nm for nm, _, _, _ in args}
@@ -10954,6 +10964,7 @@ class MojoASTTranspiler:
                 self.len_licm_map = {}
                 self.red_licm_map = {}
                 self.strq_licm_map = {}
+                self.strp_licm_map = {}
                 self.count_hist_map = {}
                 self.hoisted_membership_sets = {}
                 self.dp_stack_size = stack_sz
@@ -17612,10 +17623,80 @@ def _fc_mx_{func_def.name}(
                 self._restore_bounds(snap)
                 self._invalidate_bounds(body_mutated | orig_names)
                 return "\n".join(_asq_lines)
+            _acb_plan = (
+                None
+                if (_sw_plan is not None or _pf_plan is not None or _ar_plan is not None or _asq_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                else _opt_analysis.analyze_arith_sum_cubes(
+                    node,
+                    self.pure_int_vars,
+                    _declared_in_scope,
+                    {k for k, vt in self.var_types.items() if vt == "Int"},
+                )
+            )
+            if _acb_plan is not None and not node.orelse and not hoist_decls:
+                _acb_st_c = self.visit_expr(_acb_plan["start_expr"])
+                _acb_sp_c = self.visit_expr(_acb_plan["stop_expr"])
+                _acb_acc_n = _acb_plan["acc_var"]
+                _acb_st_t = self._next_tmp("_acb_st")
+                _acb_sp_t = self._next_tmp("_acb_sp")
+                _acb_lo_t = self._next_tmp("_acb_lo128")
+                _acb_hi_t = self._next_tmp("_acb_hi128")
+                _acb_al_t = self._next_tmp("_acb_alo")
+                _acb_ah_t = self._next_tmp("_acb_ahi")
+                _acb_mx_t = self._next_tmp("_acb_mx")
+                _acb_sum_t = self._next_tmp("_acb_sum")
+                _acb_tot_t = self._next_tmp("_acb_tot")
+                _ind_acb = self.indent()
+                _acb_lines = [
+                    f"{_ind_acb}var {_acb_st_t}: Int = {_acb_st_c}",
+                    f"{_ind_acb}var {_acb_sp_t}: Int = {_acb_sp_c}",
+                    f"{_ind_acb}if {_acb_st_t} < {_acb_sp_t}:",
+                    f"{_ind_acb}    var {_acb_lo_t}: Int128 = Int128({_acb_st_t})",
+                    f"{_ind_acb}    var {_acb_hi_t}: Int128 = Int128({_acb_sp_t}) - 1",
+                    f"{_ind_acb}    var {_acb_al_t}: Int128 = -{_acb_lo_t} if {_acb_lo_t} < 0 else {_acb_lo_t}",
+                    f"{_ind_acb}    var {_acb_ah_t}: Int128 = -{_acb_hi_t} if {_acb_hi_t} < 0 else {_acb_hi_t}",
+                    f"{_ind_acb}    var {_acb_mx_t}: Int128 = {_acb_al_t} if {_acb_al_t} >= {_acb_ah_t} else {_acb_ah_t}",
+                    f"{_ind_acb}    if {_acb_mx_t} > 2097151:",
+                    f'{_ind_acb}        _ = _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer multiplication overflow")',
+                    f"{_ind_acb}    var {_acb_sum_t}: Int128 = 0",
+                    f"{_ind_acb}    if {_acb_lo_t} >= 0:",
+                    f"{_ind_acb}        {_acb_sum_t} = _py_sum_cb_0_to({_acb_hi_t}) - _py_sum_cb_0_to({_acb_lo_t} - 1)",
+                    f"{_ind_acb}    elif {_acb_hi_t} <= 0:",
+                    f"{_ind_acb}        {_acb_sum_t} = -(_py_sum_cb_0_to(-{_acb_lo_t}) - _py_sum_cb_0_to((-{_acb_hi_t}) - 1))",
+                    f"{_ind_acb}    else:",
+                    f"{_ind_acb}        {_acb_sum_t} = _py_sum_cb_0_to({_acb_hi_t}) - _py_sum_cb_0_to(-{_acb_lo_t})",
+                    f"{_ind_acb}    var {_acb_tot_t}: Int128 = Int128({_acb_acc_n}) + {_acb_sum_t}",
+                    f"{_ind_acb}    {_acb_acc_n} = Int({_acb_tot_t})",
+                    f"{_ind_acb}    if Int128({_acb_acc_n}) != {_acb_tot_t}:",
+                    f'{_ind_acb}        _ = _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")',
+                ]
+                if self.ptr_np_tracking and _acb_acc_n in self.ptr_np_vars:
+                    _acb_lines.append(f"{_ind_acb}    {self.ptr_np_prefix}{_acb_acc_n} = False")
+                if self.origin_plan is not None and _acb_acc_n in self.origin_plan.tags:
+                    _acb_lines.append(f"{_ind_acb}    {self.origin_plan.tags[_acb_acc_n]} = -1")
+                    _acb_lines.append(f"{_ind_acb}    {self.origin_plan.slots[_acb_acc_n]} = -1")
+                self._restore_bounds(snap)
+                self._invalidate_bounds(body_mutated | orig_names)
+                return "\n".join(_acb_lines)
             _strq_cands = (
                 []
                 if (self.dp_stack_mode or self._no_pre_stmt_depth > 0)
                 else _opt_analysis.collect_loop_invariant_str_queries(
+                    node.body,
+                    body_mutated | orig_names,
+                    {
+                        k
+                        for k, vt in self.var_types.items()
+                        if vt in ("String", "_PyStr", "_ByteSpan", "_StrView")
+                        and k not in self.unicode_ptr_vars
+                        and k not in self.stack_reused_lists
+                    },
+                )
+            )
+            _strp_cands = (
+                []
+                if (self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                else _opt_analysis.collect_loop_invariant_str_preds(
                     node.body,
                     body_mutated | orig_names,
                     {
@@ -17640,6 +17721,7 @@ def _fc_mx_{func_def.name}(
             prev_len_licm = dict(self.len_licm_map)
             prev_red_licm = dict(self.red_licm_map)
             prev_strq_licm = dict(self.strq_licm_map)
+            prev_strp_licm = dict(self.strp_licm_map)
             prev_chist = dict(self.count_hist_map)
             prev_hsets = dict(self.hoisted_membership_sets)
             for l_node, l_dk in licm_cands:
@@ -17681,6 +17763,15 @@ def _fc_mx_{func_def.name}(
                 self.var_types[_sq_val] = "Int"
                 self.pure_int_vars.add(_sq_val)
                 self.strq_licm_map[(_sq_rv, _sq_attr, _sq_lit)] = (_sq_done, _sq_val)
+            for _sp_rv, _sp_attr in _strp_cands:
+                if (_sp_rv, _sp_attr) in self.strp_licm_map:
+                    continue
+                _sp_done = self._next_tmp("_spicm_done")
+                _sp_val = self._next_tmp("_spicm_val")
+                lines.append(f"{self.indent()}var {_sp_done}: Bool = False")
+                lines.append(f"{self.indent()}var {_sp_val}: Bool = False")
+                self.var_types[_sp_val] = "Bool"
+                self.strp_licm_map[(_sp_rv, _sp_attr)] = (_sp_done, _sp_val)
             _trip_est_c = self._estimate_for_trip_expr(node.iter, body_mutated | orig_names) if _mem_hoist_cands else None
             if _trip_est_c is not None:
                 for _mh_nm in _mem_hoist_cands:
@@ -17990,6 +18081,7 @@ def _fc_mx_{func_def.name}(
             self.len_licm_map = prev_len_licm
             self.red_licm_map = prev_red_licm
             self.strq_licm_map = prev_strq_licm
+            self.strp_licm_map = prev_strp_licm
             self.count_hist_map = prev_chist
             self.hoisted_membership_sets = prev_hsets
             self._restore_bounds(snap)
@@ -21294,7 +21386,19 @@ def _fc_mx_{func_def.name}(
                         "islower": 6,
                         "istitle": 7,
                     }[node.func.attr]
-                    return f"_utf8_ascii_pred({s_sl}, {k_id})"
+                    _sp_call_code = f"_utf8_ascii_pred({s_sl}, {k_id})"
+                    if (
+                        isinstance(node.func.value, ast.Name)
+                        and self._no_pre_stmt_depth == 0
+                        and (node.func.value.id, node.func.attr) in self.strp_licm_map
+                    ):
+                        _sp_done, _sp_val = self.strp_licm_map[(node.func.value.id, node.func.attr)]
+                        _ind_sp = self.indent()
+                        self._pre_stmt_lines.append(f"{_ind_sp}if not {_sp_done}:")
+                        self._pre_stmt_lines.append(f"{_ind_sp}    {_sp_val} = {_sp_call_code}")
+                        self._pre_stmt_lines.append(f"{_ind_sp}    {_sp_done} = True")
+                        return _sp_val
+                    return _sp_call_code
                 elif node.func.attr in ("bit_length", "bit_count"):
                     if node.keywords or node.args:
                         raise ASTTranspileError(f"int.{node.func.attr}() takes no arguments")
