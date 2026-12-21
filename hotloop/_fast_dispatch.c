@@ -649,6 +649,381 @@ hl_new_ascii_str(const uint8_t *p, int64_t len)
     return sub;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("avx2")))
+static int64_t
+hl_utf8_scan_avx2(const uint8_t *p, int64_t len, uint32_t *out_max_cp)
+{
+    Py_ssize_t cp_len = 0;
+    uint32_t max_cp = 0;
+    int64_t i = 0;
+    while (i < len) {
+        if (i + 32 <= len) {
+            __m256i v = _mm256_loadu_si256((const __m256i *)(p + i));
+            uint32_t mask = (uint32_t)_mm256_movemask_epi8(v);
+            if (mask == 0) {
+                if (max_cp < 127u) {
+                    max_cp = 127u;
+                }
+                cp_len += 32;
+                i += 32;
+                continue;
+            }
+            int tz = __builtin_ctz(mask);
+            if (tz > 0) {
+                if (max_cp < 127u) {
+                    max_cp = 127u;
+                }
+                cp_len += tz;
+                i += tz;
+            }
+        }
+        uint8_t b0 = p[i];
+        if (HL_LIKELY(b0 < 0x80u)) {
+            if (b0 > max_cp) {
+                max_cp = b0;
+            }
+            cp_len++;
+            i++;
+        } else if ((b0 & 0xE0u) == 0xC0u) {
+            if (HL_UNLIKELY(i + 2 > len)) {
+                return -1;
+            }
+            uint8_t b1 = p[i + 1];
+            if (HL_UNLIKELY((b1 & 0xC0u) != 0x80u)) {
+                return -1;
+            }
+            uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
+            if (HL_UNLIKELY(cp < 0x80u)) {
+                return -1;
+            }
+            if (cp > max_cp) {
+                max_cp = cp;
+            }
+            cp_len++;
+            i += 2;
+        } else if ((b0 & 0xF0u) == 0xE0u) {
+            if (HL_UNLIKELY(i + 3 > len)) {
+                return -1;
+            }
+            uint8_t b1 = p[i + 1];
+            uint8_t b2 = p[i + 2];
+            if (HL_UNLIKELY(((b1 & 0xC0u) != 0x80u) || ((b2 & 0xC0u) != 0x80u))) {
+                return -1;
+            }
+            uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu);
+            if (HL_UNLIKELY(cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu))) {
+                return -1;
+            }
+            if (cp > max_cp) {
+                max_cp = cp;
+            }
+            cp_len++;
+            i += 3;
+        } else if ((b0 & 0xF8u) == 0xF0u) {
+            if (HL_UNLIKELY(i + 4 > len)) {
+                return -1;
+            }
+            uint8_t b1 = p[i + 1];
+            uint8_t b2 = p[i + 2];
+            uint8_t b3 = p[i + 3];
+            if (HL_UNLIKELY(((b1 & 0xC0u) != 0x80u) || ((b2 & 0xC0u) != 0x80u) || ((b3 & 0xC0u) != 0x80u))) {
+                return -1;
+            }
+            uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3Fu) << 12)
+                        | ((uint32_t)(b2 & 0x3Fu) << 6) | (uint32_t)(b3 & 0x3Fu);
+            if (HL_UNLIKELY(cp < 0x10000u || cp > 0x10FFFFu)) {
+                return -1;
+            }
+            if (cp > max_cp) {
+                max_cp = cp;
+            }
+            cp_len++;
+            i += 4;
+        } else {
+            return -1;
+        }
+    }
+    *out_max_cp = max_cp;
+    return (int64_t)cp_len;
+}
+
+__attribute__((target("avx2")))
+static void
+hl_utf8_fill_u2_avx2(const uint8_t *p, int64_t len, Py_UCS2 *out)
+{
+    int64_t i = 0;
+    Py_ssize_t k = 0;
+    while (i < len) {
+        if (i + 16 <= len) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
+            uint32_t mask = (uint32_t)_mm_movemask_epi8(v);
+            if (mask == 0) {
+                _mm256_storeu_si256((__m256i *)(out + k), _mm256_cvtepu8_epi16(v));
+                i += 16;
+                k += 16;
+                continue;
+            }
+            int tz = __builtin_ctz(mask);
+            for (int t = 0; t < tz; t++) {
+                out[k++] = p[i++];
+            }
+        }
+        uint8_t b0 = p[i];
+        if (HL_LIKELY(b0 < 0x80u)) {
+            out[k++] = b0;
+            i++;
+        } else if ((b0 & 0xE0u) == 0xC0u) {
+            out[k++] = (Py_UCS2)(((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[i + 1] & 0x3Fu));
+            i += 2;
+        } else {
+            out[k++] = (Py_UCS2)(((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(p[i + 1] & 0x3Fu) << 6) | (uint32_t)(p[i + 2] & 0x3Fu));
+            i += 3;
+        }
+    }
+}
+
+__attribute__((target("avx2")))
+static void
+hl_utf8_fill_u4_avx2(const uint8_t *p, int64_t len, Py_UCS4 *out)
+{
+    int64_t i = 0;
+    Py_ssize_t k = 0;
+    while (i < len) {
+        if (i + 16 <= len) {
+            __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
+            uint32_t mask = (uint32_t)_mm_movemask_epi8(v);
+            if (mask == 0) {
+                _mm256_storeu_si256((__m256i *)(out + k), _mm256_cvtepu8_epi32(v));
+                _mm256_storeu_si256((__m256i *)(out + k + 8), _mm256_cvtepu8_epi32(_mm_srli_si128(v, 8)));
+                i += 16;
+                k += 16;
+                continue;
+            }
+            int tz = __builtin_ctz(mask);
+            if (tz >= 8) {
+                _mm256_storeu_si256((__m256i *)(out + k), _mm256_cvtepu8_epi32(v));
+                i += 8;
+                k += 8;
+                tz -= 8;
+            }
+            for (int t = 0; t < tz; t++) {
+                out[k++] = p[i++];
+            }
+        }
+        uint8_t b0 = p[i];
+        if (HL_LIKELY(b0 < 0x80u)) {
+            out[k++] = b0;
+            i++;
+        } else if ((b0 & 0xE0u) == 0xC0u) {
+            out[k++] = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[i + 1] & 0x3Fu);
+            i += 2;
+        } else if ((b0 & 0xF0u) == 0xE0u) {
+            out[k++] = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(p[i + 1] & 0x3Fu) << 6) | (uint32_t)(p[i + 2] & 0x3Fu);
+            i += 3;
+        } else {
+            out[k++] = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(p[i + 1] & 0x3Fu) << 12)
+                     | ((uint32_t)(p[i + 2] & 0x3Fu) << 6) | (uint32_t)(p[i + 3] & 0x3Fu);
+            i += 4;
+        }
+    }
+}
+#endif
+
+static PyObject *
+hl_new_utf8_str_direct(const uint8_t *p, int64_t len)
+{
+    if (HL_UNLIKELY(len <= 0)) {
+        return g_str_empty ? Py_NewRef(g_str_empty) : PyUnicode_New(0, 0);
+    }
+    if (HL_UNLIKELY(len < 64)) {
+        return PyUnicode_FromStringAndSize((const char *)p, (Py_ssize_t)len);
+    }
+
+    Py_ssize_t cp_len = 0;
+    uint32_t max_cp = 0;
+    int64_t i = 0;
+    int use_avx2 = 0;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (len >= 32 && g_hl_avx2_hw) {
+        const char *no_avx2_env = getenv("HOTLOOP_NO_AVX2");
+        int avx2_off = (no_avx2_env && (no_avx2_env[0] == '1' || no_avx2_env[0] == 't' || no_avx2_env[0] == 'T' || no_avx2_env[0] == 'y' || no_avx2_env[0] == 'Y'));
+        use_avx2 = !avx2_off;
+    }
+    if (use_avx2) {
+        int64_t res_len = hl_utf8_scan_avx2(p, len, &max_cp);
+        if (HL_UNLIKELY(res_len < 0)) {
+            goto fallback;
+        }
+        cp_len = (Py_ssize_t)res_len;
+    } else
+#endif
+    {
+        /* 8-byte SWAR ASCII fast-skip scalar fallback (non-AVX2 & short strings). */
+        while (i < len) {
+            while (i + 8 <= len) {
+                uint64_t w;
+                memcpy(&w, p + i, 8);
+                if (w & 0x8080808080808080ULL) {
+                    break;
+                }
+                if (max_cp < 127u) {
+                    max_cp = 127u;
+                }
+                cp_len += 8;
+                i += 8;
+            }
+            if (i >= len) {
+                break;
+            }
+            uint8_t b0 = p[i];
+            if (HL_LIKELY(b0 < 0x80u)) {
+                if (b0 > max_cp) {
+                    max_cp = b0;
+                }
+                cp_len++;
+                i++;
+            } else if ((b0 & 0xE0u) == 0xC0u) {
+                if (HL_UNLIKELY(i + 2 > len)) {
+                    goto fallback;
+                }
+                uint8_t b1 = p[i + 1];
+                if (HL_UNLIKELY((b1 & 0xC0u) != 0x80u)) {
+                    goto fallback;
+                }
+                uint32_t cp = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(b1 & 0x3Fu);
+                if (HL_UNLIKELY(cp < 0x80u)) {
+                    goto fallback;
+                }
+                if (cp > max_cp) {
+                    max_cp = cp;
+                }
+                cp_len++;
+                i += 2;
+            } else if ((b0 & 0xF0u) == 0xE0u) {
+                if (HL_UNLIKELY(i + 3 > len)) {
+                    goto fallback;
+                }
+                uint8_t b1 = p[i + 1];
+                uint8_t b2 = p[i + 2];
+                if (HL_UNLIKELY(((b1 & 0xC0u) != 0x80u) || ((b2 & 0xC0u) != 0x80u))) {
+                    goto fallback;
+                }
+                uint32_t cp = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(b1 & 0x3Fu) << 6) | (uint32_t)(b2 & 0x3Fu);
+                if (HL_UNLIKELY(cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu))) {
+                    goto fallback;
+                }
+                if (cp > max_cp) {
+                    max_cp = cp;
+                }
+                cp_len++;
+                i += 3;
+            } else if ((b0 & 0xF8u) == 0xF0u) {
+                if (HL_UNLIKELY(i + 4 > len)) {
+                    goto fallback;
+                }
+                uint8_t b1 = p[i + 1];
+                uint8_t b2 = p[i + 2];
+                uint8_t b3 = p[i + 3];
+                if (HL_UNLIKELY(((b1 & 0xC0u) != 0x80u) || ((b2 & 0xC0u) != 0x80u) || ((b3 & 0xC0u) != 0x80u))) {
+                    goto fallback;
+                }
+                uint32_t cp = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(b1 & 0x3Fu) << 12)
+                            | ((uint32_t)(b2 & 0x3Fu) << 6) | (uint32_t)(b3 & 0x3Fu);
+                if (HL_UNLIKELY(cp < 0x10000u || cp > 0x10FFFFu)) {
+                    goto fallback;
+                }
+                if (cp > max_cp) {
+                    max_cp = cp;
+                }
+                cp_len++;
+                i += 4;
+            } else {
+                goto fallback;
+            }
+        }
+    }
+
+    /* Single exact final-width allocation: avoids Latin-1 -> UCS-2 -> UCS-4 widening reallocs. */
+    PyObject *sub = PyUnicode_New(cp_len, (Py_UCS4)max_cp);
+    if (HL_UNLIKELY(!sub)) {
+        PyErr_Clear();
+        return NULL;
+    }
+
+    /* Pass 2: decode directly into the exact target width buffer. */
+    if (max_cp < 0x80u) {
+        memcpy(PyUnicode_1BYTE_DATA(sub), p, (size_t)len);
+    } else if (max_cp < 0x100u) {
+        Py_UCS1 *out = PyUnicode_1BYTE_DATA(sub);
+        Py_ssize_t k = 0;
+        for (i = 0; i < len; ) {
+            uint8_t b0 = p[i];
+            if (HL_LIKELY(b0 < 0x80u)) {
+                out[k++] = b0;
+                i++;
+            } else {
+                out[k++] = (Py_UCS1)(((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[i + 1] & 0x3Fu));
+                i += 2;
+            }
+        }
+    } else if (max_cp < 0x10000u) {
+        Py_UCS2 *out = PyUnicode_2BYTE_DATA(sub);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (use_avx2) {
+            hl_utf8_fill_u2_avx2(p, len, out);
+        } else
+#endif
+        {
+            Py_ssize_t k = 0;
+            for (i = 0; i < len; ) {
+                uint8_t b0 = p[i];
+                if (HL_LIKELY(b0 < 0x80u)) {
+                    out[k++] = b0;
+                    i++;
+                } else if ((b0 & 0xE0u) == 0xC0u) {
+                    out[k++] = (Py_UCS2)(((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[i + 1] & 0x3Fu));
+                    i += 2;
+                } else {
+                    out[k++] = (Py_UCS2)(((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(p[i + 1] & 0x3Fu) << 6) | (uint32_t)(p[i + 2] & 0x3Fu));
+                    i += 3;
+                }
+            }
+        }
+    } else {
+        Py_UCS4 *out = PyUnicode_4BYTE_DATA(sub);
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (use_avx2) {
+            hl_utf8_fill_u4_avx2(p, len, out);
+        } else
+#endif
+        {
+            Py_ssize_t k = 0;
+            for (i = 0; i < len; ) {
+                uint8_t b0 = p[i];
+                if (HL_LIKELY(b0 < 0x80u)) {
+                    out[k++] = b0;
+                    i++;
+                } else if ((b0 & 0xE0u) == 0xC0u) {
+                    out[k++] = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[i + 1] & 0x3Fu);
+                    i += 2;
+                } else if ((b0 & 0xF0u) == 0xE0u) {
+                    out[k++] = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(p[i + 1] & 0x3Fu) << 6) | (uint32_t)(p[i + 2] & 0x3Fu);
+                    i += 3;
+                } else {
+                    out[k++] = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(p[i + 1] & 0x3Fu) << 12)
+                             | ((uint32_t)(p[i + 2] & 0x3Fu) << 6) | (uint32_t)(p[i + 3] & 0x3Fu);
+                    i += 4;
+                }
+            }
+        }
+    }
+    return sub;
+
+fallback:
+    return PyUnicode_FromStringAndSize((const char *)p, (Py_ssize_t)len);
+}
+
 static int64_t
 hl_try_acquire_buf1d(
     PyObject *p,
@@ -3400,6 +3775,7 @@ create_dispatcher(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
     d->type_ptrs[14] = hl_vecmath_table_ptr();
     d->type_ptrs[15] = (int64_t)(uintptr_t)&hl_new_ascii_str;
     d->type_ptrs[16] = (int64_t)(uintptr_t)&hl_try_acquire_buf1d;
+    d->type_ptrs[17] = (int64_t)(uintptr_t)&hl_new_utf8_str_direct;
     d->has_ndarray_type = d->nd_cls != NULL;
     d->prepared = 0;
     d->watchers_armed = 0;

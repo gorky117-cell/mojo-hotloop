@@ -11608,7 +11608,11 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 
             capi_call_block = _make_tagged_call_block("        ", True, ptr_mode=False)
             legacy_call_block = _make_tagged_call_block("    ", False, ptr_mode=False)
-            fc_call_block = _make_tagged_call_block("        ", True, ptr_mode=True)
+            fc_call_block = (
+                _make_tagged_call_block("        ", True, ptr_mode=True, extra_call_args=("types_ptr[unsafe_offset=17]",))
+                if (use_direct_pyobj and _ascii_bb_safe)
+                else _make_tagged_call_block("        ", True, ptr_mode=True)
+            )
             fc_ascii_call_block = (
                 _make_tagged_call_block("        ", True, ptr_mode=True, extra_call_args=("types_ptr[unsafe_offset=15]",))
                 if (use_direct_pyobj and _ascii_bb_safe)
@@ -11624,7 +11628,11 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
         elif use_direct_pystr_native:
             capi_call_block = f"        return PythonObject(from_owned=_native_{func_def.name}({', '.join(call_args)}))"
             legacy_call_block = f"    return PythonObject(from_owned=_native_{func_def.name}({', '.join(call_args)}))"
-            fc_call_block = f"        return _native_{func_def.name}({', '.join(call_args)})"
+            fc_call_block = (
+                f"        return _native_{func_def.name}({', '.join([*call_args, 'types_ptr[unsafe_offset=17]'])})"
+                if _ascii_bb_safe
+                else f"        return _native_{func_def.name}({', '.join(call_args)})"
+            )
             fc_ascii_call_block = (
                 f"        return _native_{func_def.name}({', '.join([*call_args, 'types_ptr[unsafe_offset=15]'])})"
                 if _ascii_bb_safe
