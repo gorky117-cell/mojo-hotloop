@@ -1272,7 +1272,7 @@ def _fc_clean_pdf_text(
             return _capi_set_err_out(e, err_out)
     try:
         var text = _capi_unbox_utf8_ptr(args_ptr[unsafe_offset=0], _fc_tp_str_tp)
-        var _hotloop_origin_result = _native_return_origin_clean_pdf_text(text)
+        var _hotloop_origin_result = _native_return_origin_clean_pdf_text(text, types_ptr[unsafe_offset=17])
         if _hotloop_origin_result[1] == -2:
             var _cp = pool_ptr[unsafe_offset=_hotloop_origin_result[2]]
             _capi_incref(_cp)
