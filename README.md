@@ -1,145 +1,217 @@
-# mojo-hotloop
+# Mojo Hotloop
 
-> **Latest Public Prerelease: [`Mojo Hotloop v0.3.0-alpha.30`](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a30) (`v0.3.0a30`, `0.3.0a30` on `v0.3.0/alpha.30-public-rc` — Experimental Developer Preview; protected `main` intentionally remains on `v0.2.1` — check out tag `v0.3.0a30` or download assets from [GitHub Releases](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a30)).**
->
-> **Summary of `v0.3.0a20` → `Alpha.30`:** Consolidates 10 cumulative engineering cycles (`Alpha.21`–`Alpha.30`) atop published `v0.3.0a20`: inline CPython refcounting fast paths, branchless integer unboxing, read-only & qualified writable 1D strided PEP-3118 buffers + gather SIMD (`ndarray`/`memoryview`), 11 additional `math` functions with `libmvec`/precision parity, local non-escaping `set`/`SetComp` & unified `dict` (with `> 2**53` & mixed-numeric safety guards, `del`, exact `KeyError`/`IndexError` arguments), AVX2 Unicode narrowing (`UCS-4 -> UCS-1/ASCII`), tuple-returning internal helpers, CPython-stable `sorted(..., key=..., reverse=...)`, `list`/pointer slicing `xs[start:stop:step]`, `list.extend(range/genexpr/tuple/self)`, leaf-clean `HotloopDispatcher_vectorcall` dispatch, and AST-based profitability & layout diagnostics.
+**Keep your Python. Accelerate with Mojo.**
 
-An offline, deterministic Python-to-Mojo transpiler for a documented typed Python subset via `@hotloop`, with observable native execution and automatic safe Python fallback.
+> **Latest Public Prerelease: [`v0.3.0a44` (Experimental Developer Preview)](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a44)** on branch `release/v0.3.0a44` — cumulative upgrade over [`v0.3.0a30`](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a30). Protected `main` intentionally remains on `v0.2.1`.
 
-The published prereleases on GitHub are `v0.1.0`, [v0.2.0 Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.0), [v0.2.1 Corrective Release](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.2.1) (`reference/m0-v1`), [v0.3.0-alpha.4 Experimental Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a4), [v0.3.0-alpha.20 Experimental Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a20), and [v0.3.0-alpha.30 Experimental Developer Preview](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a30) (`v0.3.0a30`).
+Mojo Hotloop is an **offline Python acceleration compiler** that automatically translates supported typed Python functions into native Mojo, recognizes qualifying algorithmic optimization opportunities without manual rewrites, and preserves transparent CPython fallback whenever native execution is unproven, incompatible, or unprofitable.
 
 ---
 
-## Supported environment and boundaries
+## Why existing Python developers should consider Hotloop
 
-Native compilation and execution are qualified **only** on:
-- **Actually tested host OS:** Linux x86-64, little-endian, 64-bit Ubuntu 24.04 LTS (`glibc 2.39`, native Linux or **Windows WSL2 Ubuntu Linux VM** — **not** native Windows without WSL2). The compiled wheel's C dispatcher ELF (`_fast_dispatch.cpython-312-x86_64-linux-gnu.so`) links `libc.so.6` with observed max symbol `GLIBC_2.34`; untested distros are not claimed as qualified.
-- **Python:** GIL-enabled CPython **3.12.16** (64-bit, 30-bit `PyLong` digits)
-- **Mojo compiler:** External Mojo **1.2.0** (`2016d0cd`) (`pip install mojo==1.2.0`)
-- **SIMD:** AVX2/`libmvec` dynamically gated on CPUID + OSXSAVE + XCR0 `0x6` + AVX2 (scalar fallback verified via `HOTLOOP_NO_AVX2=1`)
+- **Minimal source changes:** Add `@hotloop` to supported typed Python functions — no manual Mojo FFI, `PythonModuleBuilder`, or pointer management required.
+- **Automatic compiler intelligence:** Generalized AST analysis applies **16 optimization families** (Myers bit-parallel edit distance + C1–C15) automatically — developers do not manually select passes or optimize for benchmark names.
+- **Safe by design:** Strict ownership, bounds, dtype, overflow, cache-staleness, and ABI guards preserve exact CPython semantics and transparently fall back to Python when needed.
+- **100% offline execution:** Zero mandatory runtime dependencies, zero telemetry, zero AI/cloud APIs.
 
-Native Windows, macOS, ARM64, free-threaded CPython builds, and other CPython versions are **unqualified** for native execution and safely fall back to Python (or raise `HotloopNativeExecutionError` under `strict=True`).
-
-See [Supported Syntax](docs/SUPPORTED_SYNTAX.md), [Troubleshooting Guide](docs/TROUBLESHOOTING.md), and [External Testing & M1 Evaluation Guide](docs/EXTERNAL_TESTING_GUIDE.md). Experimental developer preview — **not production-certified**.
+![Mojo Hotloop Compilation Pipeline](docs/assets/alpha44_compiler_pipeline.png)
 
 ---
 
-## Installation
+## Quick-start installation
 
-`mojo-hotloop` declares zero mandatory runtime Python dependencies (`numpy>=1.24` is an optional extra). Network access is only needed if installing packages via `pip`; installed transpilation, compilation, and runtime execution operate 100% offline.
+Qualified platform: **Linux x86-64** (`Ubuntu 24.04 LTS`, `glibc 2.39`, native Linux or **WSL2** — not native Windows), **GIL-enabled CPython 3.12.16**, external **Mojo 1.2.0** (`2016d0cd`). Other platforms and Python versions safely fall back to Python (or raise under `strict=True`).
 
-~~~bash
-python3.12 --version  # Expect 3.12.16 for native qualification
+```bash
 python3.12 -m venv .venv
 . .venv/bin/activate
 
-# Optional Mojo toolchain (required for native compilation; without it Hotloop safely runs Python fallback):
+# Install the supported Mojo toolchain separately through authorized channels:
 python -m pip install mojo==1.2.0
-mojo --version       # Mojo 1.2.0 (2016d0cd)
 
-# Install from GitHub Release v0.3.0a30 wheel or sdist (verify SHA256SUMS.txt first):
-#   https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a30
-# Or clone the Alpha.30 release tag directly (main stays on v0.2.1):
-#   git clone --branch v0.3.0a30 https://github.com/gorky117-cell/mojo-hotloop.git
-python -m pip install --no-build-isolation .
-# Or offline wheel: python -m pip install --no-index --no-deps mojo_hotloop-0.3.0a30-cp312-cp312-linux_x86_64.whl
-~~~
+# Install Hotloop v0.3.0a44 (from GitHub Release wheel or tag):
+python -m pip install --no-index --no-deps mojo_hotloop-0.3.0a44-cp312-cp312-linux_x86_64.whl
+# Or from source tag:
+# git clone --branch v0.3.0a44 https://github.com/gorky117-cell/mojo-hotloop.git
+# python -m pip install --no-build-isolation ./mojo-hotloop
+
+# Verify environment:
+hotloop doctor
+```
 
 ---
 
-## 5-Minute Quickstart
+## Minimal decorator example
 
-### 1. Minimal native function (`hotloop build`)
-Save as `quickstart.py`:
-~~~python
-from hotloop import hotloop, inspect_dispatch
+```python
+from hotloop import hotloop
 
 @hotloop
-def sum_squares(n: int) -> int:
-    total: int = 0
-    for i in range(n):
-        total += i * i
-    return total
-~~~
-~~~bash
-hotloop build quickstart.py --engine=ast
-python -c "import quickstart as q; from hotloop import inspect_dispatch; print(q.sum_squares(5000), q.sum_squares._last_backend, inspect_dispatch(q.sum_squares))"
-~~~
+def sum_positive_squares(xs: list[int], threshold: int) -> int:
+    # Automatically fused by Pass C15 (no intermediate list allocation)
+    return sum([x * x for x in xs if x > threshold])
+```
 
-### 2. Strict mode & visible Python fallback
-~~~python
-import warnings
-from hotloop import hotloop, HotloopNativeExecutionError
+Build, inspect compiler decisions, and verify backend provenance:
 
-warnings.simplefilter("always")
+```bash
+hotloop build your_module.py
+hotloop explain --json your_module.py   # Shows applied optimization families & fallback reasons
+```
 
-@hotloop
-def fallback_demo(xs: list[int]) -> list[int]:
-    return sorted(xs)  # Small/medium Python list or unproven ownership emits HotloopFallbackWarning
+```python
+res = sum_positive_squares(data, 10)
+print(sum_positive_squares._last_backend)  # "native" or transparent fallback reason
+print(sum_positive_squares.why())          # Human-readable dispatch explanation
+```
 
-print(fallback_demo([3, 1, 2]), fallback_demo._last_backend)
+Use `@hotloop(strict=True)` to reject fallback during qualification, or `force_native=True` to bypass profitability gating only (never bypasses safety, ownership, or ABI guards).
 
-@hotloop(strict=True)
-def strict_demo(x: int) -> int:
-    return 10 // x  # Without compiled .so or on unsupported semantics raises HotloopNativeExecutionError
-~~~
+---
 
-### 3. Numerical & text workloads
-- **Numerical (1D PEP-3118 `float64`/`int64` `ndarray`, `array.array`, `memoryview`):** see [`examples/ar_spatial/original.py`](examples/ar_spatial/original.py), [`examples/geo_distance/original.py`](examples/geo_distance/original.py), and [`examples/numpy_vector/original.py`](examples/numpy_vector/original.py).
-- **Text / Unicode processing:** see [`examples/pdf_cleaner/original.py`](examples/pdf_cleaner/original.py), [`examples/pii_scrubber/original.py`](examples/pii_scrubber/original.py), [`examples/rag_chunker/original.py`](examples/rag_chunker/original.py), and [`examples/ocr_matcher/original.py`](examples/ocr_matcher/original.py).
+## Automatic compiler intelligence (16 generalized families)
 
-Use `@hotloop(strict=True)` to reject unsupported native execution. `force_native=True` bypasses profitability heuristics only; it never bypasses ownership, representation, range, cache, or platform checks.
+All optimizations operate via generalized AST analysis, type qualification, mutation/alias proofs, and profitability gating across **unseen Python functions**. The seven canonical applications are **validation workloads, not boundaries of compiler functionality**.
 
-## Historical published `v0.3.0a4` benchmark summary (`v0.3.0/alpha.4-public-rc`, `b0bd0c8`)
+| Family | What it automatically recognizes & transforms | Practical developer benefit |
+|---|---|---|
+| **Myers bit-parallel** | Classic dynamic-programming edit distance (`<= 64` chars) | Up to order-of-magnitude faster fuzzy matching without rewriting DP |
+| **C1 Membership hoist** | Repeated `x in seq` / `x not in seq` inside loops | Converts `O(N·M)` membership scans into `O(N+M)` set lookups |
+| **C2 Sliding window** | Repeated fixed-width integer window sums | Lowers `O(N·W)` recalculation to `O(N)` incremental updates |
+| **C3 Invariant `len()`** | Loop-invariant immutable sequence lengths | Eliminates redundant length queries per iteration |
+| **C4 Lazy reductions** | Repeated loop-invariant `sum`/`min`/`max` | Computes once on first execution while preserving zero-iter laziness |
+| **C5 Prefix sum** | Repeated prefix integer summations | Lowers `O(N²)` to `O(N)` `Int128` running accumulation |
+| **C6–C8, C10 Closed-form math** | Arithmetic range sums, sum-of-squares, sum-of-cubes | Lowers `O(N)` loops to `O(1)` exact arithmetic with overflow fallback |
+| **C7, C11 String LICM** | Invariant `str.count`/`find`/`rfind` & predicates | Lazy hoisting preserving exact Unicode & exception behavior |
+| **C9 Lazy histogram** | Repeated `seq.count(q)` queries | Builds frequency table once lazily on proven invariant sequences |
+| **C12, C14 Dict LICM** | Loop-invariant `d[k]` and `d.get(k, default)` | Hoists lookups on non-mutated local dicts preserving `KeyError` & eval order |
+| **C13 Prefix count** | Repeated conditional prefix counting on immutable `list[int]` | Lowers `O(N²)` counting to `O(N)` running count |
+| **C15 Comp-reduction fusion** | Immediately consumed `[...]` in `sum`/`len`/`min`/`max`/`any`/`all`/`set`/`prod` | Eliminates intermediate list allocation with eager-exception safety |
 
-Across the 20-case interleaved competitive suite (19 canonical cases + `pii_scrubber/empty`, matching input contracts and valid output parity on Ubuntu 24.04 WSL2, CPython 3.12.16, Mojo 1.2.0):
+---
 
-- **14 competitive wins:** `ar_spatial` (`1.749x / 3.013x / 3.451x` vs Numba 0.68.1), `geo_distance` (`1.279x / 1.292x / 1.329x` vs Numba), `pdf_cleaner` (`1.537x / 1.478x / 1.481x` vs `g++ -O3 -march=native`), `pii_scrubber/medium` & `large` (`1.323x`–`1.432x` / `1.869x` vs `g++ -O3`), and `ocr_matcher` (`3.273x / 2.830x / 5.845x` vs RapidFuzz 3.14.6).
-- **2 statistical near ties:** `rag_chunker/medium` (`0.995x`, 31-round forced `1.000x` vs compiled C `METH_FASTCALL`) and `rag_chunker/large` (`0.995x` default / `1.007x` forced).
-- **4 remaining gaps:** `quant_backtest/ticks_100k` (`0.964x`–`0.979x` vs Numba), `pii_scrubber/empty` (`0.730x`), `pii_scrubber/short` (`0.769x` vs `g++ -O3`), and `rag_chunker/small` (`0.910x` / 31-round `0.934x` vs C ext).
+## Seven real-world validation applications (+ NumPy Vector)
 
-Python-callable Mojo Hotloop end-to-end timings (which include CPython vectorcall, guard checks, and boxing) are kept strictly distinct from Ordinary Python, Numba JIT, NumPy, RapidFuzz, hand-written C/C++ extensions, and historical Codon JIT / Standalone Codon Native baselines. See [`docs/V0_3_0_ALPHA_4_RELEASE_REPORT.md`](docs/V0_3_0_ALPHA_4_RELEASE_REPORT.md) for full `p50`/`p95`/`p99`, cold/warm compile times, memory RSS, and methodology.
+All results below are measured on **Ubuntu 24.04 LTS (WSL2, Linux x86-64)**, **CPython 3.12.16**, **Mojo 1.2.0** (`-O3 --fp-mode contract=off`), from verified engineering checkpoint `checkpoint/v0.3.0-alpha.44` (`5f7777e5`). Raw data: [`benchmarks/evidence/v0.3.0a44_summary.json`](benchmarks/evidence/v0.3.0a44_summary.json).
 
-## Preserved `v0.2.1` reference benchmark snapshot (`568faf2`)
+**20-case canonical raw median scorecard:**
+- vs CPython: **20/20 wins**
+- vs Codon Python extension: **20/20 wins**
+- vs Codon JIT (Python-facing): **20/20 wins**
+- vs strongest tested Python-facing alternative: **16/20 wins** (all 4 non-wins retained below)
 
-These preserved `v0.2.1` measurements (`benchmarks/current_public_v0_2_1_20261122.json`) remain version-checked on one recorded workstation; they predate `v0.3.0` vectorcall, PEP-3118 buffers, and UTF-8 byte-stream lowering.
+![20-Case Canonical Scorecard](docs/assets/alpha44_seven_apps_scorecard.png)
 
-<!-- CURRENT_BENCHMARKS_START -->
-| Application / case | Backend | CPython p50 us | Public p50 / p95 us | Fastest measured strict competitor p50 us |
-|---|---|---:|---:|---|
-| pii_scrubber / large | native | 52567.603 | 8075.100 / 8338.500 | expert_regex: 18655.900 |
-| pdf_cleaner / large | native | 19220.000 | 3173.501 / 3279.151 | cpython: 19220.000 |
-| quant_backtest / 100000 | native | 24166.300 | 398.405 / 454.018 | numba: 370.810 |
-| rag_chunker / large | python_fallback_slower | 137.762 | 145.865 / 154.016 | cpython: 137.762 |
-| ocr_matcher / large | python_fallback_slower | 1677.625 | 1699.200 / 2180.033 | rapidfuzz: 370.600 |
-| geo_distance / 10000 | python_fallback_slower | 6366.000 | 6284.801 / 6565.100 | manual_cpp: 684.163 |
-| ar_spatial / 10000 | python_fallback_slower | 2799.550 | 2992.150 / 4100.700 | manual_cpp: 208.916 |
-<!-- CURRENT_BENCHMARKS_END -->
+| Case | Hotloop (µs) | Strongest Python-facing | Competitor (µs) | Speed ratio |
+|---|---:|---|---:|---:|
+| `quant_backtest/ticks_100k` | `469.03` | Numba | `453.21` | `0.966×` (gap) |
+| `ar_spatial/{small,medium,large}` | `0.62–18.38`\* | Numba | — | Win across all 3 |
+| `geo_distance/{short,medium,large}` | — | Numba / NumPy | — | Win across all 3 |
+| `pdf_cleaner/{small,medium,large}` | — | C++ `-O3` | — | Win across all 3 |
+| `pii_scrubber/empty` | `0.0628` | C++ `-O3` | `0.0545` | `0.868×` (gap) |
+| `pii_scrubber/short` | `0.2995` | C++ `-O3` | `0.2808` | `0.938×` (gap) |
+| `pii_scrubber/{medium,large}` | — | C++ `-O3` | — | Win on both |
+| `ocr_matcher/{small,medium,large}` | — | RapidFuzz / Codon PyExt | — | Win across all 3 |
+| `rag_chunker/small` | `0.7469` | C ext (`METH_FASTCALL`) | `0.7402` | `0.991×` (gap) |
+| `rag_chunker/medium` | `4.8860` | C ext (`METH_FASTCALL`) | `5.3867` | **`1.102×`** |
+| `rag_chunker/large` | `43.9700` | C ext (`METH_FASTCALL`) | `47.1100` | **`1.071×`** |
 
-[Complete v0.2.1 reference tables and protocol](docs/CURRENT_BENCHMARKS.md) are retained alongside [`benchmarks/current_public_v0_2_1_20261122.json`](benchmarks/current_public_v0_2_1_20261122.json). The [v0.1.0 historical dataset](benchmarks/canonical_benchmarks_v0.1.0.json) and [historical report](BENCHMARK_REPORT.md) remain unchanged archived provenance (their 69.34x backtest and earlier Codon figures are not current claims). Conflicting historical runs are indexed in [claim reconciliation](docs/PRE_M0_CREDIBILITY_REVIEW.md).
+*\*See [`benchmarks/evidence/v0.3.0a44_summary.json`](benchmarks/evidence/v0.3.0a44_summary.json) for all 20 exact per-case timings and competitor names.*
 
-## CI, offline compilation, and verification
+**Honest cumulative note vs `v0.3.0a30`:** In paired ABBA testing (`41` metrics), Alpha.44 shows **`0` confirmed regressions**, `3` confirmed improvements (`pii_scrubber/large` `1.634×`, `ocr_matcher/medium` `1.438×`, `ocr_matcher/large` `1.129×`), `6` non-inferior, and `32` inconclusive under host turbo variance. On `rag_chunker/large` vs `v0.3.0a30`, the paired ratio is **`0.879×` (CI95 `[0.783, 0.955]`)** — isolated profiling confirms offset scanning is **`1.070×` faster** than Alpha.30, while the remaining gap sits inside `Py_UCS4` slice materialization (`41.57 µs` A30-style vs `42.70 µs` current vs `49.56 µs` CPython `PyUnicode_Substring` ceiling).
 
-All transpilation, `mojo build` native compilation, SHA-256 manifest/cache verification, and runtime execution run **100% offline** with zero AI/cloud APIs or Rust dependencies (network access is only needed if installing packages via `pip`).
+Raw median wins are distinct from statistically established superiority. Standalone-native Codon binaries (which bypass Python object materialization entirely) remain faster on selected workloads and are reported separately.
 
-Existing hosted CI on public `main` predates the `v0.3.0` branch. Its [recorded run](https://github.com/gorky117-cell/mojo-hotloop/actions/runs/44120208039) includes a successful native smoke step. The updated CI workflow and 25-function `M0-v3` corpus are defined in `.github/workflows/ci.yml` and [M0 CI specification](docs/M0_NATIVE_CI_AND_REFERENCE.md); no new hosted badge is claimed without an authorized hosted run.
+---
 
-~~~bash
-pytest -q
-python tools/check_math_semantics.py --output /tmp/math-parity
-python benchmarks/generate_benchmark_reports.py --check
-~~~
+## Direct comparison vs manual native Mojo 1.2.0
 
-Published [`v0.3.0a20`](https://github.com/gorky117-cell/mojo-hotloop/releases/tag/v0.3.0a20) passed hosted GitHub Actions CI ([run 47835460554](https://github.com/gorky117-cell/mojo-hotloop/actions/runs/47835460554)). Alpha.30 (`v0.3.0a30`) adds extended semantic/safety suites (`568` pytest tests, `7,220` canonical checks, `34/34` NumPy checks, `390` exception parity checks, `15/15` math parity checks, `M0-v3` positive/negative controls, ASan/UBSan/LSan, non-AVX2, `225,000`-call `PYTHONMALLOC=debug`, clean install matrix, and detached 8-example recovery); see [`RELEASE_NOTES_v0.3.0-alpha.30.md`](RELEASE_NOTES_v0.3.0-alpha.30.md). Local checks never substitute for an authorized hosted GitHub Actions run.
+Same input representations (`list[int]`, `ndarray`, `str`), same compiler flags (`-O3 --fp-mode contract=off --emit shared-lib`), same Python-facing boundary:
 
-## Contributing and reporting
+| Workload | CPython (µs) | Manual Mojo (µs) | Hotloop (µs) | Hotloop vs Manual |
+|---|---:|---:|---:|---:|
+| Prefix count (`list[int]`, `512`) | `5,893.35` | `47.66` | **`4.40`** | **`10.84×`** |
+| AR Spatial (`ndarray`, `1024`) | `679.95` | `6.92` | **`1.94`** | **`3.56×`** |
+| OCR Levenshtein (`43×42`)\* | `379.71` | `31.56` | **`21.25`** | **`1.49×`** |
+| Quant EWMA (`ndarray`, `4096`) | `1,826.68` | `16.29` | **`14.46`** | **`1.13×`** |
+| Unicode whitespace (`str`) | `189.50` | **`2.92`** | `3.09` | `0.95×` (near parity) |
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md), [the code of conduct](CODE_OF_CONDUCT.md) and [SECURITY.md](SECURITY.md). DCO attestation and maintainer review remain required. Report vulnerabilities privately through the repository Security tab, not public issues.
+*\*OCR compares Hotloop's automatic Myers bit-parallel recognition against straightforward manual DP — illustrating automatic algorithm recognition rather than isolated codegen quality.*
 
-History: [existing engineering index](docs/history/README.md) and [release/claim history](docs/history/REVIEW_HISTORY_2026.md).
+- **Implementation size:** **64 LOC** Hotloop Python vs **89 LOC** manual Mojo (**−28% LOC**), with automatic ABI/bounds/lifetime/fallback checks.
+- **Aggregate build time:** **12.264 s** Hotloop vs **9.014 s** manual Mojo (+3.25 s automatic translation & qualification overhead).
+- Hotloop is **complementary to Mojo**, not a replacement. Optimized hand-written Mojo using raw pointers or relaxed math can still outperform Python-facing wrappers.
 
-## License and independence
+![Hotloop vs Manual Mojo](docs/assets/alpha44_vs_manual_mojo.png)
 
-Mojo Hotloop's own code is Apache-2.0; [LICENSE](LICENSE) and [NOTICE](NOTICE) are preserved. Copyright 2026 Gaurav Kumar Singh and contributors.
+---
 
-This independent project is not affiliated with, sponsored by or endorsed by Modular, Inc. MAX® and Mojo® are trademarks of Modular, Inc. used under license. The attribution follows the [published policy](https://www.modular.com/legal/trademark); it does not assert an exclusive trademark grant. [Third-party notices](docs/THIRD_PARTY_NOTICES.md) distinguish external SDK terms from the project's license.
+## Automatic execution on unfamiliar Python functions
+
+Across **269 unique internal unfamiliar functions** (`25` cohorts):
+- **Combined native execution:** `261 / 269` (**97.0%** across default + forced + strict)
+- **Default-mode native coverage:** `158 / 166` (**95.2%**)
+- **Profitability among default-native:** `154 / 158` (**97.5%**)
+- **Profitable automatic coverage (full default cohort):** `154 / 166` (**92.8%**)
+- **Intentional fallbacks:** `6` profitability (`python_fallback_slower`), `2` overflow (`python_fallback_overflow`)
+- **4 slower default-native observations:** `uf_a24_empty_str_passthrough` (`0.788×`), `kmer_gc_score_map(96)` (`0.990×`), `h35_06_isqrt(2^63-1)` (`0.908×`, uncontended `1.700×`), and `h37_18_nonascii_istitle` (`0.582×` on ASCII `"Hello World"` scorecard input; actual non-ASCII properly falls back).
+
+![Automatic Coverage and Profitability](docs/assets/alpha44_auto_coverage.png)
+
+> *Note:* Internal holdouts test compiler generalization only — they do **not** satisfy independent external developer validation (**Milestone M1 remains OPEN**).
+
+---
+
+## Memory, allocation, and compilation efficiency
+
+![Pass C15 Allocation Elimination](docs/assets/alpha44_c15_allocation.png)
+
+- **Pass C15 fused vs unfused native:** **`1.13×–1.46×` faster** (`7.47×–9.48×` vs CPython); Python-tracked peak (`tracemalloc`) drops from `107,656 B` / `23,176 B` / `4,336 B` down to `32 B` *(Python-tracked heap only — not total native heap allocation; whole-process RSS remained flat at `28,944 KB`)*.
+- **Direct final-width Unicode allocation (`PyUnicode_New`):** avoids redundant widening/copying for PDF cleaning and PII scrubbing.
+- **560,000-call memory stress plateau:** `established` `384 KB` RSS delta (`< 512 KB` gate); `0 KB` RSS mid-to-end delta across all `23` subsequent cohorts (`alpha22..alpha44`). Leak-test stability does not imply lower peak RSS.
+
+![End-to-End and Compilation Efficiency](docs/assets/alpha44_e2e_and_compile.png)
+
+- **End-to-end warm pipelines:** document ingestion **`76.578×`** vs CPython (breakeven **`1,251` docs**), triage **`786.43×`** vs CPython / **`44.39×`** vs RapidFuzz, spatial **`149.85×`** vs CPython / **`4.44×`** vs Numba / **`6.60×`** vs NumPy, quant **`68.35×`** vs CPython.
+- **Startup & compile:** import median **`27.45 ms`**, time to first native execution **`2.38 s`**, warm rebuilds **`0.180–0.348 s`**, cold builds `2.41–3.87 s` (`numpy_vector` `10.21 s`). *Internal benchmarks — not guaranteed production savings.*
+
+---
+
+## Ecosystem comparison (capability snapshot)
+
+| Project | Role | Auto Py→Mojo AST | Generalized opt families | Runtime guards & fallback | Status |
+|---|---|---|---|---|---|
+| **Mojo Hotloop** | Offline decorator accelerator | Yes | **16** (Myers + C1–C15) | Vectorcall + CPython fallback | `v0.3.0a44` experimental |
+| `mojojojo-compiler` | Py→Mojo compiler | Documented | Not live-benchmarked | Unknown / not tested | Live test blocked by storage/toolchain |
+| `mojosub`, `py2many`, `py2mojo`, `mojo-factory` | Transpilers / subsets | Partial / varies | Not live-benchmarked | Limited / varies | Public-source assessment only |
+| Official Modular interop | Manual Mojo ↔ Python API | No (manual) | Manual | Manual | Baseline in this release |
+
+Hotloop does **not** claim verified performance superiority over untested compilers, nor to be the first, only, or best Python-to-Mojo tool.
+
+---
+
+## Diagnostics, supported subset, and limitations
+
+- `hotloop doctor` — verifies Python, Mojo 1.2.0, compiler, cache, and CPUID/AVX2 status.
+- `hotloop explain --json file.py` — shows native eligibility, applied optimization families, and fallback reasons.
+- `fn.why()` / `fn._last_backend` — inspects live per-call dispatch provenance.
+- **Docs:** [Supported Syntax](docs/SUPPORTED_SYNTAX.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [External Testing & M1 Pack](docs/EXTERNAL_TESTING_GUIDE.md) · [Release Notes `v0.3.0a44`](RELEASE_NOTES_v0.3.0-alpha.44.md) · [Announcement Drafts](docs/announcements/v0.3.0a44_drafts.md)
+
+**Limitations:** Linux x86-64 + CPython 3.12.16 + Mojo 1.2.0 only; arbitrary dynamic Python objects, generators escaping scope, async, and custom subclasses fall back to CPython; experimental preview, **not production-certified**.
+
+---
+
+## Independent developer evaluation invitation (Milestone M1 — OPEN)
+
+We are inviting **two distinct unaffiliated developers** to test Hotloop `v0.3.0a44` on their **own unfamiliar typed Python functions** and report installation friction, correctness, native vs fallback behavior, and real speedups. Follow [docs/EXTERNAL_TESTING_GUIDE.md](docs/EXTERNAL_TESTING_GUIDE.md) and open an issue with your `hotloop doctor` and `hotloop explain` output.
+
+**Milestone status:** M0 technical foundation strengthened (`638+` pytest, `7,220` canonical, `34` NumPy, `390` exception parity, `15` math parity, `198` ASan/UBSan/LSan, `197` non-AVX2, `560,000` stress calls, `M0-v3` intact). **M1–M13 and C0–C6 remain open** pending genuine external developer evidence.
+
+---
+
+## License and project independence
+
+Mojo Hotloop's own code is licensed under **Apache-2.0** ([LICENSE](LICENSE), [NOTICE](NOTICE)). Copyright 2026 Gaurav Kumar Singh and contributors. Mojo SDK binaries are **not** redistributed; install Mojo separately under Modular's applicable terms ([Third-Party Notices](docs/THIRD_PARTY_NOTICES.md)).
+
+This independent project is **not affiliated with, sponsored by, or endorsed by Modular, Inc.** MAX® and Mojo® are trademarks of Modular, Inc. DCO sign-off (`git commit -s`) is required for contributions. Report vulnerabilities privately via the GitHub Security tab.

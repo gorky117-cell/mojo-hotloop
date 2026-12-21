@@ -1,0 +1,478 @@
+{
+  "version": "0.3.0a44",
+  "engineering_checkpoint": "checkpoint/v0.3.0-alpha.44",
+  "engineering_commit": "5f7777e55699fe5fef9391373b3009024d461fac",
+  "previous_public_release": "v0.3.0a30",
+  "previous_public_commit": "69f216c17fb7b989ea7ea5565bcefe5b9198eaa1",
+  "environment": {
+    "os": "Ubuntu 24.04 LTS (WSL2, Linux x86_64, glibc 2.39)",
+    "python": "CPython 3.12.16 (64-bit, GIL-enabled)",
+    "mojo": "Mojo 1.2.0 (2016d0cd)",
+    "compiler_flags": "-O3 --fp-mode contract=off --emit shared-lib"
+  },
+  "canonical_20": {
+    "vs_cpython_wins": 20,
+    "vs_codon_pyext_wins": 20,
+    "vs_codon_jit_py_facing_wins": 20,
+    "vs_best_all_python_facing_wins": 16,
+    "vs_best_inprocess_venv_wins": 16,
+    "cases": [
+      {
+        "case": "quant_backtest/ticks_100k",
+        "mojo_us": 469.0322,
+        "fastest_py_facing": "numba_21r",
+        "fastest_py_facing_us": 453.2147,
+        "speed_ratio": 0.966,
+        "win": false
+      },
+      {
+        "case": "ar_spatial/small",
+        "mojo_us": 0.6683,
+        "fastest_py_facing": "numba_21r",
+        "fastest_py_facing_us": 1.1786,
+        "speed_ratio": 1.764,
+        "win": true
+      },
+      {
+        "case": "ar_spatial/medium",
+        "mojo_us": 1.8675,
+        "fastest_py_facing": "numba_21r",
+        "fastest_py_facing_us": 5.7265,
+        "speed_ratio": 3.066,
+        "win": true
+      },
+      {
+        "case": "ar_spatial/large",
+        "mojo_us": 16.77,
+        "fastest_py_facing": "numba_21r",
+        "fastest_py_facing_us": 54.3799,
+        "speed_ratio": 3.243,
+        "win": true
+      },
+      {
+        "case": "geo_distance/short",
+        "mojo_us": 3.4801,
+        "fastest_py_facing": "numba_21r",
+        "fastest_py_facing_us": 11.2202,
+        "speed_ratio": 3.224,
+        "win": true
+      },
+      {
+        "case": "geo_distance/medium",
+        "mojo_us": 23.632,
+        "fastest_py_facing": "numba_21r",
+        "fastest_py_facing_us": 84.6995,
+        "speed_ratio": 3.584,
+        "win": true
+      },
+      {
+        "case": "geo_distance/large",
+        "mojo_us": 310.6601,
+        "fastest_py_facing": "codon_jit_21r",
+        "fastest_py_facing_us": 1015.68,
+        "speed_ratio": 3.269,
+        "win": true
+      },
+      {
+        "case": "pdf_cleaner/small",
+        "mojo_us": 4.1196,
+        "fastest_py_facing": "cpp_O3_21r",
+        "fastest_py_facing_us": 6.6269,
+        "speed_ratio": 1.609,
+        "win": true
+      },
+      {
+        "case": "pdf_cleaner/medium",
+        "mojo_us": 50.7973,
+        "fastest_py_facing": "cpp_O3_21r",
+        "fastest_py_facing_us": 79.5073,
+        "speed_ratio": 1.565,
+        "win": true
+      },
+      {
+        "case": "pdf_cleaner/large",
+        "mojo_us": 483.9998,
+        "fastest_py_facing": "cpp_O3_21r",
+        "fastest_py_facing_us": 766.9048,
+        "speed_ratio": 1.585,
+        "win": true
+      },
+      {
+        "case": "pii_scrubber/empty",
+        "mojo_us": 0.0628,
+        "fastest_py_facing": "cpp_O3_21r",
+        "fastest_py_facing_us": 0.0545,
+        "speed_ratio": 0.868,
+        "win": false
+      },
+      {
+        "case": "pii_scrubber/short",
+        "mojo_us": 0.2995,
+        "fastest_py_facing": "cpp_O3_21r",
+        "fastest_py_facing_us": 0.2808,
+        "speed_ratio": 0.938,
+        "win": false
+      },
+      {
+        "case": "pii_scrubber/medium",
+        "mojo_us": 31.0596,
+        "fastest_py_facing": "cpp_O3_21r",
+        "fastest_py_facing_us": 45.611,
+        "speed_ratio": 1.469,
+        "win": true
+      },
+      {
+        "case": "pii_scrubber/large",
+        "mojo_us": 385.5052,
+        "fastest_py_facing": "cpp_O3_21r",
+        "fastest_py_facing_us": 569.615,
+        "speed_ratio": 1.478,
+        "win": true
+      },
+      {
+        "case": "ocr_matcher/small",
+        "mojo_us": 1.0795,
+        "fastest_py_facing": "rapidfuzz_21r",
+        "fastest_py_facing_us": 6.3203,
+        "speed_ratio": 5.855,
+        "win": true
+      },
+      {
+        "case": "ocr_matcher/medium",
+        "mojo_us": 11.055,
+        "fastest_py_facing": "rapidfuzz_21r",
+        "fastest_py_facing_us": 50.9925,
+        "speed_ratio": 4.613,
+        "win": true
+      },
+      {
+        "case": "ocr_matcher/large",
+        "mojo_us": 43.475,
+        "fastest_py_facing": "codon_pyext_21r",
+        "fastest_py_facing_us": 320.3376,
+        "speed_ratio": 7.368,
+        "win": true
+      },
+      {
+        "case": "rag_chunker/small",
+        "mojo_us": 0.7469,
+        "fastest_py_facing": "c_ext_21r",
+        "fastest_py_facing_us": 0.7402,
+        "speed_ratio": 0.991,
+        "win": false
+      },
+      {
+        "case": "rag_chunker/medium",
+        "mojo_us": 4.886,
+        "fastest_py_facing": "c_ext_21r",
+        "fastest_py_facing_us": 5.3867,
+        "speed_ratio": 1.102,
+        "win": true
+      },
+      {
+        "case": "rag_chunker/large",
+        "mojo_us": 43.97,
+        "fastest_py_facing": "c_ext_21r",
+        "fastest_py_facing_us": 47.11,
+        "speed_ratio": 1.071,
+        "win": true
+      }
+    ]
+  },
+  "real_world_14_native": 14,
+  "unfamiliar_holdouts": {
+    "total_unique": 269,
+    "cohorts": 25,
+    "by_declared_mode": {
+      "default": 166,
+      "force_native": 70,
+      "strict": 33
+    },
+    "native_by_mode": {
+      "default": 158,
+      "force_native": 70,
+      "strict": 33
+    },
+    "total_native": 261,
+    "slower_native_by_mode": {
+      "default": 4,
+      "force_native": 9,
+      "strict": 2
+    },
+    "fallbacks": {
+      "python_fallback_slower": 6,
+      "python_fallback_overflow": 2
+    },
+    "slower_default_cases": [
+      {
+        "cohort": "alpha24_holdouts",
+        "name": "uf_a24_empty_str_passthrough",
+        "vs_py": 0.788
+      },
+      {
+        "cohort": "alpha33_holdouts",
+        "name": "kmer_gc_score_map(96)",
+        "vs_py": 0.99
+      },
+      {
+        "cohort": "alpha35_holdouts",
+        "name": "h35_06_isqrt(2^63-1)",
+        "vs_py": 0.908
+      },
+      {
+        "cohort": "alpha37_holdouts",
+        "name": "h37_18_nonascii_istitle",
+        "vs_py": 0.582
+      }
+    ],
+    "combined_native_pct": 97.0,
+    "default_native_pct": 95.2,
+    "default_native_profitable_pct": 97.5,
+    "default_overall_profitable_pct": 92.8
+  },
+  "manual_mojo_equivalent": {
+    "flags": "-O3 --fp-mode contract=off --emit shared-lib",
+    "manual_mojo_loc": 89,
+    "hotloop_py_loc": 64,
+    "manual_build_s": 9.014,
+    "hotloop_build_s": 12.264,
+    "workloads": {
+      "prefix_list_512_equiv": {
+        "cpython_us": 5893.351,
+        "manual_equiv_us": 47.662,
+        "hotloop_us": 4.395,
+        "hl_backend": "native",
+        "hl_vs_py": 1340.92,
+        "hl_vs_manual_equiv": 10.84
+      },
+      "quant_ewma_4096_equiv": {
+        "cpython_us": 1826.68,
+        "manual_equiv_us": 16.285,
+        "hotloop_us": 14.459,
+        "hl_backend": "native",
+        "hl_vs_py": 126.34,
+        "hl_vs_manual_equiv": 1.13
+      },
+      "spatial_1024_equiv": {
+        "cpython_us": 679.95,
+        "manual_equiv_us": 6.92,
+        "hotloop_us": 1.942,
+        "hl_backend": "native",
+        "hl_vs_py": 350.13,
+        "hl_vs_manual_equiv": 3.56
+      },
+      "ocr_levenshtein_43x42": {
+        "cpython_us": 379.71,
+        "manual_equiv_us": 31.561,
+        "hotloop_us": 21.253,
+        "hl_backend": "native",
+        "hl_vs_py": 17.87,
+        "hl_vs_manual_equiv": 1.49
+      },
+      "unicode_ws_count": {
+        "cpython_us": 189.5,
+        "manual_equiv_us": 2.923,
+        "hotloop_us": 3.093,
+        "hl_backend": "native",
+        "hl_vs_py": 61.27,
+        "hl_vs_manual_equiv": 0.95
+      }
+    },
+    "note": "Identical input representations (list[int], ndarray, str) and identical -O3 --fp-mode contract=off flags across manual Mojo and Hotloop. Hotloop additionally performs full ABI/type/bounds/lifetime/fallback checks automatically."
+  },
+  "c15_ablation": {
+    "results": {
+      "sum_sq_4096": {
+        "cpython_us": 186.71,
+        "unfused_native_us": 28.114,
+        "fused_c15_us": 24.98,
+        "c15_vs_unfused": 1.13,
+        "c15_vs_cpython": 7.47,
+        "py_tm_peak_cpython_bytes": 107656,
+        "py_tm_peak_unfused_bytes": 32,
+        "py_tm_peak_fused_bytes": 32
+      },
+      "len_filt_4096": {
+        "cpython_us": 99.35,
+        "unfused_native_us": 15.138,
+        "fused_c15_us": 10.961,
+        "c15_vs_unfused": 1.38,
+        "c15_vs_cpython": 9.06,
+        "py_tm_peak_cpython_bytes": 23176,
+        "py_tm_peak_unfused_bytes": 32,
+        "py_tm_peak_fused_bytes": 32
+      },
+      "nested_sum_512x16": {
+        "cpython_us": 324.81,
+        "unfused_native_us": 49.957,
+        "fused_c15_us": 34.276,
+        "c15_vs_unfused": 1.46,
+        "c15_vs_cpython": 9.48,
+        "py_tm_peak_cpython_bytes": 4336,
+        "py_tm_peak_unfused_bytes": 32,
+        "py_tm_peak_fused_bytes": 32
+      }
+    },
+    "process_rss_kb": 28944
+  },
+  "telemetry": {
+    "import_median_ms": 27.45,
+    "import_min_ms": 23.94,
+    "examples": {
+      "ar_spatial": {
+        "transpile_ms": 183.98,
+        "cold_build_s": 3.87,
+        "warm_build_s": 0.25
+      },
+      "geo_distance": {
+        "transpile_ms": 175.38,
+        "cold_build_s": 3.206,
+        "warm_build_s": 0.22
+      },
+      "numpy_vector": {
+        "transpile_ms": 140.17,
+        "cold_build_s": 10.206,
+        "warm_build_s": 0.192
+      },
+      "ocr_matcher": {
+        "transpile_ms": 213.31,
+        "cold_build_s": 3.074,
+        "warm_build_s": 0.238
+      },
+      "pdf_cleaner": {
+        "transpile_ms": 190.75,
+        "cold_build_s": 3.131,
+        "warm_build_s": 0.224
+      },
+      "pii_scrubber": {
+        "transpile_ms": 291.22,
+        "cold_build_s": 3.576,
+        "warm_build_s": 0.348
+      },
+      "quant_backtest": {
+        "transpile_ms": 137.45,
+        "cold_build_s": 2.41,
+        "warm_build_s": 0.18
+      },
+      "rag_chunker": {
+        "transpile_ms": 176.44,
+        "cold_build_s": 2.62,
+        "warm_build_s": 0.216
+      }
+    }
+  },
+  "e2e_pipelines": {
+    "doc_warm_speedup": 76.578,
+    "doc_breakeven_docs": 1251,
+    "time_to_first_native_s": 2.38,
+    "triage_vs_cpython": 786.43,
+    "triage_vs_rapidfuzz": 44.39,
+    "spatial_vs_cpython": 149.85,
+    "spatial_vs_numba": 4.44,
+    "spatial_vs_numpy": 6.6,
+    "quant_vs_cpython": 68.35
+  },
+  "rag_cumulative_investigation": {
+    "isolated_abba_a30_vs_a44": {
+      "meta": {
+        "a30_ver": "0.3.0a30",
+        "a44_ver": "0.3.0a44.dev0",
+        "a30_fd_bytes": 290400,
+        "a44_fd_bytes": 355080,
+        "a30_fast_so": 212544,
+        "a44_fast_so": 216640
+      },
+      "large_full": {
+        "a30_us": 44.106,
+        "a44_us": 51.44,
+        "a44_vs_a30": 0.857
+      },
+      "large_offsets": {
+        "a30_us": 13.738,
+        "a44_us": 12.841,
+        "a44_vs_a30": 1.07
+      },
+      "ascii_full": {
+        "a30_us": 1.893,
+        "a44_us": 1.995,
+        "a44_vs_a30": 0.949
+      },
+      "ascii_offsets": {
+        "a30_us": 3.183,
+        "a44_us": 2.968,
+        "a44_vs_a30": 1.072
+      },
+      "u1_full": {
+        "a30_us": 4.298,
+        "a44_us": 4.66,
+        "a44_vs_a30": 0.922
+      },
+      "u2_full": {
+        "a30_us": 4.795,
+        "a44_us": 5.155,
+        "a44_vs_a30": 0.93
+      },
+      "u4_full": {
+        "a30_us": 16.381,
+        "a44_us": 16.795,
+        "a44_vs_a30": 0.975
+      },
+      "long_lb_offsets": {
+        "a30_us": 8.741,
+        "a44_us": 8.623,
+        "a44_vs_a30": 1.014
+      },
+      "large_materialize_delta": {
+        "a30_us": 30.368,
+        "a44_us": 38.599,
+        "a44_vs_a30": 0.787
+      }
+    },
+    "same_process_c_microbench": {
+      "n_chunks": 452,
+      "a30_style_us": 41.574,
+      "head_u4_avx2_pf_us": 42.699,
+      "head_u4_avx2_nopf_us": 45.508,
+      "cpy_substring_us": 49.559
+    }
+  },
+  "paired_comparisons": {
+    "vs_alpha43_counts": {
+      "NON_INFERIOR": 30,
+      "INCONCLUSIVE_NON_INFERIORITY_NOT_ESTABLISHED": 4,
+      "PRACTICALLY_EQUIVALENT": 7
+    },
+    "vs_alpha30_counts": {
+      "INCONCLUSIVE_NON_INFERIORITY_NOT_ESTABLISHED": 32,
+      "NON_INFERIOR": 6,
+      "IMPROVED": 3
+    },
+    "rag_vs_alpha30_large": {
+      "median_speed_ratio": 0.879,
+      "ci95": [
+        0.783,
+        0.955
+      ],
+      "verdict": "INCONCLUSIVE_NON_INFERIORITY_NOT_ESTABLISHED"
+    }
+  },
+  "verification_engineering_baseline": {
+    "pytest_summary": "================ 638 passed, 176 warnings in 830.48s (0:13:50) =================",
+    "canonical_correctness_checks": 7220,
+    "numpy_checks": 34,
+    "exception_parity_checks": 390,
+    "math_semantics_checks": 15,
+    "non_avx2_full": "197 passed, 1 deselected, 107 warnings",
+    "asan_ubsan_lsan": "198 passed, 107 warnings, LSAN rc=0",
+    "cumulative_stress_calls": 560000,
+    "m0_v3_positive_rc": 0,
+    "m0_v3_negative_rc": 1,
+    "dco_ok": true
+  },
+  "milestones": {
+    "M0": "Technical foundation strengthened (internal evidence)",
+    "M1": "OPEN \u2014 independent unaffiliated developer validation not yet completed",
+    "M2_to_M13": "OPEN",
+    "note": "Internal holdouts and benchmarks do not constitute independent developer validation."
+  }
+}
