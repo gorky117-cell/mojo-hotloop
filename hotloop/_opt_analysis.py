@@ -6385,6 +6385,238 @@ def analyze_prefix_int_sum(
     return None
 
 
+_PF_CMP_OPS: Dict[type, str] = {
+    ast.Eq: "==",
+    ast.NotEq: "!=",
+    ast.Lt: "<",
+    ast.LtE: "<=",
+    ast.Gt: ">",
+    ast.GtE: ">=",
+}
+_PF_CMP_FLIP: Dict[str, str] = {
+    "==": "==",
+    "!=": "!=",
+    "<": ">",
+    "<=": ">=",
+    ">": "<",
+    ">=": "<=",
+}
+
+
+def analyze_prefix_int_count(
+    for_node: ast.For,
+    immutable_seqs: Set[str],
+    pure_int_vars: Set[str],
+    int_seq_vars: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """
+    Recognize an inner prefix conditional counting loop inside a unit-step outer
+    `range` loop:
+      - `c = 0; for j in range(i): if seq[j] <cmp> thr: c += 1`         (delta = 0)
+      - `c = 0; for j in range(0, i): if seq[j] <cmp> thr: c += 1`      (delta = 0)
+      - `c = 0; for j in range(i + 1): if seq[j] <cmp> thr: c += 1`     (delta = 1)
+      - `c = 0; for j in range(0, i + 1): if seq[j] <cmp> thr: c += 1`  (delta = 1)
+    where `seq` is immutable/non-aliased `List[Int]` or contiguous int pointer,
+    `<cmp>` is in `(==, !=, <, <=, >, >=)`, and `thr` is a loop-invariant exact
+    int constant or pure int variable. Lowers O(N^2) to O(N) incremental counting.
+    """
+    eligible_seqs = immutable_seqs & int_seq_vars
+    if not eligible_seqs or for_node.orelse or not isinstance(for_node.target, ast.Name):
+        return None
+    ivar = for_node.target.id
+    if ivar not in pure_int_vars:
+        return None
+    if not (
+        isinstance(for_node.iter, ast.Call)
+        and isinstance(for_node.iter.func, ast.Name)
+        and for_node.iter.func.id == "range"
+        and not for_node.iter.keywords
+        and len(for_node.iter.args) in (1, 2, 3)
+    ):
+        return None
+    if len(for_node.iter.args) == 3 and _is_exact_int_const(for_node.iter.args[2]) != 1:
+        return None
+    start_expr: ast.expr = ast.Constant(value=0) if len(for_node.iter.args) == 1 else for_node.iter.args[0]
+    stop_expr: ast.expr = for_node.iter.args[0] if len(for_node.iter.args) == 1 else for_node.iter.args[1]
+
+    outer_mut: Set[str] = set()
+    for st in for_node.body:
+        outer_mut |= collect_assigned_names(st)
+    if ivar in outer_mut:
+        return None
+    def _is_pfc_bound(expr: ast.expr) -> bool:
+        if _is_pure_invariant_int_expr(expr, outer_mut | {ivar}, pure_int_vars):
+            return True
+        return (
+            isinstance(expr, ast.Call)
+            and isinstance(expr.func, ast.Name)
+            and expr.func.id == "len"
+            and not expr.keywords
+            and len(expr.args) == 1
+            and isinstance(expr.args[0], ast.Name)
+            and expr.args[0].id in eligible_seqs
+            and expr.args[0].id not in outer_mut
+        )
+
+    if not (_is_pfc_bound(start_expr) and _is_pfc_bound(stop_expr)):
+        return None
+
+    for idx in range(len(for_node.body) - 1):
+        st_acc = for_node.body[idx]
+        st_loop = for_node.body[idx + 1]
+        acc_var: Optional[str] = None
+        if (
+            isinstance(st_acc, ast.Assign)
+            and len(st_acc.targets) == 1
+            and isinstance(st_acc.targets[0], ast.Name)
+            and _is_exact_int_const(st_acc.value) == 0
+        ):
+            acc_var = st_acc.targets[0].id
+        elif (
+            isinstance(st_acc, ast.AnnAssign)
+            and isinstance(st_acc.target, ast.Name)
+            and st_acc.value is not None
+            and _is_exact_int_const(st_acc.value) == 0
+            and isinstance(st_acc.annotation, ast.Name)
+            and st_acc.annotation.id == "int"
+        ):
+            acc_var = st_acc.target.id
+        if acc_var is None or acc_var not in pure_int_vars or acc_var == ivar:
+            continue
+        if (
+            not isinstance(st_loop, ast.For)
+            or st_loop.orelse
+            or not isinstance(st_loop.target, ast.Name)
+            or len(st_loop.body) != 1
+        ):
+            continue
+        jvar = st_loop.target.id
+        if jvar in (ivar, acc_var):
+            continue
+        if any(
+            any(isinstance(nd, ast.Name) and isinstance(nd.ctx, ast.Load) and nd.id == jvar for nd in fast_walk(ost))
+            for o_idx, ost in enumerate(for_node.body)
+            if o_idx != idx + 1
+        ):
+            continue
+        if not (
+            isinstance(st_loop.iter, ast.Call)
+            and isinstance(st_loop.iter.func, ast.Name)
+            and st_loop.iter.func.id == "range"
+            and not st_loop.iter.keywords
+            and len(st_loop.iter.args) in (1, 2, 3)
+        ):
+            continue
+        if len(st_loop.iter.args) == 3 and _is_exact_int_const(st_loop.iter.args[2]) != 1:
+            continue
+        if len(st_loop.iter.args) == 1:
+            stop_j = st_loop.iter.args[0]
+        elif _is_exact_int_const(st_loop.iter.args[0]) == 0:
+            stop_j = st_loop.iter.args[1]
+        else:
+            continue
+
+        delta: Optional[int] = None
+        if isinstance(stop_j, ast.Name) and stop_j.id == ivar:
+            delta = 0
+        elif isinstance(stop_j, ast.BinOp) and isinstance(stop_j.op, ast.Add):
+            if isinstance(stop_j.left, ast.Name) and stop_j.left.id == ivar and _is_exact_int_const(stop_j.right) == 1:
+                delta = 1
+            elif isinstance(stop_j.right, ast.Name) and stop_j.right.id == ivar and _is_exact_int_const(stop_j.left) == 1:
+                delta = 1
+        if delta is None:
+            continue
+
+        if_st = st_loop.body[0]
+        if not (
+            isinstance(if_st, ast.If)
+            and not if_st.orelse
+            and len(if_st.body) == 1
+            and isinstance(if_st.test, ast.Compare)
+            and len(if_st.test.ops) == 1
+            and len(if_st.test.comparators) == 1
+            and type(if_st.test.ops[0]) in _PF_CMP_OPS
+        ):
+            continue
+        b0 = if_st.body[0]
+        inc_ok = False
+        if (
+            isinstance(b0, ast.AugAssign)
+            and isinstance(b0.target, ast.Name)
+            and b0.target.id == acc_var
+            and isinstance(b0.op, ast.Add)
+            and _is_exact_int_const(b0.value) == 1
+        ):
+            inc_ok = True
+        elif (
+            isinstance(b0, ast.Assign)
+            and len(b0.targets) == 1
+            and isinstance(b0.targets[0], ast.Name)
+            and b0.targets[0].id == acc_var
+            and isinstance(b0.value, ast.BinOp)
+            and isinstance(b0.value.op, ast.Add)
+        ):
+            if (
+                (isinstance(b0.value.left, ast.Name) and b0.value.left.id == acc_var and _is_exact_int_const(b0.value.right) == 1)
+                or (isinstance(b0.value.right, ast.Name) and b0.value.right.id == acc_var and _is_exact_int_const(b0.value.left) == 1)
+            ):
+                inc_ok = True
+        if not inc_ok:
+            continue
+
+        cmp_sym = _PF_CMP_OPS[type(if_st.test.ops[0])]
+        lhs_e = if_st.test.left
+        rhs_e = if_st.test.comparators[0]
+
+        def _is_seq_j(expr: ast.expr) -> Optional[str]:
+            if (
+                isinstance(expr, ast.Subscript)
+                and not isinstance(expr.slice, ast.Slice)
+                and isinstance(expr.value, ast.Name)
+                and expr.value.id in eligible_seqs
+                and isinstance(expr.slice, ast.Name)
+                and expr.slice.id == jvar
+            ):
+                return expr.value.id
+            return None
+
+        def _is_inv_int_thr(expr: ast.expr) -> bool:
+            if _is_exact_int_const(expr) is not None:
+                return True
+            return (
+                isinstance(expr, ast.Name)
+                and expr.id in pure_int_vars
+                and expr.id not in (outer_mut | {ivar, jvar, acc_var})
+            )
+
+        seq_nm = _is_seq_j(lhs_e)
+        thr_expr: Optional[ast.expr] = None
+        if seq_nm is not None and _is_inv_int_thr(rhs_e):
+            thr_expr = rhs_e
+        else:
+            seq_nm = _is_seq_j(rhs_e)
+            if seq_nm is not None and _is_inv_int_thr(lhs_e):
+                thr_expr = lhs_e
+                cmp_sym = _PF_CMP_FLIP[cmp_sym]
+        if seq_nm is None or thr_expr is None:
+            continue
+
+        return {
+            "stmt_idx": idx,
+            "ivar": ivar,
+            "start_expr": start_expr,
+            "stop_expr": stop_expr,
+            "acc_var": acc_var,
+            "seq_var": seq_nm,
+            "delta": delta,
+            "cmp_op": cmp_sym,
+            "thr_expr": thr_expr,
+            "inner_stmt": st_loop,
+            "acc_stmt": st_acc,
+        }
+    return None
+
+
 def analyze_arith_range_sum(
     for_node: ast.For,
     pure_int_vars: Set[str],
@@ -6746,15 +6978,34 @@ def collect_loop_invariant_str_preds(
 _DICT_MUT_METHODS = ("pop", "update", "clear", "setdefault", "popitem")
 
 
+def _dict_licm_arg_tag(expr: ast.expr, loop_mutated: Set[str], allow_float_bool: bool = False) -> Optional[str]:
+    if isinstance(expr, ast.Name) and expr.id not in loop_mutated:
+        return f"name:{expr.id}"
+    if isinstance(expr, ast.Constant):
+        if type(expr.value) is int:
+            return f"int:{expr.value}"
+        if allow_float_bool and type(expr.value) is bool:
+            return f"bool:{int(expr.value)}"
+        if allow_float_bool and type(expr.value) is float:
+            import math as _m
+            if _m.isnan(expr.value):
+                return "float:nan"
+            return f"float:{expr.value.hex()}"
+        if type(expr.value) is str and not any(0xD800 <= ord(ch) <= 0xDFFF for ch in expr.value):
+            return f"str:{expr.value}"
+    return None
+
+
 def collect_loop_invariant_dict_lookups(
     stmts: List[ast.stmt],
     loop_mutated: Set[str],
     candidate_dict_vars: Set[str],
 ) -> List[Tuple[str, str]]:
     """
-    Identify sorted `(dict_var, key_tag)` pairs where `d[k]` (Load context) is
-    called inside a loop on a proven loop-invariant, non-mutated mapping `d`
-    with a loop-invariant variable or exact int/str constant key `k`.
+    Identify sorted `(dict_var, key_tag)` pairs where `d[k]` (Load context) or
+    `d.get(k, default)` (2 positional args, no keywords) is called inside a loop
+    on a proven loop-invariant, non-mutated mapping `d` with loop-invariant
+    variable or constant key `k` (and loop-invariant `default` for `.get`).
     """
     mutated_dicts: Set[str] = set(loop_mutated)
     for st in stmts:
@@ -6786,16 +7037,20 @@ def collect_loop_invariant_dict_lookups(
                 and nd.value.id in inv_dicts
                 and not isinstance(nd.slice, ast.Slice)
             ):
-                d_var = nd.value.id
-                sl = nd.slice
-                if isinstance(sl, ast.Name) and sl.id not in loop_mutated:
-                    found.add((d_var, f"name:{sl.id}"))
-                elif isinstance(sl, ast.Constant) and type(sl.value) is int:
-                    found.add((d_var, f"int:{sl.value}"))
-                elif (
-                    isinstance(sl, ast.Constant)
-                    and type(sl.value) is str
-                    and not any(0xD800 <= ord(ch) <= 0xDFFF for ch in sl.value)
-                ):
-                    found.add((d_var, f"str:{sl.value}"))
+                ktag = _dict_licm_arg_tag(nd.slice, loop_mutated, allow_float_bool=False)
+                if ktag is not None:
+                    found.add((nd.value.id, ktag))
+            elif (
+                isinstance(nd, ast.Call)
+                and isinstance(nd.func, ast.Attribute)
+                and nd.func.attr == "get"
+                and isinstance(nd.func.value, ast.Name)
+                and nd.func.value.id in inv_dicts
+                and not nd.keywords
+                and len(nd.args) == 2
+            ):
+                ktag = _dict_licm_arg_tag(nd.args[0], loop_mutated, allow_float_bool=False)
+                dtag = _dict_licm_arg_tag(nd.args[1], loop_mutated, allow_float_bool=True)
+                if ktag is not None and dtag is not None:
+                    found.add((nd.func.value.id, f"get|{ktag}|{dtag}"))
     return sorted(found)

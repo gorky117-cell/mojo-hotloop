@@ -259,6 +259,8 @@ def _run_explain(target_file: str, as_json: bool = False, strict: bool = False) 
                         modes.append("loop-invariant-reduction")
                     if "var _pf_val" in fn_scope:
                         modes.append("prefix-sum-O(N)")
+                    if "var _pfc_val" in fn_scope:
+                        modes.append("prefix-count-O(N)")
                     if "var _ar_cnt" in fn_scope:
                         modes.append("arith-range-sum-O(1)")
                     if "var _asq_lo128" in fn_scope:

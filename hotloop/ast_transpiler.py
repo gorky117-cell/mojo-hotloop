@@ -17512,12 +17512,22 @@ def _fc_mx_{func_def.name}(
                     _int_seq_avail,
                 )
             )
+            _pfc_plan = (
+                None
+                if (_sw_plan is not None or _pf_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                else _opt_analysis.analyze_prefix_int_count(
+                    node,
+                    self.immutable_seq_vars,
+                    self.pure_int_vars,
+                    _int_seq_avail,
+                )
+            )
             _declared_in_scope = set()
             for _sc in self.scopes:
                 _declared_in_scope |= _sc
             _ar_plan = (
                 None
-                if (_sw_plan is not None or _pf_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                if (_sw_plan is not None or _pf_plan is not None or _pfc_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
                 else _opt_analysis.analyze_arith_range_sum(
                     node,
                     self.pure_int_vars,
@@ -17573,7 +17583,7 @@ def _fc_mx_{func_def.name}(
                 return "\n".join(_ar_lines)
             _asq_plan = (
                 None
-                if (_sw_plan is not None or _pf_plan is not None or _ar_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                if (_sw_plan is not None or _pf_plan is not None or _pfc_plan is not None or _ar_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
                 else _opt_analysis.analyze_arith_sum_squares(
                     node,
                     self.pure_int_vars,
@@ -17628,7 +17638,7 @@ def _fc_mx_{func_def.name}(
                 return "\n".join(_asq_lines)
             _acb_plan = (
                 None
-                if (_sw_plan is not None or _pf_plan is not None or _ar_plan is not None or _asq_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                if (_sw_plan is not None or _pf_plan is not None or _pfc_plan is not None or _ar_plan is not None or _asq_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
                 else _opt_analysis.analyze_arith_sum_cubes(
                     node,
                     self.pure_int_vars,
@@ -17993,6 +18003,38 @@ def _fc_mx_{func_def.name}(
                     self.var_types[_pf_acc_v] = "Int"
                     lines.append(f"{_ind_pf}var {_pf_acc_v}: Int = 0")
                 _pf_meta = (_pf_plan["stmt_idx"], _pf_ok_tmp, _pf_val_tmp, _pf_last_tmp, _pf_sum_tmp, _pf_d, _pf_seq, _pf_acc_v, _pf_plan["ivar"], _pf_plan["acc_stmt"], _pf_plan["inner_stmt"])
+            _pfc_meta = None
+            if _pfc_plan is not None:
+                _pfc_seq = _pfc_plan["seq_var"]
+                _pfc_acc_v = _pfc_plan["acc_var"]
+                _pfc_d = int(_pfc_plan["delta"])
+                _pfc_op = _pfc_plan["cmp_op"]
+                _pfc_st_c = self.visit_expr(_pfc_plan["start_expr"])
+                _pfc_sp_c = self.visit_expr(_pfc_plan["stop_expr"])
+                _pfc_thr_c = self.visit_expr(_pfc_plan["thr_expr"])
+                _pfc_len_c = self.active_ptr_lens[_pfc_seq] if _pfc_seq in self.active_ptr_lens else f"len({_pfc_seq})"
+                _pfc_st_tmp = self._next_tmp("_pfc_st")
+                _pfc_sp_tmp = self._next_tmp("_pfc_sp")
+                _pfc_thr_tmp = self._next_tmp("_pfc_thr")
+                _pfc_ok_tmp = self._next_tmp("_pfc_ok")
+                _pfc_val_tmp = self._next_tmp("_pfc_val")
+                _pfc_last_tmp = self._next_tmp("_pfc_li")
+                _pfc_cnt_tmp = self._next_tmp("_pfc_acc")
+                _ind_pfc = self.indent()
+                lines.extend([
+                    f"{_ind_pfc}var {_pfc_st_tmp}: Int = {_pfc_st_c}",
+                    f"{_ind_pfc}var {_pfc_sp_tmp}: Int = {_pfc_sp_c}",
+                    f"{_ind_pfc}var {_pfc_thr_tmp}: Int = {_pfc_thr_c}",
+                    f"{_ind_pfc}var {_pfc_ok_tmp}: Bool = (({_pfc_st_tmp} >= 0) and ({_pfc_sp_tmp} > {_pfc_st_tmp}) and ((Int128({_pfc_sp_tmp}) - 1 + {_pfc_d}) <= Int128({_pfc_len_c})))",
+                    f"{_ind_pfc}var {_pfc_val_tmp}: Bool = False",
+                    f"{_ind_pfc}var {_pfc_last_tmp}: Int = 0",
+                    f"{_ind_pfc}var {_pfc_cnt_tmp}: Int = 0",
+                ])
+                if not any(_pfc_acc_v in sc for sc in self.scopes):
+                    self.scopes[-1].add(_pfc_acc_v)
+                    self.var_types[_pfc_acc_v] = "Int"
+                    lines.append(f"{_ind_pfc}var {_pfc_acc_v}: Int = 0")
+                _pfc_meta = (_pfc_plan["stmt_idx"], _pfc_ok_tmp, _pfc_val_tmp, _pfc_last_tmp, _pfc_cnt_tmp, _pfc_thr_tmp, _pfc_op, _pfc_d, _pfc_seq, _pfc_acc_v, _pfc_plan["ivar"], _pfc_plan["acc_stmt"], _pfc_plan["inner_stmt"])
 
             lines.append(hdr_l)
             self.indent_level += 1
@@ -18093,6 +18135,47 @@ def _fc_mx_{func_def.name}(
                             lines.append(f"{_ind_b}else:")
                             self.indent_level += 1
                             lines.extend(self._emit_stmt_block([_pf_ast, _pf_ist]))
+                            self.indent_level -= 1
+                            _bi += 2
+                        else:
+                            lines.append(self.visit_stmt(node.body[_bi]))
+                            _bi += 1
+                elif _pfc_meta is not None:
+                    _pfc_idx, _pfc_ok_t, _pfc_val_t, _pfc_last_t, _pfc_cnt_t, _pfc_thr_t, _pfc_op_s, _pfc_d_i, _pfc_seq_n, _pfc_acc_n, _pfc_iv_n, _pfc_ast, _pfc_ist = _pfc_meta
+                    _bi = 0
+                    while _bi < len(node.body):
+                        if _bi == _pfc_idx:
+                            _ind_b = self.indent()
+                            def _pfc_read(idx_expr: str) -> str:
+                                if _pfc_seq_n in self.active_ptr_lens:
+                                    _st_e = self.active_ptr_strides.get(_pfc_seq_n)
+                                    if _st_e:
+                                        return f"{_pfc_seq_n}[unsafe_offset=({idx_expr}) * {_st_e}]"
+                                    return f"{_pfc_seq_n}[unsafe_offset={idx_expr}]"
+                                return f"{_pfc_seq_n}[{idx_expr}]"
+                            _pfc_j_t = self._next_tmp("_pfc_j")
+                            _pfc_end_expr = f"{_pfc_iv_n} + 1" if _pfc_d_i == 1 else f"{_pfc_iv_n}"
+                            _pfc_step_idx = f"{_pfc_iv_n}" if _pfc_d_i == 1 else f"{_pfc_iv_n} - 1"
+                            lines.append(f"{_ind_b}if {_pfc_ok_t}:")
+                            lines.append(f"{_ind_b}    if {_pfc_val_t} and ({_pfc_iv_n} == ({_pfc_last_t} + 1)):")
+                            lines.append(f"{_ind_b}        if ({_pfc_read(_pfc_step_idx)}) {_pfc_op_s} {_pfc_thr_t}:")
+                            lines.append(f"{_ind_b}            {_pfc_cnt_t} += 1")
+                            lines.append(f"{_ind_b}    else:")
+                            lines.append(f"{_ind_b}        {_pfc_cnt_t} = 0")
+                            lines.append(f"{_ind_b}        for {_pfc_j_t} in range(0, {_pfc_end_expr}):")
+                            lines.append(f"{_ind_b}            if ({_pfc_read(_pfc_j_t)}) {_pfc_op_s} {_pfc_thr_t}:")
+                            lines.append(f"{_ind_b}                {_pfc_cnt_t} += 1")
+                            lines.append(f"{_ind_b}    {_pfc_val_t} = True")
+                            lines.append(f"{_ind_b}    {_pfc_last_t} = {_pfc_iv_n}")
+                            lines.append(f"{_ind_b}    {_pfc_acc_n} = {_pfc_cnt_t}")
+                            if self.ptr_np_tracking and _pfc_acc_n in self.ptr_np_vars:
+                                lines.append(f"{_ind_b}    {self.ptr_np_prefix}{_pfc_acc_n} = False")
+                            if self.origin_plan is not None and _pfc_acc_n in self.origin_plan.tags:
+                                lines.append(f"{_ind_b}    {self.origin_plan.tags[_pfc_acc_n]} = -1")
+                                lines.append(f"{_ind_b}    {self.origin_plan.slots[_pfc_acc_n]} = -1")
+                            lines.append(f"{_ind_b}else:")
+                            self.indent_level += 1
+                            lines.extend(self._emit_stmt_block([_pfc_ast, _pfc_ist]))
                             self.indent_level -= 1
                             _bi += 2
                         else:
@@ -20971,7 +21054,20 @@ def _fc_mx_{func_def.name}(
                     dt = self._infer_expr_mojo_type(node.args[1])
                     dc = self.visit_expr(node.args[1])
                     db = self._coerce_typed_val(dc, dt, d_vm)
-                    return f"_py_dict_get_def({d_expr}, {kc}, {db})"
+                    _dg_call = f"_py_dict_get_def({d_expr}, {kc}, {db})"
+                    if isinstance(node.func.value, ast.Name) and self._no_pre_stmt_depth == 0:
+                        _dg_kt = _opt_analysis._dict_licm_arg_tag(node.args[0], set(), allow_float_bool=False)
+                        _dg_dt = _opt_analysis._dict_licm_arg_tag(node.args[1], set(), allow_float_bool=True)
+                        if _dg_kt is not None and _dg_dt is not None:
+                            _dg_key = (node.func.value.id, f"get|{_dg_kt}|{_dg_dt}")
+                            if _dg_key in self.dict_licm_map:
+                                _dl_done, _dl_val, _dl_vm = self.dict_licm_map[_dg_key]
+                                _ind_dl = self.indent()
+                                self._pre_stmt_lines.append(f"{_ind_dl}if not {_dl_done}:")
+                                self._pre_stmt_lines.append(f"{_ind_dl}    {_dl_val} = {_dg_call}")
+                                self._pre_stmt_lines.append(f"{_ind_dl}    {_dl_done} = True")
+                                return f"{_dl_val}.copy()" if _dl_vm == "String" else _dl_val
+                    return _dg_call
                 elif node.func.attr == "setdefault":
                     _reject_param_mutation("setdefault")
                     kv = self._parse_dict_mojo_kv(self._infer_expr_mojo_type(node.func.value))
