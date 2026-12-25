@@ -32,6 +32,7 @@ Mojo Hotloop guarantees safe Python-equivalent behavior: whenever native executi
 - `HOTLOOP_STRICT_PERF=1`: Raise `HotloopNativeExecutionError` if a workload is routed to `python_fallback_slower`.
 - `HOTLOOP_NO_AVX2=1`: Force scalar native path (`avx2_status() -> (..., 0)`) instead of AVX2/`libmvec`.
 - `HOTLOOP_NO_RDTSC=1`: Disable invariant-TSC cache staleness fast-check and use `CLOCK_MONOTONIC_COARSE`.
+- `HOTLOOP_NO_FAST_DISPATCH=1`: Bypass the C `_fast_dispatch` extension and route `@hotloop` wrappers through the Python `_pywrap_*` dispatch path (evaluated at wrapper creation / decorator initialization time; existing wrappers are unaffected).
 - `HOTLOOP_CACHE_CHECK=always|runtime|import`: Configure runtime source-staleness check cadence.
 
 ---

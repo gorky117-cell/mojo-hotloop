@@ -17,6 +17,14 @@ def _check_scalar(value, expected):
 
 
 def checked_argument(value, kind):
+    if kind.startswith("dict["):
+        if type(value) is not dict:
+            raise TypeError("HOTLOOP_PYTHON_SEMANTICS: native dict entry requires an exact dict")
+        return value
+    if kind.startswith("set["):
+        if type(value) is not set:
+            raise TypeError("HOTLOOP_PYTHON_SEMANTICS: native set entry requires an exact set")
+        return value
     if kind.startswith("list["):
         if type(value) is not list:
             raise TypeError("HOTLOOP_PYTHON_SEMANTICS: native collection entry requires an exact list")

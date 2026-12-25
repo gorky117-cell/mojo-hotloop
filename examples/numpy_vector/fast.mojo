@@ -748,17 +748,6 @@ def _sptr_exponential_decay_filter(signal: UnsafePointer[Float64, ImmUntrackedOr
         _hotloop_origin_np_state = ((_hotloop_origin_np_state or _hotloop_origin_np_decay) or (_np_signal or _hotloop_origin_np_weight))
     return (state, _hotloop_origin_0, _hotloop_origin_0_item, _hotloop_origin_np_state)
 
-def _native_exponential_decay_filter(signal: List[Float64], decay: Float64) raises -> Float64:
-    '\n    Computes an autoregressive recursive exponential decay filter over a 1D float array.\n    Recursive loops cannot be vectorized in standard NumPy without writing custom C extensions.\n    Mojo Hotloop compiles this to native SIMD-capable machine code with zero copy overhead.\n    '
-    var n: Int = _len(signal)
-    if (n == 0):
-        return 0.0
-    var state: Float64 = signal.unsafe_ptr()[unsafe_offset=0]
-    var weight: Float64 = _checked_sub(1.0, decay)
-    for i in range(1, n):
-        state = _checked_add(_checked_mul(state, decay), _checked_mul(signal.unsafe_ptr()[unsafe_offset=i], weight))
-    return state
-
 @always_inline
 def _native_return_origin_exponential_decay_filter(signal: List[Float64], decay: Float64) raises -> Tuple[Float64, Int, Int]:
     var _hotloop_origin_0: Int = -1

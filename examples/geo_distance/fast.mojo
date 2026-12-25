@@ -1183,33 +1183,6 @@ def _sptr_accumulate_haversine_distance(lats: UnsafePointer[Float64, ImmUntracke
             _hotloop_origin_np_total_dist = (_hotloop_origin_np_total_dist or (_hotloop_origin_np_r or _hotloop_origin_np_c))
     return (total_dist, _hotloop_origin_0, _hotloop_origin_0_item, _hotloop_origin_np_total_dist)
 
-def _native_accumulate_haversine_distance(lats: List[Float64], lons: List[Float64]) raises -> Float64:
-    var n: Int = _len(lats)
-    if (n <= 1):
-        return 0.0
-    var total_dist: Float64 = 0.0
-    var r: Float64 = 6371.0
-    var rad_factor: Float64 = 0.017453292519943295
-    for i in range(1, n):
-        var lat1: Float64 = _checked_mul(lats.unsafe_ptr()[unsafe_offset=(i - 1)], rad_factor)
-        var lon1: Float64 = _checked_mul(lons[_checked_pos_list_index((i - 1), len(lons))], rad_factor)
-        var lat2: Float64 = _checked_mul(lats.unsafe_ptr()[unsafe_offset=i], rad_factor)
-        var lon2: Float64 = _checked_mul(lons[_checked_pos_list_index(i, len(lons))], rad_factor)
-        var dlat: Float64 = _checked_sub(lat2, lat1)
-        var dlon: Float64 = _checked_sub(lon2, lon1)
-        var half_dlat: Float64 = _checked_mul(dlat, 0.5)
-        var half_dlon: Float64 = _checked_mul(dlon, 0.5)
-        var sin_dlat: Float64 = _checked_math_sin(_math_operand(half_dlat))
-        var sin_dlon: Float64 = _checked_math_sin(_math_operand(half_dlon))
-        var a: Float64 = _checked_add(_checked_mul(sin_dlat, sin_dlat), _checked_mul(_checked_mul(_checked_mul(_checked_math_cos(_math_operand(lat1)), _checked_math_cos(_math_operand(lat2))), sin_dlon), sin_dlon))
-        if (a > 1.0):
-            a = 1.0
-        elif (a < 0.0):
-            a = 0.0
-        var c: Float64 = _checked_mul(2.0, _checked_math_atan2(_math_operand(_checked_sqrt(_math_operand(a))), _math_operand(_checked_sqrt(_math_operand(_checked_sub(1.0, a))))))
-        total_dist = _checked_add(total_dist, _checked_mul(r, c))
-    return total_dist
-
 @always_inline
 def _native_return_origin_accumulate_haversine_distance(lats: List[Float64], lons: List[Float64]) raises -> Tuple[Float64, Int, Int]:
     var _hotloop_origin_0: Int = -1

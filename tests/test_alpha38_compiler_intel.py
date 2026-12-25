@@ -130,6 +130,9 @@ def c7_neg_var_needle(xs: list[int], doc: str, needle: str) -> int:
 def _extract_native_fn(mojo_text: str, name: str) -> str:
     marker = f"def _native_{name}("
     i = mojo_text.find(marker)
+    if i < 0:
+        marker = f"def _native_return_origin_{name}("
+        i = mojo_text.find(marker)
     assert i >= 0, f"missing {marker}"
     j = mojo_text.find("\ndef ", i + len(marker))
     return mojo_text[i:] if j < 0 else mojo_text[i:j]

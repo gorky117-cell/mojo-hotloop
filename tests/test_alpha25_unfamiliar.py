@@ -193,7 +193,7 @@ def test_alpha25_unfamiliar_safety_fallbacks(unfam25_mod, tmp_path):
         assert unfam25_mod.uf25_neg_ceil_fallback._last_backend == "python_fallback_semantics"
 
     for idx, bad_src in enumerate([
-        "from hotloop import hotloop\n@hotloop\ndef u_dict(d: dict[str, int], k: str) -> int:\n    return d[k]\n",
+        "from hotloop import hotloop\n@hotloop\ndef u_dict(d: dict[str, str], k: str) -> str:\n    return d[k]\n",  # Alpha.58 promoted read-only dict[str,int]
         "from hotloop import hotloop\n@hotloop\ndef u_setcomp_escape(xs: list[int]) -> set[int]:\n    return {x + 1 for x in xs}\n",
     ]):
         p = tmp_path / f"bad_unfam_{idx}.py"

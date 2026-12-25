@@ -1,7 +1,7 @@
 from std.python import Python, PythonObject
 from std.python._cpython import PyObjectPtr
 from std.python.bindings import PythonModuleBuilder
-from std.bit import count_trailing_zeros
+from std.bit import count_trailing_zeros, pop_count
 from std.collections import List
 from std.utils import StaticTuple
 from std.ffi import c_int, c_double, external_call
@@ -16,10 +16,6 @@ def _raise_int_err(msg: StringLiteral) raises -> Int:
     raise Error(msg)
 
 @no_inline
-def _raise_math_err(msg: StringLiteral) raises -> Float64:
-    raise Error(msg)
-
-@no_inline
 def _raise_pyobj_err(msg: StringLiteral) raises -> PyObjectPtr:
     raise Error(msg)
 
@@ -30,114 +26,12 @@ def _capi_set_err_out(e: Error, err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin
     return PyObjectPtr()
 
 @always_inline
-def _checked_add(a: Int, b: Int) raises -> Int:
-    if (a ^ b) < 0:
-        return a + b
-    if a >= 0:
-        if a <= 4611686018427387903 and b <= 4611686018427387903:
-            return a + b
-        if a > 9223372036854775807 - b:
-            return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")
-        return a + b
-    if a >= -4611686018427387904 and b >= -4611686018427387904:
-        return a + b
-    if a < -9223372036854775808 - b:
-        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition underflow")
-    return a + b
-
-@always_inline
-def _checked_add(a: Float64, b: Float64) -> Float64:
-    return a + b
-
-@always_inline
-def _checked_add(a: Float64, b: Int) -> Float64:
-    return a + Float64(b)
-
-@always_inline
-def _checked_add(a: Int, b: Float64) -> Float64:
-    return Float64(a) + b
-
-@always_inline
-def _checked_sub(a: Int, b: Int) raises -> Int:
-    if (a >= 0 and b >= 0) or (a < 0 and b > -9223372036854775808 and b <= 0):
-        return a - b
-    if b > 0 and a < -9223372036854775808 + b:
-        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer subtraction underflow")
-    if b < 0 and a > 9223372036854775807 + b:
-        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer subtraction overflow")
-    return a - b
-
-@always_inline
-def _checked_sub(a: Float64, b: Float64) -> Float64:
-    return a - b
-
-@always_inline
-def _checked_sub(a: Float64, b: Int) -> Float64:
-    return a - Float64(b)
-
-@always_inline
-def _checked_sub(a: Int, b: Float64) -> Float64:
-    return Float64(a) - b
-
-@always_inline
-def _checked_mul(a: Int, b: Int) raises -> Int:
-    # A product of two signed 64-bit operands always fits in signed Int128.
-    # Narrow and sign-extend to check whether the result still fits in Int.
-    var wide = Int128(a) * Int128(b)
-    var result = Int(wide)
-    if wide != Int128(result):
-        if wide < Int128(0):
-            return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer multiplication underflow")
-        return _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer multiplication overflow")
-    return result
-
-@always_inline
-def _checked_mul(a: Float64, b: Float64) -> Float64:
-    return a * b
-
-@always_inline
-def _checked_mul(a: Float64, b: Int) -> Float64:
-    return a * Float64(b)
-
-@always_inline
-def _checked_mul(a: Int, b: Float64) -> Float64:
-    return Float64(a) * b
-
-@always_inline
-def _checked_mod(a: Int, b: Int) raises -> Int:
-    if b == 0:
-        return _raise_int_err("HOTLOOP_ZERO_DIVISION_ERROR: integer division or modulo by zero")
-    if a == -9223372036854775808 and b == -1:
-        return 0
-    return a % b
-
-@always_inline
-def _checked_mod(a: Float64, b: Float64) raises -> Float64:
-    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
-
-@always_inline
-def _checked_mod(a: Float64, b: Int) raises -> Float64:
-    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
-
-@always_inline
-def _checked_mod(a: Int, b: Float64) raises -> Float64:
-    return _raise_math_err("HOTLOOP_PYTHON_SEMANTICS: floating divmod requires Python rounding")
-
-@always_inline
 def _checked_index(idx: Int, n: Int) raises -> Int:
     if UInt(idx) < UInt(n):
         return idx
     if idx < 0 and idx >= -n:
         return idx + n
     return _raise_int_err("HOTLOOP_INDEX_ERROR: index out of range")
-
-@always_inline
-def _checked_list_index(idx: Int, n: Int) raises -> Int:
-    if UInt(idx) < UInt(n):
-        return idx
-    if idx < 0 and idx >= -n:
-        return idx + n
-    return _raise_int_err("HOTLOOP_INDEX_ERROR: list index out of range")
 
 @always_inline
 def _py_bool(x: Bool) -> Bool:
@@ -178,22 +72,6 @@ def _py_bool(x: List[String]) -> Bool:
 @always_inline
 def _py_bool(x: List[_PyStr]) -> Bool:
     return len(x) > 0
-
-@always_inline
-def _checked_add(a: String, b: String) -> String:
-    var res = String()
-    res.reserve_bytes(a.byte_length() + b.byte_length())
-    res.write(a)
-    res.write(b)
-    return res^
-
-@always_inline
-def _checked_add(a: String, b: Codepoint) -> String:
-    var res = String()
-    res.reserve_bytes(a.byte_length() + 4)
-    res.write(a)
-    res.write(b)
-    return res^
 
 @always_inline
 def _len(s: String) -> Int:
@@ -1315,24 +1193,44 @@ def _utf8_count_cps(ptr: UnsafePointer[UInt8, _], start_b: Int, end_b: Int) -> I
     var p = ptr.unsafe_offset(start_b)
     var cnt: Int = 0
     var i: Int = 0
-    while i + 224 <= n:
-        var acc = SIMD[DType.uint8, 32](0)
-        for _k in range(7):
+    comptime if CompilationTarget.has_avx2():
+        while i + 128 <= n:
+            var v0 = p.unsafe_load[width=32](i)
+            var v1 = p.unsafe_load[width=32](i + 32)
+            var v2 = p.unsafe_load[width=32](i + 64)
+            var v3 = p.unsafe_load[width=32](i + 96)
+            cnt += Int(pop_count(_utf8_pmovmskb((v0 & 0xC0).ne(0x80))))
+            cnt += Int(pop_count(_utf8_pmovmskb((v1 & 0xC0).ne(0x80))))
+            cnt += Int(pop_count(_utf8_pmovmskb((v2 & 0xC0).ne(0x80))))
+            cnt += Int(pop_count(_utf8_pmovmskb((v3 & 0xC0).ne(0x80))))
+            i += 128
+        while i + 32 <= n:
+            var v = p.unsafe_load[width=32](i)
+            cnt += Int(pop_count(_utf8_pmovmskb((v & 0xC0).ne(0x80))))
+            i += 32
+    else:
+        while i + 32 <= n:
             var v = p.unsafe_load[width=32](i)
             var lead = (v & 0xC0).ne(0x80)
-            acc += lead.select(SIMD[DType.uint8, 32](1), SIMD[DType.uint8, 32](0))
+            cnt += Int(lead.select(SIMD[DType.uint8, 32](1), SIMD[DType.uint8, 32](0)).reduce_add())
             i += 32
-        cnt += Int(acc.reduce_add())
-    while i + 32 <= n:
-        var v = p.unsafe_load[width=32](i)
-        var lead = (v & 0xC0).ne(0x80)
-        cnt += Int(lead.select(SIMD[DType.uint8, 32](1), SIMD[DType.uint8, 32](0)).reduce_add())
-        i += 32
     while i < n:
         if (p[unsafe_offset=i] & 0xC0) != 0x80:
             cnt += 1
         i += 1
     return cnt
+
+@always_inline
+def _utf8_pmovmskb(m: SIMD[DType.bool, 32]) -> UInt32:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = m.select(SIMD[DType.int8, 32](-1), SIMD[DType.int8, 32](0))
+        return llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+    else:
+        var res: UInt32 = 0
+        for k in range(32):
+            if m[k]:
+                res |= UInt32(1) << UInt32(k)
+        return res
 
 @no_inline
 def _capi_unbox_utf8_slow(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
@@ -1499,66 +1397,6 @@ def _ptr_check_luhn(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits:
         _hotloop_origin_np_total = (_hotloop_origin_np_total or _hotloop_origin_np_d)
     return (((total % 10) == 0), -1, -1, _hotloop_origin_np_total)
 
-def _sptr_check_luhn(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits: Int, _stride_digits: Int, _np_digits: Bool) -> Tuple[Bool, Int, Int, Bool]:
-    var _hotloop_origin_np_d: Bool = False
-    var _hotloop_origin_np_i: Bool = False
-    var _hotloop_origin_np_n: Bool = False
-    var _hotloop_origin_np_parity: Bool = False
-    var _hotloop_origin_np_total: Bool = False
-    var n: Int = _len_digits
-    _hotloop_origin_np_n = False
-    if ((n < 13) | (n > 19)):
-        return (False, -2, 2, False)
-    var total: Int = 0
-    _hotloop_origin_np_total = False
-    var parity: Int = (n & 1)
-    _hotloop_origin_np_parity = _hotloop_origin_np_n
-    for i in range(n):
-        _hotloop_origin_np_i = False
-        var d: Int = digits[unsafe_offset=(i) * _stride_digits]
-        _hotloop_origin_np_d = _np_digits
-        if ((i & 1) == parity):
-            d = (d * 2)
-            _hotloop_origin_np_d = _hotloop_origin_np_d
-            if (d > 9):
-                d = (d - 9)
-                _hotloop_origin_np_d = _hotloop_origin_np_d
-        total += d
-        _hotloop_origin_np_total = (_hotloop_origin_np_total or _hotloop_origin_np_d)
-    return (((total % 10) == 0), -1, -1, _hotloop_origin_np_total)
-
-@always_inline
-def _native_check_luhn(digits: List[Int]) raises -> Bool:
-    var n: Int = _len(digits)
-    if ((n < 13) | (n > 19)):
-        return False
-    var total: Int = 0
-    var parity: Int = (n & 1)
-    for i in range(n):
-        var d: Int = digits.unsafe_ptr()[unsafe_offset=i]
-        if ((i & 1) == parity):
-            d = _checked_mul(d, 2)
-            if (d > 9):
-                d = _checked_sub(d, 9)
-        total = _checked_add(total, d)
-    return (_checked_mod(total, 10) == 0)
-
-@always_inline
-def _native_return_origin_check_luhn(digits: List[Int]) raises -> Tuple[Bool, Int, Int]:
-    var n: Int = _len(digits)
-    if ((n < 13) | (n > 19)):
-        return (False, -2, 2)
-    var total: Int = 0
-    var parity: Int = (n & 1)
-    for i in range(n):
-        var d: Int = digits.unsafe_ptr()[unsafe_offset=i]
-        if ((i & 1) == parity):
-            d = _checked_mul(d, 2)
-            if (d > 9):
-                d = _checked_sub(d, 9)
-        total = _checked_add(total, d)
-    return ((_checked_mod(total, 10) == 0), -1, -1)
-
 def _ptr_check_verhoeff(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits: Int, _np_digits: Bool) -> Tuple[Bool, Int, Int, Bool]:
     var _hotloop_origin_np_c: Bool = False
     var _hotloop_origin_np_d_table: Bool = False
@@ -1586,61 +1424,6 @@ def _ptr_check_verhoeff(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_dig
         _hotloop_origin_np_c = False
     return ((c == 0), -1, -1, _hotloop_origin_np_c)
 
-def _sptr_check_verhoeff(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits: Int, _stride_digits: Int, _np_digits: Bool) -> Tuple[Bool, Int, Int, Bool]:
-    var _hotloop_origin_np_c: Bool = False
-    var _hotloop_origin_np_d_table: Bool = False
-    var _hotloop_origin_np_i: Bool = False
-    var _hotloop_origin_np_n: Bool = False
-    var _hotloop_origin_np_p_table: Bool = False
-    var _hotloop_origin_np_val: Bool = False
-    var n: Int = _len_digits
-    _hotloop_origin_np_n = False
-    if (n != 12):
-        return (False, -2, 12, False)
-    if (digits[unsafe_offset=(0) * _stride_digits] < 2):
-        return (False, -2, 15, False)
-    pass
-    _hotloop_origin_np_d_table = False
-    pass
-    _hotloop_origin_np_p_table = False
-    var c: Int = 0
-    _hotloop_origin_np_c = False
-    for i in range(n):
-        _hotloop_origin_np_i = False
-        var val: Int = digits[unsafe_offset=(((n - 1) - i)) * _stride_digits]
-        _hotloop_origin_np_val = _np_digits
-        c = Int(_ST_U8_0[((c * 10) + Int(_ST_U8_1[(((i & 7) * 10) + val)]))])
-        _hotloop_origin_np_c = False
-    return ((c == 0), -1, -1, _hotloop_origin_np_c)
-
-def _native_check_verhoeff(digits: List[Int]) raises -> Bool:
-    var n: Int = _len(digits)
-    if (n != 12):
-        return False
-    if (digits.unsafe_ptr()[unsafe_offset=0] < 2):
-        return False
-    pass
-    pass
-    var c: Int = 0
-    for i in range(n):
-        var val: Int = digits[_checked_list_index(((n - 1) - i), len(digits))]
-        c = Int(_ST_U8_0[_checked_list_index(_checked_add(_checked_mul(c, 10), Int(_ST_U8_1[_checked_list_index(_checked_add(((i & 7) * 10), val), 80)])), 100)])
-    return (c == 0)
-
-def _native_return_origin_check_verhoeff(digits: List[Int]) raises -> Tuple[Bool, Int, Int]:
-    var n: Int = _len(digits)
-    if (n != 12):
-        return (False, -2, 12)
-    if (digits.unsafe_ptr()[unsafe_offset=0] < 2):
-        return (False, -2, 15)
-    pass
-    pass
-    var c: Int = 0
-    for i in range(n):
-        var val: Int = digits[_checked_list_index(((n - 1) - i), len(digits))]
-        c = Int(_ST_U8_0[_checked_list_index(_checked_add(_checked_mul(c, 10), Int(_ST_U8_1[_checked_list_index(_checked_add(((i & 7) * 10), val), 80)])), 100)])
-    return ((c == 0), -1, -1)
-
 @always_inline
 def _ptr_check_phone(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits: Int, _np_digits: Bool) -> Tuple[Bool, Int, Int, Bool]:
     var _hotloop_origin_np_n: Bool = False
@@ -1653,70 +1436,6 @@ def _ptr_check_phone(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits
     elif ((n == 12) and (digits[unsafe_offset=0] == 9) and (digits[unsafe_offset=1] == 1)):
         return ((digits[unsafe_offset=2] >= 6), -1, -1, _np_digits)
     return (False, -2, 37, False)
-
-def _sptr_check_phone(digits: UnsafePointer[Int, ImmUntrackedOrigin], _len_digits: Int, _stride_digits: Int, _np_digits: Bool) -> Tuple[Bool, Int, Int, Bool]:
-    var _hotloop_origin_np_n: Bool = False
-    var n: Int = _len_digits
-    _hotloop_origin_np_n = False
-    if (n == 10):
-        return ((digits[unsafe_offset=(0) * _stride_digits] >= 6), -1, -1, _np_digits)
-    elif ((n == 11) and (digits[unsafe_offset=(0) * _stride_digits] == 0)):
-        return ((digits[unsafe_offset=(1) * _stride_digits] >= 6), -1, -1, _np_digits)
-    elif ((n == 12) and (digits[unsafe_offset=(0) * _stride_digits] == 9) and (digits[unsafe_offset=(1) * _stride_digits] == 1)):
-        return ((digits[unsafe_offset=(2) * _stride_digits] >= 6), -1, -1, _np_digits)
-    return (False, -2, 37, False)
-
-@always_inline
-def _native_check_phone(digits: List[Int]) raises -> Bool:
-    var n: Int = _len(digits)
-    if (n == 10):
-        return (digits.unsafe_ptr()[unsafe_offset=0] >= 6)
-    elif ((n == 11) and (digits.unsafe_ptr()[unsafe_offset=0] == 0)):
-        return (digits.unsafe_ptr()[unsafe_offset=1] >= 6)
-    elif ((n == 12) and (digits.unsafe_ptr()[unsafe_offset=0] == 9) and (digits.unsafe_ptr()[unsafe_offset=1] == 1)):
-        return (digits.unsafe_ptr()[unsafe_offset=2] >= 6)
-    return False
-
-@always_inline
-def _native_return_origin_check_phone(digits: List[Int]) raises -> Tuple[Bool, Int, Int]:
-    var n: Int = _len(digits)
-    if (n == 10):
-        return ((digits.unsafe_ptr()[unsafe_offset=0] >= 6), -1, -1)
-    elif ((n == 11) and (digits.unsafe_ptr()[unsafe_offset=0] == 0)):
-        return ((digits.unsafe_ptr()[unsafe_offset=1] >= 6), -1, -1)
-    elif ((n == 12) and (digits.unsafe_ptr()[unsafe_offset=0] == 9) and (digits.unsafe_ptr()[unsafe_offset=1] == 1)):
-        return ((digits.unsafe_ptr()[unsafe_offset=2] >= 6), -1, -1)
-    return (False, -2, 37)
-
-@always_inline
-def _native_check_pan(s: _PyStr) raises -> Bool:
-    if (_len(s) != 10):
-        return False
-    for i in range(5):
-        var ch: Codepoint = s.get_cp_unchecked(i)
-        if ((Int(ch) < 65) or (Int(ch) > 90)):
-            return False
-    for i in range(5, 9):
-        var ch: Codepoint = s.get_cp_unchecked(i)
-        if ((Int(ch) < 48) or (Int(ch) > 57)):
-            return False
-    var ch_last: Codepoint = s.get_cp_unchecked(9)
-    return ((Int(ch_last) >= 65) and (Int(ch_last) <= 90))
-
-@always_inline
-def _native_return_origin_check_pan(s: _PyStr) raises -> Tuple[Bool, Int, Int]:
-    if (_len(s) != 10):
-        return (False, -2, 39)
-    for i in range(5):
-        var ch: Codepoint = s.get_cp_unchecked(i)
-        if ((Int(ch) < 65) or (Int(ch) > 90)):
-            return (False, -2, 43)
-    for i in range(5, 9):
-        var ch: Codepoint = s.get_cp_unchecked(i)
-        if ((Int(ch) < 48) or (Int(ch) > 57)):
-            return (False, -2, 48)
-    var ch_last: Codepoint = s.get_cp_unchecked(9)
-    return (((Int(ch_last) >= 65) and (Int(ch_last) <= 90)), -1, -1)
 
 @always_inline
 def _bs_check_pan(s: _ByteSpan) raises -> Bool:
@@ -1732,113 +1451,6 @@ def _bs_check_pan(s: _ByteSpan) raises -> Bool:
             return False
     var ch_last: Int = Int(s._ptr[unsafe_offset=s._start + 9])
     return ((UInt64(ch_last) - UInt64(65)) <= UInt64(25))
-
-@always_inline
-def _native_scrub_pii(text: _ByteSpan) raises -> String:
-    var result: _ByteBuf = _ByteBuf(max(64, _len(text) + (_len(text) >> 2)))
-    var n: Int = text._len
-    var i: Int = 0
-    var _rl_st_digits = stack_allocation[32, Int]()
-    var _rl_hp_digits = List[Int]()
-    var _rl_cnt_digits: Int = 0
-    while (i < n):
-        if (i + 32) <= n:
-            var _bs_b0_1 = text._ptr[unsafe_offset=text._start + i]
-            if not ((_bs_b0_1 == UInt8(43)) or ((_bs_b0_1 - UInt8(48)) <= UInt8(9)) or ((_bs_b0_1 - UInt8(65)) <= UInt8(25))):
-                while (i + 32) <= n:
-                    var _bs_v_2 = text._ptr.unsafe_load[width=32](text._start + i)
-                    var _bs_m_3 = _bs_v_2.eq(43) | (_bs_v_2 - 48).le(9) | (_bs_v_2 - 65).le(25)
-                    if any(_bs_m_3):
-                        var _bs_k_4 = _bs_find_first_lane(_bs_m_3)
-                        if _bs_k_4 > 0:
-                            result.write_simd32_prefix(_bs_v_2, _bs_k_4)
-                            i += _bs_k_4
-                        break
-                    result.write_simd32_prefix(_bs_v_2, 32)
-                    i += 32
-                if i >= n:
-                    break
-        else:
-            if (i + 16) <= n:
-                var _bs_b0_16_5 = text._ptr[unsafe_offset=text._start + i]
-                if not ((_bs_b0_16_5 == UInt8(43)) or ((_bs_b0_16_5 - UInt8(48)) <= UInt8(9)) or ((_bs_b0_16_5 - UInt8(65)) <= UInt8(25))):
-                    var _bs_v16_6 = text._ptr.unsafe_load[width=16](text._start + i)
-                    var _bs_m16_7 = _bs_v16_6.eq(43) | (_bs_v16_6 - 48).le(9) | (_bs_v16_6 - 65).le(25)
-                    if any(_bs_m16_7):
-                        var _bs_k16_8 = _bs_find_first_lane16(_bs_m16_7)
-                        if _bs_k16_8 > 0:
-                            result.write_simd16_prefix(_bs_v16_6, _bs_k16_8)
-                            i += _bs_k16_8
-                    else:
-                        result.write_simd16_prefix(_bs_v16_6, 16)
-                        i += 16
-                        if i >= n:
-                            break
-            elif (i + 8) <= n:
-                var _bs8_b0 = text._ptr[unsafe_offset=text._start + i]
-                if not ((_bs8_b0 == UInt8(43)) or ((_bs8_b0 - UInt8(48)) <= UInt8(9)) or ((_bs8_b0 - UInt8(65)) <= UInt8(25))):
-                    var _bs8_v = text._ptr.unsafe_load[width=8](text._start + i)
-                    var _bs8_m = _bs8_v.eq(43) | (_bs8_v - 48).le(9) | (_bs8_v - 65).le(25)
-                    if any(_bs8_m):
-                        var _bs8_k = _bs_find_first_lane8(_bs8_m)
-                        if _bs8_k > 0:
-                            result.write_simd8_prefix(_bs8_v, _bs8_k)
-                            i += _bs8_k
-                    else:
-                        result.write_simd8_prefix(_bs8_v, 8)
-                        i += 8
-                        if i >= n:
-                            break
-        var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
-        if (((UInt64(ch) - UInt64(65)) <= UInt64(25)) and ((i == 0) or (not (((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 65) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 90)) or ((Int(text._ptr[unsafe_offset=text._start + (i - 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i - 1)]) <= 57)))))):
-            if ((i + 10) <= n):
-                var candidate: _ByteSpan = text.subspan_nonneg(i, (i + 10))
-                var boundary_after: Bool = True
-                if not (((i + 10) == n)):
-                    var _cse_ord_9: Int = text.get_ord_unchecked((i + 10))
-                    boundary_after = (not (((UInt64(_cse_ord_9) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_9) - UInt64(48)) <= UInt64(9))))
-                if (boundary_after and _py_bool(_bs_check_pan(candidate))):
-                    result.write_lit('[REDACTED_PAN]'.as_bytes().unsafe_ptr(), 14)
-                    i += 10
-                    continue
-        var is_num_start: Bool = (((UInt64(ch) - UInt64(48)) <= UInt64(9)) or ((ch == 43) and ((i + 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57)))
-        var boundary_before: Bool = True
-        if not ((i == 0)):
-            var _cse_ord_10: Int = text.get_ord_unchecked((i - 1))
-            boundary_before = (not (((UInt64(_cse_ord_10) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_10) - UInt64(97)) <= UInt64(25)) | ((UInt64(_cse_ord_10) - UInt64(48)) <= UInt64(9))))
-        if (is_num_start and boundary_before):
-            var start_idx: Int = i
-            _rl_cnt_digits = 0
-            if len(_rl_hp_digits) > 0:
-                _rl_hp_digits.clear()
-            while (i < n):
-                var curr: Int = Int(text._ptr[unsafe_offset=text._start + i])
-                if ((UInt64(curr) - UInt64(48)) <= UInt64(9)):
-                    _rl_append(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits, (curr - 48))
-                    i += 1
-                elif ((curr == 43) and (i == start_idx)):
-                    i += 1
-                elif (((curr == 32) | (curr == 45)) and (((i + 1) < n) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + (i + 1)]) <= 57))):
-                    i += 1
-                else:
-                    break
-            var candidate_num: _ByteSpan = text.subspan_nonneg(start_idx, i)
-            var boundary_after_num: Bool = True
-            if not ((i == n)):
-                var _cse_ord_11: Int = text.get_ord_unchecked(i)
-                boundary_after_num = (not (((UInt64(_cse_ord_11) - UInt64(65)) <= UInt64(25)) | ((UInt64(_cse_ord_11) - UInt64(97)) <= UInt64(25)) | ((UInt64(_cse_ord_11) - UInt64(48)) <= UInt64(9))))
-            if (boundary_after_num and _py_bool(_ptr_check_luhn(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
-                result.write_lit('[REDACTED_CC]'.as_bytes().unsafe_ptr(), 13)
-            elif (boundary_after_num and _py_bool(_ptr_check_verhoeff(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
-                result.write_lit('[REDACTED_AADHAAR]'.as_bytes().unsafe_ptr(), 18)
-            elif (boundary_after_num and _py_bool(_ptr_check_phone(_rl_ptr(_rl_st_digits.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_digits, _rl_cnt_digits), _rl_cnt_digits, False)[0])):
-                result.write_lit('[REDACTED_PHONE]'.as_bytes().unsafe_ptr(), 16)
-            else:
-                result.write_span(candidate_num)
-            continue
-        result.write_byte(UInt8(ch))
-        i += 1
-    return result.to_string()
 
 @always_inline
 def _native_return_origin_scrub_pii(text: _ByteSpan, _hl_ascii_fn: Int = 0) raises -> Tuple[PyObjectPtr, Int, Int]:

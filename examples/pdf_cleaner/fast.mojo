@@ -1,7 +1,7 @@
 from std.python import Python, PythonObject
 from std.python._cpython import PyObjectPtr
 from std.python.bindings import PythonModuleBuilder
-from std.bit import count_trailing_zeros
+from std.bit import count_trailing_zeros, pop_count
 from std.collections import List
 from std.ffi import c_int, c_double, external_call
 from std.memory import Pointer, UnsafePointer, bitcast, stack_allocation
@@ -1153,24 +1153,44 @@ def _utf8_count_cps(ptr: UnsafePointer[UInt8, _], start_b: Int, end_b: Int) -> I
     var p = ptr.unsafe_offset(start_b)
     var cnt: Int = 0
     var i: Int = 0
-    while i + 224 <= n:
-        var acc = SIMD[DType.uint8, 32](0)
-        for _k in range(7):
+    comptime if CompilationTarget.has_avx2():
+        while i + 128 <= n:
+            var v0 = p.unsafe_load[width=32](i)
+            var v1 = p.unsafe_load[width=32](i + 32)
+            var v2 = p.unsafe_load[width=32](i + 64)
+            var v3 = p.unsafe_load[width=32](i + 96)
+            cnt += Int(pop_count(_utf8_pmovmskb((v0 & 0xC0).ne(0x80))))
+            cnt += Int(pop_count(_utf8_pmovmskb((v1 & 0xC0).ne(0x80))))
+            cnt += Int(pop_count(_utf8_pmovmskb((v2 & 0xC0).ne(0x80))))
+            cnt += Int(pop_count(_utf8_pmovmskb((v3 & 0xC0).ne(0x80))))
+            i += 128
+        while i + 32 <= n:
+            var v = p.unsafe_load[width=32](i)
+            cnt += Int(pop_count(_utf8_pmovmskb((v & 0xC0).ne(0x80))))
+            i += 32
+    else:
+        while i + 32 <= n:
             var v = p.unsafe_load[width=32](i)
             var lead = (v & 0xC0).ne(0x80)
-            acc += lead.select(SIMD[DType.uint8, 32](1), SIMD[DType.uint8, 32](0))
+            cnt += Int(lead.select(SIMD[DType.uint8, 32](1), SIMD[DType.uint8, 32](0)).reduce_add())
             i += 32
-        cnt += Int(acc.reduce_add())
-    while i + 32 <= n:
-        var v = p.unsafe_load[width=32](i)
-        var lead = (v & 0xC0).ne(0x80)
-        cnt += Int(lead.select(SIMD[DType.uint8, 32](1), SIMD[DType.uint8, 32](0)).reduce_add())
-        i += 32
     while i < n:
         if (p[unsafe_offset=i] & 0xC0) != 0x80:
             cnt += 1
         i += 1
     return cnt
+
+@always_inline
+def _utf8_pmovmskb(m: SIMD[DType.bool, 32]) -> UInt32:
+    comptime if CompilationTarget.has_avx2():
+        var bvec = m.select(SIMD[DType.int8, 32](-1), SIMD[DType.int8, 32](0))
+        return llvm_intrinsic["llvm.x86.avx2.pmovmskb", UInt32](bvec)
+    else:
+        var res: UInt32 = 0
+        for k in range(32):
+            if m[k]:
+                res |= UInt32(1) << UInt32(k)
+        return res
 
 @no_inline
 def _capi_unbox_utf8_slow(p: PyObjectPtr, str_tp: Int) raises -> _ByteSpan:
@@ -1289,119 +1309,6 @@ def _hotloop_capsules_v1_impl() raises -> PythonObject:
     var _fv_0 = _fc_clean_pdf_text
     caps['clean_pdf_text'] = _capi_make_capsule(Pointer(to=_fv_0).unsafe_bitcast[UnsafePointer[NoneType, MutAnyOrigin]]()[])
     return caps^
-
-@always_inline
-def _native_clean_pdf_text(text: _ByteSpan) raises -> String:
-    var n: Int = text._len
-    if (n == 0):
-        return ''
-    var result: _ByteBuf = _ByteBuf(max(64, _len(text) + (_len(text) >> 2)))
-    var i: Int = 0
-    while (i < n):
-        if (i + 32) <= n:
-            var _bs_b0_1 = text._ptr[unsafe_offset=text._start + i]
-            if not ((_bs_b0_1 == UInt8(9)) or (_bs_b0_1 == UInt8(10)) or (_bs_b0_1 == UInt8(12)) or (_bs_b0_1 == UInt8(32)) or (_bs_b0_1 == UInt8(45))):
-                while (i + 32) <= n:
-                    var _bs_v_2 = text._ptr.unsafe_load[width=32](text._start + i)
-                    var _bs_m_3 = _bs_v_2.eq(9) | _bs_v_2.eq(10) | _bs_v_2.eq(12) | _bs_v_2.eq(32) | _bs_v_2.eq(45)
-                    if any(_bs_m_3):
-                        var _bs_k_4 = _bs_find_first_lane(_bs_m_3)
-                        if _bs_k_4 > 0:
-                            result.write_simd32_prefix(_bs_v_2, _bs_k_4)
-                            i += _bs_k_4
-                        break
-                    result.write_simd32_prefix(_bs_v_2, 32)
-                    i += 32
-                if i >= n:
-                    break
-        else:
-            if (i + 16) <= n:
-                var _bs_b0_16_5 = text._ptr[unsafe_offset=text._start + i]
-                if not ((_bs_b0_16_5 == UInt8(9)) or (_bs_b0_16_5 == UInt8(10)) or (_bs_b0_16_5 == UInt8(12)) or (_bs_b0_16_5 == UInt8(32)) or (_bs_b0_16_5 == UInt8(45))):
-                    var _bs_v16_6 = text._ptr.unsafe_load[width=16](text._start + i)
-                    var _bs_m16_7 = _bs_v16_6.eq(9) | _bs_v16_6.eq(10) | _bs_v16_6.eq(12) | _bs_v16_6.eq(32) | _bs_v16_6.eq(45)
-                    if any(_bs_m16_7):
-                        var _bs_k16_8 = _bs_find_first_lane16(_bs_m16_7)
-                        if _bs_k16_8 > 0:
-                            result.write_simd16_prefix(_bs_v16_6, _bs_k16_8)
-                            i += _bs_k16_8
-                    else:
-                        result.write_simd16_prefix(_bs_v16_6, 16)
-                        i += 16
-                        if i >= n:
-                            break
-            elif (i + 8) <= n:
-                var _bs8_b0 = text._ptr[unsafe_offset=text._start + i]
-                if not ((_bs8_b0 == UInt8(9)) or (_bs8_b0 == UInt8(10)) or (_bs8_b0 == UInt8(12)) or (_bs8_b0 == UInt8(32)) or (_bs8_b0 == UInt8(45))):
-                    var _bs8_v = text._ptr.unsafe_load[width=8](text._start + i)
-                    var _bs8_m = _bs8_v.eq(9) | _bs8_v.eq(10) | _bs8_v.eq(12) | _bs8_v.eq(32) | _bs8_v.eq(45)
-                    if any(_bs8_m):
-                        var _bs8_k = _bs_find_first_lane8(_bs8_m)
-                        if _bs8_k > 0:
-                            result.write_simd8_prefix(_bs8_v, _bs8_k)
-                            i += _bs8_k
-                    else:
-                        result.write_simd8_prefix(_bs8_v, 8)
-                        i += 8
-                        if i >= n:
-                            break
-        var ch: Int = Int(text._ptr[unsafe_offset=text._start + i])
-        if ((ch == 45) and ((i + 1) < n)):
-            var _cse_ord_9: Int = text.get_ord_unchecked((i + 1))
-            if ((_cse_ord_9 == 10) | (_cse_ord_9 == 13)):
-                if (i > 0):
-                    var _cse_ord_10: Int = text.get_ord_unchecked((i - 1))
-                    if (((UInt64(_cse_ord_10) - UInt64(97)) <= UInt64(25)) | ((UInt64(_cse_ord_10) - UInt64(65)) <= UInt64(25))):
-                        i += 1
-                        while (i < n):
-                            var _cse_ord_11: Int = text.get_ord_unchecked(i)
-                            if not (((_cse_ord_11 == 10) | (_cse_ord_11 == 13) | (_cse_ord_11 == 32) | (_cse_ord_11 == 9))):
-                                break
-                            i += 1
-                        continue
-        if (ch == 12):
-            result.write_byte2(UInt8(10), UInt8(10))
-            i += 1
-            while (i < n):
-                var _cse_ord_12: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_12 == 32) | (_cse_ord_12 == 9) | (_cse_ord_12 == 10) | (_cse_ord_12 == 13))):
-                    break
-                i += 1
-            continue
-        if ((ch == 10) and ((i + 1) < n)):
-            if (((i + 6) <= n) and text.eq_lit_nonneg((i + 1), (i + 6), 'Page '.as_bytes().unsafe_ptr(), 5)):
-                var j: Int = (i + 6)
-                while ((j < n) and (Int(text._ptr[unsafe_offset=text._start + j]) >= 48) and (Int(text._ptr[unsafe_offset=text._start + j]) <= 57)):
-                    j += 1
-                if ((j == n) or (text.get_ord(j) == 10) or (text.get_ord(j) == 13)):
-                    i = j
-                    continue
-        if ((ch == 32) | (ch == 9)):
-            result.write_byte(UInt8(32))
-            i += 1
-            while (i < n):
-                var _cse_ord_13: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_13 == 32) | (_cse_ord_13 == 9))):
-                    break
-                i += 1
-            continue
-        if (ch == 10):
-            var nl_count: Int = 0
-            while (i < n):
-                var _cse_ord_14: Int = text.get_ord_unchecked(i)
-                if not (((_cse_ord_14 == 10) | (_cse_ord_14 == 13))):
-                    break
-                if (Int(text._ptr[unsafe_offset=text._start + i]) == 10):
-                    nl_count = _checked_add(nl_count, 1)
-                i += 1
-            if (nl_count >= 2):
-                result.write_byte2(UInt8(10), UInt8(10))
-            else:
-                result.write_byte(UInt8(10))
-            continue
-        result.write_byte(UInt8(ch))
-        i += 1
-    return result.to_string()
 
 @always_inline
 def _native_return_origin_clean_pdf_text(text: _ByteSpan, _hl_ascii_fn: Int = 0) raises -> Tuple[PyObjectPtr, Int, Int]:

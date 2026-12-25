@@ -6,7 +6,7 @@ import sys
 import time
 from typing import Callable, Dict, List
 
-sys.path.insert(0, "/home/gaurav/mojo-hotloop")
+from pathlib import Path as _Path; sys.path.insert(0, str(_Path(__file__).resolve().parents[2]))
 
 from examples.pdf_cleaner.original import clean_pdf_text
 from examples.pdf_cleaner.verify import regex_clean_pdf
@@ -120,7 +120,7 @@ def main():
             "speedup_vs_regex": speedup_vs_regex,
         }
 
-    out_file = "/home/gaurav/mojo-hotloop/examples/pdf_cleaner/bench_results.json"
+    out_file = str(_Path(__file__).resolve().parents[2] / "examples/pdf_cleaner/bench_results.json")
     with open(out_file, "w") as f:
         json.dump(results, f, indent=2)
     print(f"\n[✓] Stage D3 benchmarks saved to {out_file}")

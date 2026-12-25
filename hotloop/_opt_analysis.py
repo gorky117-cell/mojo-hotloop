@@ -72,6 +72,9 @@ def fast_iter_children(node: ast.AST) -> List[ast.AST]:
     return out
 
 
+_PRIMITIVE_AST_FIELDS = frozenset(("id", "attr", "arg", "name", "asname", "module", "kind", "is_async", "level", "simple", "conversion"))
+
+
 def fast_walk(node: ast.AST) -> List[ast.AST]:
     """Iterative non-generator AST traversal matching `ast.walk` BFS node order."""
     nt = type(node)
@@ -79,13 +82,15 @@ def fast_walk(node: ast.AST) -> List[ast.AST]:
         return [node]
     q: List[ast.AST] = [node]
     i = 0
+    n = 1
     ast_cls = _AST_NODE_CLS
     concrete = _CONCRETE_AST_TYPES
     zero_t = _ZERO_FIELD_AST_TYPES
     const_t = _AST_CONST_TYPE
     const_prims = _AST_CONST_PRIMS
+    skip_f = _PRIMITIVE_AST_FIELDS
     append = q.append
-    while i < len(q):
+    while i < n:
         cur = q[i]
         i += 1
         ct = type(cur)
@@ -93,33 +98,43 @@ def fast_walk(node: ast.AST) -> List[ast.AST]:
             continue
         d = cur.__dict__
         for f in cur._fields:
+            if f in skip_f:
+                continue
             val = d.get(f)
             if val is None:
                 continue
             vt = type(val)
             if vt in concrete:
                 append(val)
+                n += 1
             elif vt is list:
                 for item in val:
                     if type(item) in concrete or isinstance(item, ast_cls):
                         append(item)
+                        n += 1
             elif vt not in const_prims and isinstance(val, ast_cls):
                 append(val)
+                n += 1
     return q
 
 
 def fast_walk_with_parents(node: ast.AST) -> Tuple[List[ast.AST], Dict[int, ast.AST]]:
     """Single-pass iterative AST walk computing both node list and child->parent map."""
+    nt = type(node)
+    if nt in _ZERO_FIELD_AST_TYPES or (nt is _AST_CONST_TYPE and type(node.value) in _AST_CONST_PRIMS):  # type: ignore[attr-defined]
+        return [node], {}
     q: List[ast.AST] = [node]
     parent_map: Dict[int, ast.AST] = {}
     i = 0
+    n = 1
     ast_cls = _AST_NODE_CLS
     concrete = _CONCRETE_AST_TYPES
     zero_t = _ZERO_FIELD_AST_TYPES
     const_t = _AST_CONST_TYPE
     const_prims = _AST_CONST_PRIMS
+    skip_f = _PRIMITIVE_AST_FIELDS
     append = q.append
-    while i < len(q):
+    while i < n:
         cur = q[i]
         i += 1
         ct = type(cur)
@@ -127,6 +142,8 @@ def fast_walk_with_parents(node: ast.AST) -> Tuple[List[ast.AST], Dict[int, ast.
             continue
         d = cur.__dict__
         for f in cur._fields:
+            if f in skip_f:
+                continue
             val = d.get(f)
             if val is None:
                 continue
@@ -134,14 +151,17 @@ def fast_walk_with_parents(node: ast.AST) -> Tuple[List[ast.AST], Dict[int, ast.
             if vt in concrete:
                 parent_map[id(val)] = cur
                 append(val)
+                n += 1
             elif vt is list:
                 for item in val:
                     if type(item) in concrete or isinstance(item, ast_cls):
                         parent_map[id(item)] = cur
                         append(item)
+                        n += 1
             elif vt not in const_prims and isinstance(val, ast_cls):
                 parent_map[id(val)] = cur
                 append(val)
+                n += 1
     return q, parent_map
 
 
@@ -5933,7 +5953,17 @@ def collect_immutable_nonaliased_seq_vars(
         p = parent_map.get(id(nd))
         if isinstance(p, ast.Subscript) and p.value is nd:
             gp = parent_map.get(id(p))
-            if isinstance(p.slice, ast.Slice) or not isinstance(p.ctx, ast.Load) or isinstance(gp, ast.Delete):
+            _is_pure_slice_read = (
+                isinstance(p.slice, ast.Slice)
+                and isinstance(p.ctx, ast.Load)
+                and isinstance(gp, ast.Call)
+                and isinstance(gp.func, ast.Name)
+                and gp.func.id in ("min", "max", "sum")
+                and not gp.keywords
+                and len(gp.args) == 1
+                and gp.args[0] is p
+            )
+            if (isinstance(p.slice, ast.Slice) and not _is_pure_slice_read) or not isinstance(p.ctx, ast.Load) or isinstance(gp, ast.Delete):
                 disqualified.add(nm)
             continue
         if isinstance(p, (ast.For, ast.comprehension)) and p.iter is nd:
@@ -6018,25 +6048,40 @@ def collect_loop_invariant_len_vars(
     return sorted(found)
 
 
-def _is_pure_invariant_int_expr(expr: ast.expr, forbidden: Set[str], pure_ints: Set[str]) -> bool:
-    for nd in fast_walk(expr):
-        if isinstance(nd, ast.Name):
-            if nd.id in forbidden or nd.id not in pure_ints:
-                return False
-        elif isinstance(nd, ast.Constant):
-            if type(nd.value) is not int or abs(nd.value) > _INT62_MAX:
-                return False
-        elif isinstance(nd, ast.BinOp):
-            if not isinstance(nd.op, (ast.Add, ast.Sub, ast.Mult)):
-                return False
-        elif isinstance(nd, ast.UnaryOp):
-            if not isinstance(nd.op, (ast.USub, ast.UAdd)):
-                return False
-        elif isinstance(nd, (ast.expr_context, ast.operator, ast.unaryop)):
-            continue
-        else:
-            return False
-    return True
+def _is_pure_invariant_int_expr(
+    expr: ast.expr,
+    forbidden: Set[str],
+    pure_ints: Set[str],
+    immutable_seqs: Optional[Set[str]] = None,
+) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id not in forbidden and expr.id in pure_ints
+    if isinstance(expr, ast.Constant):
+        return type(expr.value) is int and abs(expr.value) <= _INT62_MAX
+    if isinstance(expr, ast.BinOp):
+        return (
+            isinstance(expr.op, (ast.Add, ast.Sub, ast.Mult))
+            and _is_pure_invariant_int_expr(expr.left, forbidden, pure_ints, immutable_seqs)
+            and _is_pure_invariant_int_expr(expr.right, forbidden, pure_ints, immutable_seqs)
+        )
+    if isinstance(expr, ast.UnaryOp):
+        return (
+            isinstance(expr.op, (ast.USub, ast.UAdd))
+            and _is_pure_invariant_int_expr(expr.operand, forbidden, pure_ints, immutable_seqs)
+        )
+    if (
+        immutable_seqs is not None
+        and isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "len"
+        and not expr.keywords
+        and len(expr.args) == 1
+        and isinstance(expr.args[0], ast.Name)
+        and expr.args[0].id in immutable_seqs
+        and expr.args[0].id not in forbidden
+    ):
+        return True
+    return False
 
 
 def analyze_sliding_window_int_sum(
@@ -6080,8 +6125,8 @@ def analyze_sliding_window_int_sum(
     if ivar in outer_mut:
         return None
     if not (
-        _is_pure_invariant_int_expr(start_expr, outer_mut | {ivar}, pure_int_vars)
-        and _is_pure_invariant_int_expr(stop_expr, outer_mut | {ivar}, pure_int_vars)
+        _is_pure_invariant_int_expr(start_expr, outer_mut | {ivar}, pure_int_vars, immutable_seqs)
+        and _is_pure_invariant_int_expr(stop_expr, outer_mut | {ivar}, pure_int_vars, immutable_seqs)
     ):
         return None
 
@@ -6187,7 +6232,7 @@ def analyze_sliding_window_int_sum(
                     and isinstance(sl.left, ast.Name) and sl.left.id == jvar
                 ):
                     w_expr = cand_w
-        if w_expr is None or not _is_pure_invariant_int_expr(w_expr, outer_mut | {ivar, jvar, acc_var}, pure_int_vars):
+        if w_expr is None or not _is_pure_invariant_int_expr(w_expr, outer_mut | {ivar, jvar, acc_var}, pure_int_vars, immutable_seqs):
             continue
         return {
             "stmt_idx": idx,
@@ -6275,8 +6320,8 @@ def analyze_prefix_int_sum(
     if ivar in outer_mut:
         return None
     if not (
-        _is_pure_invariant_int_expr(start_expr, outer_mut | {ivar}, pure_int_vars)
-        and _is_pure_invariant_int_expr(stop_expr, outer_mut | {ivar}, pure_int_vars)
+        _is_pure_invariant_int_expr(start_expr, outer_mut | {ivar}, pure_int_vars, immutable_seqs)
+        and _is_pure_invariant_int_expr(stop_expr, outer_mut | {ivar}, pure_int_vars, immutable_seqs)
     ):
         return None
 
@@ -7079,6 +7124,287 @@ def _is_pure_nonraising_comp_elt(expr: ast.expr) -> bool:
     return True
 
 
+def _match_mod_eq_expr(expr: ast.expr, ivar: str) -> Optional[Tuple[ast.expr, ast.expr]]:
+    """Match `ivar % d == r` or `r == ivar % d`, returning `(d_expr, r_expr)`."""
+    if (
+        isinstance(expr, ast.Compare)
+        and len(expr.ops) == 1
+        and isinstance(expr.ops[0], ast.Eq)
+        and len(expr.comparators) == 1
+    ):
+        lhs, rhs = expr.left, expr.comparators[0]
+        if (
+            isinstance(lhs, ast.BinOp)
+            and isinstance(lhs.op, ast.Mod)
+            and isinstance(lhs.left, ast.Name)
+            and lhs.left.id == ivar
+        ):
+            return (lhs.right, rhs)
+        if (
+            isinstance(rhs, ast.BinOp)
+            and isinstance(rhs.op, ast.Mod)
+            and isinstance(rhs.left, ast.Name)
+            and rhs.left.id == ivar
+        ):
+            return (rhs.right, lhs)
+    return None
+
+
+def analyze_arith_periodic_count(
+    for_node: ast.For,
+    pure_int_vars: Set[str],
+    declared_vars: Set[str],
+    int_typed_vars: Optional[Set[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """
+    Pass C16 (`arith-periodic-count-O(1)`): recognize a pure unit-step periodic
+    counting/accumulation loop:
+      - `for i in range(stop): if i % d == r: acc += k`
+      - `for i in range(start, stop): if i % d == r: acc += k`
+      - `for i in range(start, stop, 1): if i % d == r: acc += k`
+      (or `r == i % d`, `acc = acc + k`, `acc = k + acc`)
+    Lowers O(N) iteration into O(1) exact Int128 closed-form counting with exact
+    Python floor-modulo semantics (negative `start`/`stop`/`d`/`r`), exact
+    empty-range `d == 0` non-raising parity, and exact Int64 overflow fallback.
+    """
+    if for_node.orelse or len(for_node.body) != 1 or not isinstance(for_node.target, ast.Name):
+        return None
+    ivar = for_node.target.id
+    if ivar not in pure_int_vars:
+        return None
+    if not (
+        isinstance(for_node.iter, ast.Call)
+        and isinstance(for_node.iter.func, ast.Name)
+        and for_node.iter.func.id == "range"
+        and not for_node.iter.keywords
+        and len(for_node.iter.args) in (1, 2, 3)
+    ):
+        return None
+    args = for_node.iter.args
+    if len(args) == 3 and _is_exact_int_const(args[2]) != 1:
+        return None
+    start_expr: ast.expr = ast.Constant(value=0) if len(args) == 1 else args[0]
+    stop_expr: ast.expr = args[0] if len(args) == 1 else args[1]
+
+    if_node = for_node.body[0]
+    if not isinstance(if_node, ast.If) or if_node.orelse or len(if_node.body) != 1:
+        return None
+    mod_pair = _match_mod_eq_expr(if_node.test, ivar)
+    if mod_pair is None:
+        return None
+    d_expr, r_expr = mod_pair
+    # Reject literal d == 0 so Python ZeroDivisionError runs on the normal path.
+    if _is_exact_int_const(d_expr) == 0:
+        return None
+
+    st0 = if_node.body[0]
+    acc_var: Optional[str] = None
+    inc_expr: Optional[ast.expr] = None
+    if isinstance(st0, ast.AugAssign) and isinstance(st0.target, ast.Name) and isinstance(st0.op, ast.Add):
+        acc_var = st0.target.id
+        inc_expr = st0.value
+    elif (
+        isinstance(st0, ast.Assign)
+        and len(st0.targets) == 1
+        and isinstance(st0.targets[0], ast.Name)
+        and isinstance(st0.value, ast.BinOp)
+        and isinstance(st0.value.op, ast.Add)
+    ):
+        tgt = st0.targets[0].id
+        lhs, rhs = st0.value.left, st0.value.right
+        if isinstance(lhs, ast.Name) and lhs.id == tgt:
+            acc_var = tgt
+            inc_expr = rhs
+        elif isinstance(rhs, ast.Name) and rhs.id == tgt:
+            acc_var = tgt
+            inc_expr = lhs
+    if acc_var is None or inc_expr is None or acc_var == ivar:
+        return None
+    if acc_var not in pure_int_vars or acc_var not in declared_vars:
+        return None
+    if int_typed_vars is not None and acc_var not in int_typed_vars:
+        return None
+
+    forbidden = {ivar, acc_var}
+
+    def _is_inv_exact_int_atom(e: ast.expr) -> bool:
+        c = _is_exact_int_const(e)
+        if c is not None:
+            return -(1 << 63) <= c <= (1 << 63) - 1
+        if isinstance(e, ast.Name) and e.id not in forbidden and e.id in pure_int_vars:
+            if int_typed_vars is not None and e.id not in int_typed_vars:
+                return False
+            return True
+        return False
+
+    if not (
+        _is_inv_exact_int_atom(start_expr)
+        and _is_inv_exact_int_atom(stop_expr)
+        and _is_inv_exact_int_atom(d_expr)
+        and _is_inv_exact_int_atom(r_expr)
+        and _is_inv_exact_int_atom(inc_expr)
+    ):
+        return None
+    return {
+        "ivar": ivar,
+        "acc_var": acc_var,
+        "start_expr": start_expr,
+        "stop_expr": stop_expr,
+        "d_expr": d_expr,
+        "r_expr": r_expr,
+        "inc_expr": inc_expr,
+    }
+
+
+def _match_key_in_dict(test: ast.expr) -> Optional[Tuple[str, ast.expr, bool]]:
+    """Match `k in d` or `k not in d` where `d` is a Name and `k` is a simple Name/Constant."""
+    if (
+        isinstance(test, ast.Compare)
+        and len(test.ops) == 1
+        and isinstance(test.ops[0], (ast.In, ast.NotIn))
+        and len(test.comparators) == 1
+        and isinstance(test.comparators[0], ast.Name)
+    ):
+        k_expr = test.left
+        if isinstance(k_expr, ast.Name):
+            if k_expr.id == test.comparators[0].id:
+                return None
+        elif isinstance(k_expr, ast.Constant):
+            if isinstance(k_expr.value, bool) or not isinstance(k_expr.value, (int, str)):
+                return None
+        else:
+            return None
+        return (test.comparators[0].id, k_expr, isinstance(test.ops[0], ast.NotIn))
+    return None
+
+
+def _same_simple_key(a: ast.expr, b: ast.expr) -> bool:
+    if isinstance(a, ast.Name) and isinstance(b, ast.Name):
+        return a.id == b.id
+    if isinstance(a, ast.Constant) and isinstance(b, ast.Constant):
+        return type(a.value) is type(b.value) and a.value == b.value
+    return False
+
+
+def analyze_dict_single_probe_if(
+    if_node: ast.If,
+    dict_int_vars: Set[str],
+    int_typed_vars: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """
+    Pass C17 (`dict-single-probe-update`): fuse dictionary membership test +
+    subsequent lookup/update on the same unchanged key into a single hash-table
+    probe, preserving exact missing-key, insertion-order, overflow, and lazy
+    branch-evaluation semantics:
+      1) `if k in d: d[k] += delta` (or `-=`, or `d[k] = d[k] +/- delta`)
+      2) `if k in d: d[k] += delta else: d[k] = init_v` (and `not in` flipped)
+      3) `if k in d: acc += d[k]` (or `-=`)
+    """
+    km = _match_key_in_dict(if_node.test)
+    if km is None:
+        return None
+    d_name, k_expr, is_not_in = km
+    if d_name not in dict_int_vars:
+        return None
+
+    def _is_int_atom(e: ast.expr, forbid: Set[str]) -> bool:
+        c = _is_exact_int_const(e)
+        if c is not None:
+            return -(1 << 63) <= c <= (1 << 63) - 1
+        return isinstance(e, ast.Name) and e.id not in forbid and e.id in int_typed_vars
+
+    def _match_dict_inc(stmts: List[ast.stmt]) -> Optional[Tuple[ast.expr, bool]]:
+        if len(stmts) != 1:
+            return None
+        st = stmts[0]
+        if (
+            isinstance(st, ast.AugAssign)
+            and isinstance(st.op, (ast.Add, ast.Sub))
+            and isinstance(st.target, ast.Subscript)
+            and isinstance(st.target.value, ast.Name)
+            and st.target.value.id == d_name
+            and _same_simple_key(st.target.slice, k_expr)
+            and _is_int_atom(st.value, {d_name})
+        ):
+            return (st.value, isinstance(st.op, ast.Sub))
+        if (
+            isinstance(st, ast.Assign)
+            and len(st.targets) == 1
+            and isinstance(st.targets[0], ast.Subscript)
+            and isinstance(st.targets[0].value, ast.Name)
+            and st.targets[0].value.id == d_name
+            and _same_simple_key(st.targets[0].slice, k_expr)
+            and isinstance(st.value, ast.BinOp)
+            and isinstance(st.value.op, (ast.Add, ast.Sub))
+        ):
+            lhs, rhs = st.value.left, st.value.right
+            is_sub = isinstance(st.value.op, ast.Sub)
+            if (
+                isinstance(lhs, ast.Subscript)
+                and isinstance(lhs.value, ast.Name)
+                and lhs.value.id == d_name
+                and _same_simple_key(lhs.slice, k_expr)
+                and _is_int_atom(rhs, {d_name})
+            ):
+                return (rhs, is_sub)
+            if (
+                not is_sub
+                and isinstance(rhs, ast.Subscript)
+                and isinstance(rhs.value, ast.Name)
+                and rhs.value.id == d_name
+                and _same_simple_key(rhs.slice, k_expr)
+                and _is_int_atom(lhs, {d_name})
+            ):
+                return (lhs, False)
+        return None
+
+    def _match_dict_set(stmts: List[ast.stmt]) -> Optional[ast.expr]:
+        if len(stmts) != 1:
+            return None
+        st = stmts[0]
+        if (
+            isinstance(st, ast.Assign)
+            and len(st.targets) == 1
+            and isinstance(st.targets[0], ast.Subscript)
+            and isinstance(st.targets[0].value, ast.Name)
+            and st.targets[0].value.id == d_name
+            and _same_simple_key(st.targets[0].slice, k_expr)
+            and _is_int_atom(st.value, {d_name})
+        ):
+            return st.value
+        return None
+
+    def _match_acc_read(stmts: List[ast.stmt]) -> Optional[Tuple[str, bool]]:
+        if len(stmts) != 1:
+            return None
+        st = stmts[0]
+        if (
+            isinstance(st, ast.AugAssign)
+            and isinstance(st.op, (ast.Add, ast.Sub))
+            and isinstance(st.target, ast.Name)
+            and st.target.id in int_typed_vars
+            and st.target.id != d_name
+            and isinstance(st.value, ast.Subscript)
+            and isinstance(st.value.value, ast.Name)
+            and st.value.value.id == d_name
+            and _same_simple_key(st.value.slice, k_expr)
+        ):
+            return (st.target.id, isinstance(st.op, ast.Sub))
+        return None
+
+    if not is_not_in and not if_node.orelse:
+        inc = _match_dict_inc(if_node.body)
+        if inc is not None:
+            return {"kind": "inc_if_present", "d_name": d_name, "k_expr": k_expr, "delta_expr": inc[0], "is_sub": inc[1]}
+        rd = _match_acc_read(if_node.body)
+        if rd is not None:
+            return {"kind": "read_add_if_present", "d_name": d_name, "k_expr": k_expr, "acc_var": rd[0], "is_sub": rd[1]}
+    # Alpha.46 profitability gate: `inc_or_set` measured 0.781x-0.888x on 3/4 cells
+    # (try/except miss handler adds register pressure on upsert loops), so retain the
+    # faster existing native if/else lowering unless future Dict APIs avoid it.
+    return None
+
+
 def can_fuse_listcomp_consumer(lc: ast.ListComp, consumer: str) -> bool:
     """
     Pass C15 (`fused-comp-reduction`): decide whether an immediately consumed
@@ -7108,3 +7434,1009 @@ def can_fuse_listcomp_consumer(lc: ast.ListComp, consumer: str) -> bool:
     elif consumer not in ("sum", "min", "max", "set", "prod"):
         return False
     return True
+
+
+def infer_empty_dict_type(
+    func_def: ast.FunctionDef,
+    var_name: str,
+    var_types: Dict[str, str],
+) -> Optional[str]:
+    """Conservatively infer `Dict[K, V]` for a local `var_name = {}` assignment.
+
+    Requires:
+    - `var_name` is assigned exactly once (the empty dict literal itself).
+    - `var_name` never escapes (not returned, not passed as a call arg, not aliased/stored
+      into another container, not deleted).
+    - At least one write (`var_name[k] = v`, `var_name[k] += v`, or `var_name.setdefault(k, v)`)
+      exists in `func_def`, and all inferred key/value types unify cleanly to a single
+      supported Mojo type pair `(Int|String, Int|Float64|Bool|String)`.
+    """
+    body_mod = ast.Module(body=func_def.body, type_ignores=[])
+    nodes, parent_map = fast_walk_with_parents(body_mod)
+
+    assign_count = 0
+    key_types: Set[str] = set()
+    val_types: Set[str] = set()
+
+    def _infer_simple(expr: Optional[ast.expr]) -> Optional[str]:
+        if expr is None:
+            return None
+        if isinstance(expr, ast.Constant):
+            if type(expr.value) is bool:
+                return "Bool"
+            if type(expr.value) is int:
+                return "Int"
+            if type(expr.value) is float:
+                return "Float64"
+            if type(expr.value) is str:
+                return "String"
+            return None
+        if isinstance(expr, ast.Name):
+            vt = var_types.get(expr.id)
+            if vt in ("Int", "Float64", "Bool", "String"):
+                return vt
+            return None
+        if isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Name) and not isinstance(expr.slice, ast.Slice):
+            svt = var_types.get(expr.value.id, "")
+            if svt == "List[Int]":
+                return "Int"
+            if svt == "List[Float64]":
+                return "Float64"
+            if svt == "List[Bool]":
+                return "Bool"
+            if svt in ("List[String]", "_PyListStrView"):
+                return "String"
+            if svt == var_name:
+                return None
+            return None
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.USub, ast.UAdd)):
+            inner = _infer_simple(expr.operand)
+            if inner in ("Int", "Float64"):
+                return inner
+            if inner == "Bool":
+                return "Int"
+            return None
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.Not):
+            return "Bool"
+        if isinstance(expr, ast.Compare):
+            return "Bool"
+        if isinstance(expr, ast.BinOp):
+            lt = _infer_simple(expr.left)
+            rt = _infer_simple(expr.right)
+            if isinstance(expr.op, ast.Div) and lt in ("Int", "Float64", "Bool") and rt in ("Int", "Float64", "Bool"):
+                return "Float64"
+            if lt == "String" and rt == "String" and isinstance(expr.op, ast.Add):
+                return "String"
+            if lt in ("Int", "Bool") and rt in ("Int", "Bool"):
+                return "Int"
+            if lt in ("Int", "Float64", "Bool") and rt in ("Int", "Float64", "Bool") and "Float64" in (lt, rt):
+                return "Float64"
+            return None
+        if isinstance(expr, ast.Call):
+            if isinstance(expr.func, ast.Name):
+                if expr.func.id in ("len", "int", "ord") and len(expr.args) == 1:
+                    return "Int"
+                if expr.func.id == "float" and len(expr.args) == 1:
+                    return "Float64"
+                if expr.func.id == "bool" and len(expr.args) == 1:
+                    return "Bool"
+                if expr.func.id == "str" and len(expr.args) == 1:
+                    return "String"
+                if expr.func.id == "abs" and len(expr.args) == 1:
+                    t = _infer_simple(expr.args[0])
+                    return "Int" if t == "Bool" else t
+            elif (
+                isinstance(expr.func, ast.Attribute)
+                and isinstance(expr.func.value, ast.Name)
+                and expr.func.value.id == var_name
+                and expr.func.attr == "get"
+                and len(expr.args) == 2
+                and not expr.keywords
+            ):
+                return _infer_simple(expr.args[1])
+        return None
+
+    # Pre-seed simple local bindings (e.g. `k = keys[i]`, `for k in keys:`) so
+    # writes inside loops after `d = {}` resolve their key/value types cleanly.
+    local_vt: Dict[str, str] = dict(var_types)
+    for _k_vt, _v_vt in list(local_vt.items()):
+        if _v_vt.startswith("UnsafePointer[Int"):
+            local_vt[_k_vt] = "List[Int]"
+        elif _v_vt.startswith("UnsafePointer[Float64"):
+            local_vt[_k_vt] = "List[Float64]"
+        elif _v_vt.startswith("UnsafePointer[Bool"):
+            local_vt[_k_vt] = "List[Bool]"
+        elif _v_vt in ("_PyStr", "_StrView", "_ByteSpan"):
+            local_vt[_k_vt] = "String"
+    for _arg in func_def.args.args:
+        if _arg.arg not in local_vt and _arg.annotation is not None:
+            _an = _arg.annotation
+            if isinstance(_an, ast.Name):
+                local_vt[_arg.arg] = {"int": "Int", "float": "Float64", "bool": "Bool", "str": "String"}.get(_an.id, "")
+            elif isinstance(_an, ast.Subscript):
+                _el = _an.slice.id if isinstance(_an.slice, ast.Name) else ""
+                _hd = _an.value.id if isinstance(_an.value, ast.Name) else (_an.value.attr if isinstance(_an.value, ast.Attribute) else "")
+                if _hd in ("list", "List") and _el in ("int", "float", "bool", "str"):
+                    local_vt[_arg.arg] = "List[" + {"int": "Int", "float": "Float64", "bool": "Bool", "str": "String"}[_el] + "]"
+    local_vt = {k: v for k, v in local_vt.items() if v}
+    for _pass in range(2):
+        for _st in nodes:
+            if isinstance(_st, ast.Assign) and len(_st.targets) == 1 and isinstance(_st.targets[0], ast.Name):
+                _tn = _st.targets[0].id
+                if _tn != var_name and _tn not in local_vt:
+                    _it = _infer_simple(_st.value)
+                    if _it is not None:
+                        local_vt[_tn] = _it
+            elif isinstance(_st, ast.AnnAssign) and isinstance(_st.target, ast.Name) and _st.value is not None:
+                _tn = _st.target.id
+                if _tn != var_name and _tn not in local_vt:
+                    _it = _infer_simple(_st.value)
+                    if _it is not None:
+                        local_vt[_tn] = _it
+            elif (
+                isinstance(_st, ast.For)
+                and isinstance(_st.target, ast.Name)
+                and isinstance(_st.iter, ast.Call)
+                and isinstance(_st.iter.func, ast.Name)
+                and _st.iter.func.id == "range"
+            ):
+                if _st.target.id != var_name and _st.target.id not in local_vt:
+                    local_vt[_st.target.id] = "Int"
+            elif isinstance(_st, ast.For) and isinstance(_st.target, ast.Name) and isinstance(_st.iter, ast.Name):
+                _tn = _st.target.id
+                _svt = local_vt.get(_st.iter.id, "")
+                if _tn != var_name and _tn not in local_vt:
+                    if _svt == "List[Int]":
+                        local_vt[_tn] = "Int"
+                    elif _svt == "List[Float64]":
+                        local_vt[_tn] = "Float64"
+                    elif _svt == "List[Bool]":
+                        local_vt[_tn] = "Bool"
+                    elif _svt in ("List[String]", "_PyListStrView"):
+                        local_vt[_tn] = "String"
+        # Ensure nested helper closure reads updated local_vt via var_types copy
+        var_types = local_vt
+
+    for n in nodes:
+        if not isinstance(n, ast.Name) or n.id != var_name:
+            continue
+        par = parent_map.get(id(n))
+        if isinstance(n.ctx, ast.Store):
+            if isinstance(par, ast.Assign) and len(par.targets) == 1 and isinstance(par.value, ast.Dict) and not par.value.keys:
+                assign_count += 1
+                continue
+            return None
+        if isinstance(n.ctx, ast.Del):
+            return None
+        # Must not escape or be aliased: allow only safe structural parent patterns
+        if isinstance(par, ast.Subscript) and par.value is n and not isinstance(par.slice, ast.Slice):
+            pp = parent_map.get(id(par))
+            kt = _infer_simple(par.slice)
+            if isinstance(par.ctx, ast.Store):
+                if kt is None:
+                    return None
+                if isinstance(pp, ast.Assign) and len(pp.targets) == 1 and pp.targets[0] is par:
+                    def _infer_rhs_v(expr: ast.expr) -> Optional[str]:
+                        _direct = _infer_simple(expr)
+                        if _direct is not None:
+                            return _direct
+                        if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub, ast.Mult)):
+                            _l_self = isinstance(expr.left, ast.Subscript) and isinstance(expr.left.value, ast.Name) and expr.left.value.id == var_name
+                            _r_self = isinstance(expr.right, ast.Subscript) and isinstance(expr.right.value, ast.Name) and expr.right.value.id == var_name
+                            if _l_self and not _r_self:
+                                return _infer_simple(expr.right)
+                            if _r_self and not _l_self:
+                                return _infer_simple(expr.left)
+                            return None
+                        if isinstance(expr, ast.IfExp):
+                            _bt = _infer_rhs_v(expr.body)
+                            _ot = _infer_rhs_v(expr.orelse)
+                            if _bt is not None and _ot is not None:
+                                if _bt == _ot:
+                                    return _bt
+                                if {_bt, _ot} <= {"Int", "Float64"}:
+                                    return "Float64"
+                            return None
+                        return None
+                    vt = _infer_rhs_v(pp.value)
+                    if vt is None:
+                        return None
+                    key_types.add(kt)
+                    val_types.add(vt)
+                    continue
+                if isinstance(pp, ast.AugAssign) and pp.target is par:
+                    vt = _infer_simple(pp.value)
+                    if vt is None:
+                        return None
+                    key_types.add(kt)
+                    val_types.add(vt)
+                    continue
+                return None
+            if isinstance(par.ctx, ast.Load):
+                if kt is not None:
+                    key_types.add(kt)
+                continue
+            return None
+        if isinstance(par, ast.Compare) and n in par.comparators:
+            continue
+        if isinstance(par, ast.For) and par.iter is n:
+            continue
+        if isinstance(par, ast.Call) and isinstance(par.func, ast.Name) and par.func.id == "len" and par.args == [n]:
+            continue
+        if isinstance(par, ast.Attribute) and par.value is n:
+            pp = parent_map.get(id(par))
+            if isinstance(pp, ast.Call) and pp.func is par:
+                if par.attr in ("get", "keys", "values", "items", "pop", "setdefault"):
+                    if par.attr in ("get", "pop", "setdefault") and pp.args:
+                        kt = _infer_simple(pp.args[0])
+                        if kt is not None:
+                            key_types.add(kt)
+                    if par.attr == "setdefault" and len(pp.args) >= 2:
+                        vt = _infer_simple(pp.args[1])
+                        if vt is None:
+                            return None
+                        val_types.add(vt)
+                    continue
+            return None
+        # Any other use (return d, foo(d), other = d, [d], etc.) -> escape/alias -> reject
+        return None
+
+    if assign_count != 1 or not key_types or not val_types:
+        return None
+    if key_types == {"Int"} or key_types == {"Int", "Bool"}:
+        k_mojo = "Int"
+    elif key_types == {"String"}:
+        k_mojo = "String"
+    else:
+        return None
+    if len(val_types) == 1:
+        v_mojo = next(iter(val_types))
+    elif val_types == {"Int", "Bool"}:
+        v_mojo = "Int"
+    elif val_types == {"Int", "Float64"}:
+        v_mojo = "Float64"
+    else:
+        return None
+    if v_mojo not in ("Int", "Float64", "Bool", "String"):
+        return None
+    return f"Dict[{k_mojo}, {v_mojo}]"
+
+
+def analyze_sliding_window_int_count(
+    for_node: ast.For,
+    immutable_seqs: Set[str],
+    pure_int_vars: Set[str],
+    int_seq_vars: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """
+    Recognize an inner contiguous `O(W)` conditional integer counting loop inside a
+    unit-step outer `range` loop (`O(N * W) -> O(N)` incremental sliding window):
+      - Form A: `c = 0; for j in range(i, i + w): if seq[j] <cmp> thr: c += 1`
+      - Form B: `c = 0; for j in range(w): if seq[i + j] <cmp> thr: c += 1`
+    Supports `len(immutable_seq)` inside `start`, `stop`, and `w`. Zero overflow risk
+    because the rolling count is bounded in `[0, w] <= len(seq)`.
+    """
+    eligible_seqs = immutable_seqs & int_seq_vars
+    if not eligible_seqs or for_node.orelse or len(for_node.body) < 2:
+        return None
+    if not isinstance(for_node.target, ast.Name):
+        return None
+    ivar = for_node.target.id
+    if ivar not in pure_int_vars:
+        return None
+    if not (
+        isinstance(for_node.iter, ast.Call)
+        and isinstance(for_node.iter.func, ast.Name)
+        and for_node.iter.func.id == "range"
+        and not for_node.iter.keywords
+        and len(for_node.iter.args) in (1, 2, 3)
+    ):
+        return None
+    if len(for_node.iter.args) == 3 and _is_exact_int_const(for_node.iter.args[2]) != 1:
+        return None
+    start_expr: ast.expr = ast.Constant(value=0) if len(for_node.iter.args) == 1 else for_node.iter.args[0]
+    stop_expr: ast.expr = for_node.iter.args[0] if len(for_node.iter.args) == 1 else for_node.iter.args[1]
+
+    outer_mut: Set[str] = set()
+    for st in for_node.body:
+        outer_mut |= collect_assigned_names(st)
+    if ivar in outer_mut:
+        return None
+    if not (
+        _is_pure_invariant_int_expr(start_expr, outer_mut | {ivar}, pure_int_vars, immutable_seqs)
+        and _is_pure_invariant_int_expr(stop_expr, outer_mut | {ivar}, pure_int_vars, immutable_seqs)
+    ):
+        return None
+
+    for idx in range(len(for_node.body) - 1):
+        st_acc = for_node.body[idx]
+        st_loop = for_node.body[idx + 1]
+        acc_var: Optional[str] = None
+        if (
+            isinstance(st_acc, ast.Assign)
+            and len(st_acc.targets) == 1
+            and isinstance(st_acc.targets[0], ast.Name)
+            and _is_exact_int_const(st_acc.value) == 0
+        ):
+            acc_var = st_acc.targets[0].id
+        elif (
+            isinstance(st_acc, ast.AnnAssign)
+            and isinstance(st_acc.target, ast.Name)
+            and st_acc.value is not None
+            and _is_exact_int_const(st_acc.value) == 0
+            and isinstance(st_acc.annotation, ast.Name)
+            and st_acc.annotation.id == "int"
+        ):
+            acc_var = st_acc.target.id
+        if acc_var is None or acc_var not in pure_int_vars or acc_var == ivar:
+            continue
+
+        if (
+            not isinstance(st_loop, ast.For)
+            or st_loop.orelse
+            or not isinstance(st_loop.target, ast.Name)
+            or len(st_loop.body) != 1
+        ):
+            continue
+        jvar = st_loop.target.id
+        if jvar in (ivar, acc_var):
+            continue
+        # Reject if Python's leaked loop variable `jvar` is read outside `st_loop`
+        leaked = False
+        for o_idx, ost in enumerate(for_node.body):
+            if o_idx == idx + 1:
+                continue
+            if any(isinstance(nd, ast.Name) and isinstance(nd.ctx, ast.Load) and nd.id == jvar for nd in fast_walk(ost)):
+                leaked = True
+                break
+        if leaked:
+            continue
+
+        if not (
+            isinstance(st_loop.iter, ast.Call)
+            and isinstance(st_loop.iter.func, ast.Name)
+            and st_loop.iter.func.id == "range"
+            and not st_loop.iter.keywords
+            and len(st_loop.iter.args) in (1, 2, 3)
+        ):
+            continue
+        if len(st_loop.iter.args) == 3 and _is_exact_int_const(st_loop.iter.args[2]) != 1:
+            continue
+
+        if_st = st_loop.body[0]
+        if not (
+            isinstance(if_st, ast.If)
+            and not if_st.orelse
+            and len(if_st.body) == 1
+            and isinstance(if_st.test, ast.Compare)
+            and len(if_st.test.ops) == 1
+            and len(if_st.test.comparators) == 1
+            and type(if_st.test.ops[0]) in _PF_CMP_OPS
+        ):
+            continue
+        b0 = if_st.body[0]
+        inc_ok = False
+        if (
+            isinstance(b0, ast.AugAssign)
+            and isinstance(b0.target, ast.Name)
+            and b0.target.id == acc_var
+            and isinstance(b0.op, ast.Add)
+            and _is_exact_int_const(b0.value) == 1
+        ):
+            inc_ok = True
+        elif (
+            isinstance(b0, ast.Assign)
+            and len(b0.targets) == 1
+            and isinstance(b0.targets[0], ast.Name)
+            and b0.targets[0].id == acc_var
+            and isinstance(b0.value, ast.BinOp)
+            and isinstance(b0.value.op, ast.Add)
+        ):
+            if (
+                (isinstance(b0.value.left, ast.Name) and b0.value.left.id == acc_var and _is_exact_int_const(b0.value.right) == 1)
+                or (isinstance(b0.value.right, ast.Name) and b0.value.right.id == acc_var and _is_exact_int_const(b0.value.left) == 1)
+            ):
+                inc_ok = True
+        if not inc_ok:
+            continue
+
+        cmp_sym = _PF_CMP_OPS[type(if_st.test.ops[0])]
+        lhs_e = if_st.test.left
+        rhs_e = if_st.test.comparators[0]
+
+        # Match either Form A (`seq[j]` with `range(i, i + w)`) or Form B (`seq[i + j]` with `range(w)`)
+        def _extract_sub(expr: ast.expr) -> Optional[Tuple[str, ast.expr]]:
+            if (
+                isinstance(expr, ast.Subscript)
+                and not isinstance(expr.slice, ast.Slice)
+                and isinstance(expr.value, ast.Name)
+                and expr.value.id in eligible_seqs
+            ):
+                return expr.value.id, expr.slice
+            return None
+
+        def _is_inv_int_thr(expr: ast.expr) -> bool:
+            if _is_exact_int_const(expr) is not None:
+                return True
+            return (
+                isinstance(expr, ast.Name)
+                and expr.id in pure_int_vars
+                and expr.id not in (outer_mut | {ivar, jvar, acc_var})
+            )
+
+        sub_l = _extract_sub(lhs_e)
+        thr_expr: Optional[ast.expr] = None
+        seq_nm: Optional[str] = None
+        sl_expr: Optional[ast.expr] = None
+        if sub_l is not None and _is_inv_int_thr(rhs_e):
+            seq_nm, sl_expr = sub_l
+            thr_expr = rhs_e
+        else:
+            sub_r = _extract_sub(rhs_e)
+            if sub_r is not None and _is_inv_int_thr(lhs_e):
+                seq_nm, sl_expr = sub_r
+                thr_expr = lhs_e
+                cmp_sym = _PF_CMP_FLIP[cmp_sym]
+        if seq_nm is None or sl_expr is None or thr_expr is None:
+            continue
+
+        w_expr: Optional[ast.expr] = None
+        if len(st_loop.iter.args) >= 2 and isinstance(st_loop.iter.args[0], ast.Name) and st_loop.iter.args[0].id == ivar:
+            # Form A
+            stop_j = st_loop.iter.args[1]
+            if isinstance(sl_expr, ast.Name) and sl_expr.id == jvar and isinstance(stop_j, ast.BinOp) and isinstance(stop_j.op, ast.Add):
+                if isinstance(stop_j.left, ast.Name) and stop_j.left.id == ivar:
+                    w_expr = stop_j.right
+                elif isinstance(stop_j.right, ast.Name) and stop_j.right.id == ivar:
+                    w_expr = stop_j.left
+        elif len(st_loop.iter.args) == 1 or _is_exact_int_const(st_loop.iter.args[0]) == 0:
+            # Form B
+            cand_w = st_loop.iter.args[0] if len(st_loop.iter.args) == 1 else st_loop.iter.args[1]
+            if isinstance(sl_expr, ast.BinOp) and isinstance(sl_expr.op, ast.Add):
+                if (
+                    (isinstance(sl_expr.left, ast.Name) and sl_expr.left.id == ivar and isinstance(sl_expr.right, ast.Name) and sl_expr.right.id == jvar)
+                    or (isinstance(sl_expr.right, ast.Name) and sl_expr.right.id == ivar and isinstance(sl_expr.left, ast.Name) and sl_expr.left.id == jvar)
+                ):
+                    w_expr = cand_w
+
+        if w_expr is None or not _is_pure_invariant_int_expr(w_expr, outer_mut | {ivar, jvar, acc_var}, pure_int_vars, immutable_seqs):
+            continue
+        return {
+            "stmt_idx": idx,
+            "ivar": ivar,
+            "start_expr": start_expr,
+            "stop_expr": stop_expr,
+            "acc_var": acc_var,
+            "seq_var": seq_nm,
+            "w_expr": w_expr,
+            "thr_expr": thr_expr,
+            "cmp_op": cmp_sym,
+            "inner_stmt": st_loop,
+            "acc_stmt": st_acc,
+        }
+    return None
+
+
+def analyze_sliding_window_int_extrema(
+    for_node: ast.For,
+    immutable_seqs: Set[str],
+    pure_int_vars: Set[str],
+    int_seq_vars: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """
+    Alpha.55 Phase F1: Recognize an inner contiguous O(W) rolling min/max over an
+    immutable integer sequence inside a unit-step outer range loop, lowering to an
+    O(N) monotonic deque (stack ring buffer for w <= 64, preallocated List for w > 64):
+      - Form A: `m = seq[i]; for j in range(i [+ 1], i + w): if seq[j] > m: m = seq[j]`
+      - Form B: `m = seq[i]; for j in range([1,] w): if seq[i + j] > m: m = seq[i + j]`
+      - Form C: `m = max(seq[i : i + w])` (or `min`)
+    Supports `<` (min) and `>` (max), flipped comparisons, and `len(immutable_seq)`.
+    Zero overflow risk for extrema values themselves.
+    """
+    eligible_seqs = immutable_seqs & int_seq_vars
+    if not eligible_seqs or for_node.orelse or len(for_node.body) < 1:
+        return None
+    if not isinstance(for_node.target, ast.Name):
+        return None
+    ivar = for_node.target.id
+    if ivar not in pure_int_vars:
+        return None
+    if not (
+        isinstance(for_node.iter, ast.Call)
+        and isinstance(for_node.iter.func, ast.Name)
+        and for_node.iter.func.id == "range"
+        and not for_node.iter.keywords
+        and len(for_node.iter.args) in (1, 2, 3)
+    ):
+        return None
+    if len(for_node.iter.args) == 3 and _is_exact_int_const(for_node.iter.args[2]) != 1:
+        return None
+    start_expr: ast.expr = ast.Constant(value=0) if len(for_node.iter.args) == 1 else for_node.iter.args[0]
+    stop_expr: ast.expr = for_node.iter.args[0] if len(for_node.iter.args) == 1 else for_node.iter.args[1]
+
+    outer_mut: Set[str] = set()
+    for st in for_node.body:
+        outer_mut |= collect_assigned_names(st)
+    if ivar in outer_mut:
+        return None
+    if not (
+        _is_pure_invariant_int_expr(start_expr, outer_mut | {ivar}, pure_int_vars, immutable_seqs)
+        and _is_pure_invariant_int_expr(stop_expr, outer_mut | {ivar}, pure_int_vars, immutable_seqs)
+    ):
+        return None
+
+    def _is_i_plus_k(expr: ast.expr, k_req: int) -> bool:
+        if k_req == 0:
+            return isinstance(expr, ast.Name) and expr.id == ivar
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            return (
+                (isinstance(expr.left, ast.Name) and expr.left.id == ivar and _is_exact_int_const(expr.right) == k_req)
+                or (isinstance(expr.right, ast.Name) and expr.right.id == ivar and _is_exact_int_const(expr.left) == k_req)
+            )
+        return False
+
+    def _extract_sub(expr: ast.expr) -> Optional[Tuple[str, ast.expr]]:
+        if (
+            isinstance(expr, ast.Subscript)
+            and not isinstance(expr.slice, ast.Slice)
+            and isinstance(expr.value, ast.Name)
+            and expr.value.id in eligible_seqs
+        ):
+            return expr.value.id, expr.slice
+        return None
+
+    # First check Form C: `m = max(seq[i : i + w])` or `min(...)`
+    for idx, st_c in enumerate(for_node.body):
+        acc_var: Optional[str] = None
+        val_c: Optional[ast.expr] = None
+        if isinstance(st_c, ast.Assign) and len(st_c.targets) == 1 and isinstance(st_c.targets[0], ast.Name):
+            acc_var, val_c = st_c.targets[0].id, st_c.value
+        elif (
+            isinstance(st_c, ast.AnnAssign)
+            and isinstance(st_c.target, ast.Name)
+            and st_c.value is not None
+            and isinstance(st_c.annotation, ast.Name)
+            and st_c.annotation.id == "int"
+        ):
+            acc_var, val_c = st_c.target.id, st_c.value
+        if (
+            acc_var is not None
+            and acc_var != ivar
+            and (acc_var in pure_int_vars or sum(1 for _ost in for_node.body if acc_var in collect_assigned_names(_ost)) == 1)
+            and isinstance(val_c, ast.Call)
+            and isinstance(val_c.func, ast.Name)
+            and val_c.func.id in ("min", "max")
+            and not val_c.keywords
+            and len(val_c.args) == 1
+            and isinstance(val_c.args[0], ast.Subscript)
+            and isinstance(val_c.args[0].value, ast.Name)
+            and val_c.args[0].value.id in eligible_seqs
+            and isinstance(val_c.args[0].slice, ast.Slice)
+            and val_c.args[0].slice.step is None
+            and val_c.args[0].slice.lower is not None
+            and val_c.args[0].slice.upper is not None
+            and _is_i_plus_k(val_c.args[0].slice.lower, 0)
+        ):
+            up = val_c.args[0].slice.upper
+            w_e: Optional[ast.expr] = None
+            if isinstance(up, ast.BinOp) and isinstance(up.op, ast.Add):
+                if isinstance(up.left, ast.Name) and up.left.id == ivar:
+                    w_e = up.right
+                elif isinstance(up.right, ast.Name) and up.right.id == ivar:
+                    w_e = up.left
+            if w_e is not None and _is_pure_invariant_int_expr(w_e, outer_mut | {ivar, acc_var}, pure_int_vars, immutable_seqs):
+                return {
+                    "form": "slice",
+                    "stmt_idx": idx,
+                    "span": 1,
+                    "ivar": ivar,
+                    "start_expr": start_expr,
+                    "stop_expr": stop_expr,
+                    "acc_var": acc_var,
+                    "seq_var": val_c.args[0].value.id,
+                    "w_expr": w_e,
+                    "is_max": val_c.func.id == "max",
+                    "stmts": [st_c],
+                }
+
+    # Check Form A & B: `m = seq[i]; for j in range(...): if seq[...] >/< m: m = seq[...]`
+    for idx in range(len(for_node.body) - 1):
+        st_acc = for_node.body[idx]
+        st_loop = for_node.body[idx + 1]
+        acc_var = None
+        init_e: Optional[ast.expr] = None
+        if isinstance(st_acc, ast.Assign) and len(st_acc.targets) == 1 and isinstance(st_acc.targets[0], ast.Name):
+            acc_var, init_e = st_acc.targets[0].id, st_acc.value
+        elif (
+            isinstance(st_acc, ast.AnnAssign)
+            and isinstance(st_acc.target, ast.Name)
+            and st_acc.value is not None
+            and isinstance(st_acc.annotation, ast.Name)
+            and st_acc.annotation.id == "int"
+        ):
+            acc_var, init_e = st_acc.target.id, st_acc.value
+        if acc_var is None or acc_var not in pure_int_vars or acc_var == ivar or init_e is None:
+            continue
+        init_sub = _extract_sub(init_e)
+        if init_sub is None or not _is_i_plus_k(init_sub[1], 0):
+            continue
+        seq_nm = init_sub[0]
+
+        if (
+            not isinstance(st_loop, ast.For)
+            or st_loop.orelse
+            or not isinstance(st_loop.target, ast.Name)
+            or len(st_loop.body) != 1
+        ):
+            continue
+        jvar = st_loop.target.id
+        if jvar in (ivar, acc_var):
+            continue
+        leaked = False
+        for o_idx, ost in enumerate(for_node.body):
+            if o_idx == idx + 1:
+                continue
+            if (
+                isinstance(ost, ast.For)
+                and isinstance(ost.target, ast.Name)
+                and ost.target.id == jvar
+                and not any(isinstance(nd, ast.Name) and isinstance(nd.ctx, ast.Load) and nd.id == jvar for nd in fast_walk(ost.iter))
+                and not ost.orelse
+            ):
+                continue
+            if any(isinstance(nd, ast.Name) and isinstance(nd.ctx, ast.Load) and nd.id == jvar for nd in fast_walk(ost)):
+                leaked = True
+                break
+        if leaked:
+            continue
+        if not (
+            isinstance(st_loop.iter, ast.Call)
+            and isinstance(st_loop.iter.func, ast.Name)
+            and st_loop.iter.func.id == "range"
+            and not st_loop.iter.keywords
+            and len(st_loop.iter.args) in (1, 2, 3)
+        ):
+            continue
+        if len(st_loop.iter.args) == 3 and _is_exact_int_const(st_loop.iter.args[2]) != 1:
+            continue
+        if_st = st_loop.body[0]
+        if not (
+            isinstance(if_st, ast.If)
+            and not if_st.orelse
+            and len(if_st.body) == 1
+            and isinstance(if_st.test, ast.Compare)
+            and len(if_st.test.ops) == 1
+            and len(if_st.test.comparators) == 1
+            and type(if_st.test.ops[0]) in (ast.Gt, ast.Lt)
+        ):
+            continue
+        b0 = if_st.body[0]
+        if not (
+            isinstance(b0, ast.Assign)
+            and len(b0.targets) == 1
+            and isinstance(b0.targets[0], ast.Name)
+            and b0.targets[0].id == acc_var
+        ):
+            continue
+        rhs_b0 = _extract_sub(b0.value)
+        if rhs_b0 is None or rhs_b0[0] != seq_nm:
+            continue
+
+        op_t = type(if_st.test.ops[0])
+        lhs_e, rhs_e = if_st.test.left, if_st.test.comparators[0]
+        is_max: Optional[bool] = None
+        cmp_sub: Optional[Tuple[str, ast.expr]] = None
+        if isinstance(rhs_e, ast.Name) and rhs_e.id == acc_var:
+            cmp_sub = _extract_sub(lhs_e)
+            is_max = (op_t is ast.Gt)
+        elif isinstance(lhs_e, ast.Name) and lhs_e.id == acc_var:
+            cmp_sub = _extract_sub(rhs_e)
+            is_max = (op_t is ast.Lt)
+        if cmp_sub is None or cmp_sub[0] != seq_nm or is_max is None:
+            continue
+        # Ensure assigned subscript matches compared subscript verbatim
+        if ast.dump(cmp_sub[1]) != ast.dump(rhs_b0[1]):
+            continue
+        sl_expr = cmp_sub[1]
+        w_expr: Optional[ast.expr] = None
+        rargs = st_loop.iter.args
+        if len(rargs) >= 2 and (_is_i_plus_k(rargs[0], 0) or _is_i_plus_k(rargs[0], 1)):
+            # Form A: range(i, i + w) or range(i + 1, i + w)
+            stop_j = rargs[1]
+            if isinstance(sl_expr, ast.Name) and sl_expr.id == jvar and isinstance(stop_j, ast.BinOp) and isinstance(stop_j.op, ast.Add):
+                if isinstance(stop_j.left, ast.Name) and stop_j.left.id == ivar:
+                    w_expr = stop_j.right
+                elif isinstance(stop_j.right, ast.Name) and stop_j.right.id == ivar:
+                    w_expr = stop_j.left
+        elif len(rargs) == 1 or _is_exact_int_const(rargs[0]) in (0, 1):
+            # Form B: range(w) / range(0, w) / range(1, w)
+            cand_w = rargs[0] if len(rargs) == 1 else rargs[1]
+            if isinstance(sl_expr, ast.BinOp) and isinstance(sl_expr.op, ast.Add):
+                if (
+                    (isinstance(sl_expr.left, ast.Name) and sl_expr.left.id == ivar and isinstance(sl_expr.right, ast.Name) and sl_expr.right.id == jvar)
+                    or (isinstance(sl_expr.right, ast.Name) and sl_expr.right.id == ivar and isinstance(sl_expr.left, ast.Name) and sl_expr.left.id == jvar)
+                ):
+                    w_expr = cand_w
+        if w_expr is None or not _is_pure_invariant_int_expr(w_expr, outer_mut | {ivar, jvar, acc_var}, pure_int_vars, immutable_seqs):
+            continue
+        return {
+            "form": "loop",
+            "stmt_idx": idx,
+            "span": 2,
+            "ivar": ivar,
+            "start_expr": start_expr,
+            "stop_expr": stop_expr,
+            "acc_var": acc_var,
+            "seq_var": seq_nm,
+            "w_expr": w_expr,
+            "is_max": is_max,
+            "stmts": [st_acc, st_loop],
+        }
+    return None
+
+
+def analyze_sliding_window_int_extrema_pair(
+    for_node: ast.For,
+    immutable_seqs: Set[str],
+    pure_int_vars: Set[str],
+    int_seq_vars: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """Alpha.56 Phase F2: Recognize two adjacent rolling min/max statements over the
+    exact same immutable integer sequence and window `(seq, i, w)` inside a unit-step
+    outer range loop, lowering BOTH into a single O(N) dual-monotonic-deque pass
+    (two stack ring buffers for w <= 64, preallocated List[Int] for w > 64).
+    """
+    if for_node.orelse or len(for_node.body) < 2:
+        return None
+    p1 = analyze_sliding_window_int_extrema(for_node, immutable_seqs, pure_int_vars, int_seq_vars)
+    if p1 is None:
+        return None
+    idx1 = int(p1["stmt_idx"])
+    span1 = int(p1["span"])
+    idx2 = idx1 + span1
+    if idx2 >= len(for_node.body):
+        return None
+    # Probe remainder starting at idx2 using a shallow view of for_node
+    sub_for = ast.For(
+        target=for_node.target,
+        iter=for_node.iter,
+        body=for_node.body[idx2:],
+        orelse=[],
+    )
+    p2 = analyze_sliding_window_int_extrema(sub_for, immutable_seqs, pure_int_vars, int_seq_vars)
+    if p2 is None or int(p2["stmt_idx"]) != 0:
+        return None
+    if p2["seq_var"] != p1["seq_var"] or bool(p2["is_max"]) == bool(p1["is_max"]):
+        return None
+    if p2["acc_var"] == p1["acc_var"]:
+        return None
+    if ast.dump(p1["w_expr"]) != ast.dump(p2["w_expr"]):
+        return None
+    # Ensure p1.acc_var is not referenced inside p2's statements
+    p1_acc = p1["acc_var"]
+    for st2 in p2["stmts"]:
+        if any(isinstance(nd, ast.Name) and nd.id == p1_acc for nd in fast_walk(st2)):
+            return None
+    # Also ensure p1/p2 don't mutate w_expr/start_expr/stop_expr vars (already ensured against outer_mut)
+    p_lo, p_hi = (p2, p1) if bool(p1["is_max"]) else (p1, p2)
+    return {
+        "stmt_idx": idx1,
+        "span": span1 + int(p2["span"]),
+        "ivar": p1["ivar"],
+        "start_expr": p1["start_expr"],
+        "stop_expr": p1["stop_expr"],
+        "seq_var": p1["seq_var"],
+        "w_expr": p1["w_expr"],
+        "lo_acc_var": p_lo["acc_var"],
+        "hi_acc_var": p_hi["acc_var"],
+        "stmts": list(p1["stmts"]) + list(p2["stmts"]),
+    }
+
+
+def _clf_is_pure_const_init(st: ast.stmt) -> Optional[str]:
+    """Return target name iff `st` is `name = <int|float|bool literal>`."""
+    if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+        tgt, val = st.targets[0].id, st.value
+    elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
+        tgt, val = st.target.id, st.value
+    else:
+        return None
+    if isinstance(val, ast.Constant) and isinstance(val.value, (int, float, bool)):
+        return tgt
+    if isinstance(val, ast.UnaryOp) and isinstance(val.op, (ast.USub, ast.UAdd)) and isinstance(val.operand, ast.Constant) and isinstance(val.operand.value, (int, float)) and not isinstance(val.operand.value, bool):
+        return tgt
+    return None
+
+
+def _clf_check_body_and_rw(
+    stmts: List[ast.stmt], lvar: str, seq_name: str
+) -> Optional[Tuple[Set[str], Set[str]]]:
+    """Verify loop body is pure scalar accumulation/comparison over `lvar`, returning (reads, writes)."""
+    reads: Set[str] = set()
+    writes: Set[str] = set()
+
+    def _chk_expr(e: Optional[ast.expr], allow_cmp_bool: bool = False) -> bool:
+        if e is None:
+            return False
+        if isinstance(e, ast.Constant):
+            return isinstance(e.value, (int, float, bool))
+        if isinstance(e, ast.Name):
+            if e.id == seq_name:
+                return False
+            if e.id != lvar:
+                reads.add(e.id)
+            return True
+        if isinstance(e, ast.UnaryOp):
+            if isinstance(e.op, ast.Not):
+                return allow_cmp_bool and _chk_expr(e.operand, True)
+            return isinstance(e.op, (ast.USub, ast.UAdd)) and _chk_expr(e.operand, False)
+        if isinstance(e, ast.BinOp):
+            return isinstance(e.op, (ast.Add, ast.Sub, ast.Mult)) and _chk_expr(e.left) and _chk_expr(e.right)
+        if isinstance(e, ast.Compare):
+            if not allow_cmp_bool:
+                return False
+            return _chk_expr(e.left) and all(_chk_expr(c) for c in e.comparators) and all(
+                isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)) for op in e.ops
+            )
+        if isinstance(e, ast.BoolOp):
+            return allow_cmp_bool and all(_chk_expr(v, True) for v in e.values)
+        if isinstance(e, ast.IfExp):
+            return _chk_expr(e.test, True) and _chk_expr(e.body) and _chk_expr(e.orelse)
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and not e.keywords:
+            if e.func.id in ("abs", "min", "max") and len(e.args) >= (1 if e.func.id == "abs" else 2):
+                return all(_chk_expr(a) for a in e.args)
+        return False
+
+    def _walk(body: List[ast.stmt]) -> bool:
+        for st in body:
+            if isinstance(st, ast.Pass):
+                continue
+            if isinstance(st, ast.AugAssign):
+                if not isinstance(st.target, ast.Name) or not isinstance(st.op, (ast.Add, ast.Sub, ast.Mult)):
+                    return False
+                tn = st.target.id
+                if tn in (lvar, seq_name):
+                    return False
+                writes.add(tn)
+                reads.add(tn)
+                if not _chk_expr(st.value):
+                    return False
+            elif isinstance(st, ast.Assign):
+                if len(st.targets) != 1 or not isinstance(st.targets[0], ast.Name):
+                    return False
+                tn = st.targets[0].id
+                if tn in (lvar, seq_name):
+                    return False
+                writes.add(tn)
+                if not _chk_expr(st.value):
+                    return False
+            elif isinstance(st, ast.AnnAssign):
+                if not isinstance(st.target, ast.Name) or st.value is None:
+                    return False
+                tn = st.target.id
+                if tn in (lvar, seq_name):
+                    return False
+                writes.add(tn)
+                if not _chk_expr(st.value):
+                    return False
+            elif isinstance(st, ast.If):
+                if not _chk_expr(st.test, True):
+                    return False
+                if not _walk(st.body) or not _walk(st.orelse):
+                    return False
+            else:
+                return False
+        return True
+
+    if not stmts or not _walk(stmts):
+        return None
+    return reads, writes
+
+
+def analyze_fusible_consecutive_loops(
+    stmts: List[ast.stmt],
+    start: int,
+    immutable_seqs: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """Alpha.57 Phase F: Identify >= 2 consecutive pure read-only `for v in seq:` loops
+    (with optional pure scalar constant initializers between them) over the same
+    immutable non-aliased sequence with zero cross-loop RAW/WAR/WAW dependencies.
+    """
+    n = len(stmts)
+    if start + 1 >= n or not immutable_seqs:
+        return None
+    first = stmts[start]
+    if not (
+        isinstance(first, ast.For)
+        and not first.orelse
+        and isinstance(first.target, ast.Name)
+        and isinstance(first.iter, ast.Name)
+        and first.iter.id in immutable_seqs
+    ):
+        return None
+    seq_name = first.iter.id
+    rw0 = _clf_check_body_and_rw(first.body, first.target.id, seq_name)
+    if rw0 is None:
+        return None
+    loops: List[Tuple[str, ast.For, Set[str], Set[str]]] = [(first.target.id, first, rw0[0], rw0[1])]
+    pre_inits: List[ast.stmt] = []
+    k = start + 1
+    while k < n:
+        pending: List[Tuple[str, ast.stmt]] = []
+        j = k
+        while j < n and not isinstance(stmts[j], ast.For):
+            tn = _clf_is_pure_const_init(stmts[j])
+            if tn is None or tn == seq_name:
+                break
+            # Must not touch anything read or written by earlier fused loops
+            if any(tn in r or tn in w or tn == lv for lv, _, r, w in loops):
+                break
+            pending.append((tn, stmts[j]))
+            j += 1
+        if j >= n or not isinstance(stmts[j], ast.For):
+            break
+        cand = stmts[j]
+        if not (
+            not cand.orelse
+            and isinstance(cand.target, ast.Name)
+            and isinstance(cand.iter, ast.Name)
+            and cand.iter.id == seq_name
+        ):
+            break
+        rw_c = _clf_check_body_and_rw(cand.body, cand.target.id, seq_name)
+        if rw_c is None:
+            break
+        rc, wc = rw_c
+        # Reject any RAW/WAR/WAW with earlier fused loops
+        conflict = False
+        for lv_p, _, r_p, w_p in loops:
+            if (wc & w_p) or (wc & r_p) or (w_p & rc) or (lv_p in wc) or (cand.target.id in w_p):
+                conflict = True
+                break
+        if conflict:
+            break
+        # Reject duplicate pending init names touching earlier pending inits or cand lvar
+        pend_names = {tn for tn, _ in pending}
+        if cand.target.id in pend_names or len(pend_names) != len(pending):
+            break
+        loops.append((cand.target.id, cand, rc, wc))
+        pre_inits.extend(st for _, st in pending)
+        k = j + 1
+    if len(loops) < 2:
+        return None
+    return {
+        "seq_name": seq_name,
+        "loops": [(lv, fn) for lv, fn, _, _ in loops],
+        "pre_inits": pre_inits,
+        "consumed": k - start,
+    }
+
+
+def collect_loop_invariant_index_maps(
+    stmts: List[ast.stmt],
+    loop_mutated: Set[str],
+    immutable_seqs: Set[str],
+    eligible_seq_vars: Set[str],
+) -> List[str]:
+    """Alpha.57 Phase G: Identify sorted variable names `seq` where 1-arg `seq.index(q)`
+    (no start/stop, no keywords) is called inside a loop on a proven immutable,
+    non-aliased, loop-invariant integer sequence eligible for lazy O(N+M)
+    first-occurrence index-map hoisting.
+    """
+    allowed = (immutable_seqs & eligible_seq_vars) - loop_mutated
+    if not allowed:
+        return []
+    found: Set[str] = set()
+    for st in stmts:
+        for nd in fast_walk(st):
+            if (
+                isinstance(nd, ast.Call)
+                and isinstance(nd.func, ast.Attribute)
+                and nd.func.attr == "index"
+                and not nd.keywords
+                and len(nd.args) == 1
+                and isinstance(nd.func.value, ast.Name)
+                and nd.func.value.id in allowed
+            ):
+                found.add(nd.func.value.id)
+    return sorted(found)

@@ -30,6 +30,7 @@ _CAN_INLINE_CPY312_INCREF = (
     and not sysconfig.get_config_var("Py_GIL_DISABLED")
     and not hasattr(sys, "gettotalrefcount")
 )
+from . import _cost_model
 from . import _opt_analysis
 from . import _provenance
 from . import _return_origin
@@ -99,11 +100,295 @@ PY_CONVERT_MAP = {
 }
 
 MOJO_RESERVED_IDENTIFIERS = frozenset({
-    "fn", "var", "struct", "ref", "trait", "comptime", "Self",
+    "fn", "var", "struct", "ref", "trait", "comptime", "Self", "match",
 })
 MOJO_PARAM_KEYWORDS = MOJO_RESERVED_IDENTIFIERS | frozenset({
     "mut", "out", "owned", "borrowed", "inout", "read",
 })
+
+
+def _collect_all_identifiers_in_nodes(nodes: List[ast.AST]) -> Set[str]:
+    """Collect every identifier string appearing anywhere in the given AST nodes for collision-free mangling."""
+    used: Set[str] = set()
+    for root in nodes:
+        for n in _opt_analysis.fast_walk(root):
+            if isinstance(n, ast.Name):
+                used.add(n.id)
+            elif isinstance(n, ast.arg):
+                used.add(n.arg)
+            elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                used.add(n.name)
+            elif isinstance(n, ast.keyword) and n.arg is not None:
+                used.add(n.arg)
+    return used
+
+
+def _alloc_kw_mangled(orig: str, used: Set[str], rev_map: Dict[str, str]) -> str:
+    idx = 0
+    while True:
+        cand = f"_hl_kw_{orig}_{idx}"
+        if cand not in used and cand not in MOJO_PARAM_KEYWORDS:
+            used.add(cand)
+            rev_map[cand] = orig
+            return cand
+        idx += 1
+
+
+def _unmangle_mojo_message(msg: str, rev_map: Dict[str, str]) -> str:
+    if not rev_map or "_hl_kw_" not in msg:
+        return msg
+    for mangled in sorted(rev_map.keys(), key=len, reverse=True):
+        if mangled in msg:
+            msg = msg.replace(mangled, rev_map[mangled])
+    return msg
+
+
+def _mangle_mojo_reserved_in_module(
+    helper_nodes: List[ast.FunctionDef],
+    target_nodes: List[ast.FunctionDef],
+) -> Tuple[Dict[str, str], Dict[str, Dict[str, str]]]:
+    """Collision-safe, scope-aware AST identifier mangler for Python names matching Mojo reserved keywords.
+
+    Preserves public Python function names on target_nodes (exported via C ABI wrapper).
+    Mangles:
+      - Parameters matching MOJO_PARAM_KEYWORDS (posonlyargs, args, kwonlyargs, vararg, kwarg)
+      - Local variables, for/with/except/walrus targets, and comprehension targets matching MOJO_RESERVED_IDENTIFIERS
+      - Nested FunctionDef / Lambda bindings and module-local helper function names matching MOJO_RESERVED_IDENTIFIERS
+      - Keyword arguments at call sites targeting module-local helpers whose parameters were mangled
+    Leaves attributes (obj.var), dict keys, string literals, global/nonlocal names, and external kwargs untouched.
+    Returns (rev_map: mangled->orig, helper_param_maps: orig_helper_name->{orig_param: mangled_param}).
+    """
+    all_nodes = [*helper_nodes, *target_nodes]
+    used = _collect_all_identifiers_in_nodes(all_nodes)
+    rev_map: Dict[str, str] = {}
+    helper_name_map: Dict[str, str] = {}
+    helper_param_maps: Dict[str, Dict[str, str]] = {}
+
+    # Pre-allocate mangled names for module-local helpers whose function name conflicts with a Mojo keyword
+    for h in helper_nodes:
+        if h.name in MOJO_RESERVED_IDENTIFIERS:
+            helper_name_map[h.name] = _alloc_kw_mangled(h.name, used, rev_map)
+
+    # Pre-check helper parameter names so caller keyword arguments can be remapped cleanly
+    for h in helper_nodes:
+        pmap: Dict[str, str] = {}
+        all_args = [
+            *h.args.posonlyargs,
+            *h.args.args,
+            *h.args.kwonlyargs,
+        ]
+        if h.args.vararg is not None:
+            all_args.append(h.args.vararg)
+        if h.args.kwarg is not None:
+            all_args.append(h.args.kwarg)
+        for a in all_args:
+            if a.arg in MOJO_PARAM_KEYWORDS:
+                pmap[a.arg] = _alloc_kw_mangled(a.arg, used, rev_map)
+        if pmap:
+            helper_param_maps[h.name] = pmap
+
+    def _lookup(name: str, frames: List[Dict[str, str]]) -> str:
+        for fr in reversed(frames):
+            if name in fr:
+                return fr[name]
+        return name
+
+    def _collect_global_nonlocal(stmts: List[ast.stmt]) -> Set[str]:
+        skip: Set[str] = set()
+        for st in stmts:
+            for n in _opt_analysis.fast_walk(st):
+                if isinstance(n, (ast.Global, ast.Nonlocal)):
+                    skip.update(n.names)
+        return skip
+
+    def _mangle_target_names(tgt: ast.AST, frame: Dict[str, str], skip_names: Set[str]) -> None:
+        if isinstance(tgt, ast.Name):
+            if tgt.id in MOJO_RESERVED_IDENTIFIERS and tgt.id not in skip_names and tgt.id not in frame:
+                frame[tgt.id] = _alloc_kw_mangled(tgt.id, used, rev_map)
+        elif isinstance(tgt, (ast.Tuple, ast.List)):
+            for el in tgt.elts:
+                _mangle_target_names(el, frame, skip_names)
+        elif isinstance(tgt, ast.Starred):
+            _mangle_target_names(tgt.value, frame, skip_names)
+
+    def _prebind_scope_locals(stmts: List[ast.stmt], frame: Dict[str, str], skip_names: Set[str]) -> None:
+        # Walk statements in this function scope without descending into nested FunctionDef/Lambda/comprehension scopes
+        stack: List[ast.AST] = list(stmts)
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if cur.name in MOJO_RESERVED_IDENTIFIERS and cur.name not in skip_names and cur.name not in frame:
+                    frame[cur.name] = _alloc_kw_mangled(cur.name, used, rev_map)
+                continue
+            if isinstance(cur, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+                continue
+            if isinstance(cur, ast.Assign):
+                for t in cur.targets:
+                    _mangle_target_names(t, frame, skip_names)
+            elif isinstance(cur, ast.AnnAssign):
+                _mangle_target_names(cur.target, frame, skip_names)
+            elif isinstance(cur, ast.AugAssign):
+                _mangle_target_names(cur.target, frame, skip_names)
+            elif isinstance(cur, (ast.For, ast.AsyncFor)):
+                _mangle_target_names(cur.target, frame, skip_names)
+            elif isinstance(cur, (ast.With, ast.AsyncWith)):
+                for item in cur.items:
+                    if item.optional_vars is not None:
+                        _mangle_target_names(item.optional_vars, frame, skip_names)
+            elif isinstance(cur, ast.ExceptHandler):
+                if cur.name is not None and cur.name in MOJO_RESERVED_IDENTIFIERS and cur.name not in skip_names and cur.name not in frame:
+                    frame[cur.name] = _alloc_kw_mangled(cur.name, used, rev_map)
+            elif isinstance(cur, ast.NamedExpr):
+                _mangle_target_names(cur.target, frame, skip_names)
+            for ch in ast.iter_child_nodes(cur):
+                stack.append(ch)
+
+    def _rewrite(node: ast.AST, frames: List[Dict[str, str]]) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            # Default expressions and decorators evaluate in enclosing scope
+            for d in node.decorator_list:
+                _rewrite(d, frames)
+            for d in node.args.defaults:
+                _rewrite(d, frames)
+            for d in node.args.kw_defaults:
+                if d is not None:
+                    _rewrite(d, frames)
+            for a in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                if a.annotation is not None:
+                    _rewrite(a.annotation, frames)
+            if node.args.vararg is not None and node.args.vararg.annotation is not None:
+                _rewrite(node.args.vararg.annotation, frames)
+            if node.args.kwarg is not None and node.args.kwarg.annotation is not None:
+                _rewrite(node.args.kwarg.annotation, frames)
+            if node.returns is not None:
+                _rewrite(node.returns, frames)
+            inner_frame: Dict[str, str] = {}
+            all_args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+            if node.args.vararg is not None:
+                all_args.append(node.args.vararg)
+            if node.args.kwarg is not None:
+                all_args.append(node.args.kwarg)
+            for a in all_args:
+                if a.arg in MOJO_PARAM_KEYWORDS:
+                    mangled = _alloc_kw_mangled(a.arg, used, rev_map)
+                    inner_frame[a.arg] = mangled
+                    a.arg = mangled
+            skip_names = _collect_global_nonlocal(node.body)
+            _prebind_scope_locals(node.body, inner_frame, skip_names)
+            frames.append(inner_frame)
+            for st in node.body:
+                _rewrite(st, frames)
+            frames.pop()
+            return
+        if isinstance(node, ast.Lambda):
+            for d in node.args.defaults:
+                _rewrite(d, frames)
+            for d in node.args.kw_defaults:
+                if d is not None:
+                    _rewrite(d, frames)
+            lframe: Dict[str, str] = {}
+            all_args = [*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs]
+            if node.args.vararg is not None:
+                all_args.append(node.args.vararg)
+            if node.args.kwarg is not None:
+                all_args.append(node.args.kwarg)
+            for a in all_args:
+                if a.arg in MOJO_PARAM_KEYWORDS:
+                    mangled = _alloc_kw_mangled(a.arg, used, rev_map)
+                    lframe[a.arg] = mangled
+                    a.arg = mangled
+            frames.append(lframe)
+            _rewrite(node.body, frames)
+            frames.pop()
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # First generator's iter evaluates in enclosing scope
+            if node.generators:
+                _rewrite(node.generators[0].iter, frames)
+            cframe: Dict[str, str] = {}
+            frames.append(cframe)
+            for gi, gen in enumerate(node.generators):
+                if gi > 0:
+                    _rewrite(gen.iter, frames)
+                _mangle_target_names(gen.target, cframe, set())
+                _rewrite(gen.target, frames)
+                for cond in gen.ifs:
+                    _rewrite(cond, frames)
+            if isinstance(node, ast.DictComp):
+                _rewrite(node.key, frames)
+                _rewrite(node.value, frames)
+            else:
+                _rewrite(node.elt, frames)
+            frames.pop()
+            return
+        if isinstance(node, ast.ExceptHandler):
+            if node.type is not None:
+                _rewrite(node.type, frames)
+            if node.name is not None and node.name in frames[-1]:
+                node.name = frames[-1][node.name]
+            for st in node.body:
+                _rewrite(st, frames)
+            return
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name) and node.func.id in helper_param_maps:
+                orig_helper = node.func.id
+                pmap = helper_param_maps[orig_helper]
+                for kw in node.keywords:
+                    if kw.arg is not None and kw.arg in pmap:
+                        kw.arg = pmap[kw.arg]
+            _rewrite(node.func, frames)
+            for a in node.args:
+                _rewrite(a, frames)
+            for kw in node.keywords:
+                _rewrite(kw.value, frames)
+            return
+        if isinstance(node, ast.Name):
+            node.id = _lookup(node.id, frames)
+            return
+        for ch in ast.iter_child_nodes(node):
+            _rewrite(ch, frames)
+
+    # Mangle helper bodies with pre-allocated helper parameter names so caller kwargs stay synchronized
+    base_frames: List[Dict[str, str]] = [dict(helper_name_map)] if helper_name_map else []
+    for h in helper_nodes:
+        orig_h = h.name
+        if orig_h in helper_name_map:
+            h.name = helper_name_map[orig_h]
+        h_frame: Dict[str, str] = dict(helper_param_maps.get(orig_h, {}))
+        all_args = [*h.args.posonlyargs, *h.args.args, *h.args.kwonlyargs]
+        if h.args.vararg is not None:
+            all_args.append(h.args.vararg)
+        if h.args.kwarg is not None:
+            all_args.append(h.args.kwarg)
+        for a in all_args:
+            if a.arg in h_frame:
+                a.arg = h_frame[a.arg]
+        skip_names = _collect_global_nonlocal(h.body)
+        _prebind_scope_locals(h.body, h_frame, skip_names)
+        frames = [*base_frames, h_frame]
+        for st in h.body:
+            _rewrite(st, frames)
+
+    for t in target_nodes:
+        # Preserve top-level exported target function name!
+        t_frame: Dict[str, str] = {}
+        all_args = [*t.args.posonlyargs, *t.args.args, *t.args.kwonlyargs]
+        if t.args.vararg is not None:
+            all_args.append(t.args.vararg)
+        if t.args.kwarg is not None:
+            all_args.append(t.args.kwarg)
+        for a in all_args:
+            if a.arg in MOJO_PARAM_KEYWORDS:
+                mangled = _alloc_kw_mangled(a.arg, used, rev_map)
+                t_frame[a.arg] = mangled
+                a.arg = mangled
+        skip_names = _collect_global_nonlocal(t.body)
+        _prebind_scope_locals(t.body, t_frame, skip_names)
+        frames = [*base_frames, t_frame]
+        for st in t.body:
+            _rewrite(st, frames)
+
+    return rev_map, helper_param_maps
 
 def parse_type_annotation(node: Optional[ast.AST]) -> Tuple[str, str, Optional[str]]:
     """
@@ -137,11 +422,23 @@ def parse_type_annotation(node: Optional[ast.AST]) -> Tuple[str, str, Optional[s
         raise ASTTranspileError(f"Unsupported type annotation attribute: {ast.dump(node)}")
 
     elif isinstance(node, ast.Subscript):
-        is_list = isinstance(node.value, ast.Name) and node.value.id in ("list", "List")
+        _sub_attr = node.value.attr if (isinstance(node.value, ast.Attribute) and isinstance(node.value.value, ast.Name) and node.value.value.id == "typing") else None
+        _sub_nm = node.value.id if isinstance(node.value, ast.Name) else _sub_attr
+        is_list = _sub_nm in ("list", "List")
         is_ndarray = (
             (isinstance(node.value, ast.Name) and node.value.id in ("ndarray", "NDArray"))
             or (isinstance(node.value, ast.Attribute) and node.value.attr in ("ndarray", "NDArray"))
         )
+        if _sub_nm in ("dict", "Dict"):
+            raise ASTTranspileError(
+                "dict[...] annotations are currently supported only for local variables "
+                "(e.g. d: dict[int, int] = {}), not function parameters or top-level returns"
+            )
+        if _sub_nm in ("set", "Set"):
+            raise ASTTranspileError(
+                "set[...] annotations are currently supported only for local variables "
+                "(e.g. s: set[int] = set()), not function parameters or top-level returns"
+            )
         if is_list or is_ndarray:
             elem_node = node.slice
             elem_id = ""
@@ -173,7 +470,16 @@ def parse_type_annotation(node: Optional[ast.AST]) -> Tuple[str, str, Optional[s
 
 def parse_local_dict_type(node: Optional[ast.AST]) -> Optional[Tuple[str, str, str]]:
     """Parse local-only typed dict annotation (`dict[int|str, int|float|bool|str]`)."""
-    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in ("dict", "Dict"):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        try:
+            return parse_local_dict_type(ast.parse(node.value, mode="eval").body)
+        except Exception:
+            return None
+    _is_dict_sub = isinstance(node, ast.Subscript) and (
+        (isinstance(node.value, ast.Name) and node.value.id in ("dict", "Dict"))
+        or (isinstance(node.value, ast.Attribute) and isinstance(node.value.value, ast.Name) and node.value.value.id == "typing" and node.value.attr == "Dict")
+    )
+    if _is_dict_sub:
         if isinstance(node.slice, ast.Tuple) and len(node.slice.elts) == 2:
             try:
                 k_py, k_mj, k_el = parse_type_annotation(node.slice.elts[0])
@@ -185,6 +491,100 @@ def parse_local_dict_type(node: Optional[ast.AST]) -> Optional[Tuple[str, str, s
     return None
 
 
+_RO_PYDS_MAP = {
+    ("dict", "int", "int"): ("dict[int,int]", "_RoDictII"),
+    ("dict", "str", "int"): ("dict[str,int]", "_RoDictSI"),
+    ("dict", "int", "float"): ("dict[int,float]", "_RoDictIF"),
+    ("set", "int", ""): ("set[int]", "_RoSetI"),
+    ("set", "str", ""): ("set[str]", "_RoSetS"),
+}
+_RO_PYDS_MOJO_TYPES = frozenset({"_RoDictII", "_RoDictSI", "_RoDictIF", "_RoSetI", "_RoSetS"})
+
+
+def parse_ro_dict_set_param(node: Optional[ast.AST]) -> Optional[Tuple[str, str, Optional[str]]]:
+    """Parse supported read-only dict/set parameter annotations (Alpha.58 Phase D)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        try:
+            return parse_ro_dict_set_param(ast.parse(node.value, mode="eval").body)
+        except Exception:
+            return None
+    if not isinstance(node, ast.Subscript):
+        return None
+    sub_attr = (
+        node.value.attr
+        if (isinstance(node.value, ast.Attribute) and isinstance(node.value.value, ast.Name) and node.value.value.id == "typing")
+        else None
+    )
+    sub_nm = node.value.id if isinstance(node.value, ast.Name) else sub_attr
+    if sub_nm in ("dict", "Dict"):
+        if not (isinstance(node.slice, ast.Tuple) and len(node.slice.elts) == 2):
+            return None
+        try:
+            kp, _, ke = parse_type_annotation(node.slice.elts[0])
+            vp, _, ve = parse_type_annotation(node.slice.elts[1])
+        except ASTTranspileError:
+            return None
+        if ke is not None or ve is not None:
+            return None
+        spec = _RO_PYDS_MAP.get(("dict", kp, vp))
+        return (spec[0], spec[1], None) if spec is not None else None
+    if sub_nm in ("set", "Set"):
+        try:
+            kp, _, ke = parse_type_annotation(node.slice)
+        except ASTTranspileError:
+            return None
+        if ke is not None:
+            return None
+        spec = _RO_PYDS_MAP.get(("set", kp, ""))
+        return (spec[0], spec[1], None) if spec is not None else None
+    return None
+
+
+def _parse_param_type_annotation(node: Optional[ast.AST]) -> Tuple[str, str, Optional[str]]:
+    ro = parse_ro_dict_set_param(node)
+    return ro if ro is not None else parse_type_annotation(node)
+
+
+def _validate_ro_pyds_usage(func_def: ast.FunctionDef, ro_pyds: Dict[str, str]) -> None:
+    """Strictly verify read-only dict/set params never mutate, alias, escape, or iterate."""
+    if not ro_pyds:
+        return
+    nodes, pmap = _opt_analysis.fast_walk_with_parents(func_def)
+    for nd in nodes:
+        if not (isinstance(nd, ast.Name) and nd.id in ro_pyds):
+            continue
+        nm = nd.id
+        mt = ro_pyds[nm]
+        is_dict = mt.startswith("_RoDict")
+        if not isinstance(nd.ctx, ast.Load):
+            raise ASTTranspileError(f"Read-only dict/set parameter '{nm}' cannot be reassigned or deleted")
+        par = pmap.get(id(nd))
+        if (
+            isinstance(par, ast.Call)
+            and isinstance(par.func, ast.Name)
+            and par.func.id == "len"
+            and not par.keywords
+            and par.args == [nd]
+        ):
+            continue
+        if (
+            isinstance(par, ast.Compare)
+            and len(par.ops) == 1
+            and isinstance(par.ops[0], (ast.In, ast.NotIn))
+            and par.comparators == [nd]
+        ):
+            continue
+        if is_dict and isinstance(par, ast.Subscript) and par.value is nd and isinstance(par.ctx, ast.Load) and not isinstance(par.slice, ast.Slice):
+            continue
+        if is_dict and isinstance(par, ast.Attribute) and par.value is nd and par.attr == "get":
+            gpar = pmap.get(id(par))
+            if isinstance(gpar, ast.Call) and gpar.func is par and not gpar.keywords and len(gpar.args) == 2:
+                continue
+        raise ASTTranspileError(
+            f"Read-only dict/set parameter '{nm}' only supports lookup (d[k], d.get(k, default)), membership (in / not in), and len()"
+        )
+
+
 def parse_local_tuple_type(node: Optional[ast.AST]) -> Optional[Tuple[str, str, Optional[str]]]:
     """Parse helper/local fixed tuple type annotation (`tuple[int, float, ...]`)."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -192,7 +592,10 @@ def parse_local_tuple_type(node: Optional[ast.AST]) -> Optional[Tuple[str, str, 
             return parse_local_tuple_type(ast.parse(node.value, mode="eval").body)
         except Exception:
             return None
-    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in ("tuple", "Tuple"):
+    if isinstance(node, ast.Subscript) and (
+        (isinstance(node.value, ast.Name) and node.value.id in ("tuple", "Tuple"))
+        or (isinstance(node.value, ast.Attribute) and isinstance(node.value.value, ast.Name) and node.value.value.id == "typing" and node.value.attr == "Tuple")
+    ):
         elts = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
         if not elts:
             return None
@@ -215,7 +618,16 @@ def parse_local_tuple_type(node: Optional[ast.AST]) -> Optional[Tuple[str, str, 
 
 def parse_local_set_type(node: Optional[ast.AST]) -> Optional[Tuple[str, str, str]]:
     """Parse local-only typed set annotation (`set[int|str]`)."""
-    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id in ("set", "Set"):
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        try:
+            return parse_local_set_type(ast.parse(node.value, mode="eval").body)
+        except Exception:
+            return None
+    _is_set_sub = isinstance(node, ast.Subscript) and (
+        (isinstance(node.value, ast.Name) and node.value.id in ("set", "Set"))
+        or (isinstance(node.value, ast.Attribute) and isinstance(node.value.value, ast.Name) and node.value.value.id == "typing" and node.value.attr == "Set")
+    )
+    if _is_set_sub:
         try:
             k_py, k_mj, k_el = parse_type_annotation(node.slice)
         except ASTTranspileError:
@@ -3520,19 +3932,27 @@ def _utf8_count_cps(ptr: UnsafePointer[UInt8, _], start_b: Int, end_b: Int) -> I
     var p = ptr.unsafe_offset(start_b)
     var cnt: Int = 0
     var i: Int = 0
-    while i + 224 <= n:
-        var acc = SIMD[DType.uint8, 32](0)
-        for _k in range(7):
+    comptime if CompilationTarget.has_avx2():
+        while i + 128 <= n:
+            var v0 = p.unsafe_load[width=32](i)
+            var v1 = p.unsafe_load[width=32](i + 32)
+            var v2 = p.unsafe_load[width=32](i + 64)
+            var v3 = p.unsafe_load[width=32](i + 96)
+            cnt += Int(pop_count(_utf8_pmovmskb((v0 & 0xC0).ne(0x80))))
+            cnt += Int(pop_count(_utf8_pmovmskb((v1 & 0xC0).ne(0x80))))
+            cnt += Int(pop_count(_utf8_pmovmskb((v2 & 0xC0).ne(0x80))))
+            cnt += Int(pop_count(_utf8_pmovmskb((v3 & 0xC0).ne(0x80))))
+            i += 128
+        while i + 32 <= n:
+            var v = p.unsafe_load[width=32](i)
+            cnt += Int(pop_count(_utf8_pmovmskb((v & 0xC0).ne(0x80))))
+            i += 32
+    else:
+        while i + 32 <= n:
             var v = p.unsafe_load[width=32](i)
             var lead = (v & 0xC0).ne(0x80)
-            acc += lead.select(SIMD[DType.uint8, 32](1), SIMD[DType.uint8, 32](0))
+            cnt += Int(lead.select(SIMD[DType.uint8, 32](1), SIMD[DType.uint8, 32](0)).reduce_add())
             i += 32
-        cnt += Int(acc.reduce_add())
-    while i + 32 <= n:
-        var v = p.unsafe_load[width=32](i)
-        var lead = (v & 0xC0).ne(0x80)
-        cnt += Int(lead.select(SIMD[DType.uint8, 32](1), SIMD[DType.uint8, 32](0)).reduce_add())
-        i += 32
     while i < n:
         if (p[unsafe_offset=i] & 0xC0) != 0x80:
             cnt += 1
@@ -3540,16 +3960,77 @@ def _utf8_count_cps(ptr: UnsafePointer[UInt8, _], start_b: Int, end_b: Int) -> I
     return cnt
 
 @always_inline
-def _utf8_advance_cps(ptr: UnsafePointer[UInt8, _], blen: Int, target_cp: Int) -> Int:
+def _utf8_advance_cps_from(
+    ptr: UnsafePointer[UInt8, _],
+    blen: Int,
+    s_cp_known: Int,
+    target_cp: Int,
+    cur_cp: Int,
+    cur_b: Int,
+) -> Int:
     if target_cp <= 0:
         return 0
-    var seen: Int = 0
-    for i in range(blen):
-        if (ptr[unsafe_offset=i] & 0xC0) != 0x80:
-            if seen == target_cp:
-                return i
-            seen += 1
-    return blen
+    if s_cp_known >= 0 and target_cp >= s_cp_known:
+        return blen
+    var anc_cp: Int = 0
+    var anc_b: Int = 0
+    var best_d: Int = target_cp
+    if s_cp_known >= 0:
+        var ed = s_cp_known - target_cp
+        if ed < best_d:
+            best_d = ed
+            anc_cp = s_cp_known
+            anc_b = blen
+    if cur_cp >= 0 and cur_b >= 0 and cur_b <= blen:
+        var cd = (target_cp - cur_cp) if target_cp >= cur_cp else (cur_cp - target_cp)
+        if cd < best_d:
+            best_d = cd
+            anc_cp = cur_cp
+            anc_b = cur_b
+    if target_cp == anc_cp:
+        return anc_b
+    if target_cp > anc_cp:
+        var seen = anc_cp
+        var i = anc_b
+        comptime if CompilationTarget.has_avx2():
+            while i + 32 <= blen:
+                var v = ptr.unsafe_load[width=32](i)
+                var bc = Int(pop_count(_utf8_pmovmskb((v & 0xC0).ne(0x80))))
+                if seen + bc <= target_cp:
+                    seen += bc
+                    i += 32
+                else:
+                    break
+        while i < blen:
+            if (ptr[unsafe_offset=i] & 0xC0) != 0x80:
+                if seen == target_cp:
+                    return i
+                seen += 1
+            i += 1
+        return blen
+    var rem = anc_cp - target_cp
+    var seen_b: Int = 0
+    var j = anc_b
+    comptime if CompilationTarget.has_avx2():
+        while j >= 32:
+            var v = ptr.unsafe_load[width=32](j - 32)
+            var bc = Int(pop_count(_utf8_pmovmskb((v & 0xC0).ne(0x80))))
+            if seen_b + bc < rem:
+                seen_b += bc
+                j -= 32
+            else:
+                break
+    while j > 0:
+        j -= 1
+        if (ptr[unsafe_offset=j] & 0xC0) != 0x80:
+            seen_b += 1
+            if seen_b == rem:
+                return j
+    return 0
+
+@always_inline
+def _utf8_advance_cps(ptr: UnsafePointer[UInt8, _], blen: Int, target_cp: Int, s_cp_known: Int = -1) -> Int:
+    return _utf8_advance_cps_from(ptr, blen, s_cp_known, target_cp, -1, -1)
 
 @always_inline
 def _utf8_pmovmskb(m: SIMD[DType.bool, 32]) -> UInt32:
@@ -3618,13 +4099,16 @@ def _utf8_find_bytes(
                     return i
         return -1
     comptime if CompilationTarget.has_avx2():
-        if hay_len <= 2048:
+        if hay_len <= 65536:
             var limit = hi_b - m
             var first = n_ptr[unsafe_offset=0]
             var last = n_ptr[unsafe_offset=m - 1]
             var vf = SIMD[DType.uint8, 32](first)
             var vl = SIMD[DType.uint8, 32](last)
             var cur = lo_b
+            var false_hits: Int = 0
+            var bailed: Bool = False
+            var bail_lo: Int = lo_b
             while cur + 31 <= limit:
                 var v0 = h_ptr.unsafe_load[width=32](cur)
                 var v1 = h_ptr.unsafe_load[width=32](cur + m - 1)
@@ -3641,18 +4125,32 @@ def _utf8_find_bytes(
                                 break
                         if ok:
                             return pos
-                        mask &= mask - 1
-                cur += 32
-            for i in range(cur, limit + 1):
-                if h_ptr[unsafe_offset=i] == first and h_ptr[unsafe_offset=i + m - 1] == last:
-                    var ok = True
-                    for k in range(1, m - 1):
-                        if h_ptr[unsafe_offset=i + k] != n_ptr[unsafe_offset=k]:
-                            ok = False
+                        false_hits += 1
+                        if false_hits > 64:
+                            bail_lo = pos + 1
+                            bailed = True
                             break
-                    if ok:
-                        return i
-            return -1
+                        mask &= mask - 1
+                    if bailed:
+                        break
+                cur += 32
+            if not bailed:
+                for i in range(cur, limit + 1):
+                    if h_ptr[unsafe_offset=i] == first and h_ptr[unsafe_offset=i + m - 1] == last:
+                        var ok = True
+                        for k in range(1, m - 1):
+                            if h_ptr[unsafe_offset=i + k] != n_ptr[unsafe_offset=k]:
+                                ok = False
+                                break
+                        if ok:
+                            return i
+                return -1
+            var mem_hit = external_call["memmem", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](
+                h_ptr.unsafe_offset(bail_lo), hi_b - bail_lo, n_ptr, m
+            )
+            if not mem_hit:
+                return -1
+            return Int(mem_hit.unsafe_value()) - Int(h_ptr)
     var hit = external_call["memmem", Optional[UnsafePointer[UInt8, ImmUntrackedOrigin]]](
         h_ptr.unsafe_offset(lo_b), hay_len, n_ptr, m
     )
@@ -3750,8 +4248,8 @@ def _utf8_starts_ends_raw(
             lo_b = s_c
             hi_b = e_c
         else:
-            lo_b = 0 if s_c == 0 else _utf8_advance_cps(s_ptr, s_blen, s_c)
-            hi_b = s_blen if e_c == s_cp else _utf8_advance_cps(s_ptr, s_blen, e_c)
+            lo_b = 0 if s_c == 0 else _utf8_advance_cps(s_ptr, s_blen, s_c, s_cp)
+            hi_b = s_blen if e_c == s_cp else _utf8_advance_cps(s_ptr, s_blen, e_c, s_cp)
     if sub_blen == 0:
         return True
     if hi_b - lo_b < sub_blen:
@@ -3800,8 +4298,8 @@ def _utf8_find_raw(
         if sub_cplen_in >= 0 and sub_cplen_in != sub_blen:
             return -1
         return _utf8_find_bytes(s_ptr, s_c, e_c, sub_ptr, sub_blen)
-    var lo_b = 0 if s_c == 0 else _utf8_advance_cps(s_ptr, s_blen, s_c)
-    var hi_b = s_blen if e_c == s_cp else _utf8_advance_cps(s_ptr, s_blen, e_c)
+    var lo_b = 0 if s_c == 0 else _utf8_advance_cps(s_ptr, s_blen, s_c, s_cp)
+    var hi_b = s_blen if e_c == s_cp else _utf8_advance_cps(s_ptr, s_blen, e_c, s_cp)
     var hit_b = _utf8_find_bytes(s_ptr, lo_b, hi_b, sub_ptr, sub_blen)
     if hit_b < 0:
         return -1
@@ -3834,14 +4332,142 @@ def _utf8_rfind_raw(
         if sub_cplen_in >= 0 and sub_cplen_in != sub_blen:
             return -1
         return _utf8_rfind_bytes(s_ptr, s_c, e_c, sub_ptr, sub_blen)
-    var lo_b = 0 if s_c == 0 else _utf8_advance_cps(s_ptr, s_blen, s_c)
-    var hi_b = s_blen if e_c == s_cp else _utf8_advance_cps(s_ptr, s_blen, e_c)
+    var lo_b = 0 if s_c == 0 else _utf8_advance_cps(s_ptr, s_blen, s_c, s_cp)
+    var hi_b = s_blen if e_c == s_cp else _utf8_advance_cps(s_ptr, s_blen, e_c, s_cp)
     var hit_b = _utf8_rfind_bytes(s_ptr, lo_b, hi_b, sub_ptr, sub_blen)
     if hit_b < 0:
         return -1
     if (hi_b - hit_b) < (hit_b - lo_b):
         return e_c - _utf8_count_cps(s_ptr, hit_b, hi_b)
     return s_c + _utf8_count_cps(s_ptr, lo_b, hit_b)
+
+@always_inline
+def _utf8_cp_from_anchors(
+    s_ptr: UnsafePointer[UInt8, _],
+    hit_b: Int,
+    lo_b: Int,
+    s_c: Int,
+    hi_b: Int,
+    e_c: Int,
+    cur_cp: Int,
+    cur_b: Int,
+) -> Int:
+    var best_b = lo_b
+    var best_cp = s_c
+    var best_d = hit_b - lo_b
+    var hi_d = hi_b - hit_b
+    if hi_d < best_d:
+        best_d = hi_d
+        best_b = hi_b
+        best_cp = e_c
+    if cur_cp >= 0 and cur_b >= lo_b and cur_b <= hi_b:
+        var cd = (hit_b - cur_b) if hit_b >= cur_b else (cur_b - hit_b)
+        if cd < best_d:
+            best_d = cd
+            best_b = cur_b
+            best_cp = cur_cp
+    if hit_b == best_b:
+        return best_cp
+    if hit_b > best_b:
+        return best_cp + _utf8_count_cps(s_ptr, best_b, hit_b)
+    return best_cp - _utf8_count_cps(s_ptr, hit_b, best_b)
+
+@always_inline
+def _utf8_find_raw_cur(
+    s_ptr: UnsafePointer[UInt8, _],
+    s_blen: Int,
+    s_cplen_in: Int,
+    sub_ptr: UnsafePointer[UInt8, _],
+    sub_blen: Int,
+    sub_cplen_in: Int,
+    has_s: Bool,
+    s_in: Int,
+    has_e: Bool,
+    e_in: Int,
+    mut cur_cp: Int,
+    mut cur_b: Int,
+) -> Int:
+    if not has_s and not has_e:
+        if sub_blen == 0:
+            return 0
+        var hit_b = _utf8_find_bytes(s_ptr, 0, s_blen, sub_ptr, sub_blen)
+        if hit_b < 0:
+            return -1
+        if s_cplen_in >= 0 and s_cplen_in == s_blen:
+            return hit_b
+        if _bytes_is_ascii(s_ptr, hit_b):
+            cur_cp = hit_b
+            cur_b = hit_b
+            return hit_b
+        var res_cp = _utf8_cp_from_anchors(
+            s_ptr, hit_b, 0, 0, s_blen, s_cplen_in if s_cplen_in >= 0 else -1,
+            cur_cp if s_cplen_in >= 0 else -1,
+            cur_b if s_cplen_in >= 0 else -1,
+        ) if s_cplen_in >= 0 else (
+            cur_cp + _utf8_count_cps(s_ptr, cur_b, hit_b) if (cur_cp >= 0 and 0 <= cur_b <= hit_b and (hit_b - cur_b) < hit_b)
+            else _utf8_count_cps(s_ptr, 0, hit_b)
+        )
+        cur_cp = res_cp
+        cur_b = hit_b
+        return res_cp
+    var s_cp = s_cplen_in if s_cplen_in >= 0 else (s_blen if _bytes_is_ascii(s_ptr, s_blen) else _utf8_count_cps(s_ptr, 0, s_blen))
+    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, s_cp)
+    var s_c = b[0]
+    var e_c = b[1]
+    if s_c > e_c:
+        return -1
+    if sub_blen == 0:
+        return s_c
+    if s_cp == s_blen:
+        if sub_cplen_in >= 0 and sub_cplen_in != sub_blen:
+            return -1
+        return _utf8_find_bytes(s_ptr, s_c, e_c, sub_ptr, sub_blen)
+    var lo_b = 0 if s_c == 0 else _utf8_advance_cps_from(s_ptr, s_blen, s_cp, s_c, cur_cp, cur_b)
+    var hi_b = s_blen if e_c == s_cp else _utf8_advance_cps_from(s_ptr, s_blen, s_cp, e_c, cur_cp, cur_b)
+    var hit_b = _utf8_find_bytes(s_ptr, lo_b, hi_b, sub_ptr, sub_blen)
+    if hit_b < 0:
+        return -1
+    var res_cp = _utf8_cp_from_anchors(s_ptr, hit_b, lo_b, s_c, hi_b, e_c, cur_cp, cur_b)
+    cur_cp = res_cp
+    cur_b = hit_b
+    return res_cp
+
+@always_inline
+def _utf8_rfind_raw_cur(
+    s_ptr: UnsafePointer[UInt8, _],
+    s_blen: Int,
+    s_cplen_in: Int,
+    sub_ptr: UnsafePointer[UInt8, _],
+    sub_blen: Int,
+    sub_cplen_in: Int,
+    has_s: Bool,
+    s_in: Int,
+    has_e: Bool,
+    e_in: Int,
+    mut cur_cp: Int,
+    mut cur_b: Int,
+) -> Int:
+    var s_cp = s_cplen_in if s_cplen_in >= 0 else (s_blen if _bytes_is_ascii(s_ptr, s_blen) else _utf8_count_cps(s_ptr, 0, s_blen))
+    var b = _py_adj_bounds(has_s, s_in, has_e, e_in, s_cp)
+    var s_c = b[0]
+    var e_c = b[1]
+    if s_c > e_c:
+        return -1
+    if sub_blen == 0:
+        return e_c
+    if s_cp == s_blen:
+        if sub_cplen_in >= 0 and sub_cplen_in != sub_blen:
+            return -1
+        return _utf8_rfind_bytes(s_ptr, s_c, e_c, sub_ptr, sub_blen)
+    var lo_b = 0 if s_c == 0 else _utf8_advance_cps_from(s_ptr, s_blen, s_cp, s_c, cur_cp, cur_b)
+    var hi_b = s_blen if e_c == s_cp else _utf8_advance_cps_from(s_ptr, s_blen, s_cp, e_c, cur_cp, cur_b)
+    var hit_b = _utf8_rfind_bytes(s_ptr, lo_b, hi_b, sub_ptr, sub_blen)
+    if hit_b < 0:
+        return -1
+    var res_cp = _utf8_cp_from_anchors(s_ptr, hit_b, lo_b, s_c, hi_b, e_c, cur_cp, cur_b)
+    cur_cp = res_cp
+    cur_b = hit_b
+    return res_cp
 
 @always_inline
 def _utf8_count_raw(
@@ -3878,8 +4504,8 @@ def _utf8_count_raw(
             lo_b = s_c
             hi_b = e_c
         else:
-            lo_b = 0 if s_c == 0 else _utf8_advance_cps(s_ptr, s_blen, s_c)
-            hi_b = s_blen if e_c == s_cp else _utf8_advance_cps(s_ptr, s_blen, e_c)
+            lo_b = 0 if s_c == 0 else _utf8_advance_cps(s_ptr, s_blen, s_c, s_cp)
+            hi_b = s_blen if e_c == s_cp else _utf8_advance_cps(s_ptr, s_blen, e_c, s_cp)
     var cnt: Int = 0
     var cur = lo_b
     if sub_blen == 1:
@@ -6170,6 +6796,60 @@ def _py_fhist_count_ptr_int(hs: Dict[Int, Int], use_hs: Bool, xs: UnsafePointer[
     return _py_ptr_count_int(xs, n, v)
 
 @always_inline
+@always_inline
+def _py_build_first_idx_list_int(xs: List[Int]) -> Dict[Int, Int]:
+    var out = Dict[Int, Int]()
+    for k in range(len(xs)):
+        var v = xs[k]
+        if v not in out:
+            out[v] = k
+    return out^
+
+@always_inline
+def _py_build_first_idx_ptr_int(xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int) -> Dict[Int, Int]:
+    var out = Dict[Int, Int]()
+    for k in range(n):
+        var v = xs[unsafe_offset=k]
+        if v not in out:
+            out[v] = k
+    return out^
+
+@always_inline
+def _py_build_first_idx_sptr_int(xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, stride: Int) -> Dict[Int, Int]:
+    var out = Dict[Int, Int]()
+    for k in range(n):
+        var v = xs[unsafe_offset=k * stride]
+        if v not in out:
+            out[v] = k
+    return out^
+
+@always_inline
+def _py_fidx_index_int(im: Dict[Int, Int], use_im: Bool, xs: List[Int], v: Int) raises -> Int:
+    if use_im:
+        try:
+            return im[v]
+        except:
+            raise Error("HOTLOOP_VALUE_ERROR: value is not in list")
+    return _py_list_index_int(xs, v, False, 0, False, 0)
+
+@always_inline
+def _py_fidx_index_ptr_int(im: Dict[Int, Int], use_im: Bool, xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, v: Int) raises -> Int:
+    if use_im:
+        try:
+            return im[v]
+        except:
+            raise Error("HOTLOOP_VALUE_ERROR: value is not in list")
+    return _py_ptr_index_int(xs, n, v, False, 0, False, 0)
+
+@always_inline
+def _py_fidx_index_sptr_int(im: Dict[Int, Int], use_im: Bool, xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, stride: Int, v: Int) raises -> Int:
+    if use_im:
+        try:
+            return im[v]
+        except:
+            raise Error("HOTLOOP_VALUE_ERROR: value is not in list")
+    return _py_sptr_index_int(xs, n, stride, v, False, 0, False, 0)
+
 def _py_fhist_count_sptr_int(hs: Dict[Int, Int], use_hs: Bool, xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, stride: Int, v: Int) -> Int:
     if use_hs:
         try:
@@ -6260,6 +6940,342 @@ def _py_hset_contains_strview(hs: Dict[String, UInt8], use_hs: Bool, xs: _PyList
         return ks in hs
     return _py_list_contains_strview(xs, v)
 
+
+struct _RoDictII(ImplicitlyCopyable, Copyable, Movable):
+    var _obj: PyObjectPtr
+    var _tbl: Int
+    def __init__(out self, obj: PyObjectPtr, tbl: Int):
+        self._obj = obj
+        self._tbl = tbl
+
+struct _RoDictSI(ImplicitlyCopyable, Copyable, Movable):
+    var _obj: PyObjectPtr
+    var _tbl: Int
+    def __init__(out self, obj: PyObjectPtr, tbl: Int):
+        self._obj = obj
+        self._tbl = tbl
+
+struct _RoDictIF(ImplicitlyCopyable, Copyable, Movable):
+    var _obj: PyObjectPtr
+    var _tbl: Int
+    def __init__(out self, obj: PyObjectPtr, tbl: Int):
+        self._obj = obj
+        self._tbl = tbl
+
+struct _RoSetI(ImplicitlyCopyable, Copyable, Movable):
+    var _obj: PyObjectPtr
+    var _tbl: Int
+    def __init__(out self, obj: PyObjectPtr, tbl: Int):
+        self._obj = obj
+        self._tbl = tbl
+
+struct _RoSetS(ImplicitlyCopyable, Copyable, Movable):
+    var _obj: PyObjectPtr
+    var _tbl: Int
+    def __init__(out self, obj: PyObjectPtr, tbl: Int):
+        self._obj = obj
+        self._tbl = tbl
+
+@always_inline
+def _pyds_slot(tbl: Int, idx: Int) -> Int:
+    var p = Pointer(to=tbl).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[]
+    return p[unsafe_offset=idx]
+
+def _capi_get_pyds_tbl() raises -> Int:
+    var mod = Python.import_module("hotloop._fast_dispatch")
+    return Int(py=mod._pyds_table_ptr())
+
+@always_inline
+def _capi_check_ro_dict_ptr_ii(p: PyObjectPtr, tbl: Int) raises -> _RoDictII:
+    if _raw_ob_type_addr(p) != _pyds_slot(tbl, 9):
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: native dict entry requires an exact dict")
+    return _RoDictII(p, tbl)
+
+@always_inline
+def _capi_check_ro_dict_ptr_si(p: PyObjectPtr, tbl: Int) raises -> _RoDictSI:
+    if _raw_ob_type_addr(p) != _pyds_slot(tbl, 9):
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: native dict entry requires an exact dict")
+    return _RoDictSI(p, tbl)
+
+@always_inline
+def _capi_check_ro_dict_ptr_if(p: PyObjectPtr, tbl: Int) raises -> _RoDictIF:
+    if _raw_ob_type_addr(p) != _pyds_slot(tbl, 9):
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: native dict entry requires an exact dict")
+    return _RoDictIF(p, tbl)
+
+@always_inline
+def _capi_check_ro_set_ptr_i(p: PyObjectPtr, tbl: Int) raises -> _RoSetI:
+    if _raw_ob_type_addr(p) != _pyds_slot(tbl, 10):
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: native set entry requires an exact set")
+    return _RoSetI(p, tbl)
+
+@always_inline
+def _capi_check_ro_set_ptr_s(p: PyObjectPtr, tbl: Int) raises -> _RoSetS:
+    if _raw_ob_type_addr(p) != _pyds_slot(tbl, 10):
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: native set entry requires an exact set")
+    return _RoSetS(p, tbl)
+
+@always_inline
+def _pyds_dict_get_ii(d: _RoDictII, k: Int) raises -> Int:
+    var out_v: Int = 0
+    var fn_a = _pyds_slot(d._tbl, 0)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> Int]()[]
+    var rc = f(d._obj, k, Pointer(to=out_v).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]())
+    if rc == 1:
+        return out_v
+    if rc == 0:
+        raise Error("HOTLOOP_KEY_ERROR_INT: " + String(k))
+    raise Error("HOTLOOP_PYTHON_SEMANTICS: dict value requires Python fallback")
+
+@always_inline
+def _pyds_dict_get_ii_def(d: _RoDictII, k: Int, def_v: Int) raises -> Int:
+    var out_v: Int = 0
+    var fn_a = _pyds_slot(d._tbl, 0)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> Int]()[]
+    var rc = f(d._obj, k, Pointer(to=out_v).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]())
+    if rc == 1:
+        return out_v
+    if rc == 0:
+        return def_v
+    raise Error("HOTLOOP_PYTHON_SEMANTICS: dict value requires Python fallback")
+
+@always_inline
+def _pyds_dict_get_si(d: _RoDictSI, k: String) raises -> Int:
+    var out_v: Int = 0
+    var fn_a = _pyds_slot(d._tbl, 1)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, UnsafePointer[UInt8, ImmUntrackedOrigin], Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> Int]()[]
+    var kp = k.as_bytes().unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var rc = f(d._obj, kp, k.byte_length(), Pointer(to=out_v).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]())
+    if rc == 1:
+        return out_v
+    if rc == 0:
+        raise Error("HOTLOOP_KEY_ERROR_STR: " + k)
+    raise Error("HOTLOOP_PYTHON_SEMANTICS: dict value requires Python fallback")
+
+@always_inline
+def _pyds_dict_get_si_def(d: _RoDictSI, k: String, def_v: Int) raises -> Int:
+    var out_v: Int = 0
+    var fn_a = _pyds_slot(d._tbl, 1)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, UnsafePointer[UInt8, ImmUntrackedOrigin], Int, Pointer[Int, MutAnyOrigin]) thin abi("C") -> Int]()[]
+    var kp = k.as_bytes().unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var rc = f(d._obj, kp, k.byte_length(), Pointer(to=out_v).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]())
+    if rc == 1:
+        return out_v
+    if rc == 0:
+        return def_v
+    raise Error("HOTLOOP_PYTHON_SEMANTICS: dict value requires Python fallback")
+
+@always_inline
+def _pyds_dict_get_if(d: _RoDictIF, k: Int) raises -> Float64:
+    var out_v: Float64 = 0.0
+    var fn_a = _pyds_slot(d._tbl, 2)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, Int, Pointer[Float64, MutAnyOrigin]) thin abi("C") -> Int]()[]
+    var rc = f(d._obj, k, Pointer(to=out_v).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]())
+    if rc == 1:
+        return out_v
+    if rc == 0:
+        raise Error("HOTLOOP_KEY_ERROR_INT: " + String(k))
+    raise Error("HOTLOOP_PYTHON_SEMANTICS: dict value requires Python fallback")
+
+@always_inline
+def _pyds_dict_get_if_def(d: _RoDictIF, k: Int, def_v: Float64) raises -> Float64:
+    var out_v: Float64 = 0.0
+    var fn_a = _pyds_slot(d._tbl, 2)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, Int, Pointer[Float64, MutAnyOrigin]) thin abi("C") -> Int]()[]
+    var rc = f(d._obj, k, Pointer(to=out_v).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]())
+    if rc == 1:
+        return out_v
+    if rc == 0:
+        return def_v
+    raise Error("HOTLOOP_PYTHON_SEMANTICS: dict value requires Python fallback")
+
+@always_inline
+def _pyds_dict_contains_i(d: _RoDictII, k: Int) raises -> Bool:
+    var fn_a = _pyds_slot(d._tbl, 3)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, Int) thin abi("C") -> Int]()[]
+    var rc = f(d._obj, k)
+    if rc < 0:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: dict lookup requires Python fallback")
+    return rc == 1
+
+@always_inline
+def _pyds_dict_contains_if(d: _RoDictIF, k: Int) raises -> Bool:
+    var fn_a = _pyds_slot(d._tbl, 3)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, Int) thin abi("C") -> Int]()[]
+    var rc = f(d._obj, k)
+    if rc < 0:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: dict lookup requires Python fallback")
+    return rc == 1
+
+@always_inline
+def _pyds_dict_contains_s(d: _RoDictSI, k: String) raises -> Bool:
+    var fn_a = _pyds_slot(d._tbl, 4)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, UnsafePointer[UInt8, ImmUntrackedOrigin], Int) thin abi("C") -> Int]()[]
+    var kp = k.as_bytes().unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var rc = f(d._obj, kp, k.byte_length())
+    if rc < 0:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: dict lookup requires Python fallback")
+    return rc == 1
+
+@always_inline
+def _pyds_set_contains_i(s: _RoSetI, k: Int) raises -> Bool:
+    var fn_a = _pyds_slot(s._tbl, 5)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, Int) thin abi("C") -> Int]()[]
+    var rc = f(s._obj, k)
+    if rc < 0:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: set lookup requires Python fallback")
+    return rc == 1
+
+@always_inline
+def _pyds_set_contains_s(s: _RoSetS, k: String) raises -> Bool:
+    var fn_a = _pyds_slot(s._tbl, 6)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, UnsafePointer[UInt8, ImmUntrackedOrigin], Int) thin abi("C") -> Int]()[]
+    var kp = k.as_bytes().unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var rc = f(s._obj, kp, k.byte_length())
+    if rc < 0:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: set lookup requires Python fallback")
+    return rc == 1
+
+@always_inline
+def _pyds_dict_len_ii(d: _RoDictII) -> Int:
+    var fn_a = _pyds_slot(d._tbl, 7)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr) thin abi("C") -> Int]()[]
+    return f(d._obj)
+
+@always_inline
+def _pyds_dict_len_si(d: _RoDictSI) -> Int:
+    var fn_a = _pyds_slot(d._tbl, 7)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr) thin abi("C") -> Int]()[]
+    return f(d._obj)
+
+@always_inline
+def _pyds_dict_len_if(d: _RoDictIF) -> Int:
+    var fn_a = _pyds_slot(d._tbl, 7)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr) thin abi("C") -> Int]()[]
+    return f(d._obj)
+
+@always_inline
+def _pyds_set_len_i(s: _RoSetI) -> Int:
+    var fn_a = _pyds_slot(s._tbl, 8)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr) thin abi("C") -> Int]()[]
+    return f(s._obj)
+
+@always_inline
+def _pyds_set_len_s(s: _RoSetS) -> Int:
+    var fn_a = _pyds_slot(s._tbl, 8)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr) thin abi("C") -> Int]()[]
+    return f(s._obj)
+
+def _pyds_snap_dict_ii(d: _RoDictII, mut out_map: Dict[Int, Int], cap: Int) -> Bool:
+    var n = _pyds_dict_len_ii(d)
+    if n < 0 or n > cap:
+        return False
+    var ks = List[Int](length=n, fill=0)
+    var vs = List[Int](length=n, fill=0)
+    var fn_a = _pyds_slot(d._tbl, 11)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, UnsafePointer[Int, MutAnyOrigin], UnsafePointer[Int, MutAnyOrigin], Int) thin abi("C") -> Int]()[]
+    var cnt = f(d._obj, ks.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](), vs.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](), n)
+    if cnt != n:
+        return False
+    out_map = Dict[Int, Int](capacity=n)
+    for i in range(cnt):
+        out_map[ks[i]] = vs[i]
+    return True
+
+def _pyds_snap_set_i(s: _RoSetI, mut out_map: Dict[Int, UInt8], cap: Int) -> Bool:
+    var n = _pyds_set_len_i(s)
+    if n < 0 or n > cap:
+        return False
+    var ks = List[Int](length=n, fill=0)
+    var fn_a = _pyds_slot(s._tbl, 12)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, UnsafePointer[Int, MutAnyOrigin], Int) thin abi("C") -> Int]()[]
+    var cnt = f(s._obj, ks.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](), n)
+    if cnt != n:
+        return False
+    out_map = Dict[Int, UInt8](capacity=n)
+    for i in range(cnt):
+        out_map[ks[i]] = UInt8(1)
+    return True
+
+@always_inline
+def _pyds_snap_get_ii(
+    d: _RoDictII,
+    mut done: Bool,
+    mut ok: Bool,
+    mut smap: Dict[Int, Int],
+    trip: Int,
+    k: Int,
+) raises -> Int:
+    if not done:
+        done = True
+        var n = _pyds_dict_len_ii(d)
+        if n >= 16 and n <= 65536 and trip >= 2 * n:
+            ok = _pyds_snap_dict_ii(d, smap, n)
+    if ok:
+        try:
+            return smap[k]
+        except:
+            raise Error("HOTLOOP_KEY_ERROR_INT: " + String(k))
+    return _pyds_dict_get_ii(d, k)
+
+@always_inline
+def _pyds_snap_get_ii_def(
+    d: _RoDictII,
+    mut done: Bool,
+    mut ok: Bool,
+    mut smap: Dict[Int, Int],
+    trip: Int,
+    k: Int,
+    def_v: Int,
+) raises -> Int:
+    if not done:
+        done = True
+        var n = _pyds_dict_len_ii(d)
+        if n >= 16 and n <= 65536 and trip >= 2 * n:
+            ok = _pyds_snap_dict_ii(d, smap, n)
+    if ok:
+        try:
+            return smap[k]
+        except:
+            return def_v
+    return _pyds_dict_get_ii_def(d, k, def_v)
+
+@always_inline
+def _pyds_snap_dict_contains_i(
+    d: _RoDictII,
+    mut done: Bool,
+    mut ok: Bool,
+    mut smap: Dict[Int, Int],
+    trip: Int,
+    k: Int,
+) raises -> Bool:
+    if not done:
+        done = True
+        var n = _pyds_dict_len_ii(d)
+        if n >= 16 and n <= 65536 and trip >= 2 * n:
+            ok = _pyds_snap_dict_ii(d, smap, n)
+    if ok:
+        return k in smap
+    return _pyds_dict_contains_i(d, k)
+
+@always_inline
+def _pyds_snap_set_contains_i(
+    s: _RoSetI,
+    mut done: Bool,
+    mut ok: Bool,
+    mut smap: Dict[Int, UInt8],
+    trip: Int,
+    k: Int,
+) raises -> Bool:
+    if not done:
+        done = True
+        var n = _pyds_set_len_i(s)
+        if n >= 16 and n <= 65536 and trip >= 2 * n:
+            ok = _pyds_snap_set_i(s, smap, n)
+    if ok:
+        return k in smap
+    return _pyds_set_contains_i(s, k)
+
 @always_inline
 def _py_dict_get_req[K: KeyElement, V: Copyable](d: Dict[K, V], k: K) raises -> V:
     try:
@@ -6309,12 +7325,44 @@ def _py_dict_pop_req_int[V: Copyable](mut d: Dict[Int, V], k: Int) raises -> V:
 
 @always_inline
 def _py_dict_pop_def[K: KeyElement & Deinitable, V: Copyable](mut d: Dict[K, V], k: K, default_v: V) -> V:
-    if k in d:
-        try:
-            return d.pop(k)
-        except:
-            pass
-    return default_v.copy()
+    try:
+        return d.pop(k)
+    except:
+        return default_v.copy()
+
+@always_inline
+def _py_dict_inc_if_present[K: KeyElement & Copyable & Deinitable](mut d: Dict[K, Int], k: K, delta: Int, is_sub: Bool = False) raises:
+    var ovf = False
+    try:
+        ref v = d[k]
+        var nv: Int128 = (Int128(v) - Int128(delta)) if is_sub else (Int128(v) + Int128(delta))
+        if Int128(Int(nv)) != nv:
+            ovf = True
+        else:
+            v = Int(nv)
+    except:
+        pass
+    if ovf:
+        _ = _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")
+
+@always_inline
+def _py_dict_inc_or_set[K: KeyElement & Copyable & Deinitable](mut d: Dict[K, Int], k: K, delta: Int, init_v: Int, is_sub: Bool = False) raises:
+    var miss = False
+    var ovf = False
+    try:
+        ref v = d[k]
+        var nv: Int128 = (Int128(v) - Int128(delta)) if is_sub else (Int128(v) + Int128(delta))
+        if Int128(Int(nv)) != nv:
+            ovf = True
+        else:
+            v = Int(nv)
+    except:
+        miss = True
+    if ovf:
+        _ = _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")
+    if miss:
+        var kc = k.copy()
+        d[kc^] = init_v
 
 @always_inline
 def _py_dict_add_default_int[K: KeyElement & Copyable & Deinitable](mut d: Dict[K, Int], k: K, init_v: Int, delta: Int) raises:
@@ -7572,6 +8620,15 @@ def _is_ptr_safe_arg(func_def: ast.FunctionDef, arg_name: str) -> bool:
             ):
                 continue
             if (
+                isinstance(parent, ast.Call)
+                and isinstance(parent.func, ast.Name)
+                and parent.func.id in ("min", "max")
+                and len(parent.args) == 1
+                and not parent.keywords
+                and parent.args[0] is node
+            ):
+                continue
+            if (
                 isinstance(parent, ast.Subscript)
                 and parent.value is node
                 and isinstance(parent.ctx, ast.Load)
@@ -7608,6 +8665,250 @@ def _collect_ptr_scalar_targets(func_def: ast.FunctionDef, exclude: Set[str]) ->
                 if name not in exclude:
                     targets.add(name)
     return targets
+
+
+def _is_bare_ndarray_annotation(node: Optional[ast.AST]) -> bool:
+    """Return True iff annotation is an unsubscripted ndarray/NDArray (e.g. `np.ndarray`)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        try:
+            return _is_bare_ndarray_annotation(ast.parse(node.value, mode="eval").body)
+        except Exception:
+            return False
+    if isinstance(node, ast.Name):
+        return node.id in ("ndarray", "NDArray")
+    if isinstance(node, ast.Attribute):
+        return node.attr in ("ndarray", "NDArray")
+    return False
+
+
+def _infer_i64_dual_ret_type(
+    func_def: ast.FunctionDef,
+    bare_nd_names: Set[str],
+    ret_mojo_type: str,
+) -> Optional[str]:
+    """Conservatively infer return Mojo type ('Int'|'Float64'|'Bool') for int64 dual specialization."""
+    if ret_mojo_type in ("Int", "Bool"):
+        allowed_ret = {ret_mojo_type}
+    elif ret_mojo_type == "Float64":
+        allowed_ret = {"Int", "Float64"}
+    else:
+        return None
+    env: Dict[str, str] = {}
+    for arg in func_def.args.args:
+        if arg.arg in bare_nd_names:
+            env[arg.arg] = "SeqInt"
+        elif arg.annotation is not None:
+            try:
+                _, mt, et = parse_type_annotation(arg.annotation)
+            except Exception:
+                return None
+            if et is not None:
+                return None
+            if mt in ("Int", "Float64", "Bool"):
+                env[arg.arg] = mt
+            else:
+                env[arg.arg] = "Other"
+        else:
+            return None
+
+    def _expr_t(e: Optional[ast.AST]) -> Optional[str]:
+        if e is None:
+            return None
+        if isinstance(e, ast.Constant):
+            if isinstance(e.value, bool):
+                return "Bool"
+            if isinstance(e.value, int):
+                return "Int"
+            if isinstance(e.value, float):
+                return "Float64"
+            return "Other"
+        if isinstance(e, ast.Name):
+            return env.get(e.id)
+        if isinstance(e, ast.Subscript):
+            if isinstance(e.value, ast.Name) and env.get(e.value.id) == "SeqInt":
+                return "Int"
+            return None
+        if isinstance(e, ast.UnaryOp):
+            if isinstance(e.op, ast.Not):
+                return "Bool"
+            if isinstance(e.op, (ast.UAdd, ast.USub)):
+                ot = _expr_t(e.operand)
+                return ot if ot in ("Int", "Float64") else ("Int" if ot == "Bool" else None)
+            return None
+        if isinstance(e, ast.BinOp):
+            if not isinstance(e.op, (ast.Add, ast.Sub, ast.Mult)):
+                return None
+            lt, rt = _expr_t(e.left), _expr_t(e.right)
+            if lt not in ("Int", "Float64", "Bool") or rt not in ("Int", "Float64", "Bool"):
+                return None
+            if lt == "Float64" or rt == "Float64":
+                return "Float64"
+            return "Int"
+        if isinstance(e, ast.Compare):
+            cts = [_expr_t(c) for c in [e.left, *e.comparators]]
+            if any(t is None for t in cts):
+                return None
+            # Avoid mixed Int/Float64 comparison (Mojo lacks implicit coercion & precision > 2**53 differs)
+            if "Int" in cts and "Float64" in cts:
+                return None
+            return "Bool"
+        if isinstance(e, ast.BoolOp):
+            ts = [_expr_t(v) for v in e.values]
+            if any(t is None for t in ts):
+                return None
+            if all(t == "Bool" for t in ts):
+                return "Bool"
+            return None
+        if isinstance(e, ast.IfExp):
+            bt, ot = _expr_t(e.body), _expr_t(e.orelse)
+            if bt is None or ot is None or bt != ot:
+                return None
+            return bt
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and not e.keywords:
+            fn = e.func.id
+            if fn == "len" and len(e.args) == 1:
+                a0 = e.args[0]
+                if isinstance(a0, ast.Name) and a0.id in env:
+                    return "Int"
+                return None
+            if fn == "sum" and len(e.args) in (1, 2):
+                a0 = e.args[0]
+                if isinstance(a0, ast.Name) and env.get(a0.id) == "SeqInt":
+                    if len(e.args) == 1:
+                        return "Int"
+                    st = _expr_t(e.args[1])
+                    return st if st in ("Int", "Float64") else None
+                return None
+            if fn in ("min", "max"):
+                if len(e.args) == 1 and isinstance(e.args[0], ast.Name) and env.get(e.args[0].id) == "SeqInt":
+                    return "Int"
+                if len(e.args) >= 2:
+                    ts = [_expr_t(a) for a in e.args]
+                    if all(t in ("Int", "Float64") for t in ts):
+                        return "Float64" if "Float64" in ts else "Int"
+                return None
+            if fn == "abs" and len(e.args) == 1:
+                at = _expr_t(e.args[0])
+                return at if at in ("Int", "Float64") else None
+            if fn == "float" and len(e.args) == 1 and _expr_t(e.args[0]) in ("Int", "Float64", "Bool"):
+                return "Float64"
+            if fn == "int" and len(e.args) == 1 and _expr_t(e.args[0]) in ("Int", "Float64", "Bool"):
+                return "Int"
+            if fn == "bool" and len(e.args) == 1 and _expr_t(e.args[0]) is not None:
+                return "Bool"
+        return None
+
+    def _bind(name: str, t: str) -> bool:
+        if name in bare_nd_names:
+            return False
+        prev = env.get(name)
+        if prev is None:
+            env[name] = t
+            return True
+        if prev == t:
+            return True
+        return False
+
+    ret_types: Set[str] = set()
+    ok = True
+
+    def _walk_stmts(stmts: List[ast.stmt]) -> None:
+        nonlocal ok
+        for st in stmts:
+            if not ok:
+                return
+            if isinstance(st, ast.Assign):
+                if len(st.targets) != 1 or not isinstance(st.targets[0], ast.Name):
+                    ok = False
+                    return
+                vt = _expr_t(st.value)
+                if vt not in ("Int", "Float64", "Bool") or not _bind(st.targets[0].id, vt):
+                    ok = False
+                    return
+            elif isinstance(st, ast.AnnAssign):
+                if not isinstance(st.target, ast.Name) or st.value is None:
+                    ok = False
+                    return
+                vt = _expr_t(st.value)
+                if vt not in ("Int", "Float64", "Bool"):
+                    ok = False
+                    return
+                if st.annotation is not None:
+                    try:
+                        _, ann_mt, ann_et = parse_type_annotation(st.annotation)
+                    except Exception:
+                        ok = False
+                        return
+                    if ann_et is not None or ann_mt != vt:
+                        ok = False
+                        return
+                if not _bind(st.target.id, vt):
+                    ok = False
+                    return
+            elif isinstance(st, ast.AugAssign):
+                if not isinstance(st.target, ast.Name) or not isinstance(st.op, (ast.Add, ast.Sub, ast.Mult)):
+                    ok = False
+                    return
+                lt = env.get(st.target.id)
+                rt = _expr_t(st.value)
+                if lt not in ("Int", "Float64") or rt not in ("Int", "Float64", "Bool"):
+                    ok = False
+                    return
+                if lt == "Int" and rt == "Float64":
+                    ok = False
+                    return
+            elif isinstance(st, ast.For):
+                if isinstance(st.target, ast.Name):
+                    if isinstance(st.iter, ast.Name) and env.get(st.iter.id) == "SeqInt":
+                        if not _bind(st.target.id, "Int"):
+                            ok = False
+                            return
+                    elif isinstance(st.iter, ast.Call) and isinstance(st.iter.func, ast.Name) and st.iter.func.id == "range":
+                        if not _bind(st.target.id, "Int"):
+                            ok = False
+                            return
+                    else:
+                        ok = False
+                        return
+                else:
+                    ok = False
+                    return
+                _walk_stmts(st.body)
+                _walk_stmts(st.orelse)
+            elif isinstance(st, ast.If):
+                if _expr_t(st.test) is None:
+                    ok = False
+                    return
+                _walk_stmts(st.body)
+                _walk_stmts(st.orelse)
+            elif isinstance(st, ast.While):
+                if _expr_t(st.test) is None:
+                    ok = False
+                    return
+                _walk_stmts(st.body)
+                _walk_stmts(st.orelse)
+            elif isinstance(st, ast.Return):
+                rt = _expr_t(st.value)
+                if rt not in allowed_ret:
+                    ok = False
+                    return
+                ret_types.add(rt)
+            elif isinstance(st, (ast.Pass, ast.Break, ast.Continue)):
+                continue
+            elif isinstance(st, ast.Expr) and isinstance(st.value, ast.Constant) and isinstance(st.value.value, str):
+                continue
+            else:
+                ok = False
+                return
+
+    _walk_stmts(func_def.body)
+    if not ok or len(ret_types) != 1:
+        return None
+    # Disallow bare `np.ndarray -> Float64` returning Int when negative/mixed float promotion could exist;
+    # Int return is exact for np.int64 (boxed via box_numpy_scalar("Int")).
+    # If Float64 return is requested and body has mixed Float64+Int AugAssign (e.g. s: Float64 = 0.0; s += x),
+    # let transpilation verify type safety cleanly.
+    return next(iter(ret_types))
 
 
 def _np_ptr_has_unsafe_ops(
@@ -8196,9 +9497,12 @@ class MojoASTTranspiler:
         self.len_licm_map: Dict[str, str] = {}
         self.red_licm_map: Dict[Tuple[str, str], Tuple[str, str, str, str]] = {}
         self.strq_licm_map: Dict[Tuple[str, str, str], Tuple[str, str]] = {}
+        self.utf8_cur_vars: Set[str] = set()
         self.strp_licm_map: Dict[Tuple[str, str], Tuple[str, str]] = {}
         self.dict_licm_map: Dict[Tuple[str, str], Tuple[str, str, str]] = {}
         self.count_hist_map: Dict[str, Tuple[str, str, str, str, str, str, str]] = {}
+        self.index_map_hoist: Dict[str, Tuple[str, str, str, str, str, str]] = {}
+        self.ro_pyds_snap_hoist: Dict[str, Tuple[str, str, str, str, str]] = {}
         self.immutable_seq_vars: Set[str] = set()
         self.hoisted_membership_sets: Dict[str, Tuple[str, str, str, str]] = {}
         self._ptr_uses_vmath: bool = False
@@ -8384,7 +9688,7 @@ class MojoASTTranspiler:
     @classmethod
     def _has_direct_bytebuf_return(cls, func_def: ast.FunctionDef) -> bool:
         """Return True if a -> str function returns a _ByteBuf, multi-part f-string, or literal str.join."""
-        if _opt_analysis.analyze_byte_builder_var(func_def, parse_type_annotation) is not None:
+        if _opt_analysis.analyze_byte_builder_var(func_def, _parse_param_type_annotation) is not None:
             return True
         for node in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[])):
             if isinstance(node, ast.Return) and cls._is_direct_bytebuf_expr(node.value):
@@ -9031,6 +10335,24 @@ class MojoASTTranspiler:
         return None
 
     @staticmethod
+    def _parse_ro_dict_kv(mojo_t: Optional[str]) -> Optional[Tuple[str, str]]:
+        if mojo_t == "_RoDictII":
+            return ("Int", "Int")
+        if mojo_t == "_RoDictSI":
+            return ("String", "Int")
+        if mojo_t == "_RoDictIF":
+            return ("Int", "Float64")
+        return None
+
+    @staticmethod
+    def _parse_ro_set_k(mojo_t: Optional[str]) -> Optional[str]:
+        if mojo_t == "_RoSetI":
+            return "Int"
+        if mojo_t == "_RoSetS":
+            return "String"
+        return None
+
+    @staticmethod
     def _const_int_or_char_ord(node: ast.expr, allow_char: bool) -> Optional[int]:
         if isinstance(node, ast.Constant):
             if type(node.value) is int and -9223372036854775808 <= node.value <= 9223372036854775807:
@@ -9287,6 +10609,13 @@ class MojoASTTranspiler:
             return "_StrView"
         if iter_t and iter_t.startswith("List[") and iter_t.endswith("]"):
             return iter_t[5:-1]
+        if iter_t and iter_t.startswith("UnsafePointer["):
+            if iter_t.startswith("UnsafePointer[Int"):
+                return "Int"
+            if iter_t.startswith("UnsafePointer[Float64"):
+                return "Float64"
+            if iter_t.startswith("UnsafePointer[Bool"):
+                return "Bool"
         sk_t = self._parse_set_mojo_k(iter_t)
         if sk_t is not None:
             return sk_t
@@ -9531,7 +10860,7 @@ class MojoASTTranspiler:
             return self._normalize_list_elem_type(bt or et)
         if isinstance(node, ast.Subscript):
             vt = self._infer_expr_mojo_type(node.value)
-            kv = self._parse_dict_mojo_kv(vt)
+            kv = self._parse_dict_mojo_kv(vt) or self._parse_ro_dict_kv(vt)
             if kv is not None:
                 return kv[1]
             if vt and vt.startswith("Tuple[") and vt.endswith("]"):
@@ -9815,7 +11144,7 @@ class MojoASTTranspiler:
                     return self._infer_expr_mojo_type(node.func.value)
                 if node.func.attr in ("get", "pop", "setdefault"):
                     rt = self._infer_expr_mojo_type(node.func.value)
-                    kv = self._parse_dict_mojo_kv(rt)
+                    kv = self._parse_dict_mojo_kv(rt) or (self._parse_ro_dict_kv(rt) if node.func.attr == "get" else None)
                     if kv is not None:
                         return kv[1]
                     if node.func.attr == "pop" and rt and rt.startswith("List[") and rt.endswith("]"):
@@ -10525,7 +11854,9 @@ class MojoASTTranspiler:
         bounded_guard: Optional[Tuple[str, List[str], List[str], Set[Tuple[int, int]], Set[Tuple[int, int]], int]] = None,
         bounded_inbounds: Optional[Set[Tuple[str, int, int]]] = None,
         bounded_exact_slices: Optional[Set[Tuple[int, int]]] = None,
+        _fn_cache: Optional[Dict[Any, Any]] = None,
     ) -> Tuple[List[str], str]:
+        _fc: Dict[Any, Any] = _fn_cache if _fn_cache is not None else {}
         self.scopes = [set()]
         self._popped_out_of_scope_vars = set()
         self.var_types.clear()
@@ -10562,7 +11893,7 @@ class MojoASTTranspiler:
             _ubs_ck = ("utf8_bs", id(func_def), func_def.name, getattr(func_def, "lineno", 0), getattr(func_def, "col_offset", 0))
             if _ubs_ck not in self._fn_analysis_cache:
                 self._fn_analysis_cache[_ubs_ck] = _opt_analysis.analyze_utf8_byte_stream(
-                    func_def, self.bytespan_helpers, parse_type_annotation
+                    func_def, self.bytespan_helpers, _parse_param_type_annotation
                 )
             return self._fn_analysis_cache[_ubs_ck]
 
@@ -10582,24 +11913,27 @@ class MojoASTTranspiler:
         self.len_licm_map = {}
         self.red_licm_map = {}
         self.strq_licm_map = {}
+        self.utf8_cur_vars = set()
         self.strp_licm_map = {}
         self.dict_licm_map = {}
         self.count_hist_map = {}
+        self.index_map_hoist = {}
+        self.ro_pyds_snap_hoist = {}
         self.hoisted_membership_sets = {}
         _arg_names_set = {nm for nm, _, _, _ in args}
-        _imm_ck = ("imm_seq", id(func_def), func_def.name, getattr(func_def, "lineno", 0), getattr(func_def, "col_offset", 0), tuple(sorted(_arg_names_set)))
-        if _imm_ck not in self._fn_analysis_cache:
-            self._fn_analysis_cache[_imm_ck] = _opt_analysis.collect_immutable_nonaliased_seq_vars(func_def, _arg_names_set)
-        self.immutable_seq_vars = set(self._fn_analysis_cache[_imm_ck][0])
+        _imm_ck = ("imm_seq", tuple(sorted(_arg_names_set)))
+        if _imm_ck not in _fc:
+            _fc[_imm_ck] = _opt_analysis.collect_immutable_nonaliased_seq_vars(func_def, _arg_names_set)
+        self.immutable_seq_vars = set(_fc[_imm_ck][0])
 
         if ptr_coll_names or slice_list_spec is not None or bytespan_param is not None:
             self.byte_builder_var = None
             self.byte_stream_plan = None
         else:
-            _bb_ck = ("byte_builder", id(func_def), func_def.name, getattr(func_def, "lineno", 0), getattr(func_def, "col_offset", 0))
-            if _bb_ck not in self._fn_analysis_cache:
-                self._fn_analysis_cache[_bb_ck] = _opt_analysis.analyze_byte_builder_var(func_def, parse_type_annotation)
-            self.byte_builder_var = self._fn_analysis_cache[_bb_ck]
+            _bb_ck = ("byte_builder",)
+            if _bb_ck not in _fc:
+                _fc[_bb_ck] = _opt_analysis.analyze_byte_builder_var(func_def, _parse_param_type_annotation)
+            self.byte_builder_var = _fc[_bb_ck]
             self.byte_stream_plan = _bs_pre if _bs_pre is not None else _get_utf8_bs()
         self.byte_stream_vars = set()
         self.byte_ord_vars = set()
@@ -10614,7 +11948,7 @@ class MojoASTTranspiler:
 
         if not ptr_coll_names and bytespan_param is None:
             self.reusable_loop_lists_map, _ = _opt_analysis.analyze_reusable_loop_lists(
-                func_def, parse_type_annotation, _borrowed_list_is_read_only, self.return_origins, self.func_map
+                func_def, _parse_param_type_annotation, _borrowed_list_is_read_only, self.return_origins, self.func_map
             )
         else:
             self.reusable_loop_lists_map = {}
@@ -10689,34 +12023,36 @@ class MojoASTTranspiler:
             self.pystr_unmutated_locals = {
                 _tn for _tn in self.pystr_local_vars if _pystr_assign_counts.get(_tn, 0) == 1
             }
-        _stl_ck = ("static_tuple_lists", id(func_def), func_def.name, len(func_def.body))
-        if _stl_ck not in self._fn_analysis_cache:
-            self._fn_analysis_cache[_stl_ck] = (func_def, _opt_analysis.collect_static_tuple_lists(func_def))
-        self.static_tuple_lists = self._fn_analysis_cache[_stl_ck][1]
+        _stl_ck = ("static_tuple_lists",)
+        if _stl_ck not in _fc:
+            _fc[_stl_ck] = _opt_analysis.collect_static_tuple_lists(func_def)
+        self.static_tuple_lists = _fc[_stl_ck]
         self.static_tuple_lens = {k: v[1] for k, v in self.static_tuple_lists.items()}
         self.compact_u8_static_tuples = {}
         self.guarded_ascii_digits = set()
         self.param_names = {name for name, _, _, _ in args}
-        raw_fixed_stacks = _opt_analysis.collect_fixed_stack_lists(func_def, self.param_names)
+        _fsl_ck = ("fixed_stack_lists", tuple(sorted(self.param_names)))
+        if _fsl_ck not in _fc:
+            _fc[_fsl_ck] = _opt_analysis.collect_fixed_stack_lists(func_def, self.param_names)
+        raw_fixed_stacks = _fc[_fsl_ck]
         self.fixed_stack_lists = {
             k: v for k, v in raw_fixed_stacks.items()
             if k not in self.static_tuple_lists and k not in self.reused_list_vars and k not in self.stack_reused_lists
         }
-        _fn_loc_k = (func_def.name, getattr(func_def, "lineno", 0), getattr(func_def, "col_offset", 0))
         _stl_k = tuple(sorted((k, v[1]) for k, v in self.static_tuple_lists.items()))
-        _ii_ck = ("int_intervals", _fn_loc_k, tuple(args), _stl_k)
-        if _ii_ck not in self._fn_analysis_cache:
-            self._fn_analysis_cache[_ii_ck] = _opt_analysis.analyze_int_intervals(
+        _ii_ck = ("int_intervals", tuple(args), _stl_k)
+        if _ii_ck not in _fc:
+            _fc[_ii_ck] = _opt_analysis.analyze_int_intervals(
                 func_def, args, self.static_tuple_lists
             )
-        _piv, _iiv = self._fn_analysis_cache[_ii_ck]
+        _piv, _iiv = _fc[_ii_ck]
         self.pure_int_vars, self.int_intervals = set(_piv), dict(_iiv)
-        _bc_ck = ("bounds_ctx", _fn_loc_k, tuple(args), tuple(sorted(self.active_ptr_lens.items())), _stl_k, tuple(sorted(self.pure_int_vars)))
-        if _bc_ck not in self._fn_analysis_cache:
-            self._fn_analysis_cache[_bc_ck] = _opt_analysis.analyze_bounds_context(
+        _bc_ck = ("bounds_ctx", tuple(args), tuple(sorted(self.active_ptr_lens.items())), _stl_k, tuple(sorted(self.pure_int_vars)))
+        if _bc_ck not in _fc:
+            _fc[_bc_ck] = _opt_analysis.analyze_bounds_context(
                 func_def, args, self.active_ptr_lens, self.static_tuple_lists, self.pure_int_vars, self.int_intervals
             )
-        _bc_ro, _bc_slv, _bc_fsl, _bc_eqg, _bc_pls = self._fn_analysis_cache[_bc_ck]
+        _bc_ro, _bc_slv, _bc_fsl, _bc_eqg, _bc_pls = _fc[_bc_ck]
         self.ro_seqs = set(_bc_ro)
         self.seq_len_vars = {k: set(v) for k, v in _bc_slv.items()}
         self.fixed_seq_lens = dict(_bc_fsl)
@@ -10966,9 +12302,12 @@ class MojoASTTranspiler:
                 self.len_licm_map = {}
                 self.red_licm_map = {}
                 self.strq_licm_map = {}
+                self.utf8_cur_vars = set()
                 self.strp_licm_map = {}
                 self.dict_licm_map = {}
                 self.count_hist_map = {}
+                self.index_map_hoist = {}
+                self.ro_pyds_snap_hoist = {}
                 self.hoisted_membership_sets = {}
                 self.dp_stack_size = stack_sz
                 self.dp_ascii_ptrs = {p: f"_dp_aptr_{p}_{stack_sz}" for p in dp_ascii_params} if use_ascii else {}
@@ -11212,6 +12551,35 @@ class MojoASTTranspiler:
                 self.bounded_nonneg_slices = b_nonneg_slices
             self.bounded_inbounds_slices = bounded_inbounds or set()
             self.bounded_exact_slices = bounded_exact_slices or set()
+            _uc_params = [
+                _pn for _pn, _, _, _ in args
+                if self.var_types.get(_pn) in ("String", "_PyStr", "_StrView")
+                and _pn not in reassigned_vars
+            ]
+            if _uc_params:
+                _uc_set = set(_uc_params)
+                _uc_mut: Set[str] = set()
+                _uc_hits: Dict[str, int] = {}
+                _uc_need: Set[str] = set()
+                for _nd in _opt_analysis.fast_walk(ast.Module(body=func_def.body, type_ignores=[])):
+                    if isinstance(_nd, ast.Name) and _nd.id in _uc_set and isinstance(_nd.ctx, (ast.Store, ast.Del)):
+                        _uc_mut.add(_nd.id)
+                    elif (
+                        isinstance(_nd, ast.Call)
+                        and isinstance(_nd.func, ast.Attribute)
+                        and _nd.func.attr in ("find", "rfind")
+                        and isinstance(_nd.func.value, ast.Name)
+                        and _nd.func.value.id in _uc_set
+                    ):
+                        _rv = _nd.func.value.id
+                        _uc_hits[_rv] = _uc_hits.get(_rv, 0) + 1
+                        if len(_nd.args) >= 2:
+                            _uc_need.add(_rv)
+                for _rv in sorted(_uc_hits):
+                    if _rv not in _uc_mut and (_uc_hits[_rv] >= 2 or _rv in _uc_need):
+                        self.utf8_cur_vars.add(_rv)
+                        body_lines.append(f"    var _utf8_cur_cp_{_rv}: Int = -1")
+                        body_lines.append(f"    var _utf8_cur_b_{_rv}: Int = -1")
             try:
                 body_lines.extend(self._emit_stmt_block(func_def.body))
             finally:
@@ -11238,14 +12606,24 @@ class MojoASTTranspiler:
         self._in_restricted_fn = func_def.name in self.restricted_funcs
         # 1. Validate argument types and reserved Mojo identifiers
         args = []
+        ro_pyds_params: Dict[str, str] = {}
         for arg in func_def.args.args:
             arg_name = arg.arg
             if arg_name in MOJO_PARAM_KEYWORDS:
                 raise ASTTranspileError(f"Parameter name '{arg_name}' conflicts with a Mojo reserved keyword")
             if not arg.annotation:
                 raise ASTTranspileError(f"Argument '{arg_name}' must have explicit type annotation (e.g. int, float, list[float])")
-            py_type, mojo_type, elem_type = parse_type_annotation(arg.annotation)
+            _ro_ds = parse_ro_dict_set_param(arg.annotation)
+            if _ro_ds is not None:
+                py_type, mojo_type, elem_type = _ro_ds
+                ro_pyds_params[arg_name] = mojo_type
+            else:
+                py_type, mojo_type, elem_type = parse_type_annotation(arg.annotation)
             args.append((arg_name, py_type, mojo_type, elem_type))
+        if ro_pyds_params:
+            if is_helper or func_def.name in self.called_funcs:
+                raise ASTTranspileError("Read-only dict/set parameters are supported only on entry @hotloop functions")
+            _validate_ro_pyds_usage(func_def, ro_pyds_params)
         fn_nodes = _opt_analysis.fast_walk(func_def)
         _sub_names: Set[str] = set()
         for n in fn_nodes:
@@ -11273,10 +12651,9 @@ class MojoASTTranspiler:
         reassigned_vars = _collect_reassigned_vars(func_def)
 
         # 3. Transpile standard native implementation (with bounded-int fast path if proven)
-        _stl_ck = ("static_tuple_lists", id(func_def), func_def.name, len(func_def.body))
-        if _stl_ck not in self._fn_analysis_cache:
-            self._fn_analysis_cache[_stl_ck] = (func_def, _opt_analysis.collect_static_tuple_lists(func_def))
-        fn_st_lists = self._fn_analysis_cache[_stl_ck][1]
+        _fn_cache: Dict[Any, Any] = {}
+        fn_st_lists = _opt_analysis.collect_static_tuple_lists(func_def)
+        _fn_cache[("static_tuple_lists",)] = fn_st_lists
         fn_exact_slices: Set[Tuple[int, int]] = set()
         fn_param_limit: List[int] = []
         bounded_info = _opt_analysis.prove_bounded_int_ops(
@@ -11320,7 +12697,7 @@ class MojoASTTranspiler:
                 slow_fn_name = f"_native_{func_def.name}_slow"
                 self._in_slow_clone = True
                 try:
-                    slow_args, slow_body = self._transpile_body(_clone_ast(func_def), args, subscripted_args, reassigned_vars)
+                    slow_args, slow_body = self._transpile_body(_clone_ast(func_def), args, subscripted_args, reassigned_vars, _fn_cache=_fn_cache)
                 finally:
                     self._in_slow_clone = False
                 native_args, body_code = self._transpile_body(
@@ -11330,6 +12707,7 @@ class MojoASTTranspiler:
                     reassigned_vars,
                     bounded_guard=(slow_fn_name, b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices, b_param_limit),
                     bounded_exact_slices=fn_exact_slices,
+                    _fn_cache=_fn_cache,
                 )
                 _slow_ret_t = "PyObjectPtr" if ((plan_pre is not None and plan_pre.slice_list_str is not None) or use_direct_pystr_native) else ret_mojo_type
                 slow_native_code = f"""@no_inline
@@ -11338,7 +12716,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
 
 """
             else:
-                native_args, body_code = self._transpile_body(_clone_ast(func_def), args, subscripted_args, reassigned_vars)
+                native_args, body_code = self._transpile_body(_clone_ast(func_def), args, subscripted_args, reassigned_vars, _fn_cache=_fn_cache)
         finally:
             self.direct_pystr_ret = False
             self.direct_ascii_fn_param = False
@@ -11353,14 +12731,14 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
         returns_coll = plan is not None and bool(plan.returned & coll_indices)
         safe_coll_set = {nm for nm, _, _, _, _ in safe_coll_args}
         has_loop_for_ptr = (
-            any(isinstance(n, (ast.For, ast.While, ast.comprehension)) for n in _opt_analysis.fast_walk(func_def))
+            any(isinstance(n, (ast.For, ast.While, ast.comprehension)) for n in fn_nodes)
             or any(
                 isinstance(n, ast.Call)
                 and isinstance(n.func, ast.Name)
                 and n.func.id in ("sum", "any", "all")
                 and not n.keywords
                 and any(isinstance(a, ast.Name) and a.id in safe_coll_set for a in n.args)
-                for n in _opt_analysis.fast_walk(func_def)
+                for n in fn_nodes
             )
         )
         ptr_buf_only = bool(
@@ -11421,6 +12799,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                     safe_ptr_names,
                     bounded_guard=ptr_b_guard,
                     bounded_inbounds=ptr_ib_arg,
+                    _fn_cache=_fn_cache,
                 )
             finally:
                 self.origin_plan = None
@@ -11469,7 +12848,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                 "_str_", "String", "_PyStr", "_ByteBuf", ".get_cp(", ".get_ord(",
                 ".slice_step(", ".to_pyobject_ptr(", "_unqualified_math", "PythonObject", "_hl_mat",
                 "_py_ptr_contains_float", "_py_list_contains_float", "_py_sptr_contains_float",
-                "_py_ptr_index_", "_py_sptr_index_", "_py_list_index_", "_py_dict_",
+                "_py_ptr_index_", "_py_sptr_index_", "_py_list_index_", "_py_fidx_index_", "_pyds_", "_py_dict_",
                 "_py_cps_rindex", "_utf8_index_raw", "_utf8_rindex_raw",
             )
             _no_raise_markers = not any(m in ptr_body_code for m in _RAISE_MARKERS)
@@ -11497,6 +12876,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                     ptr_coll_strides=safe_ptr_strides,
                     bounded_guard=ptr_b_guard,
                     bounded_inbounds=ptr_ib_arg,
+                    _fn_cache=_fn_cache,
                 )
             finally:
                 self.origin_plan = None
@@ -11519,6 +12899,132 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                 self.nonraising_ptr_funcs.add(f"_sptr_{func_def.name}")
             ptr_native_code += f"""\n\ndef _sptr_{func_def.name}({", ".join(sptr_args_def)}){_sptr_raises_kw} -> Tuple[{ret_mojo_type}, Int, Int, Bool]:
 {sptr_body_code}"""
+
+        # Phase E (Alpha.57): automatic bounded NumPy float64/int64 runtime dual specialization
+        dual_np_i64_ok = False
+        i64_ret_mojo_type = ""
+        i64_may_return_np = False
+        ptri_uses_vmath = False
+        sptri_uses_vmath = False
+        bare_nd_safe = (
+            [
+                (name, py_type, mojo_type, elem_type, idx)
+                for (name, py_type, mojo_type, elem_type, idx) in safe_coll_args
+                if _is_bare_ndarray_annotation(func_def.args.args[idx].annotation)
+            ]
+            if can_use_ptr
+            else []
+        )
+        can_dual_np_i64 = bool(
+            can_use_ptr
+            and not is_helper
+            and not returns_coll
+            and not ptr_buf_only
+            and not np_ptr_unsafe
+            and bare_nd_safe
+            and len(bare_nd_safe) <= 4
+            and len(bare_nd_safe) == len(safe_coll_args)
+            and all(et == "float" for _, _, _, et, _ in bare_nd_safe)
+        )
+        if can_dual_np_i64:
+            bare_nd_names = {nm for nm, *_ in bare_nd_safe}
+            _cand_i64_ret = _infer_i64_dual_ret_type(func_def, bare_nd_names, ret_mojo_type)
+            if _cand_i64_ret is not None:
+                _i64_args = [
+                    (nm, "list[int]", "List[Int]", "int") if nm in bare_nd_names else (nm, pt, mt, et)
+                    for (nm, pt, mt, et) in args
+                ]
+                _saved_rmt, _saved_ret = self.ret_mojo_type, self.ret_elem_type
+                _saved_op = self.origin_plan
+                _saved_pbsm = self.ptr_buffer_safe_mode
+                _saved_vm1, _saved_vm2 = self._ptr_uses_vmath, self._sptr_uses_vmath
+                _saved_may_np = self._ptr_may_return_np
+                _saved_np_ret_exprs = list(self._ptr_ret_np_exprs)
+                _i64_fn_cache: Dict[Any, Any] = {}
+                try:
+                    _i64_use_origin = plan is not None and bool(plan.scalar and plan.returned)
+                    self.ret_mojo_type = _cand_i64_ret
+                    self.ret_elem_type = None
+                    self.origin_plan = plan if _i64_use_origin else None
+                    self.ptr_buffer_safe_mode = False
+                    _i64_inbounds: Set[Tuple[str, int, int]] = set()
+                    _i64_b_info = _opt_analysis.prove_bounded_int_ops(
+                        func_def,
+                        _i64_args,
+                        fn_st_lists,
+                        list_elem_bounds=ptr_l_bounds,
+                        out_inbounds_slices=_i64_inbounds,
+                        allow_zero_int_params=True,
+                    )
+                    _i64_b_guard = None
+                    _i64_ib_arg: Optional[Set[Tuple[str, int, int]]] = None
+                    if _i64_b_info is not None and not _i64_b_info[0] and not _i64_b_info[1]:
+                        _i64_b_guard = ("", [], [], _i64_b_info[2], _i64_b_info[3], 1 << 40)
+                        _i64_ib_arg = _i64_inbounds
+                    self._ptr_uses_vmath = False
+                    self._ptr_ret_np_exprs = []
+                    _ptri_args_def, _ptri_body = self._transpile_body(
+                        _clone_ast(func_def),
+                        _i64_args,
+                        subscripted_args,
+                        reassigned_vars,
+                        safe_ptr_names,
+                        bounded_guard=_i64_b_guard,
+                        bounded_inbounds=_i64_ib_arg,
+                        _fn_cache=_i64_fn_cache,
+                    )
+                    _i64_may_1 = _compute_ptr_may_np(_ptri_body, self._ptr_ret_np_exprs)
+                    ptri_uses_vmath = self._ptr_uses_vmath
+                    if ptri_uses_vmath:
+                        _ptri_args_def.append("_hl_vmath_ptr: Int = 0")
+                    self._ptr_uses_vmath = False
+                    self._ptr_ret_np_exprs = []
+                    _sptri_args_def, _sptri_body = self._transpile_body(
+                        _clone_ast(func_def),
+                        _i64_args,
+                        subscripted_args,
+                        reassigned_vars,
+                        safe_ptr_names,
+                        ptr_coll_strides=safe_ptr_strides,
+                        bounded_guard=_i64_b_guard,
+                        bounded_inbounds=_i64_ib_arg,
+                        _fn_cache=_i64_fn_cache,
+                    )
+                    _i64_may_2 = _compute_ptr_may_np(_sptri_body, self._ptr_ret_np_exprs)
+                    sptri_uses_vmath = self._ptr_uses_vmath
+                    if sptri_uses_vmath:
+                        _sptri_args_def.append("_hl_vmath_ptr: Int = 0")
+                    # Reject if any unexpected helper mismatch or String/PythonObject leaked
+                    _ptri_nr_m = not any(m in _ptri_body for m in _RAISE_MARKERS)
+                    _ptri_called = re.findall(r"\b(_(?:ptr|sptr|ptri|sptri|native)_[A-Za-z0-9_]+)\s*\(", _ptri_body)
+                    _ptri_raises_kw = "" if (_ptri_nr_m and all(cm in self.nonraising_ptr_funcs for cm in _ptri_called)) else " raises"
+                    if _ptri_raises_kw == "":
+                        self.nonraising_ptr_funcs.add(f"_ptri_{func_def.name}")
+                    _sptri_nr_m = not any(m in _sptri_body for m in _RAISE_MARKERS)
+                    _sptri_called = re.findall(r"\b(_(?:ptr|sptr|ptri|sptri|native)_[A-Za-z0-9_]+)\s*\(", _sptri_body)
+                    _sptri_raises_kw = "" if (_sptri_nr_m and all(cm in self.nonraising_ptr_funcs for cm in _sptri_called)) else " raises"
+                    if _sptri_raises_kw == "":
+                        self.nonraising_ptr_funcs.add(f"_sptri_{func_def.name}")
+                    ptr_native_code += f"""\n\n# hotloop:dual_np_f64_i64\ndef _ptri_{func_def.name}({", ".join(_ptri_args_def)}){_ptri_raises_kw} -> Tuple[{_cand_i64_ret}, Int, Int, Bool]:
+{_ptri_body}\n\ndef _sptri_{func_def.name}({", ".join(_sptri_args_def)}){_sptri_raises_kw} -> Tuple[{_cand_i64_ret}, Int, Int, Bool]:
+{_sptri_body}"""
+                    i64_ret_mojo_type = _cand_i64_ret
+                    i64_may_return_np = _i64_may_1 or _i64_may_2
+                    dual_np_i64_ok = True
+                except ASTTranspileError:
+                    dual_np_i64_ok = False
+                finally:
+                    self.ret_mojo_type = _saved_rmt
+                    self.ret_elem_type = _saved_ret
+                    self.origin_plan = _saved_op
+                    self.ptr_buffer_safe_mode = _saved_pbsm
+                    self.ptr_np_tracking = False
+                    self.ptr_np_prefix = ""
+                    self.ptr_np_vars = set()
+                    self._ptr_uses_vmath = _saved_vm1
+                    self._sptr_uses_vmath = _saved_vm2
+                    self._ptr_may_return_np = _saved_may_np
+                    self._ptr_ret_np_exprs = _saved_np_ret_exprs
 
         context_name = self.return_origins[func_def.name].prefix + "_context"
         wrapper_args_def = ", ".join([f"{context_name}: PythonObject", *[f"arg{i}: PythonObject" for i in range(len(args))]])
@@ -11573,6 +13079,17 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                     return f"{indent}var {name} = _capi_check_float{sfx}({arg_ref}, {tp_pfx}float_tp)"
                 elif py_type == "bool":
                     return f"{indent}var {name} = _capi_check_bool{sfx}({arg_ref}, {tp_pfx}bool_tp, {tp_pfx}true_ptr)"
+                elif mojo_type in _RO_PYDS_MOJO_TYPES:
+                    _tbl_ref = "_fc_tp_pyds_tbl" if ptr_mode else "_pyds_tbl"
+                    _ck_map = {
+                        "_RoDictII": "_capi_check_ro_dict_ptr_ii",
+                        "_RoDictSI": "_capi_check_ro_dict_ptr_si",
+                        "_RoDictIF": "_capi_check_ro_dict_ptr_if",
+                        "_RoSetI": "_capi_check_ro_set_ptr_i",
+                        "_RoSetS": "_capi_check_ro_set_ptr_s",
+                    }
+                    _arg_p = arg_ref if ptr_mode else f"{arg_ref}._obj_ptr"
+                    return f"{indent}var {name} = {_ck_map[mojo_type]}({_arg_p}, {_tbl_ref})"
                 elif py_type == "str":
                     if allow_ptr_str and name in fn_unicode_ptr_names:
                         fn_n = "_capi_check_str_ptr_raw" if ptr_mode else "_capi_check_str_ptr"
@@ -11625,6 +13142,16 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                 legacy_convs.append('        raise Error("HOTLOOP_SURROGATE_ERROR: input contains lone surrogate codepoints")')
                 legacy_convs.append(f'    var _leg_svcp_{name} = external_call["PyUnicode_GetLength", Int](_input{i}._obj_ptr)')
                 legacy_convs.append(f"    var {name} = _StrView(_leg_svcptr_{name}.unsafe_value(), _leg_svsz_{name}, _leg_svcp_{name})")
+            elif mojo_type in _RO_PYDS_MOJO_TYPES:
+                _lck_map = {
+                    "_RoDictII": "_capi_check_ro_dict_ptr_ii",
+                    "_RoDictSI": "_capi_check_ro_dict_ptr_si",
+                    "_RoDictIF": "_capi_check_ro_dict_ptr_if",
+                    "_RoSetI": "_capi_check_ro_set_ptr_i",
+                    "_RoSetS": "_capi_check_ro_set_ptr_s",
+                }
+                legacy_convs.append(f"    var _leg_tbl_{name} = _capi_get_pyds_tbl()")
+                legacy_convs.append(f"    var {name} = {_lck_map[mojo_type]}(_input{i}._obj_ptr, _leg_tbl_{name})")
             elif py_type == "str" and (i in fn_pystr_params or name in subscripted_args):
                 legacy_convs.append(f"    var {name} = _PyStr(String(py=_input{i}))")
             else:
@@ -11674,7 +13201,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                     b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices = bounded_info
                     tagged_slow_name = f"{tagged_name}_slow"
                     ts_args, ts_body = self._transpile_body(
-                        _clone_ast(func_def), args, subscripted_args, reassigned_vars)
+                        _clone_ast(func_def), args, subscripted_args, reassigned_vars, _fn_cache=_fn_cache)
                     tagged_args, tagged_body = self._transpile_body(
                         _clone_ast(func_def),
                         args,
@@ -11682,6 +13209,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                         reassigned_vars,
                         bounded_guard=(tagged_slow_name, b_int_params, b_seq_params, b_safe_ops, b_nonneg_slices, b_param_limit),
                         bounded_exact_slices=fn_exact_slices,
+                        _fn_cache=_fn_cache,
                     )
                     _ts_ret_t = "PyObjectPtr" if use_direct_pyobj else ret_mojo_type
                     tagged_slow_code = f"""
@@ -11691,7 +13219,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
 {ts_body}"""
                 else:
                     tagged_args, tagged_body = self._transpile_body(
-                        _clone_ast(func_def), args, subscripted_args, reassigned_vars)
+                        _clone_ast(func_def), args, subscripted_args, reassigned_vars, _fn_cache=_fn_cache)
             finally:
                 self.direct_pyobj_builder = False
                 self.direct_ascii_fn_param = False
@@ -11824,6 +13352,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             "        var _fc_tp_ndarray_tp = types_ptr[unsafe_offset=7]",
             "        var _fc_tp_true_ptr = types_ptr[unsafe_offset=8]",
             "        var _fc_tp_acq_fn = types_ptr[unsafe_offset=16]",
+            "        var _fc_tp_pyds_tbl = types_ptr[unsafe_offset=18]",
         ]
 
         def _prune_fc_tp(decls: List[str], *chunks: str) -> str:
@@ -12170,10 +13699,151 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                 _py_mixed_branch = f"            elif {mixed_ptr_cond}:\n" + "\n".join(_py_mx_lines) + "\n"
                 _fc_mixed_branch = f"            elif {mixed_ptr_cond}:\n" + "\n".join(_fc_mx_lines) + "\n"
 
+            _py_dual_i64_branch = ""
+            _fc_dual_i64_branch = ""
+            _fc_dual_i64_body_str = ""
+            if dual_np_i64_ok:
+                all_i64_cand = " and ".join(incompat_conds)
+                fc_all_i64_cand = " and ".join(fc_incompat_conds)
+                i64_acq_lines = [
+                    f"                _plen_{nm} = _capi_try_acquire_buffer(arg{idx}, False, _htp, _pb_{nm}, _pnp_{nm}, _pstride_{nm}, {ws_flag})"
+                    for nm, _, _, _, idx in safe_coll_args
+                ]
+                fc_i64_acq_lines = [
+                    f"                _plen_{nm} = _capi_try_acquire_buffer_ptr(args_ptr[unsafe_offset={idx}], False, _fc_tp_list_tp, _fc_tp_ndarray_tp, _fc_tp_array_tp, _fc_tp_mv_tp, _pb_{nm}, _pnp_{nm}, _pstride_{nm}, {ws_flag}, _fc_tp_acq_fn, buf_mod)"
+                    for nm, _, _, _, idx in safe_coll_args
+                ]
+                i64_prep_lines: List[str] = []
+                fc_i64_prep_lines: List[str] = []
+                ptri_cargs: List[str] = []
+                sptri_cargs: List[str] = []
+                for j, (nm, pt, mt, et) in enumerate(args):
+                    if nm in safe_ptr_names:
+                        i64_prep_lines.extend([
+                            f"                    var _dumi_{nm}: Int = 0",
+                            f"                    var _ptri_{nm}: UnsafePointer[Int, ImmUntrackedOrigin] = Pointer(to=_dumi_{nm}).unsafe_bitcast[UnsafePointer[Int, ImmUntrackedOrigin]]()[] if _plen_{nm} == 0 else Pointer(to=_pb_{nm}.buf).unsafe_bitcast[UnsafePointer[Int, ImmUntrackedOrigin]]()[]",
+                        ])
+                        fc_i64_prep_lines.extend([
+                            f"                    var _dumi_{nm}: Int = 0",
+                            f"                    var _ptri_{nm}: UnsafePointer[Int, ImmUntrackedOrigin] = Pointer(to=_dumi_{nm}).unsafe_bitcast[UnsafePointer[Int, ImmUntrackedOrigin]]()[] if _plen_{nm} == 0 else Pointer(to=_pb_{nm}.buf).unsafe_bitcast[UnsafePointer[Int, ImmUntrackedOrigin]]()[]",
+                        ])
+                        ptri_cargs.extend([f"_ptri_{nm}", f"_plen_{nm}", f"_pnp_{nm}"])
+                        sptri_cargs.extend([f"_ptri_{nm}", f"_plen_{nm}", f"_pstride_{nm}", f"_pnp_{nm}"])
+                    else:
+                        i64_prep_lines.append(_build_capi_unbox_stmt(j, f"_pi_{nm}", pt, mt, et, "                    ", allow_ptr_str=False))
+                        fc_i64_prep_lines.append(_build_capi_unbox_stmt(j, f"_pi_{nm}", pt, mt, et, "                    ", ptr_mode=True, allow_ptr_str=False))
+                        ptri_cargs.append(f"_pi_{nm}")
+                        sptri_cargs.append(f"_pi_{nm}")
+                fc_ptri_cargs = [*ptri_cargs, "types_ptr[unsafe_offset=14]"] if ptri_uses_vmath else ptri_cargs
+                fc_sptri_cargs = [*sptri_cargs, "types_ptr[unsafe_offset=14]"] if sptri_uses_vmath else sptri_cargs
+                _i64_use_origin_w = plan is not None and bool(plan.scalar and plan.returned)
+                _i64_has_canonical = (
+                    _i64_use_origin_w
+                    and plan is not None
+                    and any(t <= -2 and t != _return_origin.UNKNOWN for t in plan.returned)
+                )
+                _py_i64_orig_lines: List[str] = []
+                _fc_i64_orig_lines: List[str] = []
+                if _i64_has_canonical:
+                    _py_i64_orig_lines.extend([
+                        "                    if _ptri_res[1] == -2:",
+                        f"                        return {context_name}[_ptri_res[2]]",
+                    ])
+                    _fc_i64_orig_lines.extend([
+                        "                    if _ptri_res[1] == -2:",
+                        "                        var _cp = pool_ptr[unsafe_offset=_ptri_res[2]]",
+                        '                        _capi_incref(_cp)',
+                        "                        return _cp",
+                    ])
+                for j, (_, _, _, element) in enumerate(args):
+                    if element is None and _i64_use_origin_w and plan is not None and (j in plan.returned or _return_origin.UNKNOWN in plan.returned):
+                        _py_i64_orig_lines.extend([
+                            f"                    if _ptri_res[1] == {j}:",
+                            f"                        return arg{j}",
+                        ])
+                        _fc_i64_orig_lines.extend([
+                            f"                    if _ptri_res[1] == {j}:",
+                            f"                        var _ap = args_ptr[unsafe_offset={j}]",
+                            '                        _capi_incref(_ap)',
+                            "                        return _ap",
+                        ])
+                if i64_may_return_np:
+                    py_i64_ret = [
+                        *_py_i64_orig_lines,
+                        "                    if _ptri_res[3]:",
+                        '                        var _buf_mod = Python.import_module("hotloop._buffer")',
+                        f'                        return _buf_mod.box_numpy_scalar("{i64_ret_mojo_type}", PythonObject(_ptri_res[0]))',
+                        "                    return PythonObject(_ptri_res[0])",
+                    ]
+                else:
+                    py_i64_ret = [*_py_i64_orig_lines, "                    return PythonObject(_ptri_res[0])"]
+                _saved_box_rmt = self.ret_mojo_type
+                self.ret_mojo_type = i64_ret_mojo_type
+                try:
+                    if not i64_may_return_np:
+                        fc_i64_ret = [*_fc_i64_orig_lines, self._box_return_ptr_block("_ptri_res[0]", "                    ")]
+                    else:
+                        if i64_ret_mojo_type == "Float64":
+                            i_kind_lit, i_bits_ln = 0, "                            var _ibx_bits = Pointer(to=_ibx_v).unsafe_bitcast[Int]()[]"
+                        elif i64_ret_mojo_type == "Int":
+                            i_kind_lit, i_bits_ln = 1, "                            var _ibx_bits = _ibx_v"
+                        else:
+                            i_kind_lit, i_bits_ln = 2, "                            var _ibx_bits = 1 if _ibx_v else 0"
+                        fc_i64_ret = [
+                            *_fc_i64_orig_lines,
+                            "                    if _ptri_res[3]:",
+                            "                        var _ibox_addr = types_ptr[unsafe_offset=13]",
+                            "                        if _ibox_addr != 0:",
+                            "                            var _ibx_v = _ptri_res[0]",
+                            i_bits_ln,
+                            '                            var _ibox_fn = Pointer(to=_ibox_addr).unsafe_bitcast[def(Int, Int) thin abi("C") -> PyObjectPtr]()[]',
+                            f"                            var _ibxp = _ibox_fn({i_kind_lit}, _ibx_bits)",
+                            "                            if not _ibxp:",
+                            '                                external_call["PyErr_Clear", NoneType]()',
+                            '                                raise Error("HOTLOOP_PYTHON_SEMANTICS: NumPy scalar boxing failed")',
+                            "                            return _ibxp",
+                            '                        var _buf_mod = Python.import_module("hotloop._buffer")',
+                            f'                        var _ibx = _buf_mod.box_numpy_scalar("{i64_ret_mojo_type}", PythonObject(_ptri_res[0]))',
+                            "                        var _ibxp = _ibx._obj_ptr",
+                            '                        _capi_incref(_ibxp)',
+                            "                        _ = _ibx^",
+                            "                        return _ibxp",
+                            self._box_return_ptr_block("_ptri_res[0]", "                    "),
+                        ]
+                finally:
+                    self.ret_mojo_type = _saved_box_rmt
+                _py_dual_i64_branch = (
+                    f"            elif {all_i64_cand}:\n"
+                    + "\n".join(i64_acq_lines) + "\n"
+                    + f"                if {ptr_cond}:\n"
+                    + "\n".join(i64_prep_lines) + "\n"
+                    + f"                    var _ptri_res: Tuple[{i64_ret_mojo_type}, Int, Int, Bool]\n"
+                    + f"                    if {all_unit_stride}:\n"
+                    + f"                        _ptri_res = _ptri_{func_def.name}({', '.join(ptri_cargs)})\n"
+                    + "                    else:\n"
+                    + f"                        _ptri_res = _sptri_{func_def.name}({', '.join(sptri_cargs)})\n"
+                    + "\n".join(py_i64_ret) + "\n"
+                    + '                raise Error("HOTLOOP_INCOMPATIBLE_LAYOUT: incompatible buffer or mixed layout")\n'
+                )
+                _fc_dual_i64_branch = (
+                    f"            elif {fc_all_i64_cand}:\n"
+                    + "\n".join(fc_i64_acq_lines) + "\n"
+                    + f"                if {ptr_cond}:\n"
+                    + "\n".join(fc_i64_prep_lines) + "\n"
+                    + f"                    var _ptri_res: Tuple[{i64_ret_mojo_type}, Int, Int, Bool]\n"
+                    + f"                    if {all_unit_stride}:\n"
+                    + f"                        _ptri_res = _ptri_{func_def.name}({', '.join(fc_ptri_cargs)})\n"
+                    + "                    else:\n"
+                    + f"                        _ptri_res = _sptri_{func_def.name}({', '.join(fc_sptri_cargs)})\n"
+                    + "\n".join(fc_i64_ret) + "\n"
+                    + '                raise Error("HOTLOOP_INCOMPATIBLE_LAYOUT: incompatible buffer or mixed layout")\n'
+                )
+                _fc_dual_i64_body_str = _fc_dual_i64_branch
+
             wrapper_code = f"""def _pywrap_{func_def.name}({wrapper_args_def}) raises -> PythonObject:
     var _htp = _extract_hotloop_types({context_name}, {self.meta_idx})
     if _htp.valid:
-{chr(10).join(lease_decl)}
+{("        var _pyds_tbl = _capi_get_pyds_tbl()" + chr(10)) if ro_pyds_params else ""}{chr(10).join(lease_decl)}
         try:
 {chr(10).join(lease_acq)}
             if {ptr_cond}:
@@ -12182,7 +13852,7 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
             elif {boxed_cond}:
 {chr(10).join(capi_boxed_convs)}
 {capi_boxed_call}
-{_py_mixed_branch}            elif {incompat_cond}:
+{_py_mixed_branch}{_py_dual_i64_branch}            elif {incompat_cond}:
                 raise Error("HOTLOOP_INCOMPATIBLE_LAYOUT: incompatible buffer or mixed layout")
             else:
                 raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
@@ -12283,7 +13953,7 @@ def _fc_mx_{func_def.name}(
             _fc_body_str = "\n".join([
                 _fc_fast_list_block,
                 *lease_decl, *fc_lease_acq, ptr_cond, *fc_ptr_prep, *fc_ptr_ret_lines,
-                _fc_boxed_branch, _fc_mixed_call_branch, fc_incompat_cond, *finally_rel,
+                _fc_boxed_branch, _fc_mixed_call_branch, _fc_dual_i64_body_str, fc_incompat_cond, *finally_rel,
             ])
             fc_code = f"""def _fc_{func_def.name}(
     pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
@@ -12301,7 +13971,7 @@ def _fc_mx_{func_def.name}(
             if {ptr_cond}:
 {chr(10).join(fc_ptr_prep)}
 {chr(10).join(fc_ptr_ret_lines)}
-{_fc_boxed_branch}{_fc_mixed_call_branch}            elif {fc_incompat_cond}:
+{_fc_boxed_branch}{_fc_mixed_call_branch}{_fc_dual_i64_branch}            elif {fc_incompat_cond}:
                 raise Error("HOTLOOP_INCOMPATIBLE_LAYOUT: incompatible buffer or mixed layout")
             else:
                 raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")
@@ -12332,7 +14002,7 @@ def _fc_mx_{func_def.name}(
                 wrapper_code = f"""def _pywrap_{func_def.name}({wrapper_args_def}) raises -> PythonObject:
     var _htp = _extract_hotloop_types({context_name}, {self.meta_idx})
     if _htp.valid:
-{chr(10).join(capi_convs)}
+{("        var _pyds_tbl = _capi_get_pyds_tbl()" + chr(10)) if ro_pyds_params else ""}{chr(10).join(capi_convs)}
 {capi_call_block}
 {chr(10).join(legacy_convs)}
 {legacy_call_block}"""
@@ -12341,7 +14011,7 @@ def _fc_mx_{func_def.name}(
                     and _is_proven_empty_str_bb_passthrough(
                         func_def,
                         args[0][0],
-                        _opt_analysis.analyze_byte_builder_var(func_def, parse_type_annotation),
+                        _opt_analysis.analyze_byte_builder_var(func_def, _parse_param_type_annotation),
                     )
                 )
                 if _has_compact_ascii_str0:
@@ -14913,6 +16583,24 @@ def _fc_mx_{func_def.name}(
         n = len(stmts)
         while i < n:
             if i + 1 < n:
+                pc_res = self._try_fuse_prod_cons_comp(stmts, i)
+                if pc_res is not None:
+                    pc_lines, pc_consumed = pc_res
+                    out.extend(pc_lines)
+                    i += pc_consumed
+                    continue
+                mr_res = self._try_fuse_multi_reductions(stmts, i)
+                if mr_res is not None:
+                    mr_lines, mr_consumed = mr_res
+                    out.extend(mr_lines)
+                    i += mr_consumed
+                    continue
+                clf_res = self._try_fuse_consecutive_loops(stmts, i)
+                if clf_res is not None:
+                    clf_lines, clf_consumed = clf_res
+                    out.extend(clf_lines)
+                    i += clf_consumed
+                    continue
                 fused = self._try_fuse_dict_setdefault_pair(stmts[i], stmts[i + 1])
                 if fused is not None:
                     out.append(fused)
@@ -15001,6 +16689,409 @@ def _fc_mx_{func_def.name}(
             out.append(self.visit_stmt(stmts[i]))
             i += 1
         return out
+
+    def _try_fuse_prod_cons_comp(
+        self, stmts: List[ast.stmt], start: int
+    ) -> Optional[Tuple[List[str], int]]:
+        """Alpha.58 Phase F1: Fuse `tmp = [<comp>]; return/assign sum|min|max|len(tmp)`
+        when `tmp` is dead after the consumer, eliminating the intermediate List allocation.
+        """
+        if start + 1 >= len(stmts) or self.dp_stack_mode or self._no_pre_stmt_depth > 0:
+            return None
+        s1, s2 = stmts[start], stmts[start + 1]
+        if isinstance(s1, ast.Assign) and len(s1.targets) == 1 and isinstance(s1.targets[0], ast.Name) and isinstance(s1.value, ast.ListComp):
+            tmp_n, comp_n = s1.targets[0].id, s1.value
+        else:
+            return None
+        # tmp must not be referenced inside the comprehension or after s2
+        if any(isinstance(nd, ast.Name) and nd.id == tmp_n for nd in _opt_analysis.fast_walk(comp_n)):
+            return None
+        if self._name_used_in_stmts(tmp_n, stmts[start + 2:]):
+            return None
+        # s2 must be `return red(tmp)` or `lhs = red(tmp)`
+        call_n = None
+        is_ret = False
+        lhs_tgt = None
+        if isinstance(s2, ast.Return) and isinstance(s2.value, ast.Call):
+            call_n, is_ret = s2.value, True
+        elif isinstance(s2, ast.Assign) and len(s2.targets) == 1 and isinstance(s2.targets[0], ast.Name) and isinstance(s2.value, ast.Call) and s2.targets[0].id != tmp_n:
+            call_n, lhs_tgt = s2.value, s2.targets[0].id
+        else:
+            return None
+        if not (
+            isinstance(call_n.func, ast.Name)
+            and call_n.func.id in ("sum", "min", "max", "len")
+            and not call_n.keywords
+            and len(call_n.args) == 1
+            and isinstance(call_n.args[0], ast.Name)
+            and call_n.args[0].id == tmp_n
+        ):
+            return None
+        red = call_n.func.id
+        # Reuse C15 purity/safety checker: only fuse when C15 can legally lower `<red>(comp)`
+        if red != "len" and not _opt_analysis.can_fuse_listcomp_consumer(comp_n, red):
+            return None
+        if red == "len" and not _opt_analysis.can_fuse_listcomp_consumer(comp_n, "sum"):
+            return None
+        ind = self.indent()
+        fused_call = ast.Call(func=ast.Name(id=red, ctx=ast.Load()), args=[_clone_ast(comp_n)], keywords=[])
+        fused_stmt: ast.stmt = ast.Return(value=fused_call) if is_ret else ast.Assign(targets=[ast.Name(id=lhs_tgt, ctx=ast.Store())], value=fused_call)  # type: ignore[arg-type]
+        return [f"{ind}# hotloop:f58_prod_cons_fused:{red}", self.visit_stmt(fused_stmt)], 2
+
+    def _try_fuse_consecutive_loops(
+        self, stmts: List[ast.stmt], start: int
+    ) -> Optional[Tuple[List[str], int]]:
+        """Alpha.57 Phase F: Fuse >= 2 consecutive pure read-only `for v in seq:` loops
+        over the same immutable Int/Float64 sequence (sharing one element load per iteration).
+        """
+        if self.dp_stack_mode or self._no_pre_stmt_depth > 0:
+            return None
+        plan = _opt_analysis.analyze_fusible_consecutive_loops(stmts, start, self.immutable_seq_vars)
+        if plan is None:
+            return None
+        seq_name: str = plan["seq_name"]
+        loops: List[Tuple[str, ast.For]] = plan["loops"]
+        pre_inits: List[ast.stmt] = plan["pre_inits"]
+        consumed: int = int(plan["consumed"])
+        # Ensure loop target variables are not read after the fused loop
+        for lv, _ in loops:
+            if self._name_used_in_stmts(lv, stmts[start + consumed:]):
+                return None
+        is_ptr = seq_name in self.active_ptr_lens
+        seq_t = self.var_types.get(seq_name)
+        if is_ptr:
+            elem_t = self._iter_elem_mojo_type(ast.Name(id=seq_name, ctx=ast.Load()), seq_t)
+            len_expr = self.active_ptr_lens[seq_name]
+            st_e = self.active_ptr_strides.get(seq_name)
+            idx_expr = f"{seq_name}[unsafe_offset=({{idx}}) * {st_e}]" if st_e else f"{seq_name}[unsafe_offset={{idx}}]"
+        elif seq_t in ("List[Int]", "List[Float64]"):
+            elem_t = "Int" if seq_t == "List[Int]" else "Float64"
+            len_expr = f"_len({seq_name})"
+            idx_expr = f"{seq_name}[{{idx}}]"
+        else:
+            return None
+        if elem_t not in ("Int", "Float64"):
+            return None
+        # Alpha.58 Phase E1: Skip scalar fusion when any constituent pointer loop
+        # already qualifies for 4-wide AVX2 SIMD (fixes Alpha.57 B2 0.373x regression).
+        _any_simd = False
+        if is_ptr:
+            _sc_i = {k for k, vt in self.var_types.items() if vt == "Int"}
+            _sc_f = {k for k, vt in self.var_types.items() if vt == "Float64"}
+            for _, _fn_chk in loops:
+                if elem_t == "Int":
+                    if _opt_analysis.analyze_ptr_int_simd_loop(_fn_chk, {seq_name}, _sc_i) is not None:
+                        _any_simd = True
+                        break
+                else:
+                    if _opt_analysis.analyze_ptr_simd_loop(_fn_chk, {seq_name}, _sc_f, scalar_int_vars=_sc_i) is not None:
+                        _any_simd = True
+                        break
+        # Check Alpha.58 Phase F2: identical pure single-if guard across 2 consecutive loops
+        _shared_pred_info = None
+        if not _any_simd and len(loops) == 2:
+            (_lv0, _fn0), (_lv1, _fn1) = loops
+            if (
+                len(_fn0.body) == 1 and isinstance(_fn0.body[0], ast.If) and not _fn0.body[0].orelse
+                and len(_fn1.body) == 1 and isinstance(_fn1.body[0], ast.If) and not _fn1.body[0].orelse
+            ):
+                _c0 = _clone_ast(_fn0.body[0].test)
+                _c1 = _clone_ast(_fn1.body[0].test)
+                for _nd in _opt_analysis.fast_walk(_c0):
+                    if isinstance(_nd, ast.Name) and _nd.id == _lv0:
+                        _nd.id = "__hl_sp_x__"
+                for _nd in _opt_analysis.fast_walk(_c1):
+                    if isinstance(_nd, ast.Name) and _nd.id == _lv1:
+                        _nd.id = "__hl_sp_x__"
+                if ast.dump(_c0) == ast.dump(_c1):
+                    _shared_pred_info = (_fn0.body[0], _fn1.body[0])
+        _fus_mode, _ = _cost_model.choose_loop_fusion(is_ptr, _any_simd, _shared_pred_info is not None)
+        if _fus_mode == "unfused_simd":
+            return None
+        # Verify every pre_init target isn't already bound in outer scope (let visit_stmt handle safely)
+        ind = self.indent()
+        n_v = self._next_tmp("_clf_n")
+        i_v = self._next_tmp("_clf_i")
+        x_v = self._next_tmp("_clf_x")
+        if _fus_mode == "shared_pred_fusion" and _shared_pred_info is not None:
+            (_if0, _if1) = _shared_pred_info
+            (_lv0, _), (_lv1, _) = loops
+            out_sp: List[str] = [f"{ind}# hotloop:f58_shared_pred_fused:2"]
+            for pi in pre_inits:
+                out_sp.append(self.visit_stmt(pi))
+            out_sp.append(f"{ind}var {n_v}: Int = {len_expr}")
+            out_sp.append(f"{ind}for {i_v} in range({n_v}):")
+            self.indent_level += 1
+            b_ind = self.indent()
+            out_sp.append(f"{b_ind}var {x_v}: {elem_t} = {idx_expr.format(idx=i_v)}")
+            saved_vt_sp = self.var_types.get(x_v)
+            self.var_types[x_v] = elem_t
+            self.scopes.append({x_v})
+            added_np_sp = False
+            if self.ptr_np_tracking:
+                out_sp.append(f"{b_ind}var {self.ptr_np_prefix}{x_v}: Bool = _np_{seq_name}")
+                if x_v not in self.ptr_np_vars:
+                    self.ptr_np_vars.add(x_v)
+                    added_np_sp = True
+            try:
+                _t_cl = _clone_ast(_if0.test)
+                for _nd in _opt_analysis.fast_walk(_t_cl):
+                    if isinstance(_nd, ast.Name) and _nd.id == _lv0:
+                        _nd.id = x_v
+                _b_mod = _clone_ast(ast.Module(body=[*_if0.body, *_if1.body], type_ignores=[]))
+                for _s_idx, _b_st in enumerate(_b_mod.body):
+                    _target_lv = _lv0 if _s_idx < len(_if0.body) else _lv1
+                    for _nd in _opt_analysis.fast_walk(_b_st):
+                        if isinstance(_nd, ast.Name) and _nd.id == _target_lv:
+                            _nd.id = x_v
+                _cond_c = self.visit_expr(_t_cl)
+                out_sp.append(f"{b_ind}if {_cond_c}:")
+                self.indent_level += 1
+                try:
+                    out_sp.extend(self._emit_stmt_block(_b_mod.body))
+                finally:
+                    self.indent_level -= 1
+            finally:
+                self._pop_block_scope()
+                self.indent_level -= 1
+                if saved_vt_sp is not None:
+                    self.var_types[x_v] = saved_vt_sp
+                else:
+                    self.var_types.pop(x_v, None)
+                if added_np_sp:
+                    self.ptr_np_vars.discard(x_v)
+            return out_sp, consumed
+        out: List[str] = [f"{ind}# hotloop:f57_loop_fused:{len(loops)}"]
+        # Emit pure scalar constant initializers from between fused loops first
+        for pi in pre_inits:
+            out.append(self.visit_stmt(pi))
+        out.append(f"{ind}var {n_v}: Int = {len_expr}")
+        out.append(f"{ind}for {i_v} in range({n_v}):")
+        self.indent_level += 1
+        b_ind = self.indent()
+        out.append(f"{b_ind}var {x_v}: {elem_t} = {idx_expr.format(idx=i_v)}")
+        saved_vt: Dict[str, Optional[str]] = {}
+        added_np_vars: List[str] = []
+        self.scopes.append(set())
+        try:
+            for seg_idx, (lv, fnode) in enumerate(loops):
+                alias_v = self._next_tmp(f"_clf_v{seg_idx}")
+                out.append(f"{b_ind}var {alias_v}: {elem_t} = {x_v}")
+                saved_vt[alias_v] = self.var_types.get(alias_v)
+                self.var_types[alias_v] = elem_t
+                self.scopes[-1].add(alias_v)
+                if self.ptr_np_tracking:
+                    out.append(f"{b_ind}var {self.ptr_np_prefix}{alias_v}: Bool = _np_{seq_name}")
+                    if alias_v not in self.ptr_np_vars:
+                        self.ptr_np_vars.add(alias_v)
+                        added_np_vars.append(alias_v)
+                # Clone loop body and replace Load references to lv with alias_v
+                seg_mod = _clone_ast(ast.Module(body=fnode.body, type_ignores=[]))
+                for nd in _opt_analysis.fast_walk(seg_mod):
+                    if isinstance(nd, ast.Name) and nd.id == lv:
+                        nd.id = alias_v
+                out.extend(self._emit_stmt_block(seg_mod.body))
+        finally:
+            self._pop_block_scope()
+            self.indent_level -= 1
+            for av, old_t in saved_vt.items():
+                if old_t is not None:
+                    self.var_types[av] = old_t
+                else:
+                    self.var_types.pop(av, None)
+            for av in added_np_vars:
+                self.ptr_np_vars.discard(av)
+        return out, consumed
+
+    def _try_fuse_multi_reductions(
+        self, stmts: List[ast.stmt], start: int
+    ) -> Optional[Tuple[List[str], int]]:
+        """Phase G1: Fuse consecutive sum/min/max/count statements over the same immutable seq.
+
+        Preserves:
+        - Exact Python evaluation & exception order (empty min/max raises ValueError at exact position)
+        - Float64 Neumaier compensated summation & NaN/first-tie semantics for min/max
+        - Int checked overflow parity (raises HOTLOOP_INTEGER_OVERFLOW -> Python fallback)
+        - Contiguous read-only ptr or List[Int]/List[Float64] (no mutation, no aliasing, disjoint targets)
+        """
+        n = len(stmts)
+        seq_name: Optional[str] = None
+        items: List[Tuple[str, str, ast.stmt, ast.expr]] = []  # (tgt, op, stmt, expr)
+        tgts: Set[str] = set()
+        k = start
+        while k < n:
+            st = stmts[k]
+            if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                tgt, val, ann = st.targets[0].id, st.value, None
+            elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
+                tgt, val, ann = st.target.id, st.value, st.annotation
+            else:
+                break
+            if not isinstance(val, ast.Call) or not isinstance(val.func, ast.Name) or val.keywords:
+                break
+            op = val.func.id
+            if op not in ("sum", "min", "max") or len(val.args) != 1 or not isinstance(val.args[0], ast.Name):
+                break
+            cand_seq = val.args[0].id
+            if seq_name is None:
+                seq_name = cand_seq
+            elif cand_seq != seq_name:
+                break
+            if tgt == seq_name or tgt in tgts:
+                break
+            if ann is not None:
+                ann_t = self._parse_type_annotation_safe(ann) if hasattr(self, "_parse_type_annotation_safe") else None
+                if ann_t is not None and ann_t not in ("Int", "Float64"):
+                    break
+            items.append((tgt, op, st, val))
+            tgts.add(tgt)
+            k += 1
+        if len(items) < 2 or seq_name is None:
+            return None
+        # Must be a proven immutable, non-aliased sequence (or read-only ptr arg)
+        if seq_name not in self.immutable_seq_vars:
+            return None
+        # Avoid rebinding an outer-scope name that could conflict with return-origin or type specialization
+        if any(tgt in self.var_types and self.var_types[tgt] not in ("Int", "Float64") for tgt, _, _, _ in items):
+            return None
+        if any(isinstance(st, ast.AnnAssign) and st.annotation is not None for _, _, st, _ in items):
+            return None
+        _mrf_np_track = self.ptr_np_tracking
+        is_ptr = seq_name in self.active_ptr_lens
+        if _mrf_np_track and not is_ptr:
+            return None
+        seq_t = self.var_types.get(seq_name)
+        if is_ptr:
+            elem_t = self._iter_elem_mojo_type(ast.Name(id=seq_name, ctx=ast.Load()), seq_t)
+            len_expr = self.active_ptr_lens[seq_name]
+            _mrf_st_e = self.active_ptr_strides.get(seq_name)
+            idx_expr = f"{seq_name}[unsafe_offset=({{idx}}) * {_mrf_st_e}]" if _mrf_st_e else f"{seq_name}[unsafe_offset={{idx}}]"
+        elif seq_t in ("List[Int]", "List[Float64]"):
+            elem_t = "Int" if seq_t == "List[Int]" else "Float64"
+            len_expr = f"_len({seq_name})"
+            idx_expr = f"{seq_name}[{{idx}}]"
+        else:
+            return None
+        if elem_t not in ("Int", "Float64"):
+            return None
+        # Only fuse when each target is either brand new or already bound in current scope
+        if any(
+            (tgt in self.var_types and (not self.scopes or tgt not in self.scopes[-1]))
+            for tgt, _, _, _ in items
+        ):
+            return None
+        # Require at least 2 distinct ops or >= 2 scans fused cleanly
+        ind = self.indent()
+        n_v = self._next_tmp("_mrf_n")
+        i_v = self._next_tmp("_mrf_i")
+        x_v = self._next_tmp("_mrf_x")
+        out: List[str] = [
+            f"{ind}# hotloop:g1_multi_red_fused:{','.join(op for _, op, _, _ in items)}",
+            f"{ind}var {n_v}: Int = {len_expr}",
+        ]
+        # Declare accumulators preserving outer-scope / shadowing rules
+        acc_names: Dict[str, str] = {}
+        comp_names: Dict[str, str] = {}
+        for tgt, op, st, _ in items:
+            acc = self._next_tmp(f"_mrf_{op}")
+            acc_names[tgt] = acc
+            init_v = "0" if elem_t == "Int" else "0.0"
+            out.append(f"{ind}var {acc}: {elem_t} = {init_v}")
+            if op == "sum" and elem_t == "Float64":
+                cv = self._next_tmp("_mrf_c")
+                comp_names[tgt] = cv
+                out.append(f"{ind}var {cv}: Float64 = -0.0")
+        # Handle empty sequence preserving EXACT statement order for ValueError!
+        has_mm = any(op in ("min", "max") for _, op, _, _ in items)
+        if has_mm:
+            out.append(f"{ind}if {n_v} == 0:")
+            for tgt, op, _, _ in items:
+                if op in ("min", "max"):
+                    out.append(f'{ind}    raise Error("HOTLOOP_VALUE_ERROR: {op}() iterable argument is empty")')
+                    break
+                else:
+                    # sum() on empty assigns 0 and continues to next statement (which may raise)
+                    pass
+        out.append(f"{ind}if {n_v} > 0:")
+        x0_v = self._next_tmp("_mrf_x0")
+        x0 = idx_expr.format(idx="0")
+        out.append(f"{ind}    var {x0_v}: {elem_t} = {x0}")
+        for tgt, op, _, _ in items:
+            acc = acc_names[tgt]
+            if op == "sum":
+                if elem_t == "Int":
+                    out.append(f"{ind}    {acc} = {x0_v}")
+                else:
+                    out.append(f"{ind}    {acc} = 0.0")
+                    out.append(f"{ind}    {comp_names[tgt]} = -0.0")
+                    out.append(f"{ind}    _hl_neumaier_step({acc}, {comp_names[tgt]}, {x0_v})")
+            else:
+                out.append(f"{ind}    {acc} = {x0_v}")
+        has_int_sum = elem_t == "Int" and any(op == "sum" for _, op, _, _ in items)
+        lo_chk_v = ""
+        hi_chk_v = ""
+        if has_int_sum:
+            lo_chk_v = next((acc_names[t] for t, op, _, _ in items if op == "min"), "")
+            hi_chk_v = next((acc_names[t] for t, op, _, _ in items if op == "max"), "")
+            if not lo_chk_v:
+                lo_chk_v = self._next_tmp("_mrf_lchk")
+                out.append(f"{ind}    var {lo_chk_v}: Int = {x0_v}")
+            if not hi_chk_v:
+                hi_chk_v = self._next_tmp("_mrf_hchk")
+                out.append(f"{ind}    var {hi_chk_v}: Int = {x0_v}")
+        out.append(f"{ind}    for {i_v} in range(1, {n_v}):")
+        out.append(f"{ind}        var {x_v}: {elem_t} = {idx_expr.format(idx=i_v)}")
+        if has_int_sum:
+            # Range-proven branchless loop: if min/max stay within +-2^62 // n,
+            # NO partial sum can overflow Int64 (abs(S_k) <= k*max(|lo|,|hi|) <= 2^62).
+            if not any(op == "min" for _, op, _, _ in items):
+                out.append(f"{ind}        if {x_v} < {lo_chk_v}:")
+                out.append(f"{ind}            {lo_chk_v} = {x_v}")
+            if not any(op == "max" for _, op, _, _ in items):
+                out.append(f"{ind}        if {x_v} > {hi_chk_v}:")
+                out.append(f"{ind}            {hi_chk_v} = {x_v}")
+        for tgt, op, _, _ in items:
+            acc = acc_names[tgt]
+            if op == "sum":
+                if elem_t == "Int":
+                    out.append(f"{ind}        {acc} = Int(UInt64({acc}) + UInt64({x_v}))")
+                else:
+                    cv = comp_names[tgt]
+                    out.append(f"{ind}        _hl_neumaier_step({acc}, {cv}, {x_v})")
+            elif op == "min":
+                out.append(f"{ind}        if {x_v} < {acc}:")
+                out.append(f"{ind}            {acc} = {x_v}")
+            else:
+                out.append(f"{ind}        if {x_v} > {acc}:")
+                out.append(f"{ind}            {acc} = {x_v}")
+        if has_int_sum:
+            bnd_v = self._next_tmp("_mrf_bnd")
+            vi_v = self._next_tmp("_mrf_vi")
+            vs_v = self._next_tmp("_mrf_vs")
+            _np_guard_pfx = f"(not _np_{seq_name}) and " if _mrf_np_track else ""
+            out.append(f"{ind}    var {bnd_v}: Int = 4611686018427387904 // {n_v}")
+            out.append(f"{ind}    if {_np_guard_pfx}({lo_chk_v} < -{bnd_v} or {hi_chk_v} > {bnd_v}):")
+            out.append(f"{ind}        var {vs_v}: Int = {x0_v}")
+            out.append(f"{ind}        for {vi_v} in range(1, {n_v}):")
+            out.append(f"{ind}            {vs_v} = _checked_add({vs_v}, {idx_expr.format(idx=vi_v)})")
+        # Finalize Neumaier compensations and bind Python targets cleanly
+        for tgt, op, _, _ in items:
+            acc = acc_names[tgt]
+            if op == "sum" and elem_t == "Float64":
+                out.append(f"{ind}    {acc} = _hl_neumaier_finish({acc}, {comp_names[tgt]})")
+        for tgt, op, _, _ in items:
+            acc = acc_names[tgt]
+            if tgt not in self.var_types:
+                self.var_types[tgt] = elem_t
+                if self.scopes:
+                    self.scopes[-1].add(tgt)
+                out.append(f"{ind}var {tgt}: {elem_t} = {acc}")
+            else:
+                out.append(f"{ind}{tgt} = {acc}")
+            if _mrf_np_track and tgt in self.ptr_np_vars:
+                _np_rhs = f"(_np_{seq_name} if {n_v} > 0 else False)" if op == "sum" else f"_np_{seq_name}"
+                out.append(f"{ind}{self.ptr_np_prefix}{tgt} = {_np_rhs}")
+        return out, len(items)
 
     def _try_fuse_dict_setdefault_pair(self, s1: ast.stmt, s2: ast.stmt) -> Optional[str]:
         call_node: Optional[ast.Call] = None
@@ -15230,7 +17321,12 @@ def _fc_mx_{func_def.name}(
             elif lines or code != self._capture_pre_stmt(lambda: self.visit_expr(value))[1]:
                 tmp=plan.temporary()
                 lines.append(self.indent()+f"var {tmp} = {code}")
-                if code in self.var_types: self.var_types[tmp]=self.var_types[code]
+                if code in self.var_types:
+                    self.var_types[tmp]=self.var_types[code]
+                else:
+                    _inferred_t = self._infer_expr_mojo_type(value)
+                    if _inferred_t:
+                        self.var_types[tmp]=_inferred_t
                 replacement.value=ast.Name(id=tmp,ctx=ast.Load())
             result=self._visit_stmt(replacement)
             if isinstance(node,ast.Assign) and isinstance(replacement.value,ast.Name):
@@ -16057,7 +18153,7 @@ def _fc_mx_{func_def.name}(
                     if isinstance(ex, ast.Subscript):
                         return True
                     if isinstance(ex, ast.IfExp):
-                        return _expr_has_np(ex.test) or _expr_has_np(ex.body) or _expr_has_np(ex.orelse)
+                        return _expr_has_np(ex.body) or _expr_has_np(ex.orelse)
                     return any(_expr_has_np(ch) for ch in ast.iter_child_nodes(ex) if isinstance(ch, ast.expr))
                 for _pst in node.body[:-_tail_n]:
                     if isinstance(_pst, (ast.AnnAssign, ast.Assign)) and _pst.value is not None:
@@ -16888,14 +18984,24 @@ def _fc_mx_{func_def.name}(
                         inferred_annot = f": {inferred_list}"
                 elif isinstance(node.value, (ast.Dict, ast.DictComp)):
                     dt = self._infer_expr_mojo_type(node.value)
-                    if not dt:
-                        raise ASTTranspileError("Empty or untyped dict literal requires type annotation (e.g. d: dict[str, int] = {})")
-                    expr_code = self.visit_expr(node.value)
-                    if expr_code in self._owned_tmps:
-                        expr_code = f"{expr_code}^"
-                    if not is_declared:
-                        self.var_types[var_name] = dt
-                        inferred_annot = f": {dt}"
+                    if not dt and isinstance(node.value, ast.Dict) and not node.value.keys and self._cur_func_def is not None:
+                        dt = _opt_analysis.infer_empty_dict_type(self._cur_func_def, var_name, self.var_types)
+                        if dt:
+                            self.var_types.setdefault(var_name, dt)
+                            if not is_declared:
+                                inferred_annot = f": {dt}"
+                            expr_code = f"{dt}()"
+                        else:
+                            raise ASTTranspileError("Empty or untyped dict literal requires type annotation (e.g. d: dict[str, int] = {})")
+                    else:
+                        if not dt:
+                            raise ASTTranspileError("Empty or untyped dict literal requires type annotation (e.g. d: dict[str, int] = {})")
+                        expr_code = self.visit_expr(node.value)
+                        if expr_code in self._owned_tmps:
+                            expr_code = f"{expr_code}^"
+                        if not is_declared:
+                            self.var_types[var_name] = dt
+                            inferred_annot = f": {dt}"
                 elif isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) and node.value.func.id == "set":
                     st_vt = self._infer_expr_mojo_type(node.value)
                     if not st_vt:
@@ -17216,6 +19322,52 @@ def _fc_mx_{func_def.name}(
             return f"{self.indent()}{var_name} {op}= {expr_code}"
 
         elif isinstance(node, ast.If):
+            # Pass C17 (`dict-single-probe-update`): fuse `k in d` + lookup/update into 1 probe
+            if self._no_pre_stmt_depth == 0 and _opt_analysis._match_key_in_dict(node.test) is not None:
+                _dict_int_vars = {
+                    _dk for _dk, _dvt in self.var_types.items()
+                    if (lambda _kv: _kv is not None and _kv[0] in ("String", "Int") and _kv[1] == "Int")(self._parse_dict_mojo_kv(_dvt))
+                }
+                _int_tv = {_ik for _ik, _ivt in self.var_types.items() if _ivt == "Int"}
+                _dsp = _opt_analysis.analyze_dict_single_probe_if(node, _dict_int_vars, _int_tv)
+                if _dsp is not None:
+                    _d_name = _dsp["d_name"]
+                    _d_km, _d_vm = self._parse_dict_mojo_kv(self.var_types[_d_name])
+                    _k_t = self._infer_expr_mojo_type(_dsp["k_expr"])
+                    _key_ok = (
+                        (_d_km == "Int" and _k_t == "Int")
+                        or (_d_km == "String" and _k_t in ("String", "_PyStr", "_ByteSpan", "_StrView", "Codepoint"))
+                    )
+                    if _key_ok:
+                        _ind_dsp = self.indent()
+                        _d_expr = self.visit_expr(ast.Name(id=_d_name, ctx=ast.Load()))
+                        _kc = self._coerce_dict_key(_dsp["k_expr"], _d_km, own=False)
+                        _is_sub_m = "True" if _dsp["is_sub"] else "False"
+                        if _dsp["kind"] == "inc_if_present":
+                            _dc = self.visit_expr(_dsp["delta_expr"])
+                            self._invalidate_bounds(set())
+                            return f"{_ind_dsp}_py_dict_inc_if_present({_d_expr}, {_kc}, {_dc}, {_is_sub_m})"
+                        elif _dsp["kind"] == "inc_or_set":
+                            _dc = self.visit_expr(_dsp["delta_expr"])
+                            _ic = self.visit_expr(_dsp["init_expr"])
+                            self._invalidate_bounds(set())
+                            return f"{_ind_dsp}_py_dict_inc_or_set({_d_expr}, {_kc}, {_dc}, {_ic}, {_is_sub_m})"
+                        elif _dsp["kind"] == "read_add_if_present":
+                            _acc_n = _dsp["acc_var"]
+                            _ht = self._next_tmp("_dsp_hit")
+                            _op_fn = "_checked_sub" if _dsp["is_sub"] else "_checked_add"
+                            _rlines = [
+                                f"{_ind_dsp}var {_ht} = {_d_expr}.find({_kc})",
+                                f"{_ind_dsp}if {_ht}:",
+                                f"{_ind_dsp}    {_acc_n} = {_op_fn}({_acc_n}, {_ht}.value())",
+                            ]
+                            if self.ptr_np_tracking and _acc_n in self.ptr_np_vars:
+                                _rlines.append(f"{_ind_dsp}    {self.ptr_np_prefix}{_acc_n} = False")
+                            if self.origin_plan is not None and _acc_n in self.origin_plan.tags:
+                                _rlines.append(f"{_ind_dsp}    {self.origin_plan.tags[_acc_n]} = -1")
+                                _rlines.append(f"{_ind_dsp}    {self.origin_plan.slots[_acc_n]} = -1")
+                            self._invalidate_bounds({_acc_n})
+                            return "\n".join(_rlines)
             # Detect single-branch `if A and ... and OrExprWithRepeatedSub:` -> nested guarded CSE
             pystr_vars = {k for k, vt in self.var_types.items() if vt in ("_PyStr", "_ByteSpan")}
             if not node.orelse and isinstance(node.test, ast.BoolOp) and isinstance(node.test.op, ast.And) and len(node.test.values) >= 2:
@@ -17502,9 +19654,39 @@ def _fc_mx_{func_def.name}(
                     _int_seq_avail,
                 )
             )
-            _pf_plan = (
+            _swc_plan = (
                 None
                 if (_sw_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                else _opt_analysis.analyze_sliding_window_int_count(
+                    node,
+                    self.immutable_seq_vars,
+                    self.pure_int_vars,
+                    _int_seq_avail,
+                )
+            )
+            _swep_plan = (
+                None
+                if (_sw_plan is not None or _swc_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                else _opt_analysis.analyze_sliding_window_int_extrema_pair(
+                    node,
+                    self.immutable_seq_vars,
+                    self.pure_int_vars,
+                    _int_seq_avail,
+                )
+            )
+            _swe_plan = (
+                None
+                if (_sw_plan is not None or _swc_plan is not None or _swep_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                else _opt_analysis.analyze_sliding_window_int_extrema(
+                    node,
+                    self.immutable_seq_vars,
+                    self.pure_int_vars,
+                    _int_seq_avail,
+                )
+            )
+            _pf_plan = (
+                None
+                if (_sw_plan is not None or _swc_plan is not None or _swe_plan is not None or _swep_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
                 else _opt_analysis.analyze_prefix_int_sum(
                     node,
                     self.immutable_seq_vars,
@@ -17514,7 +19696,7 @@ def _fc_mx_{func_def.name}(
             )
             _pfc_plan = (
                 None
-                if (_sw_plan is not None or _pf_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                if (_sw_plan is not None or _swc_plan is not None or _swe_plan is not None or _swep_plan is not None or _pf_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
                 else _opt_analysis.analyze_prefix_int_count(
                     node,
                     self.immutable_seq_vars,
@@ -17527,7 +19709,7 @@ def _fc_mx_{func_def.name}(
                 _declared_in_scope |= _sc
             _ar_plan = (
                 None
-                if (_sw_plan is not None or _pf_plan is not None or _pfc_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                if (_sw_plan is not None or _swc_plan is not None or _swe_plan is not None or _swep_plan is not None or _pf_plan is not None or _pfc_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
                 else _opt_analysis.analyze_arith_range_sum(
                     node,
                     self.pure_int_vars,
@@ -17583,7 +19765,7 @@ def _fc_mx_{func_def.name}(
                 return "\n".join(_ar_lines)
             _asq_plan = (
                 None
-                if (_sw_plan is not None or _pf_plan is not None or _pfc_plan is not None or _ar_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                if (_sw_plan is not None or _swc_plan is not None or _swe_plan is not None or _swep_plan is not None or _pf_plan is not None or _pfc_plan is not None or _ar_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
                 else _opt_analysis.analyze_arith_sum_squares(
                     node,
                     self.pure_int_vars,
@@ -17638,7 +19820,7 @@ def _fc_mx_{func_def.name}(
                 return "\n".join(_asq_lines)
             _acb_plan = (
                 None
-                if (_sw_plan is not None or _pf_plan is not None or _pfc_plan is not None or _ar_plan is not None or _asq_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                if (_sw_plan is not None or _swc_plan is not None or _swe_plan is not None or _swep_plan is not None or _pf_plan is not None or _pfc_plan is not None or _ar_plan is not None or _asq_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
                 else _opt_analysis.analyze_arith_sum_cubes(
                     node,
                     self.pure_int_vars,
@@ -17691,6 +19873,70 @@ def _fc_mx_{func_def.name}(
                 self._restore_bounds(snap)
                 self._invalidate_bounds(body_mutated | orig_names)
                 return "\n".join(_acb_lines)
+            _apc_plan = (
+                None
+                if (_sw_plan is not None or _swc_plan is not None or _swe_plan is not None or _swep_plan is not None or _pf_plan is not None or _pfc_plan is not None or _ar_plan is not None or _asq_plan is not None or _acb_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                else _opt_analysis.analyze_arith_periodic_count(
+                    node,
+                    self.pure_int_vars,
+                    _declared_in_scope,
+                    {k for k, vt in self.var_types.items() if vt == "Int"},
+                )
+            )
+            if _apc_plan is not None and not node.orelse and not hoist_decls:
+                _apc_st_c = self.visit_expr(_apc_plan["start_expr"])
+                _apc_sp_c = self.visit_expr(_apc_plan["stop_expr"])
+                _apc_d_c = self.visit_expr(_apc_plan["d_expr"])
+                _apc_r_c = self.visit_expr(_apc_plan["r_expr"])
+                _apc_inc_c = self.visit_expr(_apc_plan["inc_expr"])
+                _apc_acc_n = _apc_plan["acc_var"]
+                _apc_st_t = self._next_tmp("_apc_st")
+                _apc_sp_t = self._next_tmp("_apc_sp")
+                _apc_d_t = self._next_tmp("_apc_d")
+                _apc_r_t = self._next_tmp("_apc_r")
+                _apc_d128_t = self._next_tmp("_apc_d128")
+                _apc_r128_t = self._next_tmp("_apc_r128")
+                _apc_ad_t = self._next_tmp("_apc_ad")
+                _apc_ok_t = self._next_tmp("_apc_ok")
+                _apc_tgt_t = self._next_tmp("_apc_tgt")
+                _apc_klo_t = self._next_tmp("_apc_klo")
+                _apc_khi_t = self._next_tmp("_apc_khi")
+                _apc_cnt_t = self._next_tmp("_apc_cnt")
+                _apc_inc_t = self._next_tmp("_apc_inc")
+                _apc_tot_t = self._next_tmp("_apc_tot")
+                _ind_apc = self.indent()
+                _apc_lines = [
+                    f"{_ind_apc}var {_apc_st_t}: Int = {_apc_st_c}",
+                    f"{_ind_apc}var {_apc_sp_t}: Int = {_apc_sp_c}",
+                    f"{_ind_apc}if {_apc_st_t} < {_apc_sp_t}:",
+                    f"{_ind_apc}    var {_apc_d_t}: Int = {_apc_d_c}",
+                    f"{_ind_apc}    if {_apc_d_t} == 0:",
+                    f'{_ind_apc}        _ = _raise_int_err("HOTLOOP_ZERO_DIVISION_ERROR: integer modulo by zero")',
+                    f"{_ind_apc}    var {_apc_r_t}: Int = {_apc_r_c}",
+                    f"{_ind_apc}    var {_apc_d128_t}: Int128 = Int128({_apc_d_t})",
+                    f"{_ind_apc}    var {_apc_r128_t}: Int128 = Int128({_apc_r_t})",
+                    f"{_ind_apc}    var {_apc_ad_t}: Int128 = {_apc_d128_t} if {_apc_d128_t} > 0 else -{_apc_d128_t}",
+                    f"{_ind_apc}    var {_apc_ok_t}: Bool = ({_apc_r128_t} >= 0 and {_apc_r128_t} < {_apc_d128_t}) if {_apc_d128_t} > 0 else ({_apc_r128_t} <= 0 and {_apc_r128_t} > {_apc_d128_t})",
+                    f"{_ind_apc}    if {_apc_ok_t}:",
+                    f"{_ind_apc}        var {_apc_tgt_t}: Int128 = {_apc_r128_t} if ({_apc_d128_t} > 0 or {_apc_r128_t} == 0) else ({_apc_r128_t} + {_apc_ad_t})",
+                    f"{_ind_apc}        var {_apc_klo_t}: Int128 = (Int128({_apc_st_t}) - {_apc_tgt_t} + {_apc_ad_t} - 1) // {_apc_ad_t}",
+                    f"{_ind_apc}        var {_apc_khi_t}: Int128 = (Int128({_apc_sp_t}) - 1 - {_apc_tgt_t}) // {_apc_ad_t}",
+                    f"{_ind_apc}        if {_apc_khi_t} >= {_apc_klo_t}:",
+                    f"{_ind_apc}            var {_apc_cnt_t}: Int128 = {_apc_khi_t} - {_apc_klo_t} + 1",
+                    f"{_ind_apc}            var {_apc_inc_t}: Int = {_apc_inc_c}",
+                    f"{_ind_apc}            var {_apc_tot_t}: Int128 = Int128({_apc_acc_n}) + ({_apc_cnt_t} * Int128({_apc_inc_t}))",
+                    f"{_ind_apc}            {_apc_acc_n} = Int({_apc_tot_t})",
+                    f"{_ind_apc}            if Int128({_apc_acc_n}) != {_apc_tot_t}:",
+                    f'{_ind_apc}                _ = _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")',
+                ]
+                if self.ptr_np_tracking and _apc_acc_n in self.ptr_np_vars:
+                    _apc_lines.append(f"{_ind_apc}            {self.ptr_np_prefix}{_apc_acc_n} = False")
+                if self.origin_plan is not None and _apc_acc_n in self.origin_plan.tags:
+                    _apc_lines.append(f"{_ind_apc}            {self.origin_plan.tags[_apc_acc_n]} = -1")
+                    _apc_lines.append(f"{_ind_apc}            {self.origin_plan.slots[_apc_acc_n]} = -1")
+                self._restore_bounds(snap)
+                self._invalidate_bounds(body_mutated | orig_names)
+                return "\n".join(_apc_lines)
             _strq_cands = (
                 []
                 if (self.dp_stack_mode or self._no_pre_stmt_depth > 0)
@@ -17750,6 +19996,8 @@ def _fc_mx_{func_def.name}(
             prev_strp_licm = dict(self.strp_licm_map)
             prev_dict_licm = dict(self.dict_licm_map)
             prev_chist = dict(self.count_hist_map)
+            prev_imap = dict(self.index_map_hoist)
+            prev_rsnap = dict(self.ro_pyds_snap_hoist)
             prev_hsets = dict(self.hoisted_membership_sets)
             for l_node, l_dk in licm_cands:
                 l_val = self.visit_expr(l_node)
@@ -17945,6 +20193,84 @@ def _fc_mx_{func_def.name}(
                                 f"{_ind_fh}var {_fh_map} = Dict[{_ck_k}, Int]()",
                             ])
                             self.count_hist_map[_ch_nm] = (_fh_done, _fh_use, _fh_map, _ck_k, _ck_kind, f"(({_chist_trip_c}) >= 8) and (({_ck_len_c}) >= 16)", _ck_build_c)
+            _imap_elig = {
+                k
+                for k, vt in self.var_types.items()
+                if vt == "List[Int]"
+                or (k in self.active_ptr_lens and vt == "UnsafePointer[Int, ImmUntrackedOrigin]")
+            }
+            _imap_cands = (
+                []
+                if (self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                else _opt_analysis.collect_loop_invariant_index_maps(
+                    node.body, body_mutated | orig_names, self.immutable_seq_vars, _imap_elig
+                )
+            )
+            if _imap_cands:
+                _imap_trip_c = _trip_est_c if _trip_est_c is not None else self._estimate_for_trip_expr(node.iter, body_mutated | orig_names)
+                if _imap_trip_c is not None:
+                    for _im_nm in _imap_cands:
+                        if (
+                            _im_nm in self.index_map_hoist
+                            or _im_nm in self.stack_reused_lists
+                            or _im_nm in self.unicode_ptr_vars
+                            or _im_nm in self.static_tuple_lens
+                        ):
+                            continue
+                        _im_vt = self.var_types.get(_im_nm, "")
+                        _im_is_ptr = _im_nm in self.active_ptr_lens
+                        _im_spec = None
+                        if _im_is_ptr and _im_vt == "UnsafePointer[Int, ImmUntrackedOrigin]":
+                            _im_n = self.active_ptr_lens[_im_nm]
+                            if _im_nm in self.active_ptr_strides:
+                                _im_st = self.active_ptr_strides[_im_nm]
+                                _im_spec = ("sptr_int", _im_n, f"_py_build_first_idx_sptr_int({_im_nm}, {_im_n}, {_im_st})")
+                            else:
+                                _im_spec = ("ptr_int", _im_n, f"_py_build_first_idx_ptr_int({_im_nm}, {_im_n})")
+                        elif _im_vt == "List[Int]":
+                            _im_spec = ("list_int", f"len({_im_nm})", f"_py_build_first_idx_list_int({_im_nm})")
+                        if _im_spec is not None:
+                            _ik_kind, _ik_len_c, _ik_build_c = _im_spec
+                            _fi_done = self._next_tmp("_fidx_done")
+                            _fi_use = self._next_tmp("_fidx_use")
+                            _fi_map = self._next_tmp("_fidx_map")
+                            _ind_fi = self.indent()
+                            lines.extend([
+                                f"{_ind_fi}var {_fi_done}: Bool = False",
+                                f"{_ind_fi}var {_fi_use}: Bool = False",
+                                f"{_ind_fi}var {_fi_map} = Dict[Int, Int]()",
+                            ])
+                            self.index_map_hoist[_im_nm] = (_fi_done, _fi_use, _fi_map, _ik_kind, _cost_model.choose_index_map_expr(_imap_trip_c, _ik_len_c), _ik_build_c)
+            if not (self.dp_stack_mode or self._no_pre_stmt_depth > 0):
+                _ro_snap_elig = {
+                    k: vt for k, vt in self.var_types.items()
+                    if vt in ("_RoDictII", "_RoSetI") and k not in self.ro_pyds_snap_hoist and k not in (body_mutated | orig_names)
+                }
+                if _ro_snap_elig:
+                    _ro_used: Set[str] = set()
+                    for _st_rs in node.body:
+                        for _nd_rs in _opt_analysis.fast_walk(_st_rs):
+                            if isinstance(_nd_rs, ast.Name) and _nd_rs.id in _ro_snap_elig:
+                                _ro_used.add(_nd_rs.id)
+                    if _ro_used:
+                        _rs_trip_c = _trip_est_c if _trip_est_c is not None else self._estimate_for_trip_expr(node.iter, body_mutated | orig_names)
+                        if _rs_trip_c is not None:
+                            _ind_rs = self.indent()
+                            _rs_trip_v = self._next_tmp("_rs_trip")
+                            lines.append(f"{_ind_rs}var {_rs_trip_v}: Int = {_rs_trip_c}")
+                            for _rn in sorted(_ro_used):
+                                _rvt = _ro_snap_elig[_rn]
+                                _rs_d = self._next_tmp("_rs_done")
+                                _rs_o = self._next_tmp("_rs_ok")
+                                _rs_m = self._next_tmp("_rs_map")
+                                _rs_mt = "Dict[Int, Int]()" if _rvt == "_RoDictII" else "Dict[Int, UInt8]()"
+                                lines.extend([
+                                    f"{_ind_rs}# hotloop:algo_select:ro_pyds_snap:{_rn}",
+                                    f"{_ind_rs}var {_rs_d}: Bool = False",
+                                    f"{_ind_rs}var {_rs_o}: Bool = False",
+                                    f"{_ind_rs}var {_rs_m} = {_rs_mt}",
+                                ])
+                                self.ro_pyds_snap_hoist[_rn] = (_rs_d, _rs_o, _rs_m, _rs_trip_v, _rvt)
             _sw_meta = None
             if _sw_plan is not None:
                 _sw_seq = _sw_plan["seq_var"]
@@ -17975,6 +20301,143 @@ def _fc_mx_{func_def.name}(
                     self.var_types[_sw_acc_v] = "Int"
                     lines.append(f"{_ind_sw}var {_sw_acc_v}: Int = 0")
                 _sw_meta = (_sw_plan["stmt_idx"], _sw_ok_tmp, _sw_val_tmp, _sw_last_tmp, _sw_sum_tmp, _sw_w_tmp, _sw_seq, _sw_acc_v, _sw_plan["ivar"], _sw_plan["acc_stmt"], _sw_plan["inner_stmt"])
+            _swc_meta = None
+            if _swc_plan is not None:
+                _swc_seq = _swc_plan["seq_var"]
+                _swc_acc_v = _swc_plan["acc_var"]
+                _swc_op = _swc_plan["cmp_op"]
+                _swc_st_c = self.visit_expr(_swc_plan["start_expr"])
+                _swc_sp_c = self.visit_expr(_swc_plan["stop_expr"])
+                _swc_w_c = self.visit_expr(_swc_plan["w_expr"])
+                _swc_thr_c = self.visit_expr(_swc_plan["thr_expr"])
+                _swc_len_c = self.active_ptr_lens[_swc_seq] if _swc_seq in self.active_ptr_lens else f"len({_swc_seq})"
+                _swc_st_tmp = self._next_tmp("_swc_st")
+                _swc_sp_tmp = self._next_tmp("_swc_sp")
+                _swc_w_tmp = self._next_tmp("_swc_w")
+                _swc_thr_tmp = self._next_tmp("_swc_thr")
+                _swc_ok_tmp = self._next_tmp("_swc_ok")
+                _swc_val_tmp = self._next_tmp("_swc_val")
+                _swc_last_tmp = self._next_tmp("_swc_li")
+                _swc_cnt_tmp = self._next_tmp("_swc_acc")
+                _ind_swc = self.indent()
+                lines.extend([
+                    f"{_ind_swc}var {_swc_st_tmp}: Int = {_swc_st_c}",
+                    f"{_ind_swc}var {_swc_sp_tmp}: Int = {_swc_sp_c}",
+                    f"{_ind_swc}var {_swc_w_tmp}: Int = {_swc_w_c}",
+                    f"{_ind_swc}var {_swc_thr_tmp}: Int = {_swc_thr_c}",
+                    f"{_ind_swc}var {_swc_ok_tmp}: Bool = (({_swc_w_tmp} >= 8) and ({_swc_st_tmp} >= 0) and ({_swc_sp_tmp} > {_swc_st_tmp}) and ((Int128({_swc_sp_tmp}) - 1 + Int128({_swc_w_tmp})) <= Int128({_swc_len_c})))",
+                    f"{_ind_swc}var {_swc_val_tmp}: Bool = False",
+                    f"{_ind_swc}var {_swc_last_tmp}: Int = 0",
+                    f"{_ind_swc}var {_swc_cnt_tmp}: Int = 0",
+                ])
+                if not any(_swc_acc_v in sc for sc in self.scopes):
+                    self.scopes[-1].add(_swc_acc_v)
+                    self.var_types[_swc_acc_v] = "Int"
+                    lines.append(f"{_ind_swc}var {_swc_acc_v}: Int = 0")
+                _swc_meta = (_swc_plan["stmt_idx"], _swc_ok_tmp, _swc_val_tmp, _swc_last_tmp, _swc_cnt_tmp, _swc_w_tmp, _swc_thr_tmp, _swc_op, _swc_seq, _swc_acc_v, _swc_plan["ivar"], _swc_plan["acc_stmt"], _swc_plan["inner_stmt"])
+            _swe_meta = None
+            if _swe_plan is not None and self.var_types.get(_swe_plan["acc_var"]) in (None, "Int"):
+                _swe_seq = _swe_plan["seq_var"]
+                _swe_acc_v = _swe_plan["acc_var"]
+                _swe_is_max = bool(_swe_plan["is_max"])
+                _swe_st_c = self.visit_expr(_swe_plan["start_expr"])
+                _swe_sp_c = self.visit_expr(_swe_plan["stop_expr"])
+                _swe_w_c = self.visit_expr(_swe_plan["w_expr"])
+                _swe_len_c = self.active_ptr_lens[_swe_seq] if _swe_seq in self.active_ptr_lens else f"len({_swe_seq})"
+                _swe_st_t = self._next_tmp("_swe_st")
+                _swe_sp_t = self._next_tmp("_swe_sp")
+                _swe_w_t = self._next_tmp("_swe_w")
+                _swe_ok_t = self._next_tmp("_swe_ok")
+                _swe_val_t = self._next_tmp("_swe_val")
+                _swe_last_t = self._next_tmp("_swe_li")
+                _swe_hd_t = self._next_tmp("_swe_hd")
+                _swe_tl_t = self._next_tmp("_swe_tl")
+                _swe_cn_t = self._next_tmp("_swe_cn")
+                _swe_cap_t = self._next_tmp("_swe_cap")
+                _swe_sb_t = self._next_tmp("_swe_sb")
+                _swe_hb_t = self._next_tmp("_swe_hb")
+                _swe_dq_t = self._next_tmp("_swe_dq")
+                _ind_swe = self.indent()
+                lines.extend([
+                    f"{_ind_swe}var {_swe_st_t}: Int = {_swe_st_c}",
+                    f"{_ind_swe}var {_swe_sp_t}: Int = {_swe_sp_c}",
+                    f"{_ind_swe}var {_swe_w_t}: Int = {_swe_w_c}",
+                    f"{_ind_swe}var {_swe_ok_t}: Bool = (({_swe_w_t} >= 8) and ({_swe_st_t} >= 0) and ({_swe_sp_t} > {_swe_st_t}) and ((Int128({_swe_sp_t}) - 1 + Int128({_swe_w_t})) <= Int128({_swe_len_c})))",
+                    f"{_ind_swe}var {_swe_val_t}: Bool = False",
+                    f"{_ind_swe}var {_swe_last_t}: Int = 0",
+                    f"{_ind_swe}var {_swe_hd_t}: Int = 0",
+                    f"{_ind_swe}var {_swe_tl_t}: Int = 0",
+                    f"{_ind_swe}var {_swe_cn_t}: Int = 0",
+                    f"{_ind_swe}var {_swe_cap_t}: Int = (_swe_w_place + 1) if {_swe_ok_t} else 1".replace("_swe_w_place", _swe_w_t),
+                    f"{_ind_swe}var {_swe_sb_t} = stack_allocation[65, Int]()",
+                    f"{_ind_swe}var {_swe_hb_t}: List[Int] = List[Int]()",
+                    f"{_ind_swe}var {_swe_dq_t} = {_swe_sb_t}.unsafe_origin_cast[MutAnyOrigin]()",
+                    f"{_ind_swe}if {_swe_ok_t} and ({_swe_w_t} > 64):",
+                    f"{_ind_swe}    {_swe_hb_t}.resize({_swe_cap_t}, 0)",
+                    f"{_ind_swe}    {_swe_dq_t} = {_swe_hb_t}.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]()",
+                ])
+                if not any(_swe_acc_v in sc for sc in self.scopes):
+                    self.scopes[-1].add(_swe_acc_v)
+                    self.var_types[_swe_acc_v] = "Int"
+                    lines.append(f"{_ind_swe}var {_swe_acc_v}: Int = 0")
+                _swe_meta = (_swe_plan["stmt_idx"], _swe_plan["span"], _swe_ok_t, _swe_val_t, _swe_last_t, _swe_hd_t, _swe_tl_t, _swe_cn_t, _swe_cap_t, _swe_dq_t, _swe_w_t, _swe_is_max, _swe_seq, _swe_acc_v, _swe_plan["ivar"], _swe_plan["stmts"])
+            _swep_meta = None
+            if (
+                _swep_plan is not None
+                and self.var_types.get(_swep_plan["lo_acc_var"]) in (None, "Int")
+                and self.var_types.get(_swep_plan["hi_acc_var"]) in (None, "Int")
+            ):
+                _p_seq = _swep_plan["seq_var"]
+                _p_lo_v = _swep_plan["lo_acc_var"]
+                _p_hi_v = _swep_plan["hi_acc_var"]
+                _p_st_c = self.visit_expr(_swep_plan["start_expr"])
+                _p_sp_c = self.visit_expr(_swep_plan["stop_expr"])
+                _p_w_c = self.visit_expr(_swep_plan["w_expr"])
+                _p_len_c = self.active_ptr_lens[_p_seq] if _p_seq in self.active_ptr_lens else f"len({_p_seq})"
+                _p_st_t = self._next_tmp("_swep_st")
+                _p_sp_t = self._next_tmp("_swep_sp")
+                _p_w_t = self._next_tmp("_swep_w")
+                _p_ok_t = self._next_tmp("_swep_ok")
+                _p_val_t = self._next_tmp("_swep_val")
+                _p_li_t = self._next_tmp("_swep_li")
+                _p_cap_t = self._next_tmp("_swep_cap")
+                _p_lhd, _p_ltl, _p_lcn = self._next_tmp("_swep_lhd"), self._next_tmp("_swep_ltl"), self._next_tmp("_swep_lcn")
+                _p_hhd, _p_htl, _p_hcn = self._next_tmp("_swep_hhd"), self._next_tmp("_swep_htl"), self._next_tmp("_swep_hcn")
+                _p_lsb, _p_lhb, _p_ldq = self._next_tmp("_swep_lsb"), self._next_tmp("_swep_lhb"), self._next_tmp("_swep_ldq")
+                _p_hsb, _p_hhb, _p_hdq = self._next_tmp("_swep_hsb"), self._next_tmp("_swep_hhb"), self._next_tmp("_swep_hdq")
+                _ind_sp = self.indent()
+                lines.extend([
+                    f"{_ind_sp}var {_p_st_t}: Int = {_p_st_c}",
+                    f"{_ind_sp}var {_p_sp_t}: Int = {_p_sp_c}",
+                    f"{_ind_sp}var {_p_w_t}: Int = {_p_w_c}",
+                    f"{_ind_sp}var {_p_ok_t}: Bool = (({_p_w_t} >= 8) and ({_p_st_t} >= 0) and ({_p_sp_t} > {_p_st_t}) and ((Int128({_p_sp_t}) - 1 + Int128({_p_w_t})) <= Int128({_p_len_c})))",
+                    f"{_ind_sp}var {_p_val_t}: Bool = False",
+                    f"{_ind_sp}var {_p_li_t}: Int = 0",
+                    f"{_ind_sp}var {_p_lhd}: Int = 0",
+                    f"{_ind_sp}var {_p_ltl}: Int = 0",
+                    f"{_ind_sp}var {_p_lcn}: Int = 0",
+                    f"{_ind_sp}var {_p_hhd}: Int = 0",
+                    f"{_ind_sp}var {_p_htl}: Int = 0",
+                    f"{_ind_sp}var {_p_hcn}: Int = 0",
+                    f"{_ind_sp}var {_p_cap_t}: Int = ({_p_w_t} + 1) if {_p_ok_t} else 1",
+                    f"{_ind_sp}var {_p_lsb} = stack_allocation[65, Int]()",
+                    f"{_ind_sp}var {_p_hsb} = stack_allocation[65, Int]()",
+                    f"{_ind_sp}var {_p_lhb}: List[Int] = List[Int]()",
+                    f"{_ind_sp}var {_p_hhb}: List[Int] = List[Int]()",
+                    f"{_ind_sp}var {_p_ldq} = {_p_lsb}.unsafe_origin_cast[MutAnyOrigin]()",
+                    f"{_ind_sp}var {_p_hdq} = {_p_hsb}.unsafe_origin_cast[MutAnyOrigin]()",
+                    f"{_ind_sp}if {_p_ok_t} and ({_p_w_t} > 64):",
+                    f"{_ind_sp}    {_p_lhb}.resize({_p_cap_t}, 0)",
+                    f"{_ind_sp}    {_p_hhb}.resize({_p_cap_t}, 0)",
+                    f"{_ind_sp}    {_p_ldq} = {_p_lhb}.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]()",
+                    f"{_ind_sp}    {_p_hdq} = {_p_hhb}.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]()",
+                ])
+                for _av in (_p_lo_v, _p_hi_v):
+                    if not any(_av in sc for sc in self.scopes):
+                        self.scopes[-1].add(_av)
+                        self.var_types[_av] = "Int"
+                        lines.append(f"{_ind_sp}var {_av}: Int = 0")
+                _swep_meta = (_swep_plan["stmt_idx"], _swep_plan["span"], _p_ok_t, _p_val_t, _p_li_t, _p_lhd, _p_ltl, _p_lcn, _p_hhd, _p_htl, _p_hcn, _p_cap_t, _p_ldq, _p_hdq, _p_w_t, _p_seq, _p_lo_v, _p_hi_v, _swep_plan["ivar"], _swep_plan["stmts"])
             _pf_meta = None
             if _pf_plan is not None:
                 _pf_seq = _pf_plan["seq_var"]
@@ -18099,6 +20562,246 @@ def _fc_mx_{func_def.name}(
                         else:
                             lines.append(self.visit_stmt(node.body[_bi]))
                             _bi += 1
+                elif _swc_meta is not None:
+                    _swc_idx, _swc_ok_t, _swc_val_t, _swc_last_t, _swc_cnt_t, _swc_w_t, _swc_thr_t, _swc_op_s, _swc_seq_n, _swc_acc_n, _swc_iv_n, _swc_ast, _swc_ist = _swc_meta
+                    _bi = 0
+                    while _bi < len(node.body):
+                        if _bi == _swc_idx:
+                            _ind_b = self.indent()
+                            def _swc_read(idx_expr: str) -> str:
+                                if _swc_seq_n in self.active_ptr_lens:
+                                    _st_e = self.active_ptr_strides.get(_swc_seq_n)
+                                    if _st_e:
+                                        return f"{_swc_seq_n}[unsafe_offset=({idx_expr}) * {_st_e}]"
+                                    return f"{_swc_seq_n}[unsafe_offset={idx_expr}]"
+                                return f"{_swc_seq_n}[{idx_expr}]"
+                            _swc_j_t = self._next_tmp("_swc_j")
+                            lines.append(f"{_ind_b}if {_swc_ok_t}:")
+                            lines.append(f"{_ind_b}    if {_swc_val_t} and ({_swc_iv_n} == ({_swc_last_t} + 1)):")
+                            lines.append(f"{_ind_b}        if ({_swc_read(f'{_swc_iv_n} + {_swc_w_t} - 1')}) {_swc_op_s} {_swc_thr_t}:")
+                            lines.append(f"{_ind_b}            {_swc_cnt_t} += 1")
+                            lines.append(f"{_ind_b}        if ({_swc_read(f'{_swc_iv_n} - 1')}) {_swc_op_s} {_swc_thr_t}:")
+                            lines.append(f"{_ind_b}            {_swc_cnt_t} -= 1")
+                            lines.append(f"{_ind_b}    else:")
+                            lines.append(f"{_ind_b}        {_swc_cnt_t} = 0")
+                            lines.append(f"{_ind_b}        for {_swc_j_t} in range({_swc_iv_n}, {_swc_iv_n} + {_swc_w_t}):")
+                            lines.append(f"{_ind_b}            if ({_swc_read(_swc_j_t)}) {_swc_op_s} {_swc_thr_t}:")
+                            lines.append(f"{_ind_b}                {_swc_cnt_t} += 1")
+                            lines.append(f"{_ind_b}    {_swc_val_t} = True")
+                            lines.append(f"{_ind_b}    {_swc_last_t} = {_swc_iv_n}")
+                            lines.append(f"{_ind_b}    {_swc_acc_n} = {_swc_cnt_t}")
+                            if self.ptr_np_tracking and _swc_acc_n in self.ptr_np_vars:
+                                lines.append(f"{_ind_b}    {self.ptr_np_prefix}{_swc_acc_n} = False")
+                            if self.origin_plan is not None and _swc_acc_n in self.origin_plan.tags:
+                                lines.append(f"{_ind_b}    {self.origin_plan.tags[_swc_acc_n]} = -1")
+                                lines.append(f"{_ind_b}    {self.origin_plan.slots[_swc_acc_n]} = -1")
+                            lines.append(f"{_ind_b}else:")
+                            self.indent_level += 1
+                            lines.extend(self._emit_stmt_block([_swc_ast, _swc_ist]))
+                            self.indent_level -= 1
+                            _bi += 2
+                        else:
+                            lines.append(self.visit_stmt(node.body[_bi]))
+                            _bi += 1
+                elif _swep_meta is not None:
+                    (_sp_idx, _sp_span, _sp_ok, _sp_val, _sp_li, _sp_lhd, _sp_ltl, _sp_lcn, _sp_hhd, _sp_htl, _sp_hcn, _sp_cap, _sp_ldq, _sp_hdq, _sp_w, _sp_seq_n, _sp_lo_n, _sp_hi_n, _sp_iv_n, _sp_stmts) = _swep_meta
+                    _bi = 0
+                    while _bi < len(node.body):
+                        if _bi == _sp_idx:
+                            _ind_b = self.indent()
+                            def _sp_read(idx_expr: str) -> str:
+                                if _sp_seq_n in self.active_ptr_lens:
+                                    _st_e = self.active_ptr_strides.get(_sp_seq_n)
+                                    if _st_e:
+                                        return f"{_sp_seq_n}[unsafe_offset=({idx_expr}) * {_st_e}]"
+                                    return f"{_sp_seq_n}[unsafe_offset={idx_expr}]"
+                                return f"{_sp_seq_n}[{idx_expr}]" 
+                            _sp_r = self._next_tmp("_swep_r")
+                            _sp_rv = self._next_tmp("_swep_rv")
+                            _sp_bi = self._next_tmp("_swep_bi")
+                            _sp_k = self._next_tmp("_swep_k")
+                            _sp_kv = self._next_tmp("_swep_kv")
+                            _sp_kb = self._next_tmp("_swep_kb")
+                            lines.extend([
+                                f"{_ind_b}if {_sp_ok}:",
+                                f"{_ind_b}    if {_sp_val} and ({_sp_iv_n} == ({_sp_li} + 1)):",
+                                f"{_ind_b}        while {_sp_lcn} > 0 and {_sp_ldq}[unsafe_offset={_sp_lhd}] < {_sp_iv_n}:",
+                                f"{_ind_b}            {_sp_lhd} += 1",
+                                f"{_ind_b}            if {_sp_lhd} == {_sp_cap}:",
+                                f"{_ind_b}                {_sp_lhd} = 0",
+                                f"{_ind_b}            {_sp_lcn} -= 1",
+                                f"{_ind_b}        while {_sp_hcn} > 0 and {_sp_hdq}[unsafe_offset={_sp_hhd}] < {_sp_iv_n}:",
+                                f"{_ind_b}            {_sp_hhd} += 1",
+                                f"{_ind_b}            if {_sp_hhd} == {_sp_cap}:",
+                                f"{_ind_b}                {_sp_hhd} = 0",
+                                f"{_ind_b}            {_sp_hcn} -= 1",
+                                f"{_ind_b}        var {_sp_r}: Int = {_sp_iv_n} + {_sp_w} - 1",
+                                f"{_ind_b}        var {_sp_rv}: Int = {_sp_read(_sp_r)}",
+                                f"{_ind_b}        while {_sp_lcn} > 0:",
+                                f"{_ind_b}            var {_sp_bi}: Int = {_sp_ltl} - 1",
+                                f"{_ind_b}            if {_sp_bi} < 0:",
+                                f"{_ind_b}                {_sp_bi} = {_sp_cap} - 1",
+                                f"{_ind_b}            if ({_sp_read(f'{_sp_ldq}[unsafe_offset={_sp_bi}]')}) >= {_sp_rv}:",
+                                f"{_ind_b}                {_sp_ltl} = {_sp_bi}",
+                                f"{_ind_b}                {_sp_lcn} -= 1",
+                                f"{_ind_b}            else:",
+                                f"{_ind_b}                break",
+                                f"{_ind_b}        {_sp_ldq}[unsafe_offset={_sp_ltl}] = {_sp_r}",
+                                f"{_ind_b}        {_sp_ltl} += 1",
+                                f"{_ind_b}        if {_sp_ltl} == {_sp_cap}:",
+                                f"{_ind_b}            {_sp_ltl} = 0",
+                                f"{_ind_b}        {_sp_lcn} += 1",
+                                f"{_ind_b}        while {_sp_hcn} > 0:",
+                                f"{_ind_b}            var {_sp_bi}: Int = {_sp_htl} - 1",
+                                f"{_ind_b}            if {_sp_bi} < 0:",
+                                f"{_ind_b}                {_sp_bi} = {_sp_cap} - 1",
+                                f"{_ind_b}            if ({_sp_read(f'{_sp_hdq}[unsafe_offset={_sp_bi}]')}) <= {_sp_rv}:",
+                                f"{_ind_b}                {_sp_htl} = {_sp_bi}",
+                                f"{_ind_b}                {_sp_hcn} -= 1",
+                                f"{_ind_b}            else:",
+                                f"{_ind_b}                break",
+                                f"{_ind_b}        {_sp_hdq}[unsafe_offset={_sp_htl}] = {_sp_r}",
+                                f"{_ind_b}        {_sp_htl} += 1",
+                                f"{_ind_b}        if {_sp_htl} == {_sp_cap}:",
+                                f"{_ind_b}            {_sp_htl} = 0",
+                                f"{_ind_b}        {_sp_hcn} += 1",
+                                f"{_ind_b}    else:",
+                                f"{_ind_b}        {_sp_lhd} = 0",
+                                f"{_ind_b}        {_sp_ltl} = 0",
+                                f"{_ind_b}        {_sp_lcn} = 0",
+                                f"{_ind_b}        {_sp_hhd} = 0",
+                                f"{_ind_b}        {_sp_htl} = 0",
+                                f"{_ind_b}        {_sp_hcn} = 0",
+                                f"{_ind_b}        for {_sp_k} in range({_sp_iv_n}, {_sp_iv_n} + {_sp_w}):",
+                                f"{_ind_b}            var {_sp_kv}: Int = {_sp_read(_sp_k)}",
+                                f"{_ind_b}            while {_sp_lcn} > 0:",
+                                f"{_ind_b}                var {_sp_kb}: Int = {_sp_ltl} - 1",
+                                f"{_ind_b}                if {_sp_kb} < 0:",
+                                f"{_ind_b}                    {_sp_kb} = {_sp_cap} - 1",
+                                f"{_ind_b}                if ({_sp_read(f'{_sp_ldq}[unsafe_offset={_sp_kb}]')}) >= {_sp_kv}:",
+                                f"{_ind_b}                    {_sp_ltl} = {_sp_kb}",
+                                f"{_ind_b}                    {_sp_lcn} -= 1",
+                                f"{_ind_b}                else:",
+                                f"{_ind_b}                    break",
+                                f"{_ind_b}            {_sp_ldq}[unsafe_offset={_sp_ltl}] = {_sp_k}",
+                                f"{_ind_b}            {_sp_ltl} += 1",
+                                f"{_ind_b}            if {_sp_ltl} == {_sp_cap}:",
+                                f"{_ind_b}                {_sp_ltl} = 0",
+                                f"{_ind_b}            {_sp_lcn} += 1",
+                                f"{_ind_b}            while {_sp_hcn} > 0:",
+                                f"{_ind_b}                var {_sp_kb}: Int = {_sp_htl} - 1",
+                                f"{_ind_b}                if {_sp_kb} < 0:",
+                                f"{_ind_b}                    {_sp_kb} = {_sp_cap} - 1",
+                                f"{_ind_b}                if ({_sp_read(f'{_sp_hdq}[unsafe_offset={_sp_kb}]')}) <= {_sp_kv}:",
+                                f"{_ind_b}                    {_sp_htl} = {_sp_kb}",
+                                f"{_ind_b}                    {_sp_hcn} -= 1",
+                                f"{_ind_b}                else:",
+                                f"{_ind_b}                    break",
+                                f"{_ind_b}            {_sp_hdq}[unsafe_offset={_sp_htl}] = {_sp_k}",
+                                f"{_ind_b}            {_sp_htl} += 1",
+                                f"{_ind_b}            if {_sp_htl} == {_sp_cap}:",
+                                f"{_ind_b}                {_sp_htl} = 0",
+                                f"{_ind_b}            {_sp_hcn} += 1",
+                                f"{_ind_b}    {_sp_val} = True",
+                                f"{_ind_b}    {_sp_li} = {_sp_iv_n}",
+                                f"{_ind_b}    {_sp_lo_n} = {_sp_read(f'{_sp_ldq}[unsafe_offset={_sp_lhd}]')}",
+                                f"{_ind_b}    {_sp_hi_n} = {_sp_read(f'{_sp_hdq}[unsafe_offset={_sp_hhd}]')}",
+                            ])
+                            for _av in (_sp_lo_n, _sp_hi_n):
+                                if self.ptr_np_tracking and _av in self.ptr_np_vars:
+                                    lines.append(f"{_ind_b}    {self.ptr_np_prefix}{_av} = False")
+                                if self.origin_plan is not None and _av in self.origin_plan.tags:
+                                    lines.append(f"{_ind_b}    {self.origin_plan.tags[_av]} = -1")
+                                    lines.append(f"{_ind_b}    {self.origin_plan.slots[_av]} = -1")
+                            lines.append(f"{_ind_b}else:")
+                            self.indent_level += 1
+                            lines.extend(self._emit_stmt_block(_sp_stmts))
+                            self.indent_level -= 1
+                            _bi += _sp_span
+                        else:
+                            lines.append(self.visit_stmt(node.body[_bi]))
+                            _bi += 1
+                elif _swe_meta is not None:
+                    _swe_idx, _swe_span, _swe_ok_t, _swe_val_t, _swe_last_t, _swe_hd_t, _swe_tl_t, _swe_cn_t, _swe_cap_t, _swe_dq_t, _swe_w_t, _swe_is_max, _swe_seq_n, _swe_acc_n, _swe_iv_n, _swe_stmts = _swe_meta
+                    _bi = 0
+                    while _bi < len(node.body):
+                        if _bi == _swe_idx:
+                            _ind_b = self.indent()
+                            def _swe_read(idx_expr: str) -> str:
+                                if _swe_seq_n in self.active_ptr_lens:
+                                    _st_e = self.active_ptr_strides.get(_swe_seq_n)
+                                    if _st_e:
+                                        return f"{_swe_seq_n}[unsafe_offset=({idx_expr}) * {_st_e}]"
+                                    return f"{_swe_seq_n}[unsafe_offset={idx_expr}]"
+                                return f"{_swe_seq_n}[{idx_expr}]"
+                            _swe_cmp = "<=" if _swe_is_max else ">="
+                            _swe_r_t = self._next_tmp("_swe_r")
+                            _swe_rv_t = self._next_tmp("_swe_rv")
+                            _swe_bi_t = self._next_tmp("_swe_bi")
+                            _swe_k_t = self._next_tmp("_swe_k")
+                            _swe_kv_t = self._next_tmp("_swe_kv")
+                            _swe_kb_t = self._next_tmp("_swe_kb")
+                            lines.extend([
+                                f"{_ind_b}if {_swe_ok_t}:",
+                                f"{_ind_b}    if {_swe_val_t} and ({_swe_iv_n} == ({_swe_last_t} + 1)):",
+                                f"{_ind_b}        while {_swe_cn_t} > 0 and {_swe_dq_t}[unsafe_offset={_swe_hd_t}] < {_swe_iv_n}:",
+                                f"{_ind_b}            {_swe_hd_t} += 1",
+                                f"{_ind_b}            if {_swe_hd_t} == {_swe_cap_t}:",
+                                f"{_ind_b}                {_swe_hd_t} = 0",
+                                f"{_ind_b}            {_swe_cn_t} -= 1",
+                                f"{_ind_b}        var {_swe_r_t}: Int = {_swe_iv_n} + {_swe_w_t} - 1",
+                                f"{_ind_b}        var {_swe_rv_t}: Int = {_swe_read(_swe_r_t)}",
+                                f"{_ind_b}        while {_swe_cn_t} > 0:",
+                                f"{_ind_b}            var {_swe_bi_t}: Int = {_swe_tl_t} - 1",
+                                f"{_ind_b}            if {_swe_bi_t} < 0:",
+                                f"{_ind_b}                {_swe_bi_t} = {_swe_cap_t} - 1",
+                                f"{_ind_b}            if ({_swe_read(f'{_swe_dq_t}[unsafe_offset={_swe_bi_t}]')}) {_swe_cmp} {_swe_rv_t}:",
+                                f"{_ind_b}                {_swe_tl_t} = {_swe_bi_t}",
+                                f"{_ind_b}                {_swe_cn_t} -= 1",
+                                f"{_ind_b}            else:",
+                                f"{_ind_b}                break",
+                                f"{_ind_b}        {_swe_dq_t}[unsafe_offset={_swe_tl_t}] = {_swe_r_t}",
+                                f"{_ind_b}        {_swe_tl_t} += 1",
+                                f"{_ind_b}        if {_swe_tl_t} == {_swe_cap_t}:",
+                                f"{_ind_b}            {_swe_tl_t} = 0",
+                                f"{_ind_b}        {_swe_cn_t} += 1",
+                                f"{_ind_b}    else:",
+                                f"{_ind_b}        {_swe_hd_t} = 0",
+                                f"{_ind_b}        {_swe_tl_t} = 0",
+                                f"{_ind_b}        {_swe_cn_t} = 0",
+                                f"{_ind_b}        for {_swe_k_t} in range({_swe_iv_n}, {_swe_iv_n} + {_swe_w_t}):",
+                                f"{_ind_b}            var {_swe_kv_t}: Int = {_swe_read(_swe_k_t)}",
+                                f"{_ind_b}            while {_swe_cn_t} > 0:",
+                                f"{_ind_b}                var {_swe_kb_t}: Int = {_swe_tl_t} - 1",
+                                f"{_ind_b}                if {_swe_kb_t} < 0:",
+                                f"{_ind_b}                    {_swe_kb_t} = {_swe_cap_t} - 1",
+                                f"{_ind_b}                if ({_swe_read(f'{_swe_dq_t}[unsafe_offset={_swe_kb_t}]')}) {_swe_cmp} {_swe_kv_t}:",
+                                f"{_ind_b}                    {_swe_tl_t} = {_swe_kb_t}",
+                                f"{_ind_b}                    {_swe_cn_t} -= 1",
+                                f"{_ind_b}                else:",
+                                f"{_ind_b}                    break",
+                                f"{_ind_b}            {_swe_dq_t}[unsafe_offset={_swe_tl_t}] = {_swe_k_t}",
+                                f"{_ind_b}            {_swe_tl_t} += 1",
+                                f"{_ind_b}            if {_swe_tl_t} == {_swe_cap_t}:",
+                                f"{_ind_b}                {_swe_tl_t} = 0",
+                                f"{_ind_b}            {_swe_cn_t} += 1",
+                                f"{_ind_b}    {_swe_val_t} = True",
+                                f"{_ind_b}    {_swe_last_t} = {_swe_iv_n}",
+                                f"{_ind_b}    {_swe_acc_n} = {_swe_read(f'{_swe_dq_t}[unsafe_offset={_swe_hd_t}]')}",
+                            ])
+                            if self.ptr_np_tracking and _swe_acc_n in self.ptr_np_vars:
+                                lines.append(f"{_ind_b}    {self.ptr_np_prefix}{_swe_acc_n} = False")
+                            if self.origin_plan is not None and _swe_acc_n in self.origin_plan.tags:
+                                lines.append(f"{_ind_b}    {self.origin_plan.tags[_swe_acc_n]} = -1")
+                                lines.append(f"{_ind_b}    {self.origin_plan.slots[_swe_acc_n]} = -1")
+                            lines.append(f"{_ind_b}else:")
+                            self.indent_level += 1
+                            lines.extend(self._emit_stmt_block(_swe_stmts))
+                            self.indent_level -= 1
+                            _bi += _swe_span
+                        else:
+                            lines.append(self.visit_stmt(node.body[_bi]))
+                            _bi += 1
                 elif _pf_meta is not None:
                     _pf_idx, _pf_ok_t, _pf_val_t, _pf_last_t, _pf_sum_t, _pf_d_i, _pf_seq_n, _pf_acc_n, _pf_iv_n, _pf_ast, _pf_ist = _pf_meta
                     _bi = 0
@@ -18200,6 +20903,8 @@ def _fc_mx_{func_def.name}(
             self.strp_licm_map = prev_strp_licm
             self.dict_licm_map = prev_dict_licm
             self.count_hist_map = prev_chist
+            self.index_map_hoist = prev_imap
+            self.ro_pyds_snap_hoist = prev_rsnap
             self.hoisted_membership_sets = prev_hsets
             self._restore_bounds(snap)
             self._invalidate_bounds(body_mutated | orig_names)
@@ -19105,6 +21810,18 @@ def _fc_mx_{func_def.name}(
                         _s_sl = self._emit_utf8_slice_expr(_ca.func.value)
                         return f"_utf8_split_elem({_s_sl}, {_hs}, {_sep_sl}, {_mc}, {_fe}, {_wl})"
             val_t = self._infer_expr_mojo_type(node.value)
+            ro_kv = self._parse_ro_dict_kv(val_t)
+            if ro_kv is not None:
+                if isinstance(node.slice, ast.Slice):
+                    raise ASTTranspileError("Slice is not supported on dict")
+                d_km, d_vm = ro_kv
+                d_expr = self.visit_expr(node.value)
+                kc = self._coerce_dict_key(node.slice, d_km, own=False)
+                if val_t == "_RoDictII" and isinstance(node.value, ast.Name) and node.value.id in self.ro_pyds_snap_hoist:
+                    _sd, _so, _sm, _st, _ = self.ro_pyds_snap_hoist[node.value.id]
+                    return f"_pyds_snap_get_ii({d_expr}, {_sd}, {_so}, {_sm}, {_st}, {kc})"
+                rfn = "_pyds_dict_get_ii" if val_t == "_RoDictII" else ("_pyds_dict_get_si" if val_t == "_RoDictSI" else "_pyds_dict_get_if")
+                return f"{rfn}({d_expr}, {kc})"
             kv = self._parse_dict_mojo_kv(val_t)
             if kv is not None:
                 if isinstance(node.slice, ast.Slice):
@@ -19703,6 +22420,24 @@ def _fc_mx_{func_def.name}(
                     return _wrap_in_res(f"({' or '.join(disj)})")
 
                 # 4a. Typed dict/set key membership: k in d / k in d.keys() / k in s
+                ro_sk = self._parse_ro_set_k(rhs_t)
+                if ro_sk is not None:
+                    kc = self._coerce_dict_key(lhs_n, ro_sk, own=False)
+                    rhs_code = self.visit_expr(rhs_n)
+                    if rhs_t == "_RoSetI" and isinstance(rhs_n, ast.Name) and rhs_n.id in self.ro_pyds_snap_hoist:
+                        _sd, _so, _sm, _st, _ = self.ro_pyds_snap_hoist[rhs_n.id]
+                        return _wrap_in_res(f"_pyds_snap_set_contains_i({rhs_code}, {_sd}, {_so}, {_sm}, {_st}, {kc})")
+                    sfn = "_pyds_set_contains_i" if rhs_t == "_RoSetI" else "_pyds_set_contains_s"
+                    return _wrap_in_res(f"{sfn}({rhs_code}, {kc})")
+                ro_dkv = self._parse_ro_dict_kv(rhs_t)
+                if ro_dkv is not None:
+                    kc = self._coerce_dict_key(lhs_n, ro_dkv[0], own=False)
+                    rhs_code = self.visit_expr(rhs_n)
+                    if rhs_t == "_RoDictII" and isinstance(rhs_n, ast.Name) and rhs_n.id in self.ro_pyds_snap_hoist:
+                        _sd, _so, _sm, _st, _ = self.ro_pyds_snap_hoist[rhs_n.id]
+                        return _wrap_in_res(f"_pyds_snap_dict_contains_i({rhs_code}, {_sd}, {_so}, {_sm}, {_st}, {kc})")
+                    dfn = "_pyds_dict_contains_i" if rhs_t == "_RoDictII" else ("_pyds_dict_contains_s" if rhs_t == "_RoDictSI" else "_pyds_dict_contains_if")
+                    return _wrap_in_res(f"{dfn}({rhs_code}, {kc})")
                 sk_m = self._parse_set_mojo_k(rhs_t)
                 if sk_m is not None:
                     kc = self._coerce_dict_key(lhs_n, sk_m, own=False)
@@ -20661,6 +23396,17 @@ def _fc_mx_{func_def.name}(
                             return str(self.static_tuple_lens[aname])
                         if aname in self.len_licm_map:
                             return self.len_licm_map[aname]
+                        _ro_lt = self.var_types.get(aname)
+                        if _ro_lt == "_RoDictII":
+                            return f"_pyds_dict_len_ii({aname})"
+                        if _ro_lt == "_RoDictSI":
+                            return f"_pyds_dict_len_si({aname})"
+                        if _ro_lt == "_RoDictIF":
+                            return f"_pyds_dict_len_if({aname})"
+                        if _ro_lt == "_RoSetI":
+                            return f"_pyds_set_len_i({aname})"
+                        if _ro_lt == "_RoSetS":
+                            return f"_pyds_set_len_s({aname})"
                     return f"_len({', '.join(args)})"
                 elif fn_name == "ord":
                     if len(node.args) != 1:
@@ -20835,10 +23581,35 @@ def _fc_mx_{func_def.name}(
                     ):
                         _rl_a = node.args[0].id
                         return f"_ptr_{fn_name}(_rl_ptr(_rl_st_{_rl_a}.unsafe_origin_cast[MutAnyOrigin](), _rl_hp_{_rl_a}, _rl_cnt_{_rl_a}), _rl_cnt_{_rl_a}, False)[0]"
+                    call_arg_nodes = list(node.args)
+                    call_arg_strs = list(args)
+                    if node.keywords:
+                        callee_def = self.func_map.get(fn_name)
+                        if callee_def is None or any(kw.arg is None for kw in node.keywords):
+                            raise ASTTranspileError(f"Unsupported keyword arguments in call to '{fn_name}'")
+                        pos_names = [a.arg for a in callee_def.args.args]
+                        if len(call_arg_nodes) + len(node.keywords) > len(pos_names):
+                            raise ASTTranspileError(f"Too many arguments in call to '{fn_name}'")
+                        kw_slots: Dict[int, Tuple[ast.AST, str]] = {}
+                        for idx_p in range(len(call_arg_nodes)):
+                            kw_slots[idx_p] = (call_arg_nodes[idx_p], call_arg_strs[idx_p])
+                        for kw in node.keywords:
+                            if kw.arg not in pos_names:
+                                raise ASTTranspileError(f"Unexpected keyword argument '{kw.arg}' in call to '{fn_name}'")
+                            slot_idx = pos_names.index(kw.arg)
+                            if slot_idx in kw_slots:
+                                raise ASTTranspileError(f"Multiple values for argument '{kw.arg}' in call to '{fn_name}'")
+                            kw_val_str = self.visit_expr(kw.value)
+                            kw_slots[slot_idx] = (kw.value, kw_val_str)
+                        if len(kw_slots) != len(pos_names):
+                            missing = [nm for idx_m, nm in enumerate(pos_names) if idx_m not in kw_slots]
+                            raise ASTTranspileError(f"Missing required argument(s) {missing} in call to '{fn_name}'")
+                        call_arg_nodes = [kw_slots[idx_m][0] for idx_m in range(len(pos_names))]
+                        call_arg_strs = [kw_slots[idx_m][1] for idx_m in range(len(pos_names))]
                     callee_pystr = self.func_pystr_params.get(fn_name, set())
                     callee_strview = self.func_strview_params.get(fn_name, set())
                     conv_args = []
-                    for idx_a, (a_node, a_str) in enumerate(zip(node.args, args)):
+                    for idx_a, (a_node, a_str) in enumerate(zip(call_arg_nodes, call_arg_strs)):
                         amt = self.var_types.get(a_node.id) if isinstance(a_node, ast.Name) else self._infer_expr_mojo_type(a_node)
                         is_ps = amt == "_PyStr"
                         is_sv = amt == "_StrView"
@@ -21084,7 +23855,23 @@ def _fc_mx_{func_def.name}(
                     obj = self.visit_expr(node.func.value)
                     return f"{obj}.copy()"
                 elif node.func.attr == "get":
-                    kv = self._parse_dict_mojo_kv(self._infer_expr_mojo_type(node.func.value))
+                    _dg_rt = self._infer_expr_mojo_type(node.func.value)
+                    ro_kv = self._parse_ro_dict_kv(_dg_rt)
+                    if ro_kv is not None:
+                        if node.keywords or len(node.args) != 2:
+                            raise ASTTranspileError("Read-only dict.get() requires 2 positional arguments (key, default)")
+                        d_km, d_vm = ro_kv
+                        d_expr = self.visit_expr(node.func.value)
+                        kc = self._coerce_dict_key(node.args[0], d_km, own=False)
+                        dt = self._infer_expr_mojo_type(node.args[1])
+                        dc = self.visit_expr(node.args[1])
+                        db = self._coerce_typed_val(dc, dt, d_vm)
+                        if _dg_rt == "_RoDictII" and isinstance(node.func.value, ast.Name) and node.func.value.id in self.ro_pyds_snap_hoist:
+                            _sd, _so, _sm, _st, _ = self.ro_pyds_snap_hoist[node.func.value.id]
+                            return f"_pyds_snap_get_ii_def({d_expr}, {_sd}, {_so}, {_sm}, {_st}, {kc}, {db})"
+                        rfn = "_pyds_dict_get_ii_def" if _dg_rt == "_RoDictII" else ("_pyds_dict_get_si_def" if _dg_rt == "_RoDictSI" else "_pyds_dict_get_if_def")
+                        return f"{rfn}({d_expr}, {kc}, {db})"
+                    kv = self._parse_dict_mojo_kv(_dg_rt)
                     if kv is None or node.keywords or len(node.args) != 2:
                         raise ASTTranspileError("dict.get() requires typed dict and 2 positional arguments (key, default)")
                     d_km, d_vm = kv
@@ -21766,7 +24553,15 @@ def _fc_mx_{func_def.name}(
                             "rfind": "_utf8_rfind_raw",
                             "rindex": "_utf8_rindex_raw",
                         }[attr]
-                        _sq_call_code = f"{helper_nm}({sp}, {sbl}, {scp}, {np_}, {nbl}, {ncp}, {hs}, {sv}, {he}, {ev})"
+                        if (
+                            attr in ("find", "rfind")
+                            and isinstance(recv_node, ast.Name)
+                            and recv_node.id in self.utf8_cur_vars
+                        ):
+                            _c_nm = recv_node.id
+                            _sq_call_code = f"{helper_nm}_cur({sp}, {sbl}, {scp}, {np_}, {nbl}, {ncp}, {hs}, {sv}, {he}, {ev}, _utf8_cur_cp_{_c_nm}, _utf8_cur_b_{_c_nm})"
+                        else:
+                            _sq_call_code = f"{helper_nm}({sp}, {sbl}, {scp}, {np_}, {nbl}, {ncp}, {hs}, {sv}, {he}, {ev})"
                         if (
                             attr in ("count", "find", "rfind")
                             and len(node.args) == 1
@@ -21856,6 +24651,16 @@ def _fc_mx_{func_def.name}(
                                             self._pre_stmt_lines.append(f"{_ind_fh}    {_fh_done} = True")
                                             return f"_py_fhist_count_sptr_int({_fh_map}, {_fh_use}, {recv_code}, {ptr_len}, {st_e}, {v_code})"
                                     return f"_py_sptr_count_{tag}({recv_code}, {ptr_len}, {st_e}, {v_code})"
+                                if recv_name in self.index_map_hoist and tag == "int" and hs == "False" and he == "False" and self._no_pre_stmt_depth == 0:
+                                    _fi_done, _fi_use, _fi_map, _fi_kind, _fi_cond, _fi_build = self.index_map_hoist[recv_name]
+                                    if _fi_kind == "sptr_int":
+                                        _ind_fi = self.indent()
+                                        self._pre_stmt_lines.append(f"{_ind_fi}if not {_fi_done}:")
+                                        self._pre_stmt_lines.append(f"{_ind_fi}    {_fi_use} = {_fi_cond}")
+                                        self._pre_stmt_lines.append(f"{_ind_fi}    if {_fi_use}:")
+                                        self._pre_stmt_lines.append(f"{_ind_fi}        {_fi_map} = {_fi_build}")
+                                        self._pre_stmt_lines.append(f"{_ind_fi}    {_fi_done} = True")
+                                        return f"_py_fidx_index_sptr_int({_fi_map}, {_fi_use}, {recv_code}, {ptr_len}, {st_e}, {v_code})"
                                 return f"_py_sptr_index_{tag}({recv_code}, {ptr_len}, {st_e}, {v_code}, {hs}, {sv}, {he}, {ev})"
                             if attr == "count":
                                 if recv_name in self.count_hist_map and tag == "int" and self._no_pre_stmt_depth == 0:
@@ -21869,6 +24674,16 @@ def _fc_mx_{func_def.name}(
                                         self._pre_stmt_lines.append(f"{_ind_fh}    {_fh_done} = True")
                                         return f"_py_fhist_count_ptr_int({_fh_map}, {_fh_use}, {recv_code}, {ptr_len}, {v_code})"
                                 return f"_py_ptr_count_{tag}({recv_code}, {ptr_len}, {v_code})"
+                            if recv_name in self.index_map_hoist and tag == "int" and hs == "False" and he == "False" and self._no_pre_stmt_depth == 0:
+                                _fi_done, _fi_use, _fi_map, _fi_kind, _fi_cond, _fi_build = self.index_map_hoist[recv_name]
+                                if _fi_kind == "ptr_int":
+                                    _ind_fi = self.indent()
+                                    self._pre_stmt_lines.append(f"{_ind_fi}if not {_fi_done}:")
+                                    self._pre_stmt_lines.append(f"{_ind_fi}    {_fi_use} = {_fi_cond}")
+                                    self._pre_stmt_lines.append(f"{_ind_fi}    if {_fi_use}:")
+                                    self._pre_stmt_lines.append(f"{_ind_fi}        {_fi_map} = {_fi_build}")
+                                    self._pre_stmt_lines.append(f"{_ind_fi}    {_fi_done} = True")
+                                    return f"_py_fidx_index_ptr_int({_fi_map}, {_fi_use}, {recv_code}, {ptr_len}, {v_code})"
                             return f"_py_ptr_index_{tag}({recv_code}, {ptr_len}, {v_code}, {hs}, {sv}, {he}, {ev})"
                         if attr == "count":
                             if recv_name and recv_name in self.count_hist_map and tag in ("int", "bool", "str", "pystr") and self._no_pre_stmt_depth == 0:
@@ -21882,6 +24697,16 @@ def _fc_mx_{func_def.name}(
                                     self._pre_stmt_lines.append(f"{_ind_fh}    {_fh_done} = True")
                                     return f"_py_fhist_count_{tag}({_fh_map}, {_fh_use}, {recv_code}, {v_code})"
                             return f"_py_list_count_{tag}({recv_code}, {v_code})"
+                        if recv_name and recv_name in self.index_map_hoist and tag == "int" and hs == "False" and he == "False" and self._no_pre_stmt_depth == 0:
+                            _fi_done, _fi_use, _fi_map, _fi_kind, _fi_cond, _fi_build = self.index_map_hoist[recv_name]
+                            if _fi_kind == "list_int":
+                                _ind_fi = self.indent()
+                                self._pre_stmt_lines.append(f"{_ind_fi}if not {_fi_done}:")
+                                self._pre_stmt_lines.append(f"{_ind_fi}    {_fi_use} = {_fi_cond}")
+                                self._pre_stmt_lines.append(f"{_ind_fi}    if {_fi_use}:")
+                                self._pre_stmt_lines.append(f"{_ind_fi}        {_fi_map} = {_fi_build}")
+                                self._pre_stmt_lines.append(f"{_ind_fi}    {_fi_done} = True")
+                                return f"_py_fidx_index_int({_fi_map}, {_fi_use}, {recv_code}, {v_code})"
                         return f"_py_list_index_{tag}({recv_code}, {v_code}, {hs}, {sv}, {he}, {ev})"
 
                     raise ASTTranspileError(f"Unsupported receiver type for .{attr}(): {recv_t}")
@@ -22193,6 +25018,113 @@ def _format_std_imports(code_text: str, *, include_all: bool = False) -> str:
     return "\n".join(imps)
 
 
+_TOPLEVEL_DEF_RE = re.compile(r"^def\s+([A-Za-z_][A-Za-z0-9_]*)\s*[([]")
+
+
+def _tree_shake_native_block(native_block: str, roots_text: str) -> str:
+    """Prune top-level generated `def` blocks unreachable from module exports/wrappers.
+
+    Overloaded definitions sharing the same name are kept or dropped atomically.
+    Reachability is conservatively computed from all identifier tokens (including
+    tokens inside string literals) so no referenced helper or variant can be dropped.
+    """
+    if not native_block:
+        return native_block
+
+    _tq_dq = '"' * 3
+    _tq_sq = "'" * 3
+
+    def _update_quotes(ln: str, dq: bool, sq: bool) -> Tuple[bool, bool]:
+        if not dq and not sq and _tq_dq not in ln and _tq_sq not in ln:
+            return False, False
+        j = 0
+        ln_len = len(ln)
+        while j < ln_len:
+            if not dq and not sq and ln[j] == "#":
+                break
+            if ln[j] == "\\" and (dq or sq):
+                j += 2
+                continue
+            if not sq and ln.startswith(_tq_dq, j):
+                dq = not dq
+                j += 3
+                continue
+            if not dq and ln.startswith(_tq_sq, j):
+                sq = not sq
+                j += 3
+                continue
+            j += 1
+        return dq, sq
+
+    lines = native_block.splitlines()
+    blocks: List[Tuple[str, Optional[str], bool, str, Set[str]]] = []
+    n_lines = len(lines)
+    i = 0
+    while i < n_lines:
+        if not lines[i].strip():
+            i += 1
+            continue
+        start = i
+        while i < n_lines and (lines[i].startswith("@") or lines[i].startswith("#")):
+            i += 1
+        hdr_idx = i if i < n_lines else -1
+        is_def = False
+        def_name: Optional[str] = None
+        is_export = any(lines[k].startswith("@export") for k in range(start, i))
+        if hdr_idx >= 0 and not lines[hdr_idx].startswith((" ", "\t")):
+            m = _TOPLEVEL_DEF_RE.match(lines[hdr_idx])
+            if m is not None:
+                is_def = True
+                def_name = m.group(1)
+        if hdr_idx >= 0:
+            i = hdr_idx + 1
+        in_triple_dq, in_triple_sq = _update_quotes(lines[hdr_idx], False, False) if hdr_idx >= 0 else (False, False)
+        while i < n_lines:
+            ln = lines[i]
+            if not in_triple_dq and not in_triple_sq:
+                if ln and not ln[0].isspace():
+                    if ln.startswith(("@", "def ", "fn ", "struct ", "alias ", "comptime ", "var ")):
+                        break
+                    if ln.startswith("#") and i > 0 and lines[i - 1].strip() == "":
+                        break
+            in_triple_dq, in_triple_sq = _update_quotes(ln, in_triple_dq, in_triple_sq)
+            i += 1
+        end = i
+        while end > start and not lines[end - 1].strip():
+            end -= 1
+        blk_text = "\n".join(lines[start:end])
+        idents = set(_MOJO_IDENT_RE.findall(blk_text))
+        is_root = (not is_def) or is_export
+        blocks.append(("def" if is_def else "other", def_name, is_root, blk_text, idents))
+
+    by_name: Dict[str, List[int]] = {}
+    for idx, (_kind, nm, _is_root, _txt, _ids) in enumerate(blocks):
+        if nm is not None:
+            by_name.setdefault(nm, []).append(idx)
+
+    needed: Set[str] = set(_MOJO_IDENT_RE.findall(roots_text))
+    kept: Set[int] = set()
+    for idx, (_kind, _nm, is_root, _txt, idents) in enumerate(blocks):
+        if is_root:
+            kept.add(idx)
+            needed |= idents
+
+    changed = True
+    while changed:
+        changed = False
+        for nm, idxs in by_name.items():
+            if nm in needed:
+                for idx in idxs:
+                    if idx not in kept:
+                        kept.add(idx)
+                        needed |= blocks[idx][4]
+                        changed = True
+
+    if len(kept) == len(blocks):
+        return native_block
+    return "\n\n".join(blocks[idx][3] for idx in range(len(blocks)) if idx in kept)
+
+
 def tree_shake_preamble(body_text: str) -> str:
     """Emit a minimal standalone Mojo module retaining only referenced runtime helpers and imports."""
     needed = set(_MOJO_IDENT_RE.findall(body_text))
@@ -22243,6 +25175,18 @@ def prepare_mojoc_module(mojo_source: str) -> Optional[Tuple[str, List[str]]]:
 
 def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
     """Parses Python source, finds ALL @hotloop functions and helpers, and transpiles them into a unified Mojo module."""
+    _kw_rev_out: Dict[str, str] = {}
+    try:
+        return _transpile_python_to_mojo_impl(source_code, mod_name, _kw_rev_out)
+    except ASTTranspileError as _exc:
+        if _kw_rev_out:
+            _um = _unmangle_mojo_message(str(_exc), _kw_rev_out)
+            if _um != str(_exc):
+                raise ASTTranspileError(_um) from _exc
+        raise
+
+
+def _transpile_python_to_mojo_impl(source_code: str, mod_name: str, _kw_rev_out: Dict[str, str]) -> str:
     tree = ast.parse(source_code)
     hotloop_nodes = []
     helper_nodes = []
@@ -22273,23 +25217,62 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
     if not hotloop_nodes and len(helper_nodes) == 1:
         helper_nodes = []
 
+    # Phase D (Alpha.49): fold Mojo reserved-keyword conflict detection directly into the
+    # existing single fast_walk per function. Modules with zero conflicts skip ALL AST cloning,
+    # identifier collection, scope construction, and rewriting (0 ms overhead).
+    _kw_rev_map: Dict[str, str] = {}
+    _pre_mangle_for_layout: Optional[List[ast.FunctionDef]] = None
+    _has_kw_conflict = False
+    _walked_by_fn: Dict[int, List[ast.AST]] = {}
+    _kw_param_set = MOJO_PARAM_KEYWORDS
+    _kw_res_set = MOJO_RESERVED_IDENTIFIERS
+    for _fn0 in (*helper_nodes, *target_nodes):
+        _wn0 = _opt_analysis.fast_walk(_fn0)
+        _walked_by_fn[id(_fn0)] = _wn0
+        if not _has_kw_conflict:
+            for _n0 in _wn0:
+                _nt0 = type(_n0)
+                if _nt0 is ast.Name:
+                    if _n0.id in _kw_res_set:  # type: ignore[attr-defined]
+                        _has_kw_conflict = True
+                        break
+                elif _nt0 is ast.arg:
+                    if _n0.arg in _kw_param_set:  # type: ignore[attr-defined]
+                        _has_kw_conflict = True
+                        break
+                elif _nt0 is ast.FunctionDef or _nt0 is ast.AsyncFunctionDef:
+                    if _n0.name in _kw_res_set:  # type: ignore[attr-defined]
+                        _has_kw_conflict = True
+                        break
+
+    if _has_kw_conflict:
+        _pre_mangle_for_layout = [_clone_ast(_fn0) for _fn0 in (*helper_nodes, *target_nodes)]
+        _kw_rev_map, _ = _mangle_mojo_reserved_in_module(helper_nodes, target_nodes)
+        _kw_rev_out.update(_kw_rev_map)
+        all_func_names = {n.name for n in (*helper_nodes, *target_nodes)}
+        _walked_by_fn.clear()
+
     # Withhold an entry if copying its list arguments can change Python behavior.
     # Propagate the restriction to native callers before generating any wrappers.
     restricted = set()
     calls = {}
     for node in (*helper_nodes, *target_nodes):
-        fn_calls = {
-            call.func.id for call in _opt_analysis.fast_walk(node)
-            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name)
-        }
-        for call in _opt_analysis.fast_walk(node):
-            if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in ("min", "max"):
-                for kw in call.keywords:
-                    if kw.arg == "key" and isinstance(kw.value, ast.Name):
-                        fn_calls.add(kw.value.id)
+        _wnodes = _walked_by_fn.get(id(node))
+        if _wnodes is None:
+            _wnodes = _opt_analysis.fast_walk(node)
+        fn_calls = set()
+        for call in _wnodes:
+            if type(call) is ast.Call:
+                _cf = call.func
+                if type(_cf) is ast.Name:
+                    fn_calls.add(_cf.id)
+                    if _cf.id in ("min", "max"):
+                        for kw in call.keywords:
+                            if kw.arg == "key" and type(kw.value) is ast.Name:
+                                fn_calls.add(kw.value.id)
         calls[node.name] = fn_calls
         for arg in node.args.args:
-            if arg.annotation and parse_type_annotation(arg.annotation)[2] is not None:
+            if arg.annotation and parse_ro_dict_set_param(arg.annotation) is None and parse_type_annotation(arg.annotation)[2] is not None:
                 if not _borrowed_list_is_read_only(node, arg.arg):
                     restricted.add(node.name)
         # Functions reading a `for`-loop target outside the loop without outer initialization
@@ -22361,7 +25344,10 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         restricted.update(callers)
 
     try:
-        layout = _provenance.Layout(source_code,[*helper_nodes,*target_nodes])
+        layout = _provenance.Layout(source_code, _pre_mangle_for_layout if _pre_mangle_for_layout is not None else [*helper_nodes, *target_nodes])
+        for _h_mangled, _h_orig in _kw_rev_map.items():
+            if _h_orig in layout.maps and _h_mangled not in layout.maps:
+                layout.maps[_h_mangled] = layout.maps[_h_orig]
     except (ValueError,TypeError) as exc:
         raise ASTTranspileError(f"Unproven Python code mapping: {exc}") from exc
     return_origins = _return_origin.analyze([*helper_nodes, *target_nodes],layout)
@@ -22385,27 +25371,27 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         unproven.update(callers)
     func_pystr_params, func_pystr_list_params = _opt_analysis.collect_pystr_params_and_lists(
         [*helper_nodes, *target_nodes],
-        parse_type_annotation,
+        _parse_param_type_annotation,
         return_origins,
         _borrowed_list_is_read_only,
     )
     all_nodes_list = [*helper_nodes, *target_nodes]
     func_map = {fn.name: fn for fn in all_nodes_list}
-    bytespan_helpers = _opt_analysis.collect_bytespan_bool_helpers(all_nodes_list, parse_type_annotation)
+    bytespan_helpers = _opt_analysis.collect_bytespan_bool_helpers(all_nodes_list, _parse_param_type_annotation)
     byte_stream_plans: Dict[str, Dict[str, Any]] = {}
     bytespan_helpers_called: Set[str] = set()
     for fn in all_nodes_list:
         ro_plan = return_origins.get(fn.name)
         has_slice_list = getattr(ro_plan, "slice_list_str", None) is not None if ro_plan is not None else False
         if not has_slice_list and fn.name not in restricted:
-            bs_plan = _opt_analysis.analyze_utf8_byte_stream(fn, bytespan_helpers, parse_type_annotation)
+            bs_plan = _opt_analysis.analyze_utf8_byte_stream(fn, bytespan_helpers, _parse_param_type_annotation)
             if bs_plan is not None:
                 byte_stream_plans[fn.name] = bs_plan
                 bytespan_helpers_called |= bs_plan["span_helpers_called"]
 
     helper_names_set = {fn.name for fn in helper_nodes}
     func_strview_params = _opt_analysis.collect_strview_params(
-        all_nodes_list, parse_type_annotation, func_pystr_params, byte_stream_plans, return_origins
+        all_nodes_list, _parse_param_type_annotation, func_pystr_params, byte_stream_plans, return_origins
     )
     # Fixed-point safety filter: helper parameters may stay _StrView only when every
     # call site supplies a caller _StrView parameter or a static str literal.
@@ -22509,6 +25495,8 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
             for _ci, _carg in enumerate(_fn.args.args):
                 if not _carg.annotation or _ci in _sv_c or _carg.arg in _sl_names or _carg.arg in _mut_c:
                     continue
+                if parse_ro_dict_set_param(_carg.annotation) is not None:
+                    continue
                 _cpy, _cm, _ce = parse_type_annotation(_carg.annotation)
                 if _ce is not None or _cpy != "str" or _cm != "String":
                     continue
@@ -22537,7 +25525,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
                     _ps_c.discard(_ci)
                     _sv_c.add(_ci)
     func_strview_list_params = _opt_analysis.collect_strview_list_params(
-        all_nodes_list, parse_type_annotation, func_pystr_list_params, return_origins, _borrowed_list_is_read_only
+        all_nodes_list, _parse_param_type_annotation, func_pystr_list_params, return_origins, _borrowed_list_is_read_only
     )
     # Promote non-escaping read-only list[str] params from eager List[_PyStr] to zero-copy _PyListStrView.
     for _fn in all_nodes_list:
@@ -22579,7 +25567,7 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
                 _ps_idxs.discard(_a_idx)
                 func_strview_list_params.setdefault(_fn.name, set()).add(_a_idx)
     helper_list_bounds = _opt_analysis.collect_caller_list_elem_bounds(
-        all_nodes_list, helper_names_set, parse_type_annotation, _borrowed_list_is_read_only
+        all_nodes_list, helper_names_set, _parse_param_type_annotation, _borrowed_list_is_read_only
     )
 
     band_clamped_helpers: Set[str] = set()
@@ -22757,6 +25745,9 @@ def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
         for sym, st_len, cvals in transpiler.ro_u8_table_order
     ]
     ro_u8_block = ("\n".join(ro_u8_lines) + "\n\n") if ro_u8_lines else ""
+
+    _roots_text = f"{ro_u8_block}\n{export_block}\n{wrappers_block}"
+    native_block = _tree_shake_native_block(native_block, _roots_text)
 
     body_text = f"""{ro_u8_block}# Python-only entries: {", ".join(sorted(restricted))}
 @export

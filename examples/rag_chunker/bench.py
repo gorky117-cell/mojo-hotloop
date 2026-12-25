@@ -6,7 +6,7 @@ import sys
 import time
 from typing import Callable, Dict, List
 
-sys.path.insert(0, "/home/gaurav/mojo-hotloop")
+from pathlib import Path as _Path; sys.path.insert(0, str(_Path(__file__).resolve().parents[2]))
 
 from examples.rag_chunker.original import chunk_document
 
@@ -112,7 +112,7 @@ def main():
             "speedup_vs_py": speedup_vs_py,
         }
 
-    out_file = "/home/gaurav/mojo-hotloop/examples/rag_chunker/bench_results.json"
+    out_file = str(_Path(__file__).resolve().parents[2] / "examples/rag_chunker/bench_results.json")
     with open(out_file, "w") as f:
         json.dump(results, f, indent=2)
     print(f"\n[✓] Stage D2 benchmarks saved to {out_file}")

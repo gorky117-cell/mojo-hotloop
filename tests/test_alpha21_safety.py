@@ -84,8 +84,10 @@ def test_alpha21_recurrence_and_cross_dep_never_simdized(saf21_mod):
     assert math.isclose(saf21_mod.cross_dep_tail(xs), saf21_mod.cross_dep_tail._original(xs), rel_tol=1e-12)
     assert saf21_mod.cross_dep_tail._last_backend == "native"
     # Verify neither loop emitted SIMD vector loading
-    fn_r = saf21_mod._mojo_src.split("def _native_recurrence_two_acc(")[1].split("def _native_")[0]
-    fn_c = saf21_mod._mojo_src.split("def _native_cross_dep_tail(")[1].split("def _native_")[0]
+    _mk_r = "def _native_recurrence_two_acc(" if "def _native_recurrence_two_acc(" in saf21_mod._mojo_src else "def _native_return_origin_recurrence_two_acc("
+    _mk_c = "def _native_cross_dep_tail(" if "def _native_cross_dep_tail(" in saf21_mod._mojo_src else "def _native_return_origin_cross_dep_tail("
+    fn_r = saf21_mod._mojo_src.split(_mk_r)[1].split("\ndef ")[0]
+    fn_c = saf21_mod._mojo_src.split(_mk_c)[1].split("\ndef ")[0]
     assert "unsafe_load[width=4]" not in fn_r
     assert "unsafe_load[width=4]" not in fn_c
 

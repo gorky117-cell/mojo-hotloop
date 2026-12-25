@@ -128,6 +128,9 @@ def _compile(tmp_path: Path):
 def _fn_body(mojo_text: str, fn_name: str) -> str:
     marker = f"def _native_{fn_name}("
     idx = mojo_text.find(marker)
+    if idx < 0:
+        marker = f"def _native_return_origin_{fn_name}("
+        idx = mojo_text.find(marker)
     assert idx >= 0, f"{marker} missing"
     nxt = mojo_text.find("\ndef _native_", idx + len(marker))
     return mojo_text[idx:nxt] if nxt >= 0 else mojo_text[idx:]

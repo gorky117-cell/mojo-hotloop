@@ -512,7 +512,7 @@ def _is_coll_or_buf_ann(ann: Optional[ast.expr]) -> bool:
     if isinstance(ann, ast.Subscript):
         ann = ann.value
     if isinstance(ann, ast.Name):
-        return ann.id in ("list", "List", "set", "Set", "tuple", "Tuple", "Sequence", "ndarray", "array", "memoryview")
+        return ann.id in ("list", "List", "dict", "Dict", "set", "Set", "tuple", "Tuple", "Sequence", "ndarray", "array", "memoryview")
     if isinstance(ann, ast.Attribute):
         return ann.attr in ("ndarray", "array", "List", "Sequence")
     return False
@@ -905,6 +905,35 @@ def _prove_collection_arg_roles(fn: Callable) -> int:
     return aux_mask if has_primary_coll else 0
 
 
+def _compute_ro_dict_set_masks(fn: Callable) -> Tuple[int, int]:
+    """Return (ro_dict_mask, ro_set_mask) bitmasks for exact read-only dict/set parameters."""
+    anns = getattr(fn, "__annotations__", None)
+    code = getattr(fn, "__code__", None)
+    if not anns or code is None:
+        return 0, 0
+    names = code.co_varnames[:code.co_argcount]
+    dmask = 0
+    smask = 0
+    import typing as _typing
+    for i, nm in enumerate(names):
+        if i >= 64 or nm not in anns:
+            continue
+        ann = anns[nm]
+        if isinstance(ann, str):
+            s = ann.strip()
+            if s.startswith(("dict[", "Dict[", "typing.Dict[")):
+                dmask |= 1 << i
+            elif s.startswith(("set[", "Set[", "typing.Set[")):
+                smask |= 1 << i
+            continue
+        org = _typing.get_origin(ann)
+        if org is dict:
+            dmask |= 1 << i
+        elif org is set:
+            smask |= 1 << i
+    return dmask, smask
+
+
 def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
     """
     Derive collection admission thresholds statically from the function AST:
@@ -985,7 +1014,10 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
                     if isinstance(node, ast.comprehension) or (
                         isinstance(node, ast.Call)
                         and isinstance(node.func, ast.Name)
-                        and node.func.id in ("sum", "any", "all")
+                        and (
+                            node.func.id in ("sum", "any", "all")
+                            or (node.func.id in ("min", "max") and len(node.args) == 1 and not node.keywords)
+                        )
                     ):
                         has_loop = True
                         break
@@ -1035,7 +1067,12 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
         if not multi_op_num_loop and not has_explicit_loop and has_loop and not has_str_list_param:
             _red_calls = sum(
                 1 for _bn in ast.walk(fdef)
-                if isinstance(_bn, ast.Call) and isinstance(_bn.func, ast.Name) and _bn.func.id in ("sum", "any", "all")
+                if isinstance(_bn, ast.Call)
+                and isinstance(_bn.func, ast.Name)
+                and (
+                    _bn.func.id in ("sum", "any", "all")
+                    or (_bn.func.id in ("min", "max") and len(_bn.args) == 1 and not _bn.keywords)
+                )
             )
             _fn_bin_ops = sum(1 for _bn in ast.walk(fdef) if isinstance(_bn, ast.BinOp))
             if _red_calls >= 2 or _fn_bin_ops >= 2:
@@ -1222,6 +1259,7 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
     last_check_time = 0.0
     _returns_list_str, _min_buf_len, _min_list_len, _min_ret_str_len = _compute_perf_profile_v2(fn)
     _aux_coll_mask = _prove_collection_arg_roles(fn)
+    _ro_dict_mask, _ro_set_mask = _compute_ro_dict_set_masks(fn)
     _warned_slower = False
     _scalar_exact = _SCALAR_EXACT_TYPES
     _strict_flag = strict
@@ -1429,6 +1467,10 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
                 if vt in _scalar_exact:
                     continue
                 _is_aux_arg = bool((_aux_coll_mask >> _arg_idx) & 1) if _arg_idx < 64 else False
+                if vt is dict and _arg_idx < 64 and ((_ro_dict_mask >> _arg_idx) & 1):
+                    continue
+                if vt is set and _arg_idx < 64 and ((_ro_set_mask >> _arg_idx) & 1):
+                    continue
                 if vt is list:
                     _req_list = 1 if _is_aux_arg else _min_list_len
                     if not needs_slower and len(value) < _req_list:
@@ -1506,7 +1548,12 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
     )
     init_backend = "native" if compiled_fn is not None else ("python_fallback_stale_cache" if ("Stale" in (init_error or "")) else "python_fallback")
 
-    if _fast_dispatch_mod is not None and fast_capsule is not None and _can_bind_sig:
+    if (
+        _fast_dispatch_mod is not None
+        and not _env_truthy("HOTLOOP_NO_FAST_DISPATCH")
+        and fast_capsule is not None
+        and _can_bind_sig
+    ):
         def _slow_handler(args_tuple, kw_dict, mode_code, detail):
             kw = kw_dict or {}
             if mode_code == 2:
@@ -1567,6 +1614,8 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
             _empty_str_arg,
             _scalar_tag_mask,
             _aux_coll_mask,
+            _ro_dict_mask,
+            _ro_set_mask,
         )
         target = disp
         return disp

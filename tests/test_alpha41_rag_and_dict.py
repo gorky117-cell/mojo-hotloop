@@ -98,8 +98,10 @@ def test_alpha41_pass_c12_dict_licm_and_noavx2(tmp_path: Path):
 
     def body(fn):
         i = mojo.find(f"def _native_{fn}(")
+        if i < 0:
+            i = mojo.find(f"def _native_return_origin_{fn}(")
         assert i >= 0, fn
-        j = mojo.find("\ndef _native_", i + 10)
+        j = mojo.find("\ndef ", i + 10)
         return mojo[i:j] if j >= 0 else mojo[i:]
 
     for nm in ("c12_dict_str_key", "c12_dict_var_key", "c12_dict_lazy_gate", "c12_dict_str_val"):

@@ -1245,35 +1245,6 @@ def _sptr_find_closest_point_to_ray(xs: UnsafePointer[Float64, ImmUntrackedOrigi
                 _hotloop_origin_np_best_idx = _hotloop_origin_np_i
     return (best_idx, _hotloop_origin_0, _hotloop_origin_0_item, _hotloop_origin_np_best_idx)
 
-def _native_find_closest_point_to_ray(xs: List[Float64], ys: List[Float64], zs: List[Float64], ray_ox: Float64, ray_oy: Float64, ray_oz: Float64, ray_dx: Float64, ray_dy: Float64, ray_dz: Float64) raises -> Int:
-    var n: Int = _len(xs)
-    if ((n == 0) or (_len(ys) != n) or (_len(zs) != n)):
-        return -1
-    var dir_len_sq: Float64 = _checked_add(_checked_add(_checked_mul(ray_dx, ray_dx), _checked_mul(ray_dy, ray_dy)), _checked_mul(ray_dz, ray_dz))
-    if (dir_len_sq <= 0.0):
-        return -1
-    var inv_len: Float64 = _checked_div(1.0, _checked_sqrt(_math_operand(dir_len_sq)))
-    var dx: Float64 = _checked_mul(ray_dx, inv_len)
-    var dy: Float64 = _checked_mul(ray_dy, inv_len)
-    var dz: Float64 = _checked_mul(ray_dz, inv_len)
-    var best_idx: Int = -1
-    var min_dist_sq: Float64 = 1e+30
-    for i in range(n):
-        var vx: Float64 = _checked_sub(xs.unsafe_ptr()[unsafe_offset=i], ray_ox)
-        var vy: Float64 = _checked_sub(ys.unsafe_ptr()[unsafe_offset=i], ray_oy)
-        var vz: Float64 = _checked_sub(zs.unsafe_ptr()[unsafe_offset=i], ray_oz)
-        var t: Float64 = _checked_add(_checked_add(_checked_mul(vx, dx), _checked_mul(vy, dy)), _checked_mul(vz, dz))
-        if (t < 0.0):
-            t = 0.0
-        var wx: Float64 = _checked_sub(vx, _checked_mul(t, dx))
-        var wy: Float64 = _checked_sub(vy, _checked_mul(t, dy))
-        var wz: Float64 = _checked_sub(vz, _checked_mul(t, dz))
-        var dist_sq: Float64 = _checked_add(_checked_add(_checked_mul(wx, wx), _checked_mul(wy, wy)), _checked_mul(wz, wz))
-        if (dist_sq < min_dist_sq):
-            min_dist_sq = dist_sq
-            best_idx = i
-    return best_idx
-
 @always_inline
 def _native_return_origin_find_closest_point_to_ray(xs: List[Float64], ys: List[Float64], zs: List[Float64], ray_ox: Float64, ray_oy: Float64, ray_oz: Float64, ray_dx: Float64, ray_dy: Float64, ray_dz: Float64) raises -> Tuple[Int, Int, Int]:
     var _hotloop_origin_0: Int = -1

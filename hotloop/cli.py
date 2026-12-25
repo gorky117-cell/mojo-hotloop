@@ -78,6 +78,7 @@ def _run_doctor(as_json: bool = False, strict: bool = False) -> int:
             "HOTLOOP_STRICT_PERF",
             "HOTLOOP_NO_AVX2",
             "HOTLOOP_NO_RDTSC",
+            "HOTLOOP_NO_FAST_DISPATCH",
             "HOTLOOP_CACHE_CHECK",
             "MOJO_BIN",
         )
@@ -237,20 +238,50 @@ def _run_explain(target_file: str, as_json: bool = False, strict: bool = False) 
                         e_i = mojo_src.find("\ndef ", s_i + len(marker))
                         return mojo_src[s_i:] if e_i < 0 else mojo_src[s_i:e_i]
 
-                    fn_scope = _fn_block("_native_", fn.name) + "\n" + _fn_block("_ptr_", fn.name)
+                    fn_scope = (
+                        _fn_block("_native_", fn.name)
+                        + "\n" + _fn_block("_native_return_origin_", fn.name)
+                        + "\n" + _fn_block("_ptr_", fn.name)
+                        + "\n" + _fn_block("_sptr_", fn.name)
+                    )
+                    i64_dual_scope = _fn_block("_ptri_", fn.name) + "\n" + _fn_block("_sptri_", fn.name)
                     for hnode in shared_nodes:
-                        if isinstance(hnode, ast.FunctionDef) and f"_native_{hnode.name}(" in fn_scope:
-                            fn_scope += "\n" + _fn_block("_native_", hnode.name)
+                        if isinstance(hnode, ast.FunctionDef) and (f"_native_{hnode.name}(" in fn_scope or f"_native_return_origin_{hnode.name}(" in fn_scope):
+                            fn_scope += "\n" + _fn_block("_native_", hnode.name) + "\n" + _fn_block("_native_return_origin_", hnode.name)
 
                     modes = []
                     if has_ptr:
                         modes.append("SIMD/buffer-ptr")
+                    if "# hotloop:dual_np_f64_i64" in i64_dual_scope or f"def _ptri_{fn.name}(" in mojo_src:
+                        modes.append("dual-dtype-np(f64/i64)")
                     if has_byte_stream and ("_ByteSpan" in fn_scope or "_py_byte" in fn_scope):
                         modes.append("UTF-8 byte-stream")
                     if "_py_build_set_from_" in fn_scope:
                         modes.append("loop-invariant-membership-set")
                     if "var _sw_val" in fn_scope:
                         modes.append("sliding-window-O(N)")
+                    if "var _swc_val" in fn_scope:
+                        modes.append("sliding-window-count-O(N)")
+                    if "var _swep_val" in fn_scope:
+                        modes.append("sliding-window-extrema-pair-O(N)")
+                    if "var _swe_val" in fn_scope:
+                        modes.append("sliding-window-extrema-O(N)")
+                    if "# hotloop:g1_multi_red_fused:" in fn_scope:
+                        modes.append("multi-reduction-fusion")
+                    if "# hotloop:f57_loop_fused:" in fn_scope:
+                        modes.append("consecutive-loop-fusion")
+                    if "# hotloop:f58_shared_pred_fused:" in fn_scope:
+                        modes.append("shared-predicate-fusion")
+                    if "# hotloop:f58_prod_cons_fused:" in fn_scope:
+                        modes.append("producer-consumer-fusion")
+                    if "# hotloop:algo_select:ro_pyds_snap:" in fn_scope:
+                        modes.append("ro-dict-set-auto-snapshot")
+                    elif "_pyds_dict_" in fn_scope or "_pyds_set_" in fn_scope:
+                        modes.append("ro-dict-set-borrowed-capi")
+                    if "_py_build_first_idx_" in fn_scope:
+                        modes.append("loop-invariant-index-map")
+                    if "_utf8_find_raw_cur(" in fn_scope or "_utf8_rfind_raw_cur(" in fn_scope:
+                        modes.append("utf8-cursor-search")
                     if "var _licm_len" in fn_scope:
                         modes.append("loop-invariant-len")
                     if "var _my_m0: Int =" in fn_scope:
@@ -269,6 +300,10 @@ def _run_explain(target_file: str, as_json: bool = False, strict: bool = False) 
                         modes.append("arith-sum-squares-O(1)")
                     if "var _acb_lo128" in fn_scope:
                         modes.append("arith-sum-cubes-O(1)")
+                    if "var _apc_st" in fn_scope:
+                        modes.append("arith-periodic-count-O(1)")
+                    if "_py_dict_inc_" in fn_scope or "var _dsp_hit" in fn_scope:
+                        modes.append("dict-single-probe-update")
                     if "var _slicm_done" in fn_scope:
                         modes.append("loop-invariant-str-query")
                     if "var _spicm_done" in fn_scope:
@@ -277,6 +312,8 @@ def _run_explain(target_file: str, as_json: bool = False, strict: bool = False) 
                         modes.append("loop-invariant-dict-get")
                     if "var _fhist_done" in fn_scope:
                         modes.append("loop-invariant-count-hist")
+                    if "_hl_kw_" in fn_scope:
+                        modes.append("mojo-keyword-mangled")
                     if any("list[" in p.lower() for p in params):
                         modes.append("profitability-gated for small list inputs (use ndarray or force_native=True)")
                     item["status"] = "NATIVE_QUALIFIED"

@@ -138,6 +138,9 @@ def c5_neg_leaked_j(vals: list[int], n: int) -> int:
 def _extract_native_fn(mojo_text: str, name: str) -> str:
     marker = f"def _native_{name}("
     i = mojo_text.find(marker)
+    if i < 0:
+        marker = f"def _native_return_origin_{name}("
+        i = mojo_text.find(marker)
     assert i >= 0, f"missing {marker}"
     j = mojo_text.find("\ndef ", i + len(marker))
     return mojo_text[i:] if j < 0 else mojo_text[i:j]

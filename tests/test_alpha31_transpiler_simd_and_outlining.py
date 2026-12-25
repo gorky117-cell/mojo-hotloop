@@ -352,7 +352,11 @@ sp = importlib.util.spec_from_file_location("oom_rt31", {str(p)!r})
 mod = importlib.util.module_from_spec(sp)
 sys.modules[sp.name] = mod
 sp.loader.exec_module(mod)
+import os as _os_chk
+_expect_fd = _os_chk.environ.get("HOTLOOP_NO_FAST_DISPATCH", "0") != "1"
 for fn in (mod.box_i_oom, mod.box_f_oom):
+    _is_fd = type(fn).__name__ == "HotloopDispatcher"
+    assert _is_fd == _expect_fd, (fn.__name__, type(fn).__name__, _expect_fd)
     fn._force_native = True
     assert len(fn(150)) == 150 and fn._last_backend == "native"
 

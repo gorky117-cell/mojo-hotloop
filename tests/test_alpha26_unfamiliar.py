@@ -104,7 +104,7 @@ FALLBACK_HOLDOUT26_SRC = """
 from hotloop import hotloop
 
 @hotloop
-def set_param_boundary_holdout(s: set[int]) -> int:
+def set_param_boundary_holdout(s: set[float]) -> int:  # Alpha.58 promoted read-only set[int]
     return len(s)
 """
 
@@ -182,5 +182,5 @@ def test_alpha26_unfamiliar_holdout_corpus(tmp_path):
     fb_spec.loader.exec_module(fb_mod)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        assert fb_mod.set_param_boundary_holdout({1, 2, 3}) == 3
+        assert fb_mod.set_param_boundary_holdout({1.0, 2.0, 3.0}) == 3
         assert fb_mod.set_param_boundary_holdout._last_backend.startswith("python_fallback")

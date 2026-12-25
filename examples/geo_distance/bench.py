@@ -7,7 +7,7 @@ import sys
 import time
 from typing import Callable, Dict, List
 
-sys.path.insert(0, "/home/gaurav/mojo-hotloop")
+from pathlib import Path as _Path; sys.path.insert(0, str(_Path(__file__).resolve().parents[2]))
 
 import numpy as np
 from numba import njit
@@ -158,7 +158,7 @@ def main():
             "speedup_vs_numba": speedup_vs_numba,
         }
 
-    out_file = "/home/gaurav/mojo-hotloop/examples/geo_distance/bench_results.json"
+    out_file = str(_Path(__file__).resolve().parents[2] / "examples/geo_distance/bench_results.json")
     with open(out_file, "w") as f:
         json.dump(results, f, indent=2)
     print(f"\n[✓] Stage D6 benchmarks saved to {out_file}")

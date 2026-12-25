@@ -167,8 +167,10 @@ def _load(tmp_path: Path):
 
 def _fn_body(mojo: str, name: str) -> str:
     i = mojo.find(f"def _native_{name}(")
+    if i < 0:
+        i = mojo.find(f"def _native_return_origin_{name}(")
     assert i >= 0, f"missing {name} in fast.mojo"
-    j = mojo.find("\ndef _native_", i + 10)
+    j = mojo.find("\ndef ", i + 10)
     return mojo[i : j if j >= 0 else len(mojo)]
 
 

@@ -39,10 +39,11 @@ def _load_built_module(tmp_path: Path, name: str, source: str):
 
 def _extract_native_fn(mojo_text: str, fn_name: str) -> str:
     marker = f"def _native_{fn_name}("
+    ro_alt = f"def _native_return_origin_{fn_name}("
     alt = f"def _sptr_{fn_name}("
     out = []
     lines = mojo_text.splitlines()
-    for head in (marker, alt):
+    for head in (marker, ro_alt, alt):
         for i, line in enumerate(lines):
             if line.startswith(head):
                 j = i + 1

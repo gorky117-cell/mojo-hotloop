@@ -202,6 +202,20 @@ def is_slice_list_str_eligible(fn):
     return (ret_var, sliced_params)
 
 
+def _is_ro_pyds_param_ann(ann) -> bool:
+    if ann is None:
+        return False
+    s = ast.unparse(ann).replace(" ", "")
+    if s.startswith("typing."):
+        s = s[7:]
+    if s.startswith("Dict["):
+        s = "dict[" + s[5:]
+    elif s.startswith("Set["):
+        s = "set[" + s[4:]
+    return s in ("dict[int,int]", "dict[str,int]", "dict[int,float]", "set[int]", "set[str]")
+
+
+
 class ReturnOrigin:
     def __init__(self, fn, summaries, layout):
         self.fn = fn
@@ -1335,13 +1349,13 @@ class ReturnOrigin:
             return "return provenance for this signature is unproven"
         if self.slice_list_str is not None:
             return None
-        if ast.unparse(self.fn.returns).startswith(("dict[", "Dict[")):
+        if ast.unparse(self.fn.returns).startswith(("dict[", "Dict[", "typing.Dict[")):
             return "dict returns require Python execution"
-        if any(ast.unparse(a.annotation).startswith(("dict[", "Dict[")) for a in self.fn.args.args if a.annotation):
+        if any(ast.unparse(a.annotation).startswith(("dict[", "Dict[", "typing.Dict[")) and not _is_ro_pyds_param_ann(a.annotation) for a in self.fn.args.args if a.annotation):
             return "dict arguments require Python execution"
-        if ast.unparse(self.fn.returns).startswith(("set[", "Set[")):
+        if ast.unparse(self.fn.returns).startswith(("set[", "Set[", "typing.Set[")):
             return "set returns require Python execution"
-        if any(ast.unparse(a.annotation).startswith(("set[", "Set[")) for a in self.fn.args.args if a.annotation):
+        if any(ast.unparse(a.annotation).startswith(("set[", "Set[", "typing.Set[")) and not _is_ro_pyds_param_ann(a.annotation) for a in self.fn.args.args if a.annotation):
             return "set arguments require Python execution"
         if ast.unparse(self.fn.returns).startswith("list["):
             canonical = self.layout.canonical_tokens

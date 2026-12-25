@@ -334,43 +334,6 @@ def _hotloop_capsules_v1_impl() raises -> PythonObject:
     caps['stateful_trailing_backtest'] = _capi_make_capsule(Pointer(to=_fv_0).unsafe_bitcast[UnsafePointer[NoneType, MutAnyOrigin]]()[])
     return caps^
 
-def _native_stateful_trailing_backtest(ticks: Int, start_price: Float64, stop_pct: Float64, fee_rate: Float64) raises -> Float64:
-    if (ticks <= 0):
-        return start_price
-    var price: Float64 = start_price
-    var peak_price: Float64 = start_price
-    var cash: Float64 = 0.0
-    var units: Float64 = 1.0
-    var in_position: Bool = True
-    var cooldown: Int = 0
-    var lcg_state: Int = 42
-    var _licm_1: Float64 = _checked_sub(1.0, stop_pct)
-    var _licm_2: Float64 = _checked_sub(1.0, fee_rate)
-    for _ in range(ticks):
-        lcg_state = (((1664525 * lcg_state) + 1013904223) & 4294967295)
-        var rand_val: Float64 = (Float64(lcg_state) * 2.3283064365386963e-10)
-        price = _checked_mul(price, _checked_add(1.0, _checked_mul(_checked_sub(rand_val, 0.5), 0.02)))
-        if in_position:
-            if (price > peak_price):
-                peak_price = price
-            elif ((stop_pct > 0.0) and (price <= _checked_mul(peak_price, _licm_1))):
-                cash = _checked_mul(_checked_mul(units, price), _licm_2)
-                units = 0.0
-                in_position = False
-                cooldown = 5
-        else:
-            if (cooldown > 0):
-                cooldown -= 1
-            if (cooldown == 0):
-                units = _checked_div(_checked_mul(cash, _licm_2), price)
-                cash = 0.0
-                in_position = True
-                peak_price = price
-    if in_position:
-        return _checked_mul(units, price)
-    else:
-        return cash
-
 @always_inline
 def _native_return_origin_stateful_trailing_backtest(ticks: Int, start_price: Float64, stop_pct: Float64, fee_rate: Float64) raises -> Tuple[Float64, Int, Int]:
     if (ticks <= 0):

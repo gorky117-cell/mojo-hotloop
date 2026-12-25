@@ -190,7 +190,7 @@ def test_alpha23_unfamiliar_buildability_and_unsupported_fallbacks(alpha23_uf_mo
 
     # Unsupported dict param / set literal return / SetComp fail closed cleanly at build time
     for idx_neg, bad_src in enumerate([
-        "from hotloop import hotloop\n@hotloop\ndef f(d: dict[str, int], k: str) -> int:\n    return d.get(k, 0)\n",
+        "from hotloop import hotloop\n@hotloop\ndef f(d: dict[str, str], k: str) -> str:\n    return d.get(k, '')\n",  # Alpha.58 promoted read-only dict[str,int]
         "from hotloop import hotloop\n@hotloop\ndef f(x: int) -> set[int]:\n    return {x, x + 1}\n",
         "from hotloop import hotloop\n@hotloop\ndef f(xs: list[int]) -> set[int]:\n    return {x * 2 for x in xs}\n",
     ]):

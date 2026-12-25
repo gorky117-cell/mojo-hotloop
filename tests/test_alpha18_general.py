@@ -97,7 +97,8 @@ def gen18_mod(tmp_path_factory):
 
 def test_alpha18_dp_fl_ptr_and_holdouts(gen18_mod):
     assert "_fl_ptr(" in gen18_mod._mojo_src
-    dp_body = gen18_mod._mojo_src.split("def _native_dp_prefix_weighted(")[1].split("def _native_")[0]
+    dp_marker = "def _native_dp_prefix_weighted(" if "def _native_dp_prefix_weighted(" in gen18_mod._mojo_src else "def _native_return_origin_dp_prefix_weighted("
+    dp_body = gen18_mod._mojo_src.split(dp_marker)[1].split("\ndef ")[0]
     assert "_fl_ptr(" in dp_body
 
     # Test across small (<=32), stack (>32..<=256), and heap spill (>256) sizes

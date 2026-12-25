@@ -120,8 +120,8 @@ def enum_range_mod(n: int) -> int:
 
     # Verify bounds check was eliminated on `ys[i]` inside `for i, x in enumerate(xs)`
     dot_start = mojo_src.index("def _ptr_weighted_dot_enum(")
-    dot_end = mojo_src.index("def _native_weighted_dot_enum(")
-    dot_body = mojo_src[dot_start:dot_end]
+    dot_end = mojo_src.find("\ndef ", dot_start + 10)
+    dot_body = mojo_src[dot_start:] if dot_end < 0 else mojo_src[dot_start:dot_end]
     assert "_checked_list_index" not in dot_body
 
     a = np.linspace(1.0, 5.0, 32, dtype=np.float64).tolist()

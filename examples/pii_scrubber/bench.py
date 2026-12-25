@@ -6,7 +6,7 @@ import sys
 import time
 from typing import Callable, Dict, List
 
-sys.path.insert(0, "/home/gaurav/mojo-hotloop")
+from pathlib import Path as _Path; sys.path.insert(0, str(_Path(__file__).resolve().parents[2]))
 
 from examples.pii_scrubber.original import scrub_pii
 from examples.pii_scrubber.verify import regex_scrub_pii, gen_synthetic_card, gen_synthetic_aadhaar, gen_synthetic_phone, gen_synthetic_pan
@@ -126,7 +126,7 @@ def main():
             "speedup_vs_regex": speedup_vs_regex,
         }
         
-    out_file = "/home/gaurav/mojo-hotloop/examples/pii_scrubber/bench_results.json"
+    out_file = str(_Path(__file__).resolve().parents[2] / "examples/pii_scrubber/bench_results.json")
     with open(out_file, "w") as f:
         json.dump(results, f, indent=2)
     print(f"\n[✓] Stage D1 benchmarks saved to {out_file}")
