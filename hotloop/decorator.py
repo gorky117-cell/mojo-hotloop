@@ -1045,6 +1045,7 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
     has_sorted_call = False
     has_slice_node = False
     has_local_hash_coll = False
+    has_local_dict_coll = False
     if fdef is not None:
         for _st_m in ast.walk(fdef):
             if isinstance(_st_m, (ast.For, ast.While)):
@@ -1055,12 +1056,18 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
                     _subs = sum(1 for _bn in ast.walk(_st_m) if isinstance(_bn, ast.Subscript))
                     if _bin_ops >= 2 or (_bin_ops >= 1 and _subs >= 2) or _aug_mul:
                         multi_op_num_loop = True
-            elif isinstance(_st_m, (ast.Dict, ast.Set, ast.DictComp, ast.SetComp)):
+            elif isinstance(_st_m, (ast.Dict, ast.DictComp)):
+                has_local_hash_coll = True
+                has_local_dict_coll = True
+            elif isinstance(_st_m, (ast.Set, ast.SetComp)):
                 has_local_hash_coll = True
             elif isinstance(_st_m, ast.Call) and isinstance(_st_m.func, ast.Name):
                 if _st_m.func.id == "sorted":
                     has_sorted_call = True
-                elif _st_m.func.id in ("dict", "set"):
+                elif _st_m.func.id == "dict":
+                    has_local_hash_coll = True
+                    has_local_dict_coll = True
+                elif _st_m.func.id == "set":
                     has_local_hash_coll = True
             elif isinstance(_st_m, ast.Slice):
                 has_slice_node = True
@@ -1088,7 +1095,10 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
             elif has_sorted_call:
                 min_lst = 512
             elif has_local_hash_coll:
-                min_lst = 256 if str_work_ops == 0 else 32
+                if has_local_dict_coll:
+                    min_lst = 8
+                else:
+                    min_lst = 2048 if str_work_ops == 0 else 32
             else:
                 min_lst = 16
         elif has_slice_node and not has_explicit_loop and not multi_op_num_loop:
@@ -1105,6 +1115,46 @@ def _compute_perf_profile_v2(fn: Callable) -> Tuple[bool, int, int, int]:
             _PERF_PROFILE_V2_CACHE.clear()
         _PERF_PROFILE_V2_CACHE[code_key] = res
     return res
+
+
+
+def _d64_load_helper_guards(mod_file: Optional[str], fn_name: str, fn_globals: Dict[str, Any]) -> Tuple[Tuple[str, Any], ...]:
+    """Read `# hotloop:d64_helper_guard:<fn>:<h1,h2,...>` from sibling fast.mojo (once at wrap time)."""
+    if not mod_file:
+        return ()
+    try:
+        mojo_p = os.path.join(os.path.dirname(mod_file), "fast.mojo")
+        if not os.path.isfile(mojo_p):
+            return ()
+        prefix = f"# hotloop:d64_helper_guard:{fn_name}:"
+        with open(mojo_p, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith(prefix):
+                    names = [x.strip() for x in line[len(prefix):].strip().split(",") if x.strip()]
+                    return tuple((nm, fn_globals.get(nm)) for nm in names)
+                if line.startswith("@export"):
+                    break
+    except OSError:
+        pass
+    return ()
+
+
+def _a64_is_high_card_str_list(xs: list) -> bool:
+    """Alpha.64 Phase F: Bounded O(1) 16-point exact-str cardinality sampler (zero side effects).
+    Returns True when >= 15 of 16 evenly-spaced elements are distinct exact str objects,
+    indicating high cardinality where CPython dict/set beats Mojo Dict[String, Int] rehashing.
+    """
+    n = len(xs)
+    if n < 16 or n > 2048:
+        return False
+    seen = set()
+    step_span = n - 1
+    for k in range(16):
+        el = xs[(k * step_span) // 15]
+        if type(el) is not str:
+            return False
+        seen.add(el)
+    return len(seen) == 16
 
 
 def _compute_perf_profile(fn: Callable) -> Tuple[bool, int, int]:
@@ -1507,7 +1557,22 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
         else:
             call_args = args
 
+        if comp is not None and _d64_helper_guards:
+            _fg = getattr(fn, '__globals__', {})
+            for _hn, _expected_h in _d64_helper_guards:
+                if _fg.get(_hn) is not _expected_h:
+                    target._a64_routing_note = f'helper_rebound:{_hn}'
+                    return python_semantics(args, kwargs, f"inlined helper '{_hn}' was rebound at runtime")
+        if comp is not None and _a64_adaptive_str_dict and not needs_slower:
+            for _av in call_args:
+                if type(_av) is list and _a64_is_high_card_str_list(_av):
+                    if is_forced is None:
+                        is_forced = _compute_is_forced()
+                    if not is_forced:
+                        target._a64_routing_note = 'high_cardinality_sample'
+                        return _handle_slower(args, kwargs)
         if comp is not None:
+            target._a64_routing_note = None
             target._last_backend = "native"
             try:
                 res = comp._call_tuple(call_args) if comp is provenance_entry else comp(*call_args)
@@ -1548,11 +1613,31 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
     )
     init_backend = "native" if compiled_fn is not None else ("python_fallback_stale_cache" if ("Stale" in (init_error or "")) else "python_fallback")
 
+    _d64_helper_guards = _d64_load_helper_guards(mod_file, fn.__name__, getattr(fn, '__globals__', {}))
+    _a64_adaptive_str_dict = False
+    if _min_list_len == 8 and not _returns_list_str and not force_native:
+        try:
+            import ast as _ast64
+            import inspect as _insp64
+            import textwrap as _tw64
+            _fn_src_t = _ast64.parse(_tw64.dedent(_insp64.getsource(fn)))
+            _fd_t = next((n for n in _fn_src_t.body if isinstance(n, _ast64.FunctionDef)), None)
+            if _fd_t is not None:
+                _has_sl = any(a.annotation is not None and 'list[str]' in _ast64.unparse(a.annotation).replace(' ', '') for a in _fd_t.args.args)
+                _has_dk = any(isinstance(n, (_ast64.Dict, _ast64.DictComp)) or (isinstance(n, _ast64.Call) and isinstance(n.func, _ast64.Name) and n.func.id == 'dict') for n in _ast64.walk(_fd_t))
+                _a64_adaptive_str_dict = _has_sl and _has_dk
+        except (OSError, TypeError, SyntaxError):
+            _a64_adaptive_str_dict = False
+    if target is not None:
+        target._d64_helper_guards = _d64_helper_guards
+        target._a64_routing_note = None
     if (
         _fast_dispatch_mod is not None
         and not _env_truthy("HOTLOOP_NO_FAST_DISPATCH")
         and fast_capsule is not None
         and _can_bind_sig
+        and not _d64_helper_guards
+        and not _a64_adaptive_str_dict
     ):
         def _slow_handler(args_tuple, kw_dict, mode_code, detail):
             kw = kw_dict or {}
@@ -1633,6 +1718,8 @@ def _create_hotloop_wrapper(fn: Callable, strict: bool = False, force_native: bo
     wrapper._call_count_native = 0
     wrapper._call_count_fallback = 0
     wrapper._mod_file = mod_file
+    wrapper._d64_helper_guards = _d64_helper_guards
+    wrapper._a64_routing_note = None
     wrapper._source_hash = source_hash
     wrapper._source_stamp = source_stamp
 
@@ -1699,10 +1786,120 @@ def inspect_dispatch(fn: Callable) -> Dict[str, Any]:
     }
 
 
+def _lazy_why_enrichment(fn: Callable, info: Dict[str, Any], reason_code: str) -> Dict[str, Any]:
+    """Lazily inspect sibling fast.mojo/manifest ONLY when hotloop.why() is called.
+    Zero cost on the @hotloop execution path.
+    """
+    applied_opts: list = []
+    cost_notes: list = []
+    bin_p = info.get("binary_path")
+    low_reason = (info.get("fallback_reason") or "").lower()
+    if reason_code == "stale_cache" or "stale" in low_reason:
+        cache_status = "stale"
+    elif not bin_p:
+        cache_status = "unbuilt"
+    elif info.get("module_loaded"):
+        cache_status = "loaded"
+    elif os.path.exists(bin_p):
+        cache_status = "present_unloaded"
+    else:
+        cache_status = "missing_binary"
+
+    fn_name = getattr(getattr(fn, "_original", fn), "__name__", None)
+    if bin_p and fn_name:
+        mojo_p = os.path.join(os.path.dirname(bin_p), "fast.mojo")
+        if os.path.isfile(mojo_p):
+            try:
+                from . import _cost_model as _cm
+                with open(mojo_p, "r", encoding="utf-8") as mf:
+                    mojo_src = mf.read()
+
+                def _slice_fn(pfx: str) -> str:
+                    marker = f"def {pfx}{fn_name}("
+                    pos = mojo_src.find(marker)
+                    if pos < 0:
+                        return ""
+                    nxt = mojo_src.find("\ndef ", pos + 1)
+                    return mojo_src[pos:] if nxt < 0 else mojo_src[pos:nxt]
+
+                scope = "\n".join(_slice_fn(_p) for _p in ("_native_", "_native_return_origin_", "_ptr_", "_sptr_", "_ptri_", "_sptri_", "_a63_kern_"))
+                if scope.strip():
+                    applied_opts = _cm.describe_mojo_markers(scope)
+                    names = {o["name"] for o in applied_opts}
+                    pol = _cm.explain_policy()
+                    if "ro-dict-set-auto-snapshot" in names:
+                        rp = pol["ro_pyds_snapshot"]
+                        cost_notes.append(f"ro_pyds snapshot activates when {rp['min_len']} <= len <= {rp['max_len']} and trip >= {rp['trip_ratio']} * len")
+                        rps = pol["ro_pyds_str_snapshot"]
+                        cost_notes.append(f"ro_pyds str snapshot activates when {rps['min_len']} <= len <= {rps['max_len']}, bytes <= {rps['max_bytes']}, and trip >= {rps['trip_ratio']} * len")
+                    if "nested-freq-count-O(N+M)" in names:
+                        fh = pol["freq_hist"]
+                        cost_notes.append(f"nested freq histogram activates when trip >= {fh['min_trip']} and {fh['min_len']} <= len <= {fh['max_len']}")
+                    if "sliding-window-sum-sq-O(N)" in names:
+                        swq = pol["sliding_window_sum_sq"]
+                        cost_notes.append(f"sliding-window sum+sq O(N) activates when {swq['min_w']} <= w <= {swq['max_w']}")
+                    if "loop-invariant-index-map" in names:
+                        im = pol["index_map"]
+                        cost_notes.append(f"first-occurrence index map activates when trip >= {im['min_trip']} and len >= {im['min_len']}")
+            except OSError:
+                pass
+    if reason_code == "unprofitable":
+        cost_notes.append("Input fell below profitability crossover; native dispatch overhead exceeded estimated speedup.")
+    _orig_fn = getattr(fn, "_original", fn)
+    _code_obj = getattr(_orig_fn, "__code__", None)
+    source_location = (
+        f"{_code_obj.co_filename}:{_code_obj.co_firstlineno}"
+        if _code_obj is not None
+        else None
+    )
+    generated_but_unused = [] if reason_code == "native" else list(applied_opts)
+    memory_rejection = any(
+        tok in low_reason for tok in ("allocation guard", "memoryerror", "memory error", "256 mib", "alloc")
+    )
+    if memory_rejection:
+        cost_notes.append("Memory-aware allocation guard deferred execution to Python to avoid unsafe native allocation.")
+    unsupported_syntax = (
+        info.get("fallback_reason")
+        if reason_code in ("semantics", "fallback", "disabled_platform") and (
+            any(tok in low_reason for tok in ("unsupported", "syntax", "dict", "set", "annotation", "unproven", "signature"))
+        )
+        else None
+    )
+    return {
+        "applied_optimizations": applied_opts if reason_code == "native" else applied_opts,
+        "generated_but_unused_optimizations": generated_but_unused,
+        "cost_model_notes": cost_notes,
+        "cache_status": cache_status,
+        "source_location": source_location,
+        "memory_rejection": memory_rejection,
+        "unsupported_syntax": unsupported_syntax,
+        "inlined_helper_guards": [nm for nm, _ in getattr(fn, "_d64_helper_guards", ())],
+        "source_location": (lambda f: (f"{getattr(getattr(f, '__code__', None), 'co_filename', '?')}:{getattr(getattr(f, '__code__', None), 'co_firstlineno', 0)}"))(getattr(fn, "_original", fn)),
+        "adaptive_routing_note": getattr(fn, "_a64_routing_note", None),
+        "rejected_optimizations": (
+            [f"profitability_gate: {info['fallback_reason']}"] if reason_code == "unprofitable" else
+            ([f"memory_guard: {info['fallback_reason']}"] if memory_rejection else
+             ([f"semantics_guard: {unsupported_syntax}"] if unsupported_syntax else []))
+        ),
+        "cache_invalidation_reason": (info.get("fallback_reason") if cache_status == "stale" else None),
+        "economics_hint": (
+            "Amortized on repeated warm calls; cold Mojo build cost recovered after ~1k-16k calls depending on workload."
+            if reason_code == "native" else
+            "For small inputs Python dispatch may win; use force_native=True or batch larger inputs to amortize native overhead."
+        ),
+        "memory_guard_info": (
+            "256 MiB overflow-safe allocation cap / recoverable calloc where applicable (external Mojo allocator aborts remain possible)."
+        ),
+        "workspace_estimate_note": "Use `hotloop analyze --json <file.py>` for static Pass-IR workspace estimates (distinguished from runtime RSS/PSS/USS).",
+        "parallel_experimental": "Default execution is single-threaded; opt-in GIL-released pthread helpers live in hotloop._parallel.",
+    }
+
+
 def explain_fallback(fn: Callable) -> Dict[str, Any]:
     """
     Explain why a @hotloop function used Python fallback or native execution,
-    including a normalized `reason_code`, human `summary`, and `actionable_hint`.
+    including a normalized `reason_code`, human `summary`, `actionable_hint`,
+    and lazy optimization/cost-model/cache diagnostics (zero hot-path overhead).
     """
     info = inspect_dispatch(fn)
     if not info["is_hotloop"]:
@@ -1711,6 +1908,9 @@ def explain_fallback(fn: Callable) -> Dict[str, Any]:
             "reason_code": "not_hotloop",
             "summary": "Target is not wrapped with @hotloop.",
             "actionable_hint": "Decorate the function with @hotloop and run 'hotloop build <file.py>'.",
+            "applied_optimizations": [],
+            "cost_model_notes": [],
+            "cache_status": "not_applicable",
         }
 
     backend = info["last_backend"]
@@ -1723,6 +1923,7 @@ def explain_fallback(fn: Callable) -> Dict[str, Any]:
             "reason_code": "native",
             "summary": f"Last call ran natively via {info['binary_path'] or 'compiled extension'}.",
             "actionable_hint": "No action needed.",
+            **_lazy_why_enrichment(fn, info, "native"),
         }
 
     if backend == "none" and not reason:
@@ -1762,6 +1963,7 @@ def explain_fallback(fn: Callable) -> Dict[str, Any]:
         "reason_code": code,
         "summary": summary,
         "actionable_hint": hint,
+        **_lazy_why_enrichment(fn, info, code),
     }
 
 

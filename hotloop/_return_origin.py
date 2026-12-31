@@ -212,7 +212,7 @@ def _is_ro_pyds_param_ann(ann) -> bool:
         s = "dict[" + s[5:]
     elif s.startswith("Set["):
         s = "set[" + s[4:]
-    return s in ("dict[int,int]", "dict[str,int]", "dict[int,float]", "set[int]", "set[str]")
+    return s in ("dict[int,int]", "dict[str,int]", "dict[int,float]", "dict[str,float]", "set[int]", "set[str]")
 
 
 
@@ -316,6 +316,12 @@ class ReturnOrigin:
         self.needed = {name for name in self.needed if self.sources.get(name)}
         self.assigned = {name for node in fn_nodes for name in _targets(node)}
         self.slice_list_str = is_slice_list_str_eligible(fn)
+        from . import _opt_analysis as _oa63
+        self.dedup_list_spec = _oa63.analyze_unique_ordered_dedup(fn)
+        self.dict_ret_spec = _oa63.analyze_dict_return_kernel(fn)
+        self.multi_red_spec = _oa63.analyze_multi_reduction_single_pass(fn)
+        self.topk_spec = _oa63.analyze_topk_or_sorted_extremum(fn)
+        self.pair_tuple_spec = _oa63.analyze_scalar_pair_return(fn)
         self.ptr_buffer_only = False
         self.ptr_buf_req_ids = set()
         self.reason = self._restriction()
@@ -1348,6 +1354,8 @@ class ReturnOrigin:
         if self.fn.args.posonlyargs or self.fn.args.kwonlyargs or self.fn.args.vararg or self.fn.args.kwarg:
             return "return provenance for this signature is unproven"
         if self.slice_list_str is not None:
+            return None
+        if self.dedup_list_spec is not None or self.dict_ret_spec is not None or self.multi_red_spec is not None or self.topk_spec is not None or self.pair_tuple_spec is not None:
             return None
         if ast.unparse(self.fn.returns).startswith(("dict[", "Dict[", "typing.Dict[")):
             return "dict returns require Python execution"

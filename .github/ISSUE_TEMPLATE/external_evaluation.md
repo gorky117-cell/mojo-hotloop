@@ -1,32 +1,45 @@
 ---
-name: Independent External Evaluation (M1)
-about: Submit independent non-maintainer evaluation metrics on unfamiliar Python functions
-title: "[M1 Evaluation] <short summary>"
-labels: evaluation, triage
+name: Independent Developer Evaluation (M1)
+about: Share a sanitized evaluation summary of Mojo Hotloop on your own Python workload (no source upload required).
+title: "[M1 Evaluation] <workload type> — <OS/CPU>"
+labels: ["evaluation", "m1"]
 ---
 
-## Evaluator Environment (No Maintainer Prompts Required)
-- **Non-maintainer evaluator?** (Yes / No):
-- **OS & Environment** (e.g. Ubuntu 24.04 native x86-64, WSL2 Ubuntu 24.04):
-- **Python exact version** (`python --version`):
-- **Mojo exact version** (`mojo --version`, or "Not installed"):
-- **CPU model**:
+Thank you for helping evaluate Mojo Hotloop (`v0.3.0a70`). **Do not paste proprietary source code, customer data, credentials, or personal filesystem paths/usernames.** Sanitized summaries only.
 
-## Installation & Quickstart Observations
-- **Installation method** (`pip install <wheel>` / `pip install .` / offline):
-- **Install succeeded on first attempt?** (Yes / No):
-- **Time from clone/install to first `native` execution**:
+You can generate a local offline JSON summary (zero telemetry, zero upload) with:
+- `hotloop doctor --json`
+- `hotloop eval your_module.py --run --iters 40 --json` *(trusted code only)*
+- or `python tools/m1_evaluate.py --json-out eval_report.json`
 
-## Unfamiliar Functions Tested (Your Own Python Code)
-1. **Function(s) & workload type** (numerical, text/string, dict/set, buffer):
-2. **Source modifications needed** (type hints, rewriting unsupported syntax, etc.):
-3. **Observed `fn._last_backend` (`native` / `python_fallback*`)**:
-4. **Correctness parity vs `fn._original(...)`**:
-5. **Measured median runtime (Hotloop vs CPython) & compilation time**:
-6. **Fallback reasons / warnings observed**:
+### 1. Operating system and environment
+- OS / distro / kernel / CPU model:
+- Python version & GIL status:
+- Mojo version (`mojo --version`):
+- Hotloop version (`0.3.0a70`):
 
-## Top 3 Blockers & Practical Economic Value
-1. Blocker 1:
-2. Blocker 2:
-3. Blocker 3:
-- **Would you use this in its current state for a real hot loop? Why / why not?**:
+### 2. Installation result
+- Wheel or source install:
+- Success / error summary (if failed, sanitized message):
+
+### 3. Type of Python workload
+*(e.g., numeric reduction, NumPy array loop, dict grouping, rolling window, UTF-8 text scanning — no proprietary logic needed)*
+
+### 4. Native eligibility
+- `native` / `python_fallback_*` / compile rejected:
+- Active optimization tags from `hotloop explain` (optional):
+
+### 5. Correctness result
+- Output parity vs original Python (`PASS` / `FAIL`, note edge cases if any):
+
+### 6. Original Python execution time (p50 / p95)
+
+### 7. Hotloop execution time (p50 / p95)
+
+### 8. Compilation time (cold / incremental, if measured)
+
+### 9. Unexpected fallback (and `hotloop.why(fn)` / `_last_backend` message, if any)
+
+### 10. Most significant adoption difficulty
+
+### 11. Suggested improvements

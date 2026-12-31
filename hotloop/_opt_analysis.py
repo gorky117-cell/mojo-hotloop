@@ -17,6 +17,7 @@
 constant table promotion, and zero-copy _PyStr parameter propagation."""
 
 import ast
+import copy
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
 _INT62_MAX = 1 << 62
@@ -312,6 +313,9 @@ def is_pure_int_expr(
         return is_pure_int_expr(node.left, pure_int_vars, int_static_tuples) and is_pure_int_expr(
             node.right, pure_int_vars, int_static_tuples
         )
+    # Alpha.60 Phase C: exact integer square (`x ** 2`) always produces an exact int (no float promotion).
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow) and _is_exact_int_const(node.right) == 2:
+        return is_pure_int_expr(node.left, pure_int_vars, int_static_tuples)
     return False
 
 
@@ -8255,10 +8259,12 @@ def _clf_check_body_and_rw(
     reads: Set[str] = set()
     writes: Set[str] = set()
 
-    def _chk_expr(e: Optional[ast.expr], allow_cmp_bool: bool = False) -> bool:
+    def _chk_expr(e: Optional[ast.expr], allow_cmp_bool: bool = False, in_bitwise: bool = False) -> bool:
         if e is None:
             return False
         if isinstance(e, ast.Constant):
+            if in_bitwise:
+                return isinstance(e.value, int) and not isinstance(e.value, bool)
             return isinstance(e.value, (int, float, bool))
         if isinstance(e, ast.Name):
             if e.id == seq_name:
@@ -8268,23 +8274,33 @@ def _clf_check_body_and_rw(
             return True
         if isinstance(e, ast.UnaryOp):
             if isinstance(e.op, ast.Not):
-                return allow_cmp_bool and _chk_expr(e.operand, True)
-            return isinstance(e.op, (ast.USub, ast.UAdd)) and _chk_expr(e.operand, False)
+                return (not in_bitwise) and allow_cmp_bool and _chk_expr(e.operand, True, False)
+            return isinstance(e.op, (ast.USub, ast.UAdd)) and _chk_expr(e.operand, False, in_bitwise)
         if isinstance(e, ast.BinOp):
-            return isinstance(e.op, (ast.Add, ast.Sub, ast.Mult)) and _chk_expr(e.left) and _chk_expr(e.right)
+            if isinstance(e.op, (ast.BitAnd, ast.BitOr, ast.BitXor)):
+                return _chk_expr(e.left, False, True) and _chk_expr(e.right, False, True)
+            return (
+                isinstance(e.op, (ast.Add, ast.Sub, ast.Mult))
+                and _chk_expr(e.left, False, in_bitwise)
+                and _chk_expr(e.right, False, in_bitwise)
+            )
         if isinstance(e, ast.Compare):
-            if not allow_cmp_bool:
+            if not allow_cmp_bool or in_bitwise:
                 return False
-            return _chk_expr(e.left) and all(_chk_expr(c) for c in e.comparators) and all(
+            return _chk_expr(e.left, False, False) and all(_chk_expr(c, False, False) for c in e.comparators) and all(
                 isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)) for op in e.ops
             )
         if isinstance(e, ast.BoolOp):
-            return allow_cmp_bool and all(_chk_expr(v, True) for v in e.values)
+            return allow_cmp_bool and (not in_bitwise) and all(_chk_expr(v, True, False) for v in e.values)
         if isinstance(e, ast.IfExp):
-            return _chk_expr(e.test, True) and _chk_expr(e.body) and _chk_expr(e.orelse)
+            return (
+                _chk_expr(e.test, True, False)
+                and _chk_expr(e.body, False, in_bitwise)
+                and _chk_expr(e.orelse, False, in_bitwise)
+            )
         if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and not e.keywords:
             if e.func.id in ("abs", "min", "max") and len(e.args) >= (1 if e.func.id == "abs" else 2):
-                return all(_chk_expr(a) for a in e.args)
+                return all(_chk_expr(a, False, in_bitwise) for a in e.args)
         return False
 
     def _walk(body: List[ast.stmt]) -> bool:
@@ -8440,3 +8456,4984 @@ def collect_loop_invariant_index_maps(
             ):
                 found.add(nd.func.value.id)
     return sorted(found)
+
+
+def clf_loops_have_bitwise(loops: List[Tuple[str, ast.For]]) -> Tuple[bool, Set[str]]:
+    """Return (has_bitwise_op, non_lvar_names_used_inside_bitwise_ops) for fusion type safety."""
+    has_bw = False
+    bw_names: Set[str] = set()
+    for lvar, fn in loops:
+        for nd in fast_walk(fn):
+            if isinstance(nd, ast.BinOp) and isinstance(nd.op, (ast.BitAnd, ast.BitOr, ast.BitXor)):
+                has_bw = True
+                for sub in fast_walk(nd):
+                    if isinstance(sub, ast.Name) and sub.id != lvar:
+                        bw_names.add(sub.id)
+    return has_bw, bw_names
+
+
+def _is_zero_int_init(st: ast.stmt) -> Optional[str]:
+    if (
+        isinstance(st, ast.Assign)
+        and len(st.targets) == 1
+        and isinstance(st.targets[0], ast.Name)
+        and _is_exact_int_const(st.value) == 0
+    ):
+        return st.targets[0].id
+    if (
+        isinstance(st, ast.AnnAssign)
+        and isinstance(st.target, ast.Name)
+        and st.value is not None
+        and _is_exact_int_const(st.value) == 0
+        and isinstance(st.annotation, ast.Name)
+        and st.annotation.id == "int"
+    ):
+        return st.target.id
+    return None
+
+
+def _is_unit_inc_of(st: ast.stmt, var: str) -> bool:
+    if isinstance(st, ast.AugAssign) and isinstance(st.target, ast.Name) and st.target.id == var and isinstance(st.op, ast.Add):
+        return _is_exact_int_const(st.value) == 1
+    if (
+        isinstance(st, ast.Assign)
+        and len(st.targets) == 1
+        and isinstance(st.targets[0], ast.Name)
+        and st.targets[0].id == var
+        and isinstance(st.value, ast.BinOp)
+        and isinstance(st.value.op, ast.Add)
+    ):
+        l, r = st.value.left, st.value.right
+        if isinstance(l, ast.Name) and l.id == var and _is_exact_int_const(r) == 1:
+            return True
+        if isinstance(r, ast.Name) and r.id == var and _is_exact_int_const(l) == 1:
+            return True
+    return False
+
+
+def analyze_nested_freq_count(
+    for_node: ast.For,
+    immutable_seqs: Set[str],
+    pure_int_vars: Set[str],
+    int_seq_vars: Set[str],
+    str_seq_vars: Optional[Set[str]] = None,
+    bool_seq_vars: Optional[Set[str]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Alpha.59/60 Pass C18: Recognize repeated inner exact-equality counting over an immutable
+    non-aliased int, str, or bool sequence (`O(N*M) -> O(N+M)` via lazy histogram build):
+      Form A: `c = 0; for x in data: if x == q: c += 1`
+      Form B: `c = 0; for j in range(len(data)): if data[j] == q: c += 1`
+    """
+    _str_s = str_seq_vars or set()
+    _bool_s = bool_seq_vars or set()
+    eligible_seqs = immutable_seqs & (int_seq_vars | _str_s | _bool_s)
+    if not eligible_seqs or for_node.orelse or len(for_node.body) < 2:
+        return None
+    outer_ivar = for_node.target.id if isinstance(for_node.target, ast.Name) else None
+    outer_mut: Set[str] = set()
+    for st in for_node.body:
+        outer_mut |= collect_assigned_names(st)
+    for idx in range(len(for_node.body) - 1):
+        st_acc = for_node.body[idx]
+        st_loop = for_node.body[idx + 1]
+        c_var = _is_zero_int_init(st_acc)
+        if c_var is None or c_var not in pure_int_vars or c_var == outer_ivar:
+            continue
+        if (
+            not isinstance(st_loop, ast.For)
+            or st_loop.orelse
+            or not isinstance(st_loop.target, ast.Name)
+            or len(st_loop.body) != 1
+        ):
+            continue
+        lv = st_loop.target.id
+        if lv in (c_var, outer_ivar):
+            continue
+        if_st = st_loop.body[0]
+        if (
+            not isinstance(if_st, ast.If)
+            or if_st.orelse
+            or len(if_st.body) != 1
+            or not _is_unit_inc_of(if_st.body[0], c_var)
+        ):
+            continue
+        tst = if_st.test
+        if not (isinstance(tst, ast.Compare) and len(tst.ops) == 1 and isinstance(tst.ops[0], ast.Eq) and len(tst.comparators) == 1):
+            continue
+        form: Optional[str] = None
+        seq_var: Optional[str] = None
+        q_expr: Optional[ast.expr] = None
+        if isinstance(st_loop.iter, ast.Name) and st_loop.iter.id in eligible_seqs:
+            seq_var = st_loop.iter.id
+            if isinstance(tst.left, ast.Name) and tst.left.id == lv:
+                q_expr = tst.comparators[0]
+                form = "elem"
+            elif isinstance(tst.comparators[0], ast.Name) and tst.comparators[0].id == lv:
+                q_expr = tst.left
+                form = "elem"
+        elif (
+            isinstance(st_loop.iter, ast.Call)
+            and isinstance(st_loop.iter.func, ast.Name)
+            and st_loop.iter.func.id == "range"
+            and not st_loop.iter.keywords
+            and len(st_loop.iter.args) in (1, 2, 3)
+        ):
+            rargs = st_loop.iter.args
+            if len(rargs) == 3 and _is_exact_int_const(rargs[2]) != 1:
+                continue
+            stop_n = rargs[0] if len(rargs) == 1 else rargs[1]
+            if len(rargs) >= 2 and _is_exact_int_const(rargs[0]) != 0:
+                continue
+            if (
+                isinstance(stop_n, ast.Call)
+                and isinstance(stop_n.func, ast.Name)
+                and stop_n.func.id == "len"
+                and not stop_n.keywords
+                and len(stop_n.args) == 1
+                and isinstance(stop_n.args[0], ast.Name)
+                and stop_n.args[0].id in eligible_seqs
+            ):
+                seq_var = stop_n.args[0].id
+                def _is_seq_lv(ex: ast.expr) -> bool:
+                    return (
+                        isinstance(ex, ast.Subscript)
+                        and not isinstance(ex.slice, ast.Slice)
+                        and isinstance(ex.value, ast.Name)
+                        and ex.value.id == seq_var
+                        and isinstance(ex.slice, ast.Name)
+                        and ex.slice.id == lv
+                    )
+                if _is_seq_lv(tst.left):
+                    q_expr = tst.comparators[0]
+                    form = "index"
+                elif _is_seq_lv(tst.comparators[0]):
+                    q_expr = tst.left
+                    form = "index"
+        if form is None or seq_var is None or q_expr is None:
+            continue
+        if seq_var in (c_var, lv, outer_ivar) or seq_var in outer_mut:
+            continue
+        elem_kind = "str" if seq_var in _str_s else ("bool" if seq_var in _bool_s else "int")
+        # q_expr must be a non-raising local Name or type-matched Constant.
+        if isinstance(q_expr, ast.Name):
+            if q_expr.id in (lv, c_var, seq_var):
+                continue
+        elif elem_kind == "str":
+            if not (isinstance(q_expr, ast.Constant) and type(q_expr.value) is str):
+                continue
+        elif elem_kind == "bool":
+            if not (isinstance(q_expr, ast.Constant) and type(q_expr.value) in (bool, int)):
+                continue
+        elif _is_exact_int_const(q_expr) is None:
+            continue
+        # Reject leaked inner loop variable `lv` read elsewhere in outer loop body.
+        leaked = False
+        for o_idx, ost in enumerate(for_node.body):
+            if o_idx == idx + 1:
+                continue
+            if any(isinstance(nd, ast.Name) and isinstance(nd.ctx, ast.Load) and nd.id == lv for nd in fast_walk(ost)):
+                leaked = True
+                break
+        if leaked:
+            continue
+        # Avoid colliding with explicit `seq.count(...)` histogram in the same loop body.
+        has_dot_count = False
+        for ost in for_node.body:
+            for nd in fast_walk(ost):
+                if (
+                    isinstance(nd, ast.Call)
+                    and isinstance(nd.func, ast.Attribute)
+                    and nd.func.attr == "count"
+                    and isinstance(nd.func.value, ast.Name)
+                    and nd.func.value.id == seq_var
+                ):
+                    has_dot_count = True
+                    break
+            if has_dot_count:
+                break
+        if has_dot_count:
+            continue
+        return {
+            "stmt_idx": idx,
+            "acc_var": c_var,
+            "seq_var": seq_var,
+            "q_expr": q_expr,
+            "form": form,
+            "elem_kind": elem_kind,
+            "acc_stmt": st_acc,
+            "inner_stmt": st_loop,
+        }
+    return None
+
+
+def _match_sw_sq_add(st: ast.stmt, forbidden: Set[str]) -> Optional[Tuple[str, str, ast.expr]]:
+    """Match `acc += expr` or `acc = acc + expr` / `acc = expr + acc`, returning (acc, kind, term)."""
+    acc: Optional[str] = None
+    rhs: Optional[ast.expr] = None
+    if isinstance(st, ast.AugAssign) and isinstance(st.target, ast.Name) and isinstance(st.op, ast.Add):
+        acc = st.target.id
+        rhs = st.value
+    elif (
+        isinstance(st, ast.Assign)
+        and len(st.targets) == 1
+        and isinstance(st.targets[0], ast.Name)
+        and isinstance(st.value, ast.BinOp)
+        and isinstance(st.value.op, ast.Add)
+    ):
+        acc = st.targets[0].id
+        if isinstance(st.value.left, ast.Name) and st.value.left.id == acc:
+            rhs = st.value.right
+        elif isinstance(st.value.right, ast.Name) and st.value.right.id == acc:
+            rhs = st.value.left
+    if acc is None or rhs is None or acc in forbidden:
+        return None
+    if (
+        isinstance(rhs, ast.BinOp)
+        and isinstance(rhs.op, ast.Mult)
+        and ast.dump(rhs.left) == ast.dump(rhs.right)
+    ):
+        return (acc, "sq", rhs.left)
+    if (
+        isinstance(rhs, ast.BinOp)
+        and isinstance(rhs.op, ast.Pow)
+        and _is_exact_int_const(rhs.right) == 2
+    ):
+        return (acc, "sq", rhs.left)
+    return (acc, "sum", rhs)
+
+
+def analyze_sliding_window_int_sum_sq(
+    for_node: ast.For,
+    immutable_seqs: Set[str],
+    pure_int_vars: Set[str],
+    int_seq_vars: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """Alpha.59 Pass C19: Recognize combined rolling sum + sum-of-squares inside a unit-step
+    outer `range` loop (`O(N*W) -> O(N)` using exact Int128 sliding update with runtime checks).
+    """
+    eligible_seqs = immutable_seqs & int_seq_vars
+    if not eligible_seqs or for_node.orelse or len(for_node.body) < 3:
+        return None
+    if not isinstance(for_node.target, ast.Name):
+        return None
+    ivar = for_node.target.id
+    if ivar not in pure_int_vars:
+        return None
+    if not (
+        isinstance(for_node.iter, ast.Call)
+        and isinstance(for_node.iter.func, ast.Name)
+        and for_node.iter.func.id == "range"
+        and not for_node.iter.keywords
+        and len(for_node.iter.args) in (1, 2, 3)
+    ):
+        return None
+    if len(for_node.iter.args) == 3 and _is_exact_int_const(for_node.iter.args[2]) != 1:
+        return None
+    start_expr: ast.expr = (
+        ast.Constant(value=0) if len(for_node.iter.args) == 1 else for_node.iter.args[0]
+    )
+    stop_expr: ast.expr = (
+        for_node.iter.args[0] if len(for_node.iter.args) == 1 else for_node.iter.args[1]
+    )
+    outer_mut: Set[str] = set()
+    for st in for_node.body:
+        outer_mut |= collect_assigned_names(st)
+    if ivar in outer_mut:
+        return None
+    if not (
+        _is_pure_invariant_int_expr(start_expr, outer_mut | {ivar}, pure_int_vars, immutable_seqs)
+        and _is_pure_invariant_int_expr(stop_expr, outer_mut | {ivar}, pure_int_vars, immutable_seqs)
+    ):
+        return None
+
+    for idx in range(len(for_node.body) - 2):
+        st_a0 = for_node.body[idx]
+        st_a1 = for_node.body[idx + 1]
+        st_loop = for_node.body[idx + 2]
+        a0 = _is_zero_int_init(st_a0)
+        a1 = _is_zero_int_init(st_a1)
+        if a0 is None or a1 is None or a0 == a1 or a0 in (ivar,) or a1 in (ivar,):
+            continue
+        if a0 not in pure_int_vars or a1 not in pure_int_vars:
+            continue
+        if (
+            not isinstance(st_loop, ast.For)
+            or st_loop.orelse
+            or not isinstance(st_loop.target, ast.Name)
+            or len(st_loop.body) not in (2, 3)
+        ):
+            continue
+        jvar = st_loop.target.id
+        if jvar in (ivar, a0, a1):
+            continue
+        if not (
+            isinstance(st_loop.iter, ast.Call)
+            and isinstance(st_loop.iter.func, ast.Name)
+            and st_loop.iter.func.id == "range"
+            and not st_loop.iter.keywords
+            and len(st_loop.iter.args) in (1, 2, 3)
+        ):
+            continue
+        if len(st_loop.iter.args) == 3 and _is_exact_int_const(st_loop.iter.args[2]) != 1:
+            continue
+
+        v_var: Optional[str] = None
+        sub_node: Optional[ast.Subscript] = None
+        upd_stmts: List[ast.stmt]
+        if len(st_loop.body) == 3:
+            tv = st_loop.body[0]
+            if (
+                isinstance(tv, ast.Assign)
+                and len(tv.targets) == 1
+                and isinstance(tv.targets[0], ast.Name)
+                and isinstance(tv.value, ast.Subscript)
+                and not isinstance(tv.value.slice, ast.Slice)
+                and isinstance(tv.value.value, ast.Name)
+                and tv.value.value.id in eligible_seqs
+            ):
+                v_var = tv.targets[0].id
+                sub_node = tv.value
+            elif (
+                isinstance(tv, ast.AnnAssign)
+                and isinstance(tv.target, ast.Name)
+                and tv.value is not None
+                and isinstance(tv.annotation, ast.Name)
+                and tv.annotation.id == "int"
+                and isinstance(tv.value, ast.Subscript)
+                and not isinstance(tv.value.slice, ast.Slice)
+                and isinstance(tv.value.value, ast.Name)
+                and tv.value.value.id in eligible_seqs
+            ):
+                v_var = tv.target.id
+                sub_node = tv.value
+            else:
+                continue
+            if v_var in (ivar, jvar, a0, a1, sub_node.value.id):
+                continue
+            upd_stmts = st_loop.body[1:]
+        else:
+            upd_stmts = st_loop.body
+
+        forbidden = {ivar, jvar} | ({v_var} if v_var is not None else set())
+        m0 = _match_sw_sq_add(upd_stmts[0], forbidden)
+        m1 = _match_sw_sq_add(upd_stmts[1], forbidden)
+        if m0 is None or m1 is None:
+            continue
+        acc0, k0, t0 = m0
+        acc1, k1, t1 = m1
+        if {k0, k1} != {"sum", "sq"} or {acc0, acc1} != {a0, a1}:
+            continue
+        s_var = acc0 if k0 == "sum" else acc1
+        sq_var = acc0 if k0 == "sq" else acc1
+        if v_var is not None:
+            if not (isinstance(t0, ast.Name) and t0.id == v_var and isinstance(t1, ast.Name) and t1.id == v_var):
+                continue
+        else:
+            if not (
+                isinstance(t0, ast.Subscript)
+                and not isinstance(t0.slice, ast.Slice)
+                and isinstance(t0.value, ast.Name)
+                and t0.value.id in eligible_seqs
+                and ast.dump(t0) == ast.dump(t1)
+            ):
+                continue
+            sub_node = t0
+        assert sub_node is not None and isinstance(sub_node.value, ast.Name)
+        seq_var = sub_node.value.id
+        if seq_var in (s_var, sq_var):
+            continue
+        sl = sub_node.slice
+        w_expr: Optional[ast.expr] = None
+        if len(st_loop.iter.args) >= 2 and isinstance(st_loop.iter.args[0], ast.Name) and st_loop.iter.args[0].id == ivar:
+            stop_j = st_loop.iter.args[1]
+            if isinstance(sl, ast.Name) and sl.id == jvar and isinstance(stop_j, ast.BinOp) and isinstance(stop_j.op, ast.Add):
+                if isinstance(stop_j.left, ast.Name) and stop_j.left.id == ivar:
+                    w_expr = stop_j.right
+                elif isinstance(stop_j.right, ast.Name) and stop_j.right.id == ivar:
+                    w_expr = stop_j.left
+        elif len(st_loop.iter.args) == 1 or _is_exact_int_const(st_loop.iter.args[0]) == 0:
+            cand_w = st_loop.iter.args[0] if len(st_loop.iter.args) == 1 else st_loop.iter.args[1]
+            if isinstance(sl, ast.BinOp) and isinstance(sl.op, ast.Add):
+                if (
+                    (isinstance(sl.left, ast.Name) and sl.left.id == ivar and isinstance(sl.right, ast.Name) and sl.right.id == jvar)
+                    or (isinstance(sl.right, ast.Name) and sl.right.id == ivar and isinstance(sl.left, ast.Name) and sl.left.id == jvar)
+                ):
+                    w_expr = cand_w
+        ban_w = outer_mut | {ivar, jvar, s_var, sq_var} | ({v_var} if v_var else set())
+        if w_expr is None or not _is_pure_invariant_int_expr(w_expr, ban_w, pure_int_vars, immutable_seqs):
+            continue
+        # Reject leaked inner loop variable `jvar` (or `v_var`) read elsewhere in outer loop body.
+        leak_names = {jvar} | ({v_var} if v_var is not None else set())
+        leaked = False
+        for o_idx, ost in enumerate(for_node.body):
+            if o_idx == idx + 2:
+                continue
+            if any(isinstance(nd, ast.Name) and isinstance(nd.ctx, ast.Load) and nd.id in leak_names for nd in fast_walk(ost)):
+                leaked = True
+                break
+        if leaked:
+            continue
+        return {
+            "stmt_idx": idx,
+            "ivar": ivar,
+            "start_expr": start_expr,
+            "stop_expr": stop_expr,
+            "s_var": s_var,
+            "sq_var": sq_var,
+            "seq_var": seq_var,
+            "w_expr": w_expr,
+            "stmts": [st_a0, st_a1, st_loop],
+        }
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Alpha.61 generalized passes: C21 Unicode predicate count, C20 wrapped
+# int sum reduction bound proof, and linear range(n) accumulator proof.
+# ---------------------------------------------------------------------------
+
+def _match_ord_call_on_var(expr: ast.expr, ch_var: str, shadowed_builtins: Set[str]) -> bool:
+    return (
+        "ord" not in shadowed_builtins
+        and isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id == "ord"
+        and not expr.keywords
+        and len(expr.args) == 1
+        and isinstance(expr.args[0], ast.Name)
+        and expr.args[0].id == ch_var
+    )
+
+
+def _match_ord_cmp_const(test: ast.expr, ch_var: str, shadowed_builtins: Set[str]) -> Optional[Tuple[str, int, str]]:
+    """Match `ord(ch) <op> K` or `K <op> ord(ch)` for 0 <= K <= 0x10FFFF.
+
+    Returns (op_symbol, k, mode) where mode in ('swar_nonascii', 'swar_ascii', 'byte_decode').
+    """
+    if not isinstance(test, ast.Compare) or len(test.ops) != 1 or len(test.comparators) != 1:
+        return None
+    op_n = test.ops[0]
+    flip = {
+        ast.Gt: "<", ast.GtE: "<=", ast.Lt: ">", ast.LtE: ">=", ast.Eq: "==", ast.NotEq: "!=",
+    }
+    direct = {
+        ast.Gt: ">", ast.GtE: ">=", ast.Lt: "<", ast.LtE: "<=", ast.Eq: "==", ast.NotEq: "!=",
+    }
+    op_t = type(op_n)
+    if op_t not in direct:
+        return None
+    left, right = test.left, test.comparators[0]
+    if _match_ord_call_on_var(left, ch_var, shadowed_builtins):
+        k = _is_exact_int_const(right)
+        op_s = direct[op_t]
+    elif _match_ord_call_on_var(right, ch_var, shadowed_builtins):
+        k = _is_exact_int_const(left)
+        op_s = flip[op_t]
+    else:
+        return None
+    if k is None or not (0 <= k <= 0x10FFFF):
+        return None
+    if (op_s == ">" and k == 127) or (op_s == ">=" and k == 128):
+        mode = "swar_nonascii"
+    elif (op_s == "<=" and k == 127) or (op_s == "<" and k == 128):
+        mode = "swar_ascii"
+    else:
+        mode = "byte_decode"
+    return (op_s, int(k), mode)
+
+
+def analyze_utf8_cp_pred_count(
+    node: ast.For,
+    str_vars: Set[str],
+    int_vars: Set[str],
+    declared_in_scope: Set[str],
+    shadowed_builtins: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """Alpha.61 Pass C21: Recognize `for ch in s: if ord(ch) <op> K: acc += 1`."""
+    if node.orelse or len(node.body) != 1:
+        return None
+    if not (isinstance(node.target, ast.Name) and isinstance(node.iter, ast.Name)):
+        return None
+    ch_var = node.target.id
+    str_var = node.iter.id
+    if str_var not in str_vars or ch_var == str_var:
+        return None
+    if_st = node.body[0]
+    if not isinstance(if_st, ast.If) or if_st.orelse or len(if_st.body) != 1:
+        return None
+    cmp_info = _match_ord_cmp_const(if_st.test, ch_var, shadowed_builtins)
+    if cmp_info is None:
+        return None
+    b_st = if_st.body[0]
+    acc_var: Optional[str] = None
+    if isinstance(b_st, ast.AugAssign) and isinstance(b_st.op, ast.Add) and isinstance(b_st.target, ast.Name):
+        if _is_exact_int_const(b_st.value) == 1:
+            acc_var = b_st.target.id
+    elif isinstance(b_st, ast.Assign) and len(b_st.targets) == 1 and isinstance(b_st.targets[0], ast.Name):
+        tgt = b_st.targets[0].id
+        if isinstance(b_st.value, ast.BinOp) and isinstance(b_st.value.op, ast.Add):
+            if isinstance(b_st.value.left, ast.Name) and b_st.value.left.id == tgt and _is_exact_int_const(b_st.value.right) == 1:
+                acc_var = tgt
+            elif isinstance(b_st.value.right, ast.Name) and b_st.value.right.id == tgt and _is_exact_int_const(b_st.value.left) == 1:
+                acc_var = tgt
+    if acc_var is None or acc_var in (ch_var, str_var):
+        return None
+    if acc_var not in int_vars or acc_var not in declared_in_scope:
+        return None
+    op_s, k, mode = cmp_info
+    op_code = {">": 0, ">=": 1, "<": 2, "<=": 3, "==": 4, "!=": 5}[op_s]
+    return {"str_var": str_var, "acc_var": acc_var, "op": op_s, "op_code": op_code, "k": k, "mode": mode}
+
+
+def analyze_int_sum_wrap_bound(target_name: str, elt_node: ast.expr) -> Optional[Tuple[str, int, int]]:
+    """Alpha.61 Pass C20: Classify pure integer sum element expressions for wrapping-with-end-check lowering.
+
+    Returns (form, a, b) where form in ('id', 'affine', 'sq'):
+      - ('id', 1, 0): x
+      - ('affine', a, b): a*x + b (|a| <= 1024, |b| <= 2^40)
+      - ('sq', 1, 0): x*x or x**2
+    """
+    def _is_tgt(n: ast.AST) -> bool:
+        return isinstance(n, ast.Name) and n.id == target_name
+
+    def _affine(n: ast.expr) -> Optional[Tuple[int, int]]:
+        if _is_tgt(n):
+            return (1, 0)
+        kc = _is_exact_int_const(n)
+        if kc is not None and abs(kc) <= (1 << 40):
+            return (0, int(kc))
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
+            sub = _affine(n.operand)
+            if sub is not None:
+                return (-sub[0], -sub[1])
+            return None
+        if isinstance(n, ast.BinOp):
+            if isinstance(n.op, ast.Add):
+                l, r = _affine(n.left), _affine(n.right)
+                if l is not None and r is not None and abs(l[0] + r[0]) <= 1024 and abs(l[1] + r[1]) <= (1 << 40):
+                    return (l[0] + r[0], l[1] + r[1])
+            elif isinstance(n.op, ast.Sub):
+                l, r = _affine(n.left), _affine(n.right)
+                if l is not None and r is not None and abs(l[0] - r[0]) <= 1024 and abs(l[1] - r[1]) <= (1 << 40):
+                    return (l[0] - r[0], l[1] - r[1])
+            elif isinstance(n.op, ast.Mult):
+                lk, rk = _is_exact_int_const(n.left), _is_exact_int_const(n.right)
+                if lk is not None and abs(lk) <= 1024:
+                    r = _affine(n.right)
+                    if r is not None and abs(lk * r[0]) <= 1024 and abs(lk * r[1]) <= (1 << 40):
+                        return (int(lk) * r[0], int(lk) * r[1])
+                elif rk is not None and abs(rk) <= 1024:
+                    l = _affine(n.left)
+                    if l is not None and abs(rk * l[0]) <= 1024 and abs(rk * l[1]) <= (1 << 40):
+                        return (int(rk) * l[0], int(rk) * l[1])
+        return None
+
+    if _is_tgt(elt_node):
+        return ("id", 1, 0)
+    if isinstance(elt_node, ast.BinOp):
+        if isinstance(elt_node.op, ast.Mult) and _is_tgt(elt_node.left) and _is_tgt(elt_node.right):
+            return ("sq", 1, 0)
+        if isinstance(elt_node.op, ast.Pow) and _is_tgt(elt_node.left) and _is_exact_int_const(elt_node.right) == 2:
+            return ("sq", 1, 0)
+    aff = _affine(elt_node)
+    if aff is not None and aff[0] != 0:
+        if aff == (1, 0):
+            return ("id", 1, 0)
+        return ("affine", aff[0], aff[1])
+    return None
+
+
+def _linear_nonneg_bound(expr: ast.expr, ivar: str) -> Optional[Tuple[int, int]]:
+    """Return (C, D) proving 0 <= expr <= C*i + D for all i >= 0, or None."""
+    kc = _is_exact_int_const(expr)
+    if kc is not None:
+        return (0, int(kc)) if kc >= 0 else None
+    if isinstance(expr, ast.Name):
+        return (1, 0) if expr.id == ivar else None
+    if isinstance(expr, ast.BinOp):
+        if isinstance(expr.op, ast.Add):
+            l = _linear_nonneg_bound(expr.left, ivar)
+            r = _linear_nonneg_bound(expr.right, ivar)
+            if l is not None and r is not None:
+                return (l[0] + r[0], l[1] + r[1])
+        elif isinstance(expr.op, ast.Mult):
+            lk, rk = _is_exact_int_const(expr.left), _is_exact_int_const(expr.right)
+            if lk is not None and lk >= 0:
+                r = _linear_nonneg_bound(expr.right, ivar)
+                if r is not None:
+                    return (int(lk) * r[0], int(lk) * r[1])
+            elif rk is not None and rk >= 0:
+                l = _linear_nonneg_bound(expr.left, ivar)
+                if l is not None:
+                    return (int(rk) * l[0], int(rk) * l[1])
+        elif isinstance(expr.op, ast.RShift):
+            rk = _is_exact_int_const(expr.right)
+            if rk is not None and 0 <= rk <= 63:
+                l = _linear_nonneg_bound(expr.left, ivar)
+                if l is not None:
+                    return l
+        elif isinstance(expr.op, ast.BitAnd):
+            l = _linear_nonneg_bound(expr.left, ivar)
+            r = _linear_nonneg_bound(expr.right, ivar)
+            if l is not None and r is not None:
+                return (min(l[0], r[0]), min(l[1], r[1]))
+        elif isinstance(expr.op, (ast.BitXor, ast.BitOr)):
+            l = _linear_nonneg_bound(expr.left, ivar)
+            r = _linear_nonneg_bound(expr.right, ivar)
+            if l is not None and r is not None:
+                return (l[0] + r[0], l[1] + r[1])
+    return None
+
+
+def analyze_safe_range_int_accum(
+    node: ast.For,
+    pure_int_vars: Set[str],
+    declared_in_scope: Set[str],
+    int_vars: Set[str],
+    shadowed_builtins: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """Alpha.61: Hoist overflow proof for `for i in range(n): acc += f(i)` when 0 <= f(i) <= C*i + D."""
+    if node.orelse or len(node.body) != 1 or "range" in shadowed_builtins:
+        return None
+    if not isinstance(node.target, ast.Name):
+        return None
+    ivar = node.target.id
+    if not (isinstance(node.iter, ast.Call) and isinstance(node.iter.func, ast.Name) and node.iter.func.id == "range" and not node.iter.keywords):
+        return None
+    if len(node.iter.args) == 1:
+        stop_expr = node.iter.args[0]
+    elif len(node.iter.args) == 2 and _is_exact_int_const(node.iter.args[0]) == 0:
+        stop_expr = node.iter.args[1]
+    else:
+        return None
+    st = node.body[0]
+    if not (isinstance(st, ast.AugAssign) and isinstance(st.op, ast.Add) and isinstance(st.target, ast.Name)):
+        return None
+    acc_var = st.target.id
+    if acc_var == ivar or acc_var not in int_vars or acc_var not in declared_in_scope:
+        return None
+    if any(isinstance(nd, ast.Name) and nd.id == acc_var for nd in fast_walk(st.value)):
+        return None
+    bnd = _linear_nonneg_bound(st.value, ivar)
+    if bnd is None:
+        return None
+    c, d = bnd
+    if c > 64 or d > 1024:
+        return None
+    # For n <= 10_000_000, sum <= n * (64*n + 1024) <= 6.4e15 << 2^62 (4.61e18).
+    return {"ivar": ivar, "stop_expr": stop_expr, "acc_var": acc_var, "rhs": st.value, "c": c, "d": d, "safe_n": 10000000}
+
+
+def infer_empty_set_type(
+    func_def: ast.FunctionDef,
+    var_name: str,
+    var_types: Dict[str, str],
+) -> Optional[str]:
+    """Alpha.62 Phase A: Conservatively infer `Set[Int]` or `Set[String]` for local `var_name = set()`.
+
+    Requires:
+    - `var_name` assigned exactly once (empty `set()` call with no args/keywords).
+    - Never escapes (not returned, not passed as call arg, not aliased/stored, not deleted).
+    - Only used via `.add(x)`, `.discard(x)`, `.remove(x)`, `x in var_name`, `x not in var_name`,
+      `len(var_name)`, or `for x in var_name:`.
+    - All inferred element types unify cleanly to a single type in `{"Int", "String"}`
+      (rejects mixed `Int`/`Bool` conservatively because `1 == True` in Python).
+    """
+    body_mod = ast.Module(body=func_def.body, type_ignores=[])
+    nodes, parent_map = fast_walk_with_parents(body_mod)
+    local_vt: Dict[str, str] = dict(var_types)
+    for _k_vt, _v_vt in list(local_vt.items()):
+        if _v_vt.startswith("UnsafePointer[Int"):
+            local_vt[_k_vt] = "List[Int]"
+        elif _v_vt.startswith("UnsafePointer[Float64"):
+            local_vt[_k_vt] = "List[Float64]"
+        elif _v_vt.startswith("UnsafePointer[Bool"):
+            local_vt[_k_vt] = "List[Bool]"
+        elif _v_vt in ("_PyStr", "_StrView", "_ByteSpan"):
+            local_vt[_k_vt] = "String"
+    for _arg in func_def.args.args:
+        if _arg.arg not in local_vt and _arg.annotation is not None:
+            _an = _arg.annotation
+            if isinstance(_an, ast.Name):
+                local_vt[_arg.arg] = {"int": "Int", "float": "Float64", "bool": "Bool", "str": "String"}.get(_an.id, "")
+            elif isinstance(_an, ast.Subscript):
+                _el = _an.slice.id if isinstance(_an.slice, ast.Name) else ""
+                _hd = _an.value.id if isinstance(_an.value, ast.Name) else (_an.value.attr if isinstance(_an.value, ast.Attribute) else "")
+                if _hd in ("list", "List") and _el in ("int", "float", "bool", "str"):
+                    local_vt[_arg.arg] = "List[" + {"int": "Int", "float": "Float64", "bool": "Bool", "str": "String"}[_el] + "]"
+    local_vt = {k: v for k, v in local_vt.items() if v}
+
+    def _is_simple(expr: Optional[ast.expr]) -> Optional[str]:
+        if expr is None:
+            return None
+        if isinstance(expr, ast.Constant):
+            if type(expr.value) is bool:
+                return "Bool"
+            if type(expr.value) is int:
+                return "Int"
+            if type(expr.value) is float:
+                return "Float64"
+            if type(expr.value) is str:
+                return "String"
+            return None
+        if isinstance(expr, ast.Name):
+            return local_vt.get(expr.id)
+        if isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Name) and not isinstance(expr.slice, ast.Slice):
+            sv = local_vt.get(expr.value.id, "")
+            if sv == "List[Int]":
+                return "Int"
+            if sv == "List[String]" or sv == "_PyListStrView":
+                return "String"
+            if sv == "List[Bool]":
+                return "Bool"
+            if sv == "List[Float64]":
+                return "Float64"
+            if sv == "String":
+                return "String"
+        if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, ast.USub):
+            t = _is_simple(expr.operand)
+            return t if t in ("Int", "Float64") else None
+        if isinstance(expr, ast.BinOp):
+            lt, rt = _is_simple(expr.left), _is_simple(expr.right)
+            if lt == "String" and rt == "String" and isinstance(expr.op, ast.Add):
+                return "String"
+            if lt == "Int" and rt == "Int" and not isinstance(expr.op, ast.Div):
+                return "Int"
+        if isinstance(expr, ast.Call) and isinstance(expr.func, ast.Name):
+            if expr.func.id in ("len", "int", "ord"):
+                return "Int"
+            if expr.func.id == "str":
+                return "String"
+        return None
+
+    for _ in range(2):
+        for st in nodes:
+            if isinstance(st, ast.For) and isinstance(st.target, ast.Name):
+                tn = st.target.id
+                if tn == var_name or tn in local_vt:
+                    continue
+                if isinstance(st.iter, ast.Call) and isinstance(st.iter.func, ast.Name) and st.iter.func.id == "range":
+                    local_vt[tn] = "Int"
+                elif isinstance(st.iter, ast.Name):
+                    svt = local_vt.get(st.iter.id, "")
+                    if svt == "List[Int]":
+                        local_vt[tn] = "Int"
+                    elif svt in ("List[String]", "_PyListStrView"):
+                        local_vt[tn] = "String"
+                    elif svt == "List[Bool]":
+                        local_vt[tn] = "Bool"
+                    elif svt == "List[Float64]":
+                        local_vt[tn] = "Float64"
+                    elif svt == "String":
+                        local_vt[tn] = "String"
+            elif isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                tn = st.targets[0].id
+                if tn != var_name and tn not in local_vt:
+                    it = _is_simple(st.value)
+                    if it is not None:
+                        local_vt[tn] = it
+
+    assign_count = 0
+    elem_types: Set[str] = set()
+    mut_count = 0
+    for n in nodes:
+        if not isinstance(n, ast.Name) or n.id != var_name:
+            continue
+        par = parent_map.get(id(n))
+        if isinstance(n.ctx, ast.Store):
+            if (
+                isinstance(par, ast.Assign) and len(par.targets) == 1
+                and isinstance(par.value, ast.Call) and isinstance(par.value.func, ast.Name)
+                and par.value.func.id == "set" and not par.value.args and not par.value.keywords
+            ):
+                assign_count += 1
+                continue
+            return None
+        if isinstance(n.ctx, ast.Del):
+            return None
+        if isinstance(par, ast.Call) and isinstance(par.func, ast.Name) and par.func.id == "len" and not par.keywords and par.args == [n]:
+            continue
+        if isinstance(par, ast.For) and par.iter is n:
+            continue
+        if isinstance(par, ast.Compare) and len(par.ops) == 1 and isinstance(par.ops[0], (ast.In, ast.NotIn)) and par.comparators == [n]:
+            et = _is_simple(par.left)
+            if et is None:
+                return None
+            elem_types.add(et)
+            continue
+        if isinstance(par, ast.Attribute) and par.value is n and par.attr in ("add", "discard", "remove"):
+            cpar = parent_map.get(id(par))
+            if isinstance(cpar, ast.Call) and cpar.func is par and not cpar.keywords and len(cpar.args) == 1:
+                et = _is_simple(cpar.args[0])
+                if et is None:
+                    return None
+                elem_types.add(et)
+                if par.attr == "add":
+                    mut_count += 1
+                continue
+        return None
+
+    if assign_count != 1 or mut_count < 1 or len(elem_types) != 1:
+        return None
+    et_only = next(iter(elem_types))
+    if et_only == "Int":
+        return "Set[Int]"
+    if et_only == "String":
+        return "Set[String]"
+    return None
+
+
+def analyze_prefix_int_extrema(
+    for_node: ast.For,
+    immutable_seqs: Set[str],
+    pure_int_vars: Set[str],
+    int_seq_vars: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """Alpha.62 Pass C22: Recognize prefix min/max inside unit-step outer `range` loop:
+
+      for i in range(start, stop):
+          acc += min(seq[:i])      # or max(seq[:i]), min(seq[0:i]), min(seq[:i+1])
+          # OR: v = min(seq[:i])
+    Lowers O(N^2) prefix slice extrema scan into O(N) running extrema update.
+    """
+    eligible = immutable_seqs & int_seq_vars
+    if not eligible or for_node.orelse or not isinstance(for_node.target, ast.Name):
+        return None
+    ivar = for_node.target.id
+    if ivar not in pure_int_vars:
+        return None
+    if not (isinstance(for_node.iter, ast.Call) and isinstance(for_node.iter.func, ast.Name) and for_node.iter.func.id == "range" and not for_node.iter.keywords):
+        return None
+    rargs = for_node.iter.args
+    if len(rargs) == 1:
+        start_expr: ast.expr = ast.Constant(value=0)
+        stop_expr = rargs[0]
+    elif len(rargs) == 2:
+        start_expr, stop_expr = rargs
+    else:
+        return None
+
+    def _match_prefix_slice(call: ast.AST) -> Optional[Tuple[str, str, int]]:
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in ("min", "max") and not call.keywords and len(call.args) == 1):
+            return None
+        sl = call.args[0]
+        if not (isinstance(sl, ast.Subscript) and isinstance(sl.value, ast.Name) and sl.value.id in eligible and isinstance(sl.slice, ast.Slice)):
+            return None
+        s = sl.slice
+        if s.step is not None:
+            return None
+        if s.lower is not None and _is_exact_int_const(s.lower) != 0:
+            return None
+        if s.upper is None:
+            return None
+        if isinstance(s.upper, ast.Name) and s.upper.id == ivar:
+            return (sl.value.id, call.func.id, 0)
+        if isinstance(s.upper, ast.BinOp) and isinstance(s.upper.op, ast.Add):
+            if isinstance(s.upper.left, ast.Name) and s.upper.left.id == ivar and _is_exact_int_const(s.upper.right) == 1:
+                return (sl.value.id, call.func.id, 1)
+            if isinstance(s.upper.right, ast.Name) and s.upper.right.id == ivar and _is_exact_int_const(s.upper.left) == 1:
+                return (sl.value.id, call.func.id, 1)
+        return None
+
+    for idx, st in enumerate(for_node.body):
+        if isinstance(st, ast.AugAssign) and isinstance(st.op, ast.Add) and isinstance(st.target, ast.Name):
+            m = _match_prefix_slice(st.value)
+            if m is not None:
+                seq_v, op_nm, delta = m
+                acc_v = st.target.id
+                if acc_v in (ivar, seq_v) or acc_v not in pure_int_vars:
+                    continue
+                # Ensure no other stmt in body rebinds ivar or seq_v
+                other_mut = False
+                for j, ost in enumerate(for_node.body):
+                    if j == idx:
+                        continue
+                    for nd in fast_walk(ost):
+                        if isinstance(nd, ast.Name) and isinstance(nd.ctx, (ast.Store, ast.Del)) and nd.id in (ivar, seq_v):
+                            other_mut = True
+                if other_mut:
+                    continue
+                return {
+                    "stmt_idx": idx,
+                    "seq_var": seq_v,
+                    "op": op_nm,
+                    "delta": delta,
+                    "acc_var": acc_v,
+                    "ivar": ivar,
+                    "start_expr": start_expr,
+                    "stop_expr": stop_expr,
+                    "is_aug": True,
+                }
+    return None
+
+
+def analyze_dup_count_loop(
+    for_node: ast.For,
+    immutable_seqs: Set[str],
+    pure_int_vars: Set[str],
+    int_seq_vars: Set[str],
+    str_seq_vars: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """Alpha.62 Pass C23: Recognize O(N^2) duplicate-index counting loop:
+
+      for i in range(len(xs)):
+          for j in range(i + 1, len(xs)):
+              if xs[i] == xs[j]:
+                  c += 1
+                  break
+    Mathematically identical to `c += len(xs) - len(set(xs))` for immutable non-aliased
+    `xs` of exact `Int` or `String` elements. Guarded at runtime by `64 <= n <= 1_048_576`.
+    """
+    if for_node.orelse or len(for_node.body) != 1 or not isinstance(for_node.target, ast.Name):
+        return None
+    ivar = for_node.target.id
+    if ivar not in pure_int_vars:
+        return None
+    def _len_of(e: ast.AST) -> Optional[str]:
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id == "len" and not e.keywords and len(e.args) == 1 and isinstance(e.args[0], ast.Name):
+            return e.args[0].id
+        return None
+    if not (isinstance(for_node.iter, ast.Call) and isinstance(for_node.iter.func, ast.Name) and for_node.iter.func.id == "range" and not for_node.iter.keywords and len(for_node.iter.args) == 1):
+        return None
+    seq_v = _len_of(for_node.iter.args[0])
+    if seq_v is None or seq_v not in immutable_seqs:
+        return None
+    if seq_v in int_seq_vars:
+        kind = "int"
+    elif seq_v in str_seq_vars:
+        kind = "str"
+    else:
+        return None
+    inner = for_node.body[0]
+    if not (isinstance(inner, ast.For) and not inner.orelse and len(inner.body) == 1 and isinstance(inner.target, ast.Name)):
+        return None
+    jvar = inner.target.id
+    if jvar == ivar or jvar == seq_v:
+        return None
+    if not (isinstance(inner.iter, ast.Call) and isinstance(inner.iter.func, ast.Name) and inner.iter.func.id == "range" and not inner.iter.keywords and len(inner.iter.args) == 2):
+        return None
+    j_st, j_sp = inner.iter.args
+    j_st_ok = (
+        isinstance(j_st, ast.BinOp) and isinstance(j_st.op, ast.Add)
+        and (
+            (isinstance(j_st.left, ast.Name) and j_st.left.id == ivar and _is_exact_int_const(j_st.right) == 1)
+            or (isinstance(j_st.right, ast.Name) and j_st.right.id == ivar and _is_exact_int_const(j_st.left) == 1)
+        )
+    )
+    if not j_st_ok or _len_of(j_sp) != seq_v:
+        return None
+    if_st = inner.body[0]
+    if not (isinstance(if_st, ast.If) and not if_st.orelse and len(if_st.body) == 2 and isinstance(if_st.body[1], ast.Break)):
+        return None
+    cmp_n = if_st.test
+    if not (isinstance(cmp_n, ast.Compare) and len(cmp_n.ops) == 1 and isinstance(cmp_n.ops[0], ast.Eq) and len(cmp_n.comparators) == 1):
+        return None
+    def _seq_idx(e: ast.AST) -> Optional[str]:
+        if isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and e.value.id == seq_v and isinstance(e.slice, ast.Name) and not isinstance(e.slice, ast.Slice):
+            return e.slice.id
+        return None
+    li, ri = _seq_idx(cmp_n.left), _seq_idx(cmp_n.comparators[0])
+    if {li, ri} != {ivar, jvar}:
+        return None
+    inc = if_st.body[0]
+    if not (isinstance(inc, ast.AugAssign) and isinstance(inc.op, ast.Add) and isinstance(inc.target, ast.Name) and _is_exact_int_const(inc.value) == 1):
+        return None
+    acc_v = inc.target.id
+    if acc_v in (ivar, jvar, seq_v) or acc_v not in pure_int_vars:
+        return None
+    return {"seq_var": seq_v, "kind": kind, "acc_var": acc_v, "ivar": ivar, "jvar": jvar}
+
+
+# ---------------------------------------------------------------------------
+# Alpha.63 Phase A/C/D Generalized Analyzers
+# ---------------------------------------------------------------------------
+
+def _is_simple_list_ann(ann: Optional[ast.AST]) -> Optional[str]:
+    if not isinstance(ann, ast.Subscript):
+        return None
+    base = ann.value.id if isinstance(ann.value, ast.Name) else (
+        ann.value.attr if isinstance(ann.value, ast.Attribute) and isinstance(ann.value.value, ast.Name) and ann.value.value.id == "typing" else None
+    )
+    if base not in ("list", "List"):
+        return None
+    if isinstance(ann.slice, ast.Name) and ann.slice.id in ("int", "str", "float"):
+        return ann.slice.id
+    return None
+
+
+def _is_simple_dict_ann(ann: Optional[ast.AST]) -> Optional[Tuple[str, str]]:
+    if not isinstance(ann, ast.Subscript):
+        return None
+    base = ann.value.id if isinstance(ann.value, ast.Name) else (
+        ann.value.attr if isinstance(ann.value, ast.Attribute) and isinstance(ann.value.value, ast.Name) and ann.value.value.id == "typing" else None
+    )
+    if base not in ("dict", "Dict"):
+        return None
+    if isinstance(ann.slice, ast.Tuple) and len(ann.slice.elts) == 2:
+        k_n, v_n = ann.slice.elts
+        if isinstance(k_n, ast.Name) and isinstance(v_n, ast.Name):
+            if k_n.id in ("int", "str") and v_n.id in ("int", "float"):
+                return (k_n.id, v_n.id)
+    return None
+
+
+def _strip_docstring_stmts(body: List[ast.stmt]) -> List[ast.stmt]:
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+        return body[1:]
+    return body
+
+
+def analyze_unique_ordered_dedup(fn: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """Alpha.63 Phase A + Pass C24: Recognize identity-preserving order-preserving dedup.
+
+    Forms supported (exact non-mutated single param `xs: list[int|str] -> list[int|str]`):
+      1) `seen_set`:
+           out[: list[T]] = []
+           seen[: set[T]] = set()
+           for x in xs:
+               if x not in seen:
+                   seen.add(x)
+                   out.append(x)
+           return out
+         (also allows `out.append(x)` before `seen.add(x)`)
+      2) `c24_naive` (O(N^2) -> expected O(N)):
+           out[: list[T]] = []
+           for x in xs:
+               if x not in out:
+                   out.append(x)
+           return out
+    """
+    if (
+        fn.args.posonlyargs or fn.args.kwonlyargs or fn.args.vararg or fn.args.kwarg
+        or len(fn.args.args) != 1 or fn.returns is None or fn.args.args[0].annotation is None
+    ):
+        return None
+    p_elem = _is_simple_list_ann(fn.args.args[0].annotation)
+    r_elem = _is_simple_list_ann(fn.returns)
+    if p_elem not in ("int", "str") or p_elem != r_elem:
+        return None
+    xs_name = fn.args.args[0].arg
+    stmts = _strip_docstring_stmts(fn.body)
+
+    def _is_empty_list_assign(st: ast.stmt) -> Optional[str]:
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+            if isinstance(st.value, ast.List) and not st.value.elts:
+                return st.targets[0].id
+        if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and isinstance(st.value, ast.List) and not st.value.elts:
+            if _is_simple_list_ann(st.annotation) == p_elem:
+                return st.target.id
+        return None
+
+    def _is_empty_set_assign(st: ast.stmt) -> Optional[str]:
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+            if isinstance(st.value, ast.Call) and isinstance(st.value.func, ast.Name) and st.value.func.id == "set" and not st.value.args and not st.value.keywords:
+                return st.targets[0].id
+        if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and isinstance(st.value, ast.Call) and isinstance(st.value.func, ast.Name) and st.value.func.id == "set" and not st.value.args and not st.value.keywords:
+            if isinstance(st.annotation, ast.Subscript) and isinstance(st.annotation.slice, ast.Name) and st.annotation.slice.id == p_elem:
+                base = st.annotation.value.id if isinstance(st.annotation.value, ast.Name) else None
+                if base in ("set", "Set"):
+                    return st.target.id
+        return None
+
+    # Form 1: out = []; seen = set(); for x in xs: if x not in seen: seen.add(x); out.append(x); return out
+    if len(stmts) == 4:
+        out_v = _is_empty_list_assign(stmts[0])
+        seen_v = _is_empty_set_assign(stmts[1])
+        if out_v is None:
+            seen_v = _is_empty_set_assign(stmts[0])
+            out_v = _is_empty_list_assign(stmts[1])
+        loop, ret = stmts[2], stmts[3]
+        if (
+            out_v and seen_v and len({xs_name, out_v, seen_v}) == 3
+            and isinstance(loop, ast.For) and not loop.orelse and isinstance(loop.target, ast.Name)
+            and isinstance(loop.iter, ast.Name) and loop.iter.id == xs_name
+            and isinstance(ret, ast.Return) and isinstance(ret.value, ast.Name) and ret.value.id == out_v
+            and len(loop.body) == 1 and isinstance(loop.body[0], ast.If) and not loop.body[0].orelse
+        ):
+            x_v = loop.target.id
+            if x_v not in (xs_name, out_v, seen_v):
+                if_st = loop.body[0]
+                t = if_st.test
+                if (
+                    isinstance(t, ast.Compare) and len(t.ops) == 1 and isinstance(t.ops[0], ast.NotIn)
+                    and isinstance(t.left, ast.Name) and t.left.id == x_v
+                    and len(t.comparators) == 1 and isinstance(t.comparators[0], ast.Name) and t.comparators[0].id == seen_v
+                    and len(if_st.body) == 2
+                ):
+                    def _is_call(s: ast.stmt, obj: str, attr: str) -> bool:
+                        return (
+                            isinstance(s, ast.Expr) and isinstance(s.value, ast.Call)
+                            and isinstance(s.value.func, ast.Attribute) and isinstance(s.value.func.value, ast.Name)
+                            and s.value.func.value.id == obj and s.value.func.attr == attr
+                            and not s.value.keywords and len(s.value.args) == 1
+                            and isinstance(s.value.args[0], ast.Name) and s.value.args[0].id == x_v
+                        )
+                    s0, s1 = if_st.body
+                    if (_is_call(s0, seen_v, "add") and _is_call(s1, out_v, "append")) or (_is_call(s0, out_v, "append") and _is_call(s1, seen_v, "add")):
+                        return {"kind": "seen_set", "elem": p_elem, "param": xs_name, "out_var": out_v, "seen_var": seen_v, "x_var": x_v}
+
+    # Form 2 (C24): out = []; for x in xs: if x not in out: out.append(x); return out
+    if len(stmts) == 3:
+        out_v = _is_empty_list_assign(stmts[0])
+        loop, ret = stmts[1], stmts[2]
+        if (
+            out_v and out_v != xs_name
+            and isinstance(loop, ast.For) and not loop.orelse and isinstance(loop.target, ast.Name)
+            and isinstance(loop.iter, ast.Name) and loop.iter.id == xs_name
+            and isinstance(ret, ast.Return) and isinstance(ret.value, ast.Name) and ret.value.id == out_v
+            and len(loop.body) == 1 and isinstance(loop.body[0], ast.If) and not loop.body[0].orelse
+        ):
+            x_v = loop.target.id
+            if x_v not in (xs_name, out_v):
+                if_st = loop.body[0]
+                t = if_st.test
+                if (
+                    isinstance(t, ast.Compare) and len(t.ops) == 1 and isinstance(t.ops[0], ast.NotIn)
+                    and isinstance(t.left, ast.Name) and t.left.id == x_v
+                    and len(t.comparators) == 1 and isinstance(t.comparators[0], ast.Name) and t.comparators[0].id == out_v
+                    and len(if_st.body) == 1
+                ):
+                    s0 = if_st.body[0]
+                    if (
+                        isinstance(s0, ast.Expr) and isinstance(s0.value, ast.Call)
+                        and isinstance(s0.value.func, ast.Attribute) and isinstance(s0.value.func.value, ast.Name)
+                        and s0.value.func.value.id == out_v and s0.value.func.attr == "append"
+                        and not s0.value.keywords and len(s0.value.args) == 1
+                        and isinstance(s0.value.args[0], ast.Name) and s0.value.args[0].id == x_v
+                    ):
+                        return {"kind": "c24_naive", "elem": p_elem, "param": xs_name, "out_var": out_v, "x_var": x_v}
+    return None
+
+
+def analyze_dict_return_kernel(fn: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """Alpha.63 Phase A: Recognize safe native -> dict[int|str, int|float] return functions.
+
+    Forms supported:
+      1) `groupby_add`:
+           (keys: list[K], vals: list[V]) -> dict[K, V]
+           d = {}
+           for i in range(len(keys)):
+               k = keys[i]          # optional alias
+               d[k] = d.get(k, 0) + vals[i]
+           return d
+      2) `filter_dict`:
+           (d: dict[K, V], thr: V) -> dict[K, V]
+           out = {}
+           for k, v in d.items():
+               if v <cmp> thr:
+                   out[k] = v
+           return out
+         (preserves exact CPython object identity via PyDict_Next + Py_INCREF + PyDict_SetItem)
+    """
+    if fn.args.posonlyargs or fn.args.kwonlyargs or fn.args.vararg or fn.args.kwarg or fn.returns is None:
+        return None
+    ret_kv = _is_simple_dict_ann(fn.returns)
+    if ret_kv is None:
+        return None
+    rk, rv = ret_kv
+    stmts = _strip_docstring_stmts(fn.body)
+    if len(stmts) != 3:
+        return None
+
+    def _is_empty_dict_assign(st: ast.stmt) -> Optional[str]:
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+            if isinstance(st.value, ast.Dict) and not st.value.keys:
+                return st.targets[0].id
+        if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and isinstance(st.value, ast.Dict) and not st.value.keys:
+            if _is_simple_dict_ann(st.annotation) == ret_kv:
+                return st.target.id
+        return None
+
+    out_v = _is_empty_dict_assign(stmts[0])
+    loop, ret = stmts[1], stmts[2]
+    if not (out_v and isinstance(loop, ast.For) and not loop.orelse and isinstance(ret, ast.Return) and isinstance(ret.value, ast.Name) and ret.value.id == out_v):
+        return None
+
+    # Form 1: groupby_add
+    if len(fn.args.args) == 2 and all(a.annotation is not None for a in fn.args.args):
+        ka = _is_simple_list_ann(fn.args.args[0].annotation)
+        va = _is_simple_list_ann(fn.args.args[1].annotation)
+        kn, vn = fn.args.args[0].arg, fn.args.args[1].arg
+        if ka == rk and va == rv and out_v not in (kn, vn):
+            if (
+                isinstance(loop.target, ast.Name) and isinstance(loop.iter, ast.Call)
+                and isinstance(loop.iter.func, ast.Name) and loop.iter.func.id == "range"
+                and not loop.iter.keywords and len(loop.iter.args) == 1
+                and isinstance(loop.iter.args[0], ast.Call) and isinstance(loop.iter.args[0].func, ast.Name)
+                and loop.iter.args[0].func.id == "len" and not loop.iter.args[0].keywords
+                and len(loop.iter.args[0].args) == 1 and isinstance(loop.iter.args[0].args[0], ast.Name)
+                and loop.iter.args[0].args[0].id == kn
+            ):
+                iv = loop.target.id
+                k_alias = None
+                upd_stmt = None
+                if len(loop.body) == 2 and isinstance(loop.body[0], ast.Assign) and len(loop.body[0].targets) == 1 and isinstance(loop.body[0].targets[0], ast.Name):
+                    a0 = loop.body[0]
+                    if (
+                        isinstance(a0.value, ast.Subscript) and isinstance(a0.value.value, ast.Name)
+                        and a0.value.value.id == kn and isinstance(a0.value.slice, ast.Name) and a0.value.slice.id == iv
+                    ):
+                        k_alias = a0.targets[0].id
+                        upd_stmt = loop.body[1]
+                elif len(loop.body) == 1:
+                    upd_stmt = loop.body[0]
+                if isinstance(upd_stmt, ast.Assign) and len(upd_stmt.targets) == 1 and isinstance(upd_stmt.targets[0], ast.Subscript):
+                    tgt = upd_stmt.targets[0]
+                    def _matches_key(e: ast.AST) -> bool:
+                        if k_alias is not None:
+                            return isinstance(e, ast.Name) and e.id == k_alias
+                        return isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and e.value.id == kn and isinstance(e.slice, ast.Name) and e.slice.id == iv
+                    if (
+                        isinstance(tgt.value, ast.Name) and tgt.value.id == out_v and _matches_key(tgt.slice)
+                        and isinstance(upd_stmt.value, ast.BinOp) and isinstance(upd_stmt.value.op, ast.Add)
+                    ):
+                        gl, gr = upd_stmt.value.left, upd_stmt.value.right
+                        if (
+                            isinstance(gl, ast.Call) and isinstance(gl.func, ast.Attribute)
+                            and isinstance(gl.func.value, ast.Name) and gl.func.value.id == out_v and gl.func.attr == "get"
+                            and not gl.keywords and len(gl.args) == 2 and _matches_key(gl.args[0])
+                            and isinstance(gl.args[1], ast.Constant) and type(gl.args[1].value) in (int, float)
+                            and gl.args[1].value == 0
+                            and isinstance(gr, ast.Subscript) and isinstance(gr.value, ast.Name) and gr.value.id == vn
+                            and isinstance(gr.slice, ast.Name) and gr.slice.id == iv
+                        ):
+                            return {"kind": "groupby_add", "key_type": rk, "val_type": rv, "keys_param": kn, "vals_param": vn, "out_var": out_v}
+
+    # Form 2: filter_dict
+    if len(fn.args.args) == 2 and all(a.annotation is not None for a in fn.args.args):
+        dkv = _is_simple_dict_ann(fn.args.args[0].annotation)
+        thr_ann = fn.args.args[1].annotation
+        dn, tn = fn.args.args[0].arg, fn.args.args[1].arg
+        if dkv == ret_kv and isinstance(thr_ann, ast.Name) and thr_ann.id == rv and out_v not in (dn, tn):
+            if (
+                isinstance(loop.target, ast.Tuple) and len(loop.target.elts) == 2
+                and all(isinstance(e, ast.Name) for e in loop.target.elts)
+                and isinstance(loop.iter, ast.Call) and isinstance(loop.iter.func, ast.Attribute)
+                and isinstance(loop.iter.func.value, ast.Name) and loop.iter.func.value.id == dn
+                and loop.iter.func.attr == "items" and not loop.iter.args and not loop.iter.keywords
+                and len(loop.body) == 1 and isinstance(loop.body[0], ast.If) and not loop.body[0].orelse
+            ):
+                kv_k, kv_v = loop.target.elts[0].id, loop.target.elts[1].id
+                if kv_k != kv_v and len({dn, tn, out_v, kv_k, kv_v}) == 5:
+                    if_st = loop.body[0]
+                    cmp_n = if_st.test
+                    op_map = {ast.Gt: ">", ast.GtE: ">=", ast.Lt: "<", ast.LtE: "<=", ast.Eq: "==", ast.NotEq: "!="}
+                    if (
+                        isinstance(cmp_n, ast.Compare) and len(cmp_n.ops) == 1 and type(cmp_n.ops[0]) in op_map
+                        and len(cmp_n.comparators) == 1 and isinstance(cmp_n.left, ast.Name) and cmp_n.left.id == kv_v
+                        and isinstance(cmp_n.comparators[0], ast.Name) and cmp_n.comparators[0].id == tn
+                        and len(if_st.body) == 1 and isinstance(if_st.body[0], ast.Assign)
+                        and len(if_st.body[0].targets) == 1 and isinstance(if_st.body[0].targets[0], ast.Subscript)
+                    ):
+                        asg = if_st.body[0]
+                        stgt = asg.targets[0]
+                        if (
+                            isinstance(stgt.value, ast.Name) and stgt.value.id == out_v
+                            and isinstance(stgt.slice, ast.Name) and stgt.slice.id == kv_k
+                            and isinstance(asg.value, ast.Name) and asg.value.id == kv_v
+                        ):
+                            return {"kind": "filter_dict", "key_type": rk, "val_type": rv, "dict_param": dn, "thr_param": tn, "op": op_map[type(cmp_n.ops[0])], "out_var": out_v}
+    # Alpha.64 Pass C29-1: freq_count (keys: list[K]) -> dict[K, int]
+    if len(fn.args.args) == 1 and fn.args.args[0].annotation is not None and rv == "int":
+        ka = _is_simple_list_ann(fn.args.args[0].annotation)
+        kn = fn.args.args[0].arg
+        if ka == rk and out_v != kn:
+            k_match = None
+            iv_m = None
+            upd_s = None
+            if isinstance(loop.target, ast.Name) and isinstance(loop.iter, ast.Name) and loop.iter.id == kn and len(loop.body) == 1:
+                k_match = loop.target.id
+                upd_s = loop.body[0]
+            elif (
+                isinstance(loop.target, ast.Name) and isinstance(loop.iter, ast.Call)
+                and isinstance(loop.iter.func, ast.Name) and loop.iter.func.id == "range"
+                and not loop.iter.keywords and len(loop.iter.args) == 1
+                and isinstance(loop.iter.args[0], ast.Call) and isinstance(loop.iter.args[0].func, ast.Name)
+                and loop.iter.args[0].func.id == "len" and not loop.iter.args[0].keywords
+                and len(loop.iter.args[0].args) == 1 and isinstance(loop.iter.args[0].args[0], ast.Name)
+                and loop.iter.args[0].args[0].id == kn
+            ):
+                iv_m = loop.target.id
+                if len(loop.body) == 2 and isinstance(loop.body[0], ast.Assign) and len(loop.body[0].targets) == 1 and isinstance(loop.body[0].targets[0], ast.Name):
+                    a0 = loop.body[0]
+                    if isinstance(a0.value, ast.Subscript) and isinstance(a0.value.value, ast.Name) and a0.value.value.id == kn and isinstance(a0.value.slice, ast.Name) and a0.value.slice.id == iv_m:
+                        k_match = a0.targets[0].id
+                        upd_s = loop.body[1]
+                elif len(loop.body) == 1:
+                    upd_s = loop.body[0]
+            if isinstance(upd_s, ast.Assign) and len(upd_s.targets) == 1 and isinstance(upd_s.targets[0], ast.Subscript):
+                tgt = upd_s.targets[0]
+                def _mk_fk(e: ast.AST) -> bool:
+                    if k_match is not None:
+                        return isinstance(e, ast.Name) and e.id == k_match
+                    return iv_m is not None and isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and e.value.id == kn and isinstance(e.slice, ast.Name) and e.slice.id == iv_m
+                if (
+                    isinstance(tgt.value, ast.Name) and tgt.value.id == out_v and _mk_fk(tgt.slice)
+                    and isinstance(upd_s.value, ast.BinOp) and isinstance(upd_s.value.op, ast.Add)
+                ):
+                    gl, gr = upd_s.value.left, upd_s.value.right
+                    if (
+                        isinstance(gl, ast.Call) and isinstance(gl.func, ast.Attribute)
+                        and isinstance(gl.func.value, ast.Name) and gl.func.value.id == out_v and gl.func.attr == "get"
+                        and not gl.keywords and len(gl.args) == 2 and _mk_fk(gl.args[0])
+                        and isinstance(gl.args[1], ast.Constant) and type(gl.args[1].value) is int and gl.args[1].value == 0
+                        and isinstance(gr, ast.Constant) and type(gr.value) is int and gr.value == 1
+                    ):
+                        return {"kind": "freq_count", "key_type": rk, "val_type": "int", "keys_param": kn, "out_var": out_v}
+
+    # Alpha.64 Pass C29-2: weighted_groupby (keys: list[K], weights: list[V], qty: list[V]) -> dict[K, V]
+    if len(fn.args.args) == 3 and all(a.annotation is not None for a in fn.args.args):
+        ka = _is_simple_list_ann(fn.args.args[0].annotation)
+        wa = _is_simple_list_ann(fn.args.args[1].annotation)
+        qa = _is_simple_list_ann(fn.args.args[2].annotation)
+        kn, wn, qn = fn.args.args[0].arg, fn.args.args[1].arg, fn.args.args[2].arg
+        if ka == rk and wa == rv and qa == rv and out_v not in (kn, wn, qn):
+            if (
+                isinstance(loop.target, ast.Name) and isinstance(loop.iter, ast.Call)
+                and isinstance(loop.iter.func, ast.Name) and loop.iter.func.id == "range"
+                and not loop.iter.keywords and len(loop.iter.args) == 1
+                and isinstance(loop.iter.args[0], ast.Call) and isinstance(loop.iter.args[0].func, ast.Name)
+                and loop.iter.args[0].func.id == "len" and not loop.iter.args[0].keywords
+                and len(loop.iter.args[0].args) == 1 and isinstance(loop.iter.args[0].args[0], ast.Name)
+                and loop.iter.args[0].args[0].id == kn
+            ):
+                iv = loop.target.id
+                k_alias = None
+                upd_stmt = None
+                if len(loop.body) == 2 and isinstance(loop.body[0], ast.Assign) and len(loop.body[0].targets) == 1 and isinstance(loop.body[0].targets[0], ast.Name):
+                    a0 = loop.body[0]
+                    if isinstance(a0.value, ast.Subscript) and isinstance(a0.value.value, ast.Name) and a0.value.value.id == kn and isinstance(a0.value.slice, ast.Name) and a0.value.slice.id == iv:
+                        k_alias = a0.targets[0].id
+                        upd_stmt = loop.body[1]
+                elif len(loop.body) == 1:
+                    upd_stmt = loop.body[0]
+                if isinstance(upd_stmt, ast.Assign) and len(upd_stmt.targets) == 1 and isinstance(upd_stmt.targets[0], ast.Subscript):
+                    tgt = upd_stmt.targets[0]
+                    def _mk_wk(e: ast.AST) -> bool:
+                        if k_alias is not None:
+                            return isinstance(e, ast.Name) and e.id == k_alias
+                        return isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and e.value.id == kn and isinstance(e.slice, ast.Name) and e.slice.id == iv
+                    def _is_arr_i(e: ast.AST, nm: str) -> bool:
+                        return isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and e.value.id == nm and isinstance(e.slice, ast.Name) and e.slice.id == iv
+                    if (
+                        isinstance(tgt.value, ast.Name) and tgt.value.id == out_v and _mk_wk(tgt.slice)
+                        and isinstance(upd_stmt.value, ast.BinOp) and isinstance(upd_stmt.value.op, ast.Add)
+                    ):
+                        gl, gr = upd_stmt.value.left, upd_stmt.value.right
+                        if (
+                            isinstance(gl, ast.Call) and isinstance(gl.func, ast.Attribute)
+                            and isinstance(gl.func.value, ast.Name) and gl.func.value.id == out_v and gl.func.attr == "get"
+                            and not gl.keywords and len(gl.args) == 2 and _mk_wk(gl.args[0])
+                            and isinstance(gl.args[1], ast.Constant) and type(gl.args[1].value) in (int, float) and gl.args[1].value == 0
+                            and isinstance(gr, ast.BinOp) and isinstance(gr.op, ast.Mult)
+                            and ((_is_arr_i(gr.left, wn) and _is_arr_i(gr.right, qn)) or (_is_arr_i(gr.left, qn) and _is_arr_i(gr.right, wn)))
+                        ):
+                            return {"kind": "weighted_groupby", "key_type": rk, "val_type": rv, "keys_param": kn, "weights_param": wn, "qty_param": qn, "out_var": out_v}
+
+    # Alpha.64 Pass C29-3: groupby_min / groupby_max (keys: list[K], vals: list[V]) -> dict[K, V]
+    if len(fn.args.args) == 2 and all(a.annotation is not None for a in fn.args.args):
+        ka = _is_simple_list_ann(fn.args.args[0].annotation)
+        va = _is_simple_list_ann(fn.args.args[1].annotation)
+        kn, vn = fn.args.args[0].arg, fn.args.args[1].arg
+        if ka == rk and va == rv and out_v not in (kn, vn):
+            if (
+                isinstance(loop.target, ast.Name) and isinstance(loop.iter, ast.Call)
+                and isinstance(loop.iter.func, ast.Name) and loop.iter.func.id == "range"
+                and not loop.iter.keywords and len(loop.iter.args) == 1
+                and isinstance(loop.iter.args[0], ast.Call) and isinstance(loop.iter.args[0].func, ast.Name)
+                and loop.iter.args[0].func.id == "len" and not loop.iter.args[0].keywords
+                and len(loop.iter.args[0].args) == 1 and isinstance(loop.iter.args[0].args[0], ast.Name)
+                and loop.iter.args[0].args[0].id == kn
+                and len(loop.body) == 3
+                and isinstance(loop.body[0], ast.Assign) and len(loop.body[0].targets) == 1 and isinstance(loop.body[0].targets[0], ast.Name)
+                and isinstance(loop.body[1], ast.Assign) and len(loop.body[1].targets) == 1 and isinstance(loop.body[1].targets[0], ast.Name)
+                and isinstance(loop.body[2], ast.If) and not loop.body[2].orelse and len(loop.body[2].body) == 1
+            ):
+                iv = loop.target.id
+                a0, a1, if_st = loop.body[0], loop.body[1], loop.body[2]
+                if (
+                    isinstance(a0.value, ast.Subscript) and isinstance(a0.value.value, ast.Name) and a0.value.value.id == kn and isinstance(a0.value.slice, ast.Name) and a0.value.slice.id == iv
+                    and isinstance(a1.value, ast.Subscript) and isinstance(a1.value.value, ast.Name) and a1.value.value.id == vn and isinstance(a1.value.slice, ast.Name) and a1.value.slice.id == iv
+                ):
+                    kv_n, vv_n = a0.targets[0].id, a1.targets[0].id
+                    st0 = if_st.body[0]
+                    t = if_st.test
+                    if (
+                        isinstance(st0, ast.Assign) and len(st0.targets) == 1 and isinstance(st0.targets[0], ast.Subscript)
+                        and isinstance(st0.targets[0].value, ast.Name) and st0.targets[0].value.id == out_v
+                        and isinstance(st0.targets[0].slice, ast.Name) and st0.targets[0].slice.id == kv_n
+                        and isinstance(st0.value, ast.Name) and st0.value.id == vv_n
+                        and isinstance(t, ast.BoolOp) and isinstance(t.op, ast.Or) and len(t.values) == 2
+                    ):
+                        c0, c1 = t.values
+                        if (
+                            isinstance(c0, ast.Compare) and len(c0.ops) == 1 and isinstance(c0.ops[0], ast.NotIn)
+                            and isinstance(c0.left, ast.Name) and c0.left.id == kv_n and len(c0.comparators) == 1
+                            and isinstance(c0.comparators[0], ast.Name) and c0.comparators[0].id == out_v
+                            and isinstance(c1, ast.Compare) and len(c1.ops) == 1 and isinstance(c1.ops[0], (ast.Lt, ast.Gt))
+                            and isinstance(c1.left, ast.Name) and c1.left.id == vv_n and len(c1.comparators) == 1
+                            and isinstance(c1.comparators[0], ast.Subscript) and isinstance(c1.comparators[0].value, ast.Name)
+                            and c1.comparators[0].value.id == out_v and isinstance(c1.comparators[0].slice, ast.Name)
+                            and c1.comparators[0].slice.id == kv_n
+                        ):
+                            gkind = "groupby_min" if isinstance(c1.ops[0], ast.Lt) else "groupby_max"
+                            return {"kind": gkind, "key_type": rk, "val_type": rv, "keys_param": kn, "vals_param": vn, "out_var": out_v}
+    # Alpha.65 Phase F1: cond_freq_count
+    #   (keys: list[int], thr: int) -> dict[int, int]   with `for k in keys: if k <cmp> thr: d[k] = d.get(k, 0) + 1`
+    #   (keys: list[str], prefix: str) -> dict[str, int] with `for k in keys: if k.startswith(prefix): d[k] = d.get(k, 0) + 1`
+    if len(fn.args.args) == 2 and all(a.annotation is not None for a in fn.args.args) and rv == "int":
+        ka = _is_simple_list_ann(fn.args.args[0].annotation)
+        p1_ann = fn.args.args[1].annotation
+        kn, pn = fn.args.args[0].arg, fn.args.args[1].arg
+        if ka == rk and out_v not in (kn, pn) and isinstance(loop.target, ast.Name) and isinstance(loop.iter, ast.Name) and loop.iter.id == kn and len(loop.body) == 1:
+            kv_n = loop.target.id
+            if_st = loop.body[0]
+            if isinstance(if_st, ast.If) and not if_st.orelse and len(if_st.body) == 1 and kv_n not in (kn, pn, out_v):
+                upd_s = if_st.body[0]
+                upd_ok = (
+                    isinstance(upd_s, ast.Assign) and len(upd_s.targets) == 1 and isinstance(upd_s.targets[0], ast.Subscript)
+                    and isinstance(upd_s.targets[0].value, ast.Name) and upd_s.targets[0].value.id == out_v
+                    and isinstance(upd_s.targets[0].slice, ast.Name) and upd_s.targets[0].slice.id == kv_n
+                    and isinstance(upd_s.value, ast.BinOp) and isinstance(upd_s.value.op, ast.Add)
+                    and isinstance(upd_s.value.left, ast.Call) and isinstance(upd_s.value.left.func, ast.Attribute)
+                    and isinstance(upd_s.value.left.func.value, ast.Name) and upd_s.value.left.func.value.id == out_v
+                    and upd_s.value.left.func.attr == "get" and not upd_s.value.left.keywords and len(upd_s.value.left.args) == 2
+                    and isinstance(upd_s.value.left.args[0], ast.Name) and upd_s.value.left.args[0].id == kv_n
+                    and isinstance(upd_s.value.left.args[1], ast.Constant) and type(upd_s.value.left.args[1].value) is int and upd_s.value.left.args[1].value == 0
+                    and isinstance(upd_s.value.right, ast.Constant) and type(upd_s.value.right.value) is int and upd_s.value.right.value == 1
+                )
+                if upd_ok:
+                    if rk == "int" and isinstance(p1_ann, ast.Name) and p1_ann.id == "int":
+                        cmp_n = if_st.test
+                        op_m = {ast.Gt: ">", ast.GtE: ">=", ast.Lt: "<", ast.LtE: "<=", ast.Eq: "==", ast.NotEq: "!="}
+                        op_f = {ast.Gt: "<", ast.GtE: "<=", ast.Lt: ">", ast.LtE: ">=", ast.Eq: "==", ast.NotEq: "!="}
+                        if isinstance(cmp_n, ast.Compare) and len(cmp_n.ops) == 1 and type(cmp_n.ops[0]) in op_m and len(cmp_n.comparators) == 1:
+                            if isinstance(cmp_n.left, ast.Name) and cmp_n.left.id == kv_n and isinstance(cmp_n.comparators[0], ast.Name) and cmp_n.comparators[0].id == pn:
+                                return {"kind": "cond_freq_int", "key_type": "int", "val_type": "int", "keys_param": kn, "param2": pn, "op": op_m[type(cmp_n.ops[0])], "out_var": out_v}
+                            if isinstance(cmp_n.comparators[0], ast.Name) and cmp_n.comparators[0].id == kv_n and isinstance(cmp_n.left, ast.Name) and cmp_n.left.id == pn:
+                                return {"kind": "cond_freq_int", "key_type": "int", "val_type": "int", "keys_param": kn, "param2": pn, "op": op_f[type(cmp_n.ops[0])], "out_var": out_v}
+                    elif rk == "str" and isinstance(p1_ann, ast.Name) and p1_ann.id == "str":
+                        t = if_st.test
+                        if (
+                            isinstance(t, ast.Call) and isinstance(t.func, ast.Attribute)
+                            and isinstance(t.func.value, ast.Name) and t.func.value.id == kv_n
+                            and t.func.attr == "startswith" and not t.keywords and len(t.args) == 1
+                            and isinstance(t.args[0], ast.Name) and t.args[0].id == pn
+                        ):
+                            return {"kind": "cond_freq_str", "key_type": "str", "val_type": "int", "keys_param": kn, "param2": pn, "out_var": out_v}
+    return None
+
+
+def analyze_suffix_int_op(
+    for_node: ast.For,
+    immutable_seqs: Set[str],
+    pure_int_vars: Set[str],
+    int_seq_vars: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """Alpha.63 Pass C25: Recognize O(N^2) suffix min/max/sum loops -> O(N) backward pass.
+
+      for i in range(start, stop):
+          acc += min(xs[i:])    # or max(xs[i:]), sum(xs[i:]), xs[i+1:]
+    Exact ValueError parity on empty slices for min/max; overflow-safe _checked_add for sum.
+    """
+    if for_node.orelse or len(for_node.body) != 1 or not isinstance(for_node.target, ast.Name):
+        return None
+    ivar = for_node.target.id
+    if ivar not in pure_int_vars:
+        return None
+    if not (isinstance(for_node.iter, ast.Call) and isinstance(for_node.iter.func, ast.Name) and for_node.iter.func.id == "range" and not for_node.iter.keywords):
+        return None
+    r_args = for_node.iter.args
+    if len(r_args) == 1:
+        start_expr: ast.expr = ast.Constant(value=0)
+        stop_expr = r_args[0]
+    elif len(r_args) == 2:
+        start_expr, stop_expr = r_args
+    else:
+        return None
+    body0 = for_node.body[0]
+    if not (isinstance(body0, ast.AugAssign) and isinstance(body0.op, ast.Add) and isinstance(body0.target, ast.Name)):
+        return None
+    acc_v = body0.target.id
+    if acc_v == ivar or acc_v not in pure_int_vars:
+        return None
+    call = body0.value
+    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in ("min", "max", "sum") and not call.keywords and len(call.args) == 1):
+        return None
+    op_nm = call.func.id
+    sub = call.args[0]
+    if not (isinstance(sub, ast.Subscript) and isinstance(sub.value, ast.Name) and isinstance(sub.slice, ast.Slice)):
+        return None
+    seq_v = sub.value.id
+    if seq_v not in immutable_seqs or seq_v not in int_seq_vars or seq_v == acc_v or seq_v == ivar:
+        return None
+    sl = sub.slice
+    if sl.upper is not None or sl.step is not None or sl.lower is None:
+        return None
+    lo = sl.lower
+    delta: Optional[int] = None
+    if isinstance(lo, ast.Name) and lo.id == ivar:
+        delta = 0
+    elif isinstance(lo, ast.BinOp) and isinstance(lo.op, ast.Add):
+        if isinstance(lo.left, ast.Name) and lo.left.id == ivar and _is_exact_int_const(lo.right) == 1:
+            delta = 1
+        elif isinstance(lo.right, ast.Name) and lo.right.id == ivar and _is_exact_int_const(lo.left) == 1:
+            delta = 1
+    if delta is None:
+        return None
+    return {"seq_var": seq_v, "op": op_nm, "delta": delta, "acc_var": acc_v, "ivar": ivar, "start_expr": start_expr, "stop_expr": stop_expr}
+
+
+def analyze_pair_sum_count_loop(
+    for_node: ast.For,
+    immutable_seqs: Set[str],
+    pure_int_vars: Set[str],
+    int_seq_vars: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """Alpha.63 Pass C26: Recognize O(N^2) two-sum pair counting loop -> expected O(N) hash map.
+
+      for i in range(len(xs)):
+          for j in range(i + 1, len(xs)):
+              if xs[i] + xs[j] == target:
+                  c += 1
+    Guarded at runtime by `64 <= n <= 1_048_576`, overflow-safe via Int128 complement diff.
+    """
+    if for_node.orelse or len(for_node.body) != 1 or not isinstance(for_node.target, ast.Name):
+        return None
+    ivar = for_node.target.id
+    if ivar not in pure_int_vars:
+        return None
+    def _len_of(e: ast.AST) -> Optional[str]:
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id == "len" and not e.keywords and len(e.args) == 1 and isinstance(e.args[0], ast.Name):
+            return e.args[0].id
+        return None
+    if not (isinstance(for_node.iter, ast.Call) and isinstance(for_node.iter.func, ast.Name) and for_node.iter.func.id == "range" and not for_node.iter.keywords and len(for_node.iter.args) == 1):
+        return None
+    seq_v = _len_of(for_node.iter.args[0])
+    if seq_v is None or seq_v not in immutable_seqs or seq_v not in int_seq_vars:
+        return None
+    inner = for_node.body[0]
+    if not (isinstance(inner, ast.For) and not inner.orelse and len(inner.body) == 1 and isinstance(inner.target, ast.Name)):
+        return None
+    jvar = inner.target.id
+    if jvar == ivar or jvar == seq_v:
+        return None
+    if not (isinstance(inner.iter, ast.Call) and isinstance(inner.iter.func, ast.Name) and inner.iter.func.id == "range" and not inner.iter.keywords and len(inner.iter.args) == 2):
+        return None
+    j_st, j_sp = inner.iter.args
+    j_st_ok = (
+        isinstance(j_st, ast.BinOp) and isinstance(j_st.op, ast.Add)
+        and (
+            (isinstance(j_st.left, ast.Name) and j_st.left.id == ivar and _is_exact_int_const(j_st.right) == 1)
+            or (isinstance(j_st.right, ast.Name) and j_st.right.id == ivar and _is_exact_int_const(j_st.left) == 1)
+        )
+    )
+    if not j_st_ok or _len_of(j_sp) != seq_v:
+        return None
+    if_st = inner.body[0]
+    if not (isinstance(if_st, ast.If) and not if_st.orelse and len(if_st.body) == 1):
+        return None
+    inc = if_st.body[0]
+    if not (isinstance(inc, ast.AugAssign) and isinstance(inc.op, ast.Add) and isinstance(inc.target, ast.Name) and _is_exact_int_const(inc.value) == 1):
+        return None
+    acc_v = inc.target.id
+    if acc_v in (ivar, jvar, seq_v) or acc_v not in pure_int_vars:
+        return None
+    cmp_n = if_st.test
+    if not (isinstance(cmp_n, ast.Compare) and len(cmp_n.ops) == 1 and isinstance(cmp_n.ops[0], ast.Eq) and len(cmp_n.comparators) == 1):
+        return None
+    def _is_pair_add(e: ast.AST) -> bool:
+        if not (isinstance(e, ast.BinOp) and isinstance(e.op, ast.Add)):
+            return False
+        def _seq_idx(s: ast.AST) -> Optional[str]:
+            if isinstance(s, ast.Subscript) and isinstance(s.value, ast.Name) and s.value.id == seq_v and isinstance(s.slice, ast.Name):
+                return s.slice.id
+            return None
+        return {_seq_idx(e.left), _seq_idx(e.right)} == {ivar, jvar}
+    target_expr: Optional[ast.expr] = None
+    if _is_pair_add(cmp_n.left):
+        target_expr = cmp_n.comparators[0]
+    elif _is_pair_add(cmp_n.comparators[0]):
+        target_expr = cmp_n.left
+    if target_expr is None:
+        return None
+    if isinstance(target_expr, ast.Constant) and type(target_expr.value) is int:
+        pass
+    elif isinstance(target_expr, ast.Name) and target_expr.id in pure_int_vars and target_expr.id not in (ivar, jvar, acc_v, seq_v):
+        pass
+    else:
+        return None
+    return {"seq_var": seq_v, "acc_var": acc_v, "ivar": ivar, "jvar": jvar, "target_expr": target_expr}
+
+
+def try_inline_prod_cons_calls(
+    func_def: ast.FunctionDef,
+    helper_map: Dict[str, ast.FunctionDef],
+    inlined_names_out: Optional[Set[str]] = None,
+) -> int:
+    """Alpha.64 Phase D v2: Inline pure producer helpers (single-listcomp, multi-statement
+    local-scalar preamble, conditional if/else returning compatible listcomps, and chained
+    pure helper calls up to depth 3 within a 200-node AST budget) directly into consumer
+    reductions (`sum/min/max/any/all/len`). Strictly rejects recursion, globals, mutations,
+    side effects, and non-pure arguments. Records inlined helper names in `inlined_names_out`.
+    """
+    import copy
+    d64_ast_budget = 200
+    inlined = 0
+
+    def _pure_expr(e: ast.AST, allowed_loads: Set[str], banned_fn: Set[str]) -> bool:
+        for nd in fast_walk(e):
+            if isinstance(nd, ast.Name) and isinstance(nd.ctx, ast.Load) and nd.id not in allowed_loads:
+                return False
+            if isinstance(nd, ast.Call):
+                if isinstance(nd.func, ast.Attribute):
+                    return False
+                if isinstance(nd.func, ast.Name):
+                    if nd.func.id in banned_fn or nd.func.id in ("print", "input", "open", "eval", "exec"):
+                        return False
+                    if nd.func.id not in allowed_loads and nd.func.id not in helper_map:
+                        return False
+            if isinstance(nd, (ast.Lambda, ast.NamedExpr, ast.Await, ast.Yield, ast.YieldFrom)):
+                return False
+        return True
+
+    def _subst_names(node: ast.AST, mapping: Dict[str, ast.expr]) -> ast.AST:
+        class _Subst(ast.NodeTransformer):
+            def visit_Name(self, n: ast.Name) -> ast.AST:
+                if isinstance(n.ctx, ast.Load) and n.id in mapping:
+                    return copy.deepcopy(mapping[n.id])
+                return n
+        return _Subst().visit(copy.deepcopy(node))
+
+    def _extract_lc_from_helper(hfn: ast.FunctionDef, stack: Set[str], depth: int) -> Optional[ast.AST]:
+        if depth > 3 or hfn.name in stack or hfn.name == func_def.name:
+            return None
+        if hfn.args.posonlyargs or hfn.args.kwonlyargs or hfn.args.vararg or hfn.args.kwarg or hfn.args.defaults:
+            return None
+        if hfn.returns is None or _is_simple_list_ann(hfn.returns) not in ("int", "float"):
+            return None
+        body = _strip_docstring_stmts(hfn.body)
+        if not body or len(body) > 6:
+            return None
+        # Collect optional pure local scalar assignments before final Return or If-Return
+        local_map: Dict[str, ast.expr] = {}
+        allowed: Set[str] = {p.arg for p in hfn.args.args} | {"range", "len", "abs", "int", "float", "bool", "min", "max"}
+        banned = stack | {hfn.name}
+        tail = body[-1]
+        # Alpha.65 Phase G1: Recognize pure imperative append-loop producer helper:
+        #   out = []; for x in src: [if cond:] out.append(elt); return out
+        if (
+            len(body) == 3
+            and isinstance(body[0], (ast.Assign, ast.AnnAssign))
+            and isinstance(body[1], ast.For) and not body[1].orelse
+            and isinstance(body[2], ast.Return) and isinstance(body[2].value, ast.Name)
+        ):
+            _out_nm = None
+            if isinstance(body[0], ast.Assign) and len(body[0].targets) == 1 and isinstance(body[0].targets[0], ast.Name) and isinstance(body[0].value, ast.List) and not body[0].value.elts:
+                _out_nm = body[0].targets[0].id
+            elif isinstance(body[0], ast.AnnAssign) and isinstance(body[0].target, ast.Name) and isinstance(body[0].value, ast.List) and not body[0].value.elts:
+                _out_nm = body[0].target.id
+            _fl = body[1]
+            if _out_nm and body[2].value.id == _out_nm and _out_nm not in {p.arg for p in hfn.args.args} and isinstance(_fl.target, ast.Name) and len(_fl.body) == 1:
+                _lp_t = _fl.target.id
+                _ifs_syn: List[ast.expr] = []
+                _app_stmt: Optional[ast.stmt] = _fl.body[0]
+                if isinstance(_app_stmt, ast.If) and not _app_stmt.orelse and len(_app_stmt.body) == 1:
+                    _ifs_syn = [_app_stmt.test]
+                    _app_stmt = _app_stmt.body[0]
+                if (
+                    isinstance(_app_stmt, ast.Expr) and isinstance(_app_stmt.value, ast.Call)
+                    and isinstance(_app_stmt.value.func, ast.Attribute)
+                    and isinstance(_app_stmt.value.func.value, ast.Name) and _app_stmt.value.func.value.id == _out_nm
+                    and _app_stmt.value.func.attr == "append" and not _app_stmt.value.keywords and len(_app_stmt.value.args) == 1
+                    and _lp_t != _out_nm
+                ):
+                    _syn_allowed = {p.arg for p in hfn.args.args} | {"range", "len", "abs", "int", "float", "bool", "min", "max"}
+                    _syn_elt = _app_stmt.value.args[0]
+                    _iter_ok = _pure_expr(_fl.iter, _syn_allowed, banned)
+                    _cond_ok = all(_pure_expr(c, _syn_allowed | {_lp_t}, banned) for c in _ifs_syn)
+                    _elt_ok = _pure_expr(_syn_elt, _syn_allowed | {_lp_t}, banned)
+                    if _iter_ok and _cond_ok and _elt_ok:
+                        _syn_lc = ast.ListComp(
+                            elt=copy.deepcopy(_syn_elt),
+                            generators=[ast.comprehension(target=ast.Name(id=_lp_t, ctx=ast.Store()), iter=copy.deepcopy(_fl.iter), ifs=[copy.deepcopy(c) for c in _ifs_syn], is_async=0)],
+                        )
+                        ast.fix_missing_locations(_syn_lc)
+                        if inlined_names_out is not None:
+                            inlined_names_out.add(f"__g65_imp__:{hfn.name}")
+                        return _syn_lc
+        for st in body[:-1]:
+            if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                lhs, rhs = st.targets[0].id, st.value
+            elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None and isinstance(st.annotation, ast.Name) and st.annotation.id in ("int", "float", "bool"):
+                lhs, rhs = st.target.id, st.value
+            else:
+                return None
+            if lhs in local_map or any(lhs == p.arg for p in hfn.args.args):
+                return None
+            if not _pure_expr(rhs, allowed, banned):
+                return None
+            if not _is_pure_nonraising_comp_elt(rhs):
+                return None  # keep preamble strictly side-effect/exception/alloc-free
+            subst_rhs = _subst_names(rhs, local_map)
+            local_map[lhs] = subst_rhs  # type: ignore[assignment]
+            allowed.add(lhs)
+
+        def _check_lc(expr: ast.AST) -> Optional[ast.expr]:
+            # Single listcomp or nested call to another pure helper: scale(keep_pos(xs, t), k)
+            if isinstance(expr, ast.ListComp):
+                if len(expr.generators) != 1 or getattr(expr.generators[0], "is_async", 0):
+                    return None
+                tgt = expr.generators[0].target
+                lc_allowed = set(allowed)
+                if isinstance(tgt, ast.Name):
+                    lc_allowed.add(tgt.id)
+                # Reject nested helper calls inside elt/ifs except pure builtins
+                for nd in fast_walk(expr):
+                    if isinstance(nd, ast.Name) and isinstance(nd.ctx, ast.Load) and nd.id not in lc_allowed:
+                        return None
+                    if isinstance(nd, ast.Call):
+                        if isinstance(nd.func, ast.Attribute):
+                            return None
+                        if isinstance(nd.func, ast.Name) and nd.func.id in banned:
+                            return None
+                        if isinstance(nd.func, ast.Name) and nd.func.id in helper_map:
+                            # Allow calling another pure listcomp helper as the generator iter (chained pipeline!)
+                            gen_iter = expr.generators[0].iter
+                            if nd is not gen_iter:
+                                return None
+                res_lc = _subst_names(expr, local_map)
+                # Inline chained helper in generator iter if present
+                if isinstance(res_lc, ast.ListComp) and isinstance(res_lc.generators[0].iter, ast.Call) and isinstance(res_lc.generators[0].iter.func, ast.Name):
+                    sub_call = res_lc.generators[0].iter
+                    sub_h = helper_map.get(sub_call.func.id)
+                    if sub_h is None or sub_call.keywords or len(sub_call.args) != len(sub_h.args.args):
+                        return None
+                    if not all(isinstance(a, (ast.Name, ast.Constant)) for a in sub_call.args):
+                        return None
+                    sub_ast = _extract_lc_from_helper(sub_h, banned, depth + 1)
+                    if not isinstance(sub_ast, ast.ListComp):
+                        return None
+                    sub_tgt = sub_ast.generators[0].target
+                    if isinstance(sub_tgt, ast.Name) and sub_tgt.id in {a.id for a in sub_call.args if isinstance(a, ast.Name)}:
+                        return None
+                    sub_map = {p.arg: a for p, a in zip(sub_h.args.args, sub_call.args)}
+                    if isinstance(sub_tgt, ast.Name):
+                        sub_map.pop(sub_tgt.id, None)
+                    sub_inlined = _subst_names(sub_ast, sub_map)
+                    assert isinstance(sub_inlined, ast.ListComp)
+                    # Fuse outer lc `[elt_o for x in [elt_i for y in src if cond_i] if cond_o]`
+                    # -> `[elt_o(x=elt_i) for y in src if cond_i and cond_o(x=elt_i)]` (only when pure & single-use safe!)
+                    if (
+                        isinstance(res_lc.generators[0].target, ast.Name)
+                        and not res_lc.generators[0].ifs
+                        and _is_pure_nonraising_comp_elt(sub_inlined.elt)
+                    ):
+                        outer_var = res_lc.generators[0].target.id
+                        _sub_tgt_nm = sub_inlined.generators[0].target.id if isinstance(sub_inlined.generators[0].target, ast.Name) else None
+                        _outer_free = {
+                            n.id for n in fast_walk(res_lc.elt)
+                            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id != outer_var
+                        }
+                        # Reject variable capture of outer free names by the inner comprehension target
+                        if _sub_tgt_nm is not None and _sub_tgt_nm in _outer_free:
+                            return None
+                        # Only fuse when outer elt references outer_var <= 1 time (avoid duplicating compute)
+                        ref_cnt = sum(1 for n in fast_walk(res_lc.elt) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and n.id == outer_var)
+                        if ref_cnt <= 1:
+                            fused_elt = _subst_names(res_lc.elt, {outer_var: sub_inlined.elt})
+                            sub_inlined.elt = fused_elt  # type: ignore[assignment]
+                            if inlined_names_out is not None:
+                                inlined_names_out.add(sub_h.name)
+                            return sub_inlined
+                    res_lc.generators[0].iter = sub_inlined
+                    if inlined_names_out is not None:
+                        inlined_names_out.add(sub_h.name)
+                return res_lc  # type: ignore[return-value]
+            return None
+
+        if isinstance(tail, ast.Return) and tail.value is not None:
+            return _check_lc(tail.value)
+        if (
+            isinstance(tail, ast.If) and len(tail.body) == 1 and len(tail.orelse) == 1
+            and isinstance(tail.body[0], ast.Return) and tail.body[0].value is not None
+            and isinstance(tail.orelse[0], ast.Return) and tail.orelse[0].value is not None
+            and _pure_expr(tail.test, allowed, banned)
+        ):
+            t_lc = _check_lc(tail.body[0].value)
+            f_lc = _check_lc(tail.orelse[0].value)
+            if isinstance(t_lc, ast.ListComp) and isinstance(f_lc, ast.ListComp):
+                test_s = _subst_names(tail.test, local_map)
+                return ast.IfExp(test=test_s, body=t_lc, orelse=f_lc)  # type: ignore[arg-type]
+        return None
+
+    for nd in fast_walk(func_def):
+        if (
+            isinstance(nd, ast.Call) and isinstance(nd.func, ast.Name)
+            and nd.func.id in ("sum", "min", "max", "any", "all", "len")
+            and not nd.keywords and len(nd.args) == 1
+            and isinstance(nd.args[0], ast.Call) and isinstance(nd.args[0].func, ast.Name)
+            and not nd.args[0].keywords
+        ):
+            inner_call = nd.args[0]
+            hfn = helper_map.get(inner_call.func.id)
+            if hfn is None or len(inner_call.args) != len(hfn.args.args):
+                continue
+            _chained_arg_idx = -1
+            _chained_hfn: Optional[ast.FunctionDef] = None
+            _chained_lc: Optional[ast.ListComp] = None
+            _args_ok = True
+            for _ai, _a in enumerate(inner_call.args):
+                if isinstance(_a, (ast.Name, ast.Constant)):
+                    continue
+                if (
+                    _chained_arg_idx < 0
+                    and isinstance(_a, ast.Call) and isinstance(_a.func, ast.Name)
+                    and not _a.keywords and _a.func.id in helper_map
+                    and all(isinstance(_sa, (ast.Name, ast.Constant)) for _sa in _a.args)
+                ):
+                    _sh = helper_map[_a.func.id]
+                    if len(_a.args) == len(_sh.args.args):
+                        _slc = _extract_lc_from_helper(_sh, {hfn.name}, 1)
+                        if isinstance(_slc, ast.ListComp):
+                            _s_arg_names = {_sa.id for _sa in _a.args if isinstance(_sa, ast.Name)}
+                            _stgt = _slc.generators[0].target
+                            if not (isinstance(_stgt, ast.Name) and _stgt.id in _s_arg_names):
+                                _smap = {p.arg: sa for p, sa in zip(_sh.args.args, _a.args)}
+                                if isinstance(_stgt, ast.Name):
+                                    _smap.pop(_stgt.id, None)
+                                _chained_arg_idx = _ai
+                                _chained_hfn = _sh
+                                _chained_lc = _subst_names(_slc, _smap)  # type: ignore[assignment]
+                                continue
+                _args_ok = False
+                break
+            if not _args_ok:
+                continue
+            lc_expr = _extract_lc_from_helper(hfn, set(), 0)
+            if lc_expr is None:
+                continue
+            if _chained_lc is not None and _chained_hfn is not None:
+                # Only fuse when outer helper iterates directly over that parameter and has no extra filter
+                _ch_param = hfn.args.args[_chained_arg_idx].arg
+                if (
+                    isinstance(lc_expr, ast.ListComp)
+                    and isinstance(lc_expr.generators[0].iter, ast.Name)
+                    and lc_expr.generators[0].iter.id == _ch_param
+                    and not lc_expr.generators[0].ifs
+                    and isinstance(lc_expr.generators[0].target, ast.Name)
+                    and _is_pure_nonraising_comp_elt(_chained_lc.elt)
+                ):
+                    _ov = lc_expr.generators[0].target.id
+                    _ch_tgt_nm = _chained_lc.generators[0].target.id if isinstance(_chained_lc.generators[0].target, ast.Name) else None
+                    _ch_outer_free = {
+                        _rn.id for _rn in fast_walk(lc_expr.elt)
+                        if isinstance(_rn, ast.Name) and isinstance(_rn.ctx, ast.Load) and _rn.id != _ov
+                    }
+                    _ch_capture = (_ch_tgt_nm is not None and _ch_tgt_nm in _ch_outer_free)
+                    _rcnt = sum(1 for _rn in fast_walk(lc_expr.elt) if isinstance(_rn, ast.Name) and isinstance(_rn.ctx, ast.Load) and _rn.id == _ov)
+                    _used_outside = sum(1 for _rn in fast_walk(lc_expr.elt) if isinstance(_rn, ast.Name) and isinstance(_rn.ctx, ast.Load) and _rn.id == _ch_param)
+                    if (not _ch_capture) and _rcnt <= 1 and _used_outside == 0:
+                        _outer_pmap = {p.arg: a for _pi, (p, a) in enumerate(zip(hfn.args.args, inner_call.args)) if _pi != _chained_arg_idx and p.arg != _ov}
+                        _outer_elt = _subst_names(lc_expr.elt, _outer_pmap)
+                        _fused_e = _subst_names(_outer_elt, {_ov: _chained_lc.elt})
+                        _chained_lc.elt = _fused_e  # type: ignore[assignment]
+                        lc_expr = _chained_lc
+                        if inlined_names_out is not None:
+                            inlined_names_out.add(_chained_hfn.name)
+                    else:
+                        continue
+                else:
+                    continue
+            # len() fusion requires strictly pure non-raising listcomp element
+            if nd.func.id == "len":
+                if not isinstance(lc_expr, ast.ListComp) or not _is_pure_nonraising_comp_elt(lc_expr.elt):
+                    continue
+            if sum(1 for _ in fast_walk(lc_expr)) > d64_ast_budget:
+                continue
+            arg_names = {a.id for a in inner_call.args if isinstance(a, ast.Name)}
+            mapping = {p.arg: a for _i, (p, a) in enumerate(zip(hfn.args.args, inner_call.args)) if _i != _chained_arg_idx}
+            if isinstance(lc_expr, ast.ListComp):
+                tgt = lc_expr.generators[0].target
+                if isinstance(tgt, ast.Name) and tgt.id in arg_names:
+                    continue
+                if isinstance(tgt, ast.Name):
+                    mapping.pop(tgt.id, None)
+            elif isinstance(lc_expr, ast.IfExp):
+                for br in (lc_expr.body, lc_expr.orelse):
+                    if isinstance(br, ast.ListComp) and isinstance(br.generators[0].target, ast.Name) and br.generators[0].target.id in arg_names:
+                        lc_expr = None
+                        break
+                if lc_expr is None:
+                    continue
+            new_expr = _subst_names(lc_expr, mapping)
+            class _ConstFold65(ast.NodeTransformer):
+                def visit_BinOp(self, bn: ast.BinOp) -> ast.AST:
+                    bn = self.generic_visit(bn)  # type: ignore[assignment]
+                    if isinstance(bn.left, ast.Constant) and isinstance(bn.right, ast.Constant):
+                        lv, rv = bn.left.value, bn.right.value
+                        if type(lv) in (int, float) and type(rv) in (int, float):
+                            if isinstance(bn.op, ast.Add):
+                                return ast.Constant(value=lv + rv)
+                            if isinstance(bn.op, ast.Sub):
+                                return ast.Constant(value=lv - rv)
+                            if isinstance(bn.op, ast.Mult):
+                                return ast.Constant(value=lv * rv)
+                    return bn
+            new_expr = _ConstFold65().visit(new_expr)
+            nd.args[0] = new_expr  # type: ignore[assignment]
+            ast.fix_missing_locations(func_def)
+            if inlined_names_out is not None:
+                inlined_names_out.add(hfn.name)
+            inlined += 1
+    return inlined
+
+
+# ---------------------------------------------------------------------------
+# Alpha.64 Phase C (C27, C28, C30) Analyzers
+# ---------------------------------------------------------------------------
+
+def analyze_range_query_prefix(
+    for_node: ast.For,
+    immutable_seqs: Set[str],
+    pure_int_vars: Set[str],
+    int_seq_vars: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """Alpha.64 Pass C27: Repeated range sum queries over immutable int seq -> O(N+Q) Int128 prefix sums.
+
+      for q in range(len(lo)):
+          acc += sum(xs[lo[q]:hi[q]])
+    """
+    if for_node.orelse or len(for_node.body) != 1 or not isinstance(for_node.target, ast.Name):
+        return None
+    qvar = for_node.target.id
+    if qvar not in pure_int_vars:
+        return None
+    if not (isinstance(for_node.iter, ast.Call) and isinstance(for_node.iter.func, ast.Name) and for_node.iter.func.id == "range" and not for_node.iter.keywords and len(for_node.iter.args) == 1):
+        return None
+    r_arg = for_node.iter.args[0]
+    if not (isinstance(r_arg, ast.Call) and isinstance(r_arg.func, ast.Name) and r_arg.func.id == "len" and not r_arg.keywords and len(r_arg.args) == 1 and isinstance(r_arg.args[0], ast.Name)):
+        return None
+    q_bound_seq = r_arg.args[0].id
+    b0 = for_node.body[0]
+    if not (isinstance(b0, ast.AugAssign) and isinstance(b0.op, ast.Add) and isinstance(b0.target, ast.Name)):
+        return None
+    acc_v = b0.target.id
+    if acc_v == qvar or acc_v not in pure_int_vars:
+        return None
+    call = b0.value
+    if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "sum" and not call.keywords and len(call.args) == 1):
+        return None
+    sub = call.args[0]
+    if not (isinstance(sub, ast.Subscript) and isinstance(sub.value, ast.Name) and isinstance(sub.slice, ast.Slice)):
+        return None
+    xs_v = sub.value.id
+    sl = sub.slice
+    if sl.step is not None or sl.lower is None or sl.upper is None:
+        return None
+    def _idx_q(e: ast.AST) -> Optional[str]:
+        if isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and isinstance(e.slice, ast.Name) and e.slice.id == qvar:
+            return e.value.id
+        return None
+    lo_v, hi_v = _idx_q(sl.lower), _idx_q(sl.upper)
+    if lo_v is None or hi_v is None:
+        return None
+    if lo_v != q_bound_seq and hi_v != q_bound_seq:
+        return None
+    if not ({xs_v, lo_v, hi_v} <= immutable_seqs and {xs_v, lo_v, hi_v} <= int_seq_vars):
+        return None
+    if xs_v in (acc_v, qvar) or lo_v == xs_v or hi_v == xs_v:
+        return None
+    return {"xs_var": xs_v, "lo_var": lo_v, "hi_var": hi_v, "q_len_var": q_bound_seq, "acc_var": acc_v, "qvar": qvar}
+
+
+def analyze_nested_join_match(
+    for_node: ast.For,
+    immutable_seqs: Set[str],
+    pure_int_vars: Set[str],
+    int_seq_vars: Set[str],
+) -> Optional[Dict[str, Any]]:
+    """Alpha.64 Pass C28: O(N*M) equality nested-loop join -> expected O(N+M) hash-map aggregation.
+
+      for i in range(len(a)):
+          for j in range(len(b)):
+              if a[i] == b[j]:
+                  acc += 1        # or acc += wb[j]
+    """
+    if for_node.orelse or len(for_node.body) != 1 or not isinstance(for_node.target, ast.Name):
+        return None
+    ivar = for_node.target.id
+    if ivar not in pure_int_vars:
+        return None
+    def _len_of(e: ast.AST) -> Optional[str]:
+        if isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id == "len" and not e.keywords and len(e.args) == 1 and isinstance(e.args[0], ast.Name):
+            return e.args[0].id
+        return None
+    if not (isinstance(for_node.iter, ast.Call) and isinstance(for_node.iter.func, ast.Name) and for_node.iter.func.id == "range" and not for_node.iter.keywords and len(for_node.iter.args) == 1):
+        return None
+    a_v = _len_of(for_node.iter.args[0])
+    if a_v is None or a_v not in immutable_seqs or a_v not in int_seq_vars:
+        return None
+    inner = for_node.body[0]
+    if not (isinstance(inner, ast.For) and not inner.orelse and len(inner.body) == 1 and isinstance(inner.target, ast.Name)):
+        return None
+    jvar = inner.target.id
+    if jvar == ivar:
+        return None
+    if not (isinstance(inner.iter, ast.Call) and isinstance(inner.iter.func, ast.Name) and inner.iter.func.id == "range" and not inner.iter.keywords and len(inner.iter.args) == 1):
+        return None
+    b_v = _len_of(inner.iter.args[0])
+    if b_v is None or b_v == a_v or b_v not in immutable_seqs or b_v not in int_seq_vars:
+        return None
+    if_st = inner.body[0]
+    if not (isinstance(if_st, ast.If) and not if_st.orelse and len(if_st.body) == 1):
+        return None
+    cmp_n = if_st.test
+    if not (isinstance(cmp_n, ast.Compare) and len(cmp_n.ops) == 1 and isinstance(cmp_n.ops[0], ast.Eq) and len(cmp_n.comparators) == 1):
+        return None
+    def _is_sub(e: ast.AST, seq: str, idx: str) -> bool:
+        return isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and e.value.id == seq and isinstance(e.slice, ast.Name) and e.slice.id == idx
+    cl, cr = cmp_n.left, cmp_n.comparators[0]
+    if not ((_is_sub(cl, a_v, ivar) and _is_sub(cr, b_v, jvar)) or (_is_sub(cl, b_v, jvar) and _is_sub(cr, a_v, ivar))):
+        return None
+    inc = if_st.body[0]
+    if not (isinstance(inc, ast.AugAssign) and isinstance(inc.op, ast.Add) and isinstance(inc.target, ast.Name)):
+        return None
+    acc_v = inc.target.id
+    if acc_v in (ivar, jvar, a_v, b_v) or acc_v not in pure_int_vars:
+        return None
+    if _is_exact_int_const(inc.value) == 1:
+        return {"a_var": a_v, "b_var": b_v, "wb_var": None, "acc_var": acc_v, "ivar": ivar, "jvar": jvar}
+    if isinstance(inc.value, ast.Subscript) and isinstance(inc.value.value, ast.Name) and isinstance(inc.value.slice, ast.Name) and inc.value.slice.id == jvar:
+        wb_v = inc.value.value.id
+        if wb_v in immutable_seqs and wb_v in int_seq_vars and wb_v not in (a_v, acc_v):
+            return {"a_var": a_v, "b_var": b_v, "wb_var": wb_v, "acc_var": acc_v, "ivar": ivar, "jvar": jvar}
+    return None
+
+
+def analyze_multi_reduction_single_pass(fn: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """Alpha.64 Pass C30: Fuse 2-3 consecutive min/max/sum calls over immutable list[int]
+    into a single C-API memory pass with exact empty-list ValueError statement ordering.
+
+      lo = min(xs)
+      hi = max(xs)
+      s = sum(xs)
+      return (hi - lo) + s
+    """
+    if (
+        fn.args.posonlyargs or fn.args.kwonlyargs or fn.args.vararg or fn.args.kwarg
+        or len(fn.args.args) != 1 or fn.returns is None or fn.args.args[0].annotation is None
+    ):
+        return None
+    if _is_simple_list_ann(fn.args.args[0].annotation) != "int":
+        return None
+    if not (isinstance(fn.returns, ast.Name) and fn.returns.id == "int"):
+        return None
+    xs_name = fn.args.args[0].arg
+    stmts = _strip_docstring_stmts(fn.body)
+    if len(stmts) not in (3, 4):
+        return None
+    ret = stmts[-1]
+    if not (isinstance(ret, ast.Return) and ret.value is not None):
+        return None
+    reds: List[Tuple[str, str]] = []
+    seen_vars: Set[str] = set()
+    for st in stmts[:-1]:
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+            vn = st.targets[0].id
+            val = st.value
+        elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and isinstance(st.annotation, ast.Name) and st.annotation.id == "int" and st.value is not None:
+            vn = st.target.id
+            val = st.value
+        else:
+            return None
+        if vn == xs_name or vn in seen_vars:
+            return None
+        if not (isinstance(val, ast.Call) and isinstance(val.func, ast.Name) and val.func.id in ("min", "max", "sum") and not val.keywords and len(val.args) == 1 and isinstance(val.args[0], ast.Name) and val.args[0].id == xs_name):
+            return None
+        seen_vars.add(vn)
+        reds.append((vn, val.func.id))
+    # Only allow pure integer arithmetic over the reduction vars and exact int constants in return
+    def _chk_ret(e: ast.AST) -> bool:
+        if isinstance(e, ast.Name):
+            return e.id in seen_vars
+        if isinstance(e, ast.Constant):
+            return type(e.value) is int
+        if isinstance(e, ast.UnaryOp) and isinstance(e.op, (ast.UAdd, ast.USub)):
+            return _chk_ret(e.operand)
+        if isinstance(e, ast.BinOp) and isinstance(e.op, (ast.Add, ast.Sub, ast.Mult)):
+            return _chk_ret(e.left) and _chk_ret(e.right)
+        return False
+    if not _chk_ret(ret.value):
+        return None
+    first_empty_err = next((op for _, op in reds if op in ("min", "max")), None)
+    return {"param": xs_name, "reds": reds, "ret_expr": ret.value, "first_empty_err": first_empty_err}
+
+
+# ---------------------------------------------------------------------------
+# Alpha.65 Phase C: C34 (Top-K / Sorted Extremum), C35 (Local Comp Fusion),
+# C36 (Pure Scalar LICM / CSE)
+# ---------------------------------------------------------------------------
+
+def analyze_topk_or_sorted_extremum(fn: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """Alpha.65 Pass C34: Recognize `sorted(xs)[0]`, `sorted(xs)[-1]`, `sorted(xs)[:k]`,
+    and `reverse=True` variants over `list[int]` / `list[float]` to avoid full O(N log N) sort.
+    Strictly preserves NaN/bool/empty-list semantics via runtime guards and Python fallback.
+    """
+    if fn.args.posonlyargs or fn.args.kwonlyargs or fn.args.vararg or fn.args.kwarg or fn.returns is None:
+        return None
+    if len(fn.args.args) not in (1, 2) or fn.args.args[0].annotation is None:
+        return None
+    elem_t = _is_simple_list_ann(fn.args.args[0].annotation)
+    if elem_t not in ("int", "float"):
+        return None
+    xs_nm = fn.args.args[0].arg
+    k_param: Optional[str] = None
+    if len(fn.args.args) == 2:
+        a1 = fn.args.args[1]
+        if a1.annotation is None or not (isinstance(a1.annotation, ast.Name) and a1.annotation.id == "int"):
+            return None
+        k_param = a1.arg
+    stmts = _strip_docstring_stmts(fn.body)
+    if len(stmts) != 1 or not isinstance(stmts[0], ast.Return) or stmts[0].value is None:
+        return None
+    rv = stmts[0].value
+    if not isinstance(rv, ast.Subscript) or not isinstance(rv.value, ast.Call):
+        return None
+    call = rv.value
+    if not (isinstance(call.func, ast.Name) and call.func.id == "sorted" and len(call.args) == 1):
+        return None
+    if not (isinstance(call.args[0], ast.Name) and call.args[0].id == xs_nm):
+        return None
+    reverse = False
+    for kw in call.keywords:
+        if kw.arg == "reverse" and isinstance(kw.value, ast.Constant) and type(kw.value.value) is bool:
+            reverse = bool(kw.value.value)
+        else:
+            return None
+    sl = rv.slice
+    # Form 1: sorted(xs)[0] / [-1] -> scalar return
+    if k_param is None and isinstance(fn.returns, ast.Name) and fn.returns.id == elem_t:
+        idx_v = _is_exact_int_const(sl)
+        if idx_v in (0, -1):
+            want_max = (idx_v == -1) != reverse
+            return {"kind": "extremum", "elem": elem_t, "param": xs_nm, "want_max": want_max}
+    # Form 2: sorted(xs)[:k] -> list[elem_t] return
+    if _is_simple_list_ann(fn.returns) == elem_t and isinstance(sl, ast.Slice):
+        if sl.lower is None and sl.step is None and sl.upper is not None:
+            k_const = _is_exact_int_const(sl.upper)
+            if k_const is not None and 1 <= k_const <= 64 and k_param is None:
+                return {"kind": "topk", "elem": elem_t, "param": xs_nm, "reverse": reverse, "k_const": int(k_const), "k_param": None}
+            if k_param is not None and isinstance(sl.upper, ast.Name) and sl.upper.id == k_param:
+                return {"kind": "topk", "elem": elem_t, "param": xs_nm, "reverse": reverse, "k_const": None, "k_param": k_param}
+    return None
+
+
+def try_fuse_local_listcomp(func_def: ast.FunctionDef) -> int:
+    """Alpha.65 Pass C35: Fuse single-use local `tmp = [elt for x in src ...]` directly
+    into an immediately following consumer reduction (`sum/min/max/any/all/len(tmp)`).
+    Strictly checks:
+      - `tmp` is assigned once and loaded exactly once as the sole arg of the consumer
+      - `src` is not mutated between assignment and consumer (adjacent statements guarantee)
+      - for `len`/`any`/`all`, `_is_pure_nonraising_comp_elt(elt)` holds
+      - no async generators, no nested comprehension shadowing of consumer call args
+    """
+    fused = 0
+
+    def _rewrite_block(stmts: List[ast.stmt]) -> List[ast.stmt]:
+        nonlocal fused
+        if len(stmts) < 2:
+            return stmts
+        # Count total Name references to candidate names across entire function body
+        load_counts: Dict[str, int] = {}
+        store_counts: Dict[str, int] = {}
+        for nd in fast_walk(func_def):
+            if isinstance(nd, ast.Name):
+                if isinstance(nd.ctx, ast.Load):
+                    load_counts[nd.id] = load_counts.get(nd.id, 0) + 1
+                elif isinstance(nd.ctx, (ast.Store, ast.Del)):
+                    store_counts[nd.id] = store_counts.get(nd.id, 0) + 1
+        out: List[ast.stmt] = []
+        i = 0
+        while i < len(stmts):
+            st = stmts[i]
+            if (
+                i + 1 < len(stmts)
+                and isinstance(st, ast.Assign)
+                and len(st.targets) == 1
+                and isinstance(st.targets[0], ast.Name)
+                and isinstance(st.value, ast.ListComp)
+                and len(st.value.generators) == 1
+                and not getattr(st.value.generators[0], "is_async", 0)
+            ):
+                tmp_nm = st.targets[0].id
+                lc = st.value
+                nxt = stmts[i + 1]
+                # Only allow if `tmp_nm` is stored exactly once and loaded exactly once in the entire fn
+                if store_counts.get(tmp_nm, 0) == 1 and load_counts.get(tmp_nm, 0) == 1:
+                    target_call: Optional[ast.Call] = None
+                    for nd in fast_walk(nxt):
+                        if (
+                            isinstance(nd, ast.Call)
+                            and isinstance(nd.func, ast.Name)
+                            and nd.func.id in ("sum", "min", "max", "any", "all", "len")
+                            and not nd.keywords
+                            and len(nd.args) == 1
+                            and isinstance(nd.args[0], ast.Name)
+                            and nd.args[0].id == tmp_nm
+                        ):
+                            target_call = nd
+                            break
+                    if target_call is not None:
+                        # Avoid fusing inside a nested loop or if-test/short-circuit where side effects differ
+                        # Only permit Return(call), Assign(_, call), AnnAssign(_, _, call), AugAssign(_, _, call)
+                        direct_ok = False
+                        if isinstance(nxt, ast.Return) and nxt.value is target_call:
+                            direct_ok = True
+                        elif isinstance(nxt, ast.Assign) and len(nxt.targets) == 1 and nxt.value is target_call:
+                            direct_ok = True
+                        elif isinstance(nxt, ast.AnnAssign) and nxt.value is target_call:
+                            direct_ok = True
+                        elif isinstance(nxt, ast.AugAssign) and nxt.value is target_call:
+                            direct_ok = True
+                        if direct_ok:
+                            c_fn = target_call.func.id  # type: ignore[union-attr]
+                            if c_fn in ("len", "any", "all") and not _is_pure_nonraising_comp_elt(lc.elt):
+                                pass
+                            else:
+                                target_call.args[0] = lc  # type: ignore[assignment]
+                                fused += 1
+                                out.append(nxt)
+                                i += 2
+                                continue
+            out.append(st)
+            i += 1
+        return out
+
+    func_def.body = _rewrite_block(func_def.body)
+    if fused:
+        ast.fix_missing_locations(func_def)
+    return fused
+
+
+def collect_loop_invariant_float_exprs(
+    body: List[ast.stmt],
+    mutated: Set[str],
+    float_vars: Set[str],
+) -> List[Tuple[str, ast.BinOp]]:
+    """Alpha.65 Pass C36: Identify pure IEEE-754 loop-invariant `Float64` BinOp (+, -, *)
+    subexpressions occurring in loop bodies with operands exclusively from invariant `Float64`
+    variables/constants. Returns `(ast_key, binop_node)` list (deduplicated, largest-first excluded
+    in favor of clean outer invariant expressions; max 8 per loop to bound register pressure).
+    """
+    seen: Dict[str, ast.BinOp] = {}
+
+    def _is_inv_flt(e: ast.AST) -> bool:
+        if isinstance(e, ast.Constant):
+            return type(e.value) is float
+        if isinstance(e, ast.Name) and isinstance(e.ctx, ast.Load):
+            return (e.id in float_vars) and (e.id not in mutated)
+        if isinstance(e, ast.UnaryOp) and isinstance(e.op, (ast.UAdd, ast.USub)):
+            return _is_inv_flt(e.operand)
+        if isinstance(e, ast.BinOp) and isinstance(e.op, (ast.Add, ast.Sub, ast.Mult)):
+            return _is_inv_flt(e.left) and _is_inv_flt(e.right)
+        return False
+
+    def _has_var(e: ast.AST) -> bool:
+        return any(isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) for n in fast_walk(e))
+
+    def _visit(nd: ast.AST) -> None:
+        if isinstance(nd, (ast.For, ast.While, ast.If, ast.ListComp, ast.GeneratorExp, ast.SetComp, ast.DictComp)):
+            return  # do not hoist across conditional/inner-loop boundaries
+        if isinstance(nd, ast.BinOp) and isinstance(nd.op, (ast.Add, ast.Sub, ast.Mult)):
+            if _is_inv_flt(nd) and _has_var(nd):
+                key = ast.dump(nd, include_attributes=False)
+                if key not in seen and len(seen) < 8:
+                    seen[key] = nd
+                return  # hoist maximal invariant subexpression only
+        for ch in ast.iter_child_nodes(nd):
+            _visit(ch)
+
+    for st in body:
+        _visit(st)
+    return list(seen.items())
+
+
+def analyze_scalar_pair_return(fn: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """Alpha.65 Phase F2: Recognize fresh scalar 2-tuple returns over `list[int]` / `list[float]`:
+      1) minmax_pair:
+           lo = xs[0]; hi = xs[0]
+           for x in xs:
+               if x < lo: lo = x
+               if x > hi: hi = x
+           return (lo, hi)
+      2) sum_count_pair:
+           s = 0; c = 0
+           for x in xs:
+               s += x; c += 1
+           return (s, c)
+    """
+    if fn.args.posonlyargs or fn.args.kwonlyargs or fn.args.vararg or fn.args.kwarg or fn.returns is None:
+        return None
+    if len(fn.args.args) != 1 or fn.args.args[0].annotation is None:
+        return None
+    elem_t = _is_simple_list_ann(fn.args.args[0].annotation)
+    if elem_t not in ("int", "float"):
+        return None
+    ret = fn.returns
+    if not (isinstance(ret, ast.Subscript) and isinstance(ret.value, ast.Name) and ret.value.id == "tuple"):
+        return None
+    if not (isinstance(ret.slice, ast.Tuple) and len(ret.slice.elts) == 2 and all(isinstance(e, ast.Name) and e.id in ("int", "float") for e in ret.slice.elts)):
+        return None
+    rt0, rt1 = ret.slice.elts[0].id, ret.slice.elts[1].id  # type: ignore[attr-defined]
+    xs_nm = fn.args.args[0].arg
+    stmts = _strip_docstring_stmts(fn.body)
+    if len(stmts) != 4:
+        return None
+    s0, s1, loop, ret_s = stmts
+    if not (isinstance(loop, ast.For) and not loop.orelse and isinstance(loop.target, ast.Name) and isinstance(loop.iter, ast.Name) and loop.iter.id == xs_nm):
+        return None
+    if not (isinstance(ret_s, ast.Return) and isinstance(ret_s.value, ast.Tuple) and len(ret_s.value.elts) == 2 and all(isinstance(e, ast.Name) for e in ret_s.value.elts)):
+        return None
+    r0, r1 = ret_s.value.elts[0].id, ret_s.value.elts[1].id  # type: ignore[attr-defined]
+    xv = loop.target.id
+
+    def _lhs_nm(st: ast.stmt) -> Optional[str]:
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+            return st.targets[0].id
+        if isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None:
+            return st.target.id
+        return None
+
+    def _rhs_val(st: ast.stmt) -> Optional[ast.expr]:
+        if isinstance(st, ast.Assign):
+            return st.value
+        if isinstance(st, ast.AnnAssign):
+            return st.value
+        return None
+
+    n0, n1 = _lhs_nm(s0), _lhs_nm(s1)
+    v0, v1 = _rhs_val(s0), _rhs_val(s1)
+    if not (n0 and n1 and n0 != n1 and v0 is not None and v1 is not None and len(loop.body) == 2):
+        return None
+
+    def _is_xs0(e: ast.AST) -> bool:
+        return isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and e.value.id == xs_nm and _is_exact_int_const(e.slice) == 0
+
+    # Form 1: minmax_pair
+    if rt0 == elem_t and rt1 == elem_t and _is_xs0(v0) and _is_xs0(v1) and {r0, r1} == {n0, n1}:
+        def _is_upd(st: ast.stmt, acc: str, op_cls: type) -> bool:
+            if not (isinstance(st, ast.If) and not st.orelse and len(st.body) == 1):
+                return False
+            t = st.test
+            if not (isinstance(t, ast.Compare) and len(t.ops) == 1 and isinstance(t.ops[0], op_cls) and len(t.comparators) == 1):
+                return False
+            if not (isinstance(t.left, ast.Name) and t.left.id == xv and isinstance(t.comparators[0], ast.Name) and t.comparators[0].id == acc):
+                return False
+            b = st.body[0]
+            return isinstance(b, ast.Assign) and len(b.targets) == 1 and isinstance(b.targets[0], ast.Name) and b.targets[0].id == acc and isinstance(b.value, ast.Name) and b.value.id == xv
+        b0, b1 = loop.body
+        if _is_upd(b0, n0, ast.Lt) and _is_upd(b1, n1, ast.Gt):
+            return {"kind": "minmax", "elem": elem_t, "param": xs_nm, "swap": r0 == n1, "rt0": rt0, "rt1": rt1}
+        if _is_upd(b0, n1, ast.Lt) and _is_upd(b1, n0, ast.Gt):
+            return {"kind": "minmax", "elem": elem_t, "param": xs_nm, "swap": r0 == n0, "rt0": rt0, "rt1": rt1}
+
+    # Form 2: sum_count_pair
+    if (
+        isinstance(v0, ast.Constant) and type(v0.value) in (int, float) and v0.value == 0
+        and isinstance(v1, ast.Constant) and type(v1.value) is int and v1.value == 0
+        and {r0, r1} == {n0, n1} and rt0 in (elem_t, "int") and rt1 in (elem_t, "int")
+    ):
+        b0, b1 = loop.body
+        def _is_add_x(st: ast.stmt, acc: str) -> bool:
+            return isinstance(st, ast.AugAssign) and isinstance(st.op, ast.Add) and isinstance(st.target, ast.Name) and st.target.id == acc and isinstance(st.value, ast.Name) and st.value.id == xv
+        def _is_inc1(st: ast.stmt, acc: str) -> bool:
+            return isinstance(st, ast.AugAssign) and isinstance(st.op, ast.Add) and isinstance(st.target, ast.Name) and st.target.id == acc and _is_exact_int_const(st.value) == 1
+        if _is_add_x(b0, n0) and _is_inc1(b1, n1):
+            if (r0 == n0 and rt0 == elem_t and rt1 == "int") or (r0 == n1 and rt0 == "int" and rt1 == elem_t):
+                return {"kind": "sum_count", "elem": elem_t, "param": xs_nm, "swap": r0 == n1, "rt0": rt0, "rt1": rt1}
+    return None
+
+
+# ===========================================================================
+# Alpha.66 Wave 2 Analyses: C37, C38, C39, C40, C42, Phase G1/G2, Phase H
+# ===========================================================================
+
+def _a66_subst_name(expr: ast.expr, var_name: str, repl: ast.expr) -> ast.expr:
+    """Pure capture-safe substitution of Load Name(`var_name`) -> deep copy of `repl`."""
+    class _Sub(ast.NodeTransformer):
+        def visit_Name(self, node: ast.Name) -> ast.AST:
+            if node.id == var_name and isinstance(node.ctx, ast.Load):
+                return copy.deepcopy(repl)
+            return node
+        def visit_ListComp(self, node: ast.ListComp) -> ast.AST:
+            # Avoid substituting shadowed comprehension targets
+            if any(isinstance(g.target, ast.Name) and g.target.id == var_name for g in node.generators):
+                return node
+            return self.generic_visit(node)
+    return _Sub().visit(copy.deepcopy(expr))
+
+
+def _a66_pure_scalar_expr(expr: ast.expr) -> bool:
+    """Return True iff `expr` is strictly pure, non-raising arithmetic/attribute-free."""
+    if isinstance(expr, ast.Constant):
+        return type(expr.value) in (int, float, bool, str)
+    if isinstance(expr, ast.Name):
+        return True
+    if isinstance(expr, ast.UnaryOp) and isinstance(expr.op, (ast.UAdd, ast.USub, ast.Not, ast.Invert)):
+        return _a66_pure_scalar_expr(expr.operand)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub, ast.Mult, ast.BitAnd, ast.BitOr, ast.BitXor)):
+        return _a66_pure_scalar_expr(expr.left) and _a66_pure_scalar_expr(expr.right)
+    if isinstance(expr, ast.Compare):
+        if not all(isinstance(o, (ast.Lt, ast.LtE, ast.Gt, ast.GtE, ast.Eq, ast.NotEq)) for o in expr.ops):
+            return False
+        return _a66_pure_scalar_expr(expr.left) and all(_a66_pure_scalar_expr(c) for c in expr.comparators)
+    if isinstance(expr, ast.BoolOp):
+        return all(_a66_pure_scalar_expr(v) for v in expr.values)
+    return False
+
+
+def try_fuse_multistage_listcomp(func_def: ast.FunctionDef) -> int:
+    """Alpha.66 Pass C38: Fuse 2-stage (or chained 3-stage) sequential pure listcomps:
+      t1 = [f(x) for x in xs [if p(x)]]
+      t2 = [g(y) for y in t1 [if q(y)]]
+    -> t2 = [g(f(x)) for x in xs if p(x) and q(f(x))]
+    Requires single-assignment, single-load `t1`, pure non-raising `f(x)`, no target shadowing,
+    and no async generators. Run iteratively before C35 so C35+C15 fuses the consumer too.
+    """
+    total_fused = 0
+    for _pass in range(3):
+        load_c: Dict[str, int] = {}
+        store_c: Dict[str, int] = {}
+        for nd in fast_walk(func_def):
+            if isinstance(nd, ast.Name):
+                if isinstance(nd.ctx, ast.Load):
+                    load_c[nd.id] = load_c.get(nd.id, 0) + 1
+                elif isinstance(nd.ctx, (ast.Store, ast.Del)):
+                    store_c[nd.id] = store_c.get(nd.id, 0) + 1
+        pass_fused = 0
+
+        def _rw(stmts: List[ast.stmt]) -> List[ast.stmt]:
+            nonlocal pass_fused
+            if len(stmts) < 2:
+                return stmts
+            out: List[ast.stmt] = []
+            i = 0
+            while i < len(stmts):
+                st = stmts[i]
+                if (
+                    i + 1 < len(stmts)
+                    and isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name)
+                    and isinstance(st.value, ast.ListComp) and len(st.value.generators) == 1
+                    and not getattr(st.value.generators[0], "is_async", 0)
+                    and isinstance(st.value.generators[0].target, ast.Name)
+                    and _a66_pure_scalar_expr(st.value.elt)
+                    and all(_a66_pure_scalar_expr(fi) for fi in st.value.generators[0].ifs)
+                ):
+                    t1_nm = st.targets[0].id
+                    lc1 = st.value
+                    g1 = lc1.generators[0]
+                    nxt = stmts[i + 1]
+                    lc2: Optional[ast.ListComp] = None
+                    if isinstance(nxt, ast.Assign) and len(nxt.targets) == 1 and isinstance(nxt.value, ast.ListComp):
+                        lc2 = nxt.value
+                    elif isinstance(nxt, ast.Return) and isinstance(nxt.value, ast.ListComp):
+                        lc2 = nxt.value
+                    elif (
+                        isinstance(nxt, ast.Return) and isinstance(nxt.value, ast.Call)
+                        and isinstance(nxt.value.func, ast.Name) and nxt.value.func.id in ("sum", "min", "max", "len", "any", "all")
+                        and not nxt.value.keywords and len(nxt.value.args) == 1 and isinstance(nxt.value.args[0], ast.ListComp)
+                    ):
+                        lc2 = nxt.value.args[0]
+                    if (
+                        lc2 is not None and store_c.get(t1_nm, 0) == 1 and load_c.get(t1_nm, 0) == 1
+                        and len(lc2.generators) == 1 and not getattr(lc2.generators[0], "is_async", 0)
+                        and isinstance(lc2.generators[0].target, ast.Name)
+                        and isinstance(lc2.generators[0].iter, ast.Name) and lc2.generators[0].iter.id == t1_nm
+                        and all(_a66_pure_scalar_expr(fi) for fi in lc2.generators[0].ifs)
+                        and _a66_pure_scalar_expr(lc2.elt)
+                    ):
+                        g2 = lc2.generators[0]
+                        y_nm = g2.target.id
+                        x_nm = g1.target.id
+                        # Refuse if f(x) references y_nm inconsistently or g2 references x_nm directly
+                        g2_uses = {nd.id for nd in fast_walk(lc2.elt) if isinstance(nd, ast.Name) and isinstance(nd.ctx, ast.Load)}
+                        for fi in g2.ifs:
+                            g2_uses |= {nd.id for nd in fast_walk(fi) if isinstance(nd, ast.Name) and isinstance(nd.ctx, ast.Load)}
+                        # Avoid double-evaluating f(x) if non-trivial and referenced > 1x; allow pure scalar ops
+                        y_refs = sum(1 for nd in fast_walk(lc2.elt) if isinstance(nd, ast.Name) and nd.id == y_nm and isinstance(nd.ctx, ast.Load))
+                        y_refs += sum(1 for fi in g2.ifs for nd in fast_walk(fi) if isinstance(nd, ast.Name) and nd.id == y_nm and isinstance(nd.ctx, ast.Load))
+                        if x_nm not in (g2_uses - {y_nm}) and y_refs <= 2:
+                            new_elt = _a66_subst_name(lc2.elt, y_nm, lc1.elt)
+                            new_ifs = [copy.deepcopy(fi) for fi in g1.ifs] + [_a66_subst_name(fi, y_nm, lc1.elt) for fi in g2.ifs]
+                            lc2.elt = new_elt
+                            g2.target = copy.deepcopy(g1.target)
+                            g2.iter = copy.deepcopy(g1.iter)
+                            g2.ifs = new_ifs
+                            pass_fused += 1
+                            out.append(nxt)
+                            i += 2
+                            continue
+                if isinstance(st, (ast.If, ast.For, ast.While)):
+                    st.body = _rw(st.body)
+                    if st.orelse:
+                        st.orelse = _rw(st.orelse)
+                out.append(st)
+                i += 1
+            return out
+
+        func_def.body = _rw(func_def.body)
+        total_fused += pass_fused
+        if pass_fused == 0:
+            break
+    return total_fused
+
+
+def try_cse_repeated_reductions(func_def: ast.FunctionDef) -> int:
+    """Alpha.66 Pass C42: Hoist repeated identical pure reductions (sum/min/max/len(var))
+    over an unmodified variable within a straight-line block to `_c42_cse_k`.
+    Never hoists across mutations, calls taking `var`, or into/out of conditional branches.
+    """
+    mutated: Set[str] = set()
+    for nd in fast_walk(func_def):
+        if isinstance(nd, ast.Subscript) and isinstance(nd.ctx, (ast.Store, ast.Del)) and isinstance(nd.value, ast.Name):
+            mutated.add(nd.value.id)
+        elif isinstance(nd, ast.Call) and isinstance(nd.func, ast.Attribute) and isinstance(nd.func.value, ast.Name):
+            if nd.func.attr in ("append", "extend", "pop", "insert", "remove", "clear", "sort", "reverse"):
+                mutated.add(nd.func.value.id)
+    # Count (fn, arg) occurrences inside top-level straight-line statements (Return/Assign/AnnAssign)
+    # Skip if any branch/loop exists between occurrences (conservatively restrict to single final Return or adjacent Assign+Return)
+    body = func_def.body
+    start = 1 if (body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str)) else 0
+    if start >= len(body):
+        return 0
+    # Only rewrite pure straight-line tail of Assign/AnnAssign/Return statements without side-effecting mutations
+    if any(not isinstance(s, (ast.Assign, ast.AnnAssign, ast.Return)) for s in body[start:]):
+        return 0
+    counts: Dict[Tuple[str, str], int] = {}
+    first_stmt: Dict[Tuple[str, str], int] = {}
+    for si in range(start, len(body)):
+        for nd in fast_walk(body[si]):
+            if (
+                isinstance(nd, ast.Call) and isinstance(nd.func, ast.Name)
+                and nd.func.id in ("sum", "min", "max", "len")
+                and not nd.keywords and len(nd.args) == 1
+                and isinstance(nd.args[0], ast.Name)
+                and nd.args[0].id not in mutated
+            ):
+                key = (nd.func.id, nd.args[0].id)
+                counts[key] = counts.get(key, 0) + 1
+                if key not in first_stmt:
+                    first_stmt[key] = si
+    cse_keys = [(k, first_stmt[k]) for k, c in counts.items() if c >= 2]
+    if not cse_keys:
+        return 0
+    # Bind each repeated pure call right before its first use statement (preserves exception order!)
+    # Check variable is not assigned between first_stmt and end
+    reassigned: Set[str] = set()
+    for si in range(start, len(body)):
+        s = body[si]
+        if isinstance(s, ast.Assign):
+            for t in s.targets:
+                if isinstance(t, ast.Name):
+                    reassigned.add(t.id)
+        elif isinstance(s, ast.AnnAssign) and isinstance(s.target, ast.Name):
+            reassigned.add(s.target.id)
+    cse_map: Dict[Tuple[str, str], str] = {}
+    inserts: Dict[int, List[ast.stmt]] = {}
+    idx_k = 0
+    for (fn_nm, arg_nm), f_si in sorted(cse_keys, key=lambda x: (x[1], x[0])):
+        if arg_nm in reassigned:
+            continue
+        tmp = f"_c42_cse_{idx_k}"
+        idx_k += 1
+        cse_map[(fn_nm, arg_nm)] = tmp
+        bind = ast.Assign(
+            targets=[ast.Name(id=tmp, ctx=ast.Store())],
+            value=ast.Call(func=ast.Name(id=fn_nm, ctx=ast.Load()), args=[ast.Name(id=arg_nm, ctx=ast.Load())], keywords=[]),
+        )
+        inserts.setdefault(f_si, []).append(bind)
+    if not cse_map:
+        return 0
+
+    class _Repl(ast.NodeTransformer):
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            if (
+                isinstance(node.func, ast.Name) and node.func.id in ("sum", "min", "max", "len")
+                and not node.keywords and len(node.args) == 1 and isinstance(node.args[0], ast.Name)
+            ):
+                k = (node.func.id, node.args[0].id)
+                if k in cse_map:
+                    return ast.Name(id=cse_map[k], ctx=ast.Load())
+            return self.generic_visit(node)
+
+    new_body: List[ast.stmt] = list(body[:start])
+    repl = _Repl()
+    for si in range(start, len(body)):
+        if si in inserts:
+            new_body.extend(inserts[si])
+        new_body.append(repl.visit(body[si]))
+    func_def.body = new_body
+    ast.fix_missing_locations(func_def)
+    return len(cse_map)
+
+
+def detect_reusable_int_membership_index(func_def: ast.FunctionDef) -> Optional[str]:
+    """Alpha.66 Pass C37: Detect a single unmodified `list[int]` parameter/local queried via
+    `in`/`not in` across >= 2 separate `for` loops inside one function body.
+    """
+    params: Dict[str, str] = {}
+    for a in func_def.args.args:
+        if a.annotation is not None:
+            ann = ast.unparse(a.annotation).replace(" ", "")
+            if ann == "list[int]":
+                params[a.arg] = ann
+    if not params:
+        return None
+    mutated: Set[str] = set()
+    for nd in fast_walk(func_def):
+        if isinstance(nd, ast.Subscript) and isinstance(nd.ctx, (ast.Store, ast.Del)) and isinstance(nd.value, ast.Name):
+            mutated.add(nd.value.id)
+        elif isinstance(nd, ast.Call) and isinstance(nd.func, ast.Attribute) and isinstance(nd.func.value, ast.Name):
+            if nd.func.attr in ("append", "extend", "pop", "insert", "remove", "clear", "sort", "reverse"):
+                mutated.add(nd.func.value.id)
+        elif isinstance(nd, ast.Assign):
+            for t in nd.targets:
+                if isinstance(t, ast.Name):
+                    mutated.add(t.id)
+    for pnm in params:
+        if pnm in mutated:
+            continue
+        loops_using = 0
+        for st in func_def.body:
+            if isinstance(st, ast.For):
+                hit = False
+                for nd in fast_walk(st):
+                    if (
+                        isinstance(nd, ast.Compare) and len(nd.ops) == 1 and isinstance(nd.ops[0], (ast.In, ast.NotIn))
+                        and len(nd.comparators) == 1 and isinstance(nd.comparators[0], ast.Name) and nd.comparators[0].id == pnm
+                    ):
+                        hit = True
+                        break
+                if hit:
+                    loops_using += 1
+        if loops_using >= 2:
+            return pnm
+    return None
+
+
+def detect_a66_multi_rolling_stats(func_def: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """Alpha.66 Pass C39: Recognize quantitative multi-stat rolling window functions:
+      def f(xs: list[int], w: int, thr: int) -> tuple[int, int]:
+          total_sum = 0; hits = 0
+          for i in range(len(xs) - w + 1):
+              ws = sum(xs[i : i + w])
+              total_sum += ws
+              if ws > thr: hits += 1
+          return (total_sum, hits)
+    (Supports >, >=, <, <= and optional docstring; also supports return (hits, total_sum) via swap!)
+    """
+    args = func_def.args.args
+    if len(args) != 3 or func_def.args.vararg or func_def.args.kwarg or func_def.args.kwonlyargs or func_def.args.defaults:
+        return None
+    if func_def.returns is None:
+        return None
+    ret_s = ast.unparse(func_def.returns).replace(" ", "")
+    if ret_s != "tuple[int,int]":
+        return None
+    anns = [ast.unparse(a.annotation).replace(" ", "") if a.annotation else "" for a in args]
+    if anns != ["list[int]", "int", "int"]:
+        return None
+    xs_nm, w_nm, thr_nm = args[0].arg, args[1].arg, args[2].arg
+    body = func_def.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+        body = body[1:]
+    if len(body) != 4:
+        return None
+    s0, s1, lp, ret = body
+    def _zero_init(st):
+        t = st.targets[0] if isinstance(st, ast.Assign) and len(st.targets) == 1 else (st.target if isinstance(st, ast.AnnAssign) else None)
+        if isinstance(t, ast.Name) and isinstance(st.value, ast.Constant) and type(st.value.value) is int and st.value.value == 0:
+            return t.id
+        return None
+    a0, a1 = _zero_init(s0), _zero_init(s1)
+    if not a0 or not a1 or a0 == a1:
+        return None
+    if not (isinstance(lp, ast.For) and not lp.orelse and isinstance(lp.target, ast.Name) and len(lp.body) == 3):
+        return None
+    iv = lp.target.id
+    # range(len(xs) - w + 1) or range(0, len(xs) - w + 1)
+    if not (isinstance(lp.iter, ast.Call) and isinstance(lp.iter.func, ast.Name) and lp.iter.func.id == "range" and not lp.iter.keywords):
+        return None
+    r_end = lp.iter.args[0] if len(lp.iter.args) == 1 else (
+        lp.iter.args[1] if len(lp.iter.args) == 2 and isinstance(lp.iter.args[0], ast.Constant) and lp.iter.args[0].value == 0 else None
+    )
+    if r_end is None:
+        return None
+    # Match len(xs) - w + 1
+    if not (
+        isinstance(r_end, ast.BinOp) and isinstance(r_end.op, ast.Add)
+        and isinstance(r_end.right, ast.Constant) and type(r_end.right.value) is int and r_end.right.value == 1
+        and isinstance(r_end.left, ast.BinOp) and isinstance(r_end.left.op, ast.Sub)
+        and isinstance(r_end.left.right, ast.Name) and r_end.left.right.id == w_nm
+        and isinstance(r_end.left.left, ast.Call) and isinstance(r_end.left.left.func, ast.Name) and r_end.left.left.func.id == "len"
+        and len(r_end.left.left.args) == 1 and isinstance(r_end.left.left.args[0], ast.Name) and r_end.left.left.args[0].id == xs_nm
+    ):
+        return None
+    b0, b1, b2 = lp.body
+    # b0: ws = sum(xs[i:i+w])
+    if not (
+        isinstance(b0, ast.Assign) and len(b0.targets) == 1 and isinstance(b0.targets[0], ast.Name)
+        and isinstance(b0.value, ast.Call) and isinstance(b0.value.func, ast.Name) and b0.value.func.id == "sum"
+        and not b0.value.keywords and len(b0.value.args) == 1
+        and isinstance(b0.value.args[0], ast.Subscript) and isinstance(b0.value.args[0].value, ast.Name) and b0.value.args[0].value.id == xs_nm
+        and isinstance(b0.value.args[0].slice, ast.Slice) and b0.value.args[0].slice.step is None
+        and isinstance(b0.value.args[0].slice.lower, ast.Name) and b0.value.args[0].slice.lower.id == iv
+        and isinstance(b0.value.args[0].slice.upper, ast.BinOp) and isinstance(b0.value.args[0].slice.upper.op, ast.Add)
+        and isinstance(b0.value.args[0].slice.upper.left, ast.Name) and b0.value.args[0].slice.upper.left.id == iv
+        and isinstance(b0.value.args[0].slice.upper.right, ast.Name) and b0.value.args[0].slice.upper.right.id == w_nm
+    ):
+        return None
+    ws_nm = b0.targets[0].id
+    # b1: total_sum += ws, b2: if ws <op> thr: hits += 1 (in either order!)
+    sum_var = hit_var = op_sym = None
+    for st in (b1, b2):
+        if isinstance(st, ast.AugAssign) and isinstance(st.op, ast.Add) and isinstance(st.target, ast.Name) and isinstance(st.value, ast.Name) and st.value.id == ws_nm:
+            sum_var = st.target.id
+        elif (
+            isinstance(st, ast.If) and not st.orelse and len(st.body) == 1
+            and isinstance(st.body[0], ast.AugAssign) and isinstance(st.body[0].op, ast.Add)
+            and isinstance(st.body[0].target, ast.Name) and isinstance(st.body[0].value, ast.Constant) and st.body[0].value.value == 1
+            and isinstance(st.test, ast.Compare) and len(st.test.ops) == 1 and len(st.test.comparators) == 1
+            and isinstance(st.test.left, ast.Name) and st.test.left.id == ws_nm
+            and isinstance(st.test.comparators[0], ast.Name) and st.test.comparators[0].id == thr_nm
+            and isinstance(st.test.ops[0], (ast.Gt, ast.GtE, ast.Lt, ast.LtE))
+        ):
+            hit_var = st.body[0].target.id
+            op_sym = {ast.Gt: ">", ast.GtE: ">=", ast.Lt: "<", ast.LtE: "<="}[type(st.test.ops[0])]
+    if not sum_var or not hit_var or {sum_var, hit_var} != {a0, a1}:
+        return None
+    if not (isinstance(ret, ast.Return) and isinstance(ret.value, ast.Tuple) and len(ret.value.elts) == 2 and all(isinstance(e, ast.Name) for e in ret.value.elts)):
+        return None
+    r0, r1 = ret.value.elts[0].id, ret.value.elts[1].id  # type: ignore[attr-defined]
+    if (r0, r1) == (sum_var, hit_var):
+        swap = False
+    elif (r0, r1) == (hit_var, sum_var):
+        swap = True
+    else:
+        return None
+    return {"kind": "multi_rolling_stats", "op": op_sym, "swap": swap}
+
+
+def detect_a66_str_multi_count(func_def: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """Alpha.66 Pass C40: Recognize single-string multi-predicate character count fusion:
+      def f(s: str) -> int:
+          return sum(1 for ch in s if <p1>) + sum(1 for ch in s if <p2>)
+    (or two statements `a = sum(...); b = sum(...); return a + b`).
+    Supports `ord(ch) <cmp> <ascii_or_int>` and `ch == '<1-char>'`.
+    """
+    args = func_def.args.args
+    if len(args) != 1 or func_def.args.vararg or func_def.args.kwarg or func_def.args.kwonlyargs or func_def.args.defaults:
+        return None
+    if not (args[0].annotation and ast.unparse(args[0].annotation).replace(" ", "") == "str"):
+        return None
+    if not (func_def.returns and ast.unparse(func_def.returns).replace(" ", "") == "int"):
+        return None
+    s_nm = args[0].arg
+
+    def _parse_sum1_pred(call: ast.expr) -> Optional[Tuple[str, int]]:
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "sum" and not call.keywords and len(call.args) == 1):
+            return None
+        gen = call.args[0]
+        if not (isinstance(gen, (ast.GeneratorExp, ast.ListComp)) and len(gen.generators) == 1 and not getattr(gen.generators[0], "is_async", 0)):
+            return None
+        if not (isinstance(gen.elt, ast.Constant) and type(gen.elt.value) is int and gen.elt.value == 1):
+            return None
+        g0 = gen.generators[0]
+        if not (isinstance(g0.target, ast.Name) and isinstance(g0.iter, ast.Name) and g0.iter.id == s_nm and len(g0.ifs) == 1):
+            return None
+        cv = g0.target.id
+        cond = g0.ifs[0]
+        if isinstance(cond, ast.Compare) and len(cond.ops) == 1 and len(cond.comparators) == 1:
+            op0, l0, r0 = cond.ops[0], cond.left, cond.comparators[0]
+            if (
+                isinstance(l0, ast.Call) and isinstance(l0.func, ast.Name) and l0.func.id == "ord"
+                and len(l0.args) == 1 and isinstance(l0.args[0], ast.Name) and l0.args[0].id == cv
+                and isinstance(r0, ast.Constant) and type(r0.value) is int and 0 <= r0.value <= 0x10FFFF
+                and isinstance(op0, (ast.Gt, ast.GtE, ast.Lt, ast.LtE, ast.Eq, ast.NotEq))
+            ):
+                return ({ast.Gt: ">", ast.GtE: ">=", ast.Lt: "<", ast.LtE: "<=", ast.Eq: "==", ast.NotEq: "!="}[type(op0)], int(r0.value))
+            if (
+                isinstance(l0, ast.Name) and l0.id == cv and isinstance(r0, ast.Constant) and type(r0.value) is str and len(r0.value) == 1
+                and isinstance(op0, (ast.Eq, ast.NotEq))
+            ):
+                return ("==" if isinstance(op0, ast.Eq) else "!=", ord(r0.value))
+        return None
+
+    body = func_def.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+        body = body[1:]
+    if len(body) == 1 and isinstance(body[0], ast.Return) and isinstance(body[0].value, ast.BinOp) and isinstance(body[0].value.op, ast.Add):
+        p1 = _parse_sum1_pred(body[0].value.left)
+        p2 = _parse_sum1_pred(body[0].value.right)
+        if p1 and p2:
+            return {"kind": "str_multi_count", "p1": p1, "p2": p2}
+    if len(body) == 3 and isinstance(body[0], ast.Assign) and isinstance(body[1], ast.Assign) and isinstance(body[2], ast.Return):
+        if len(body[0].targets) == 1 and isinstance(body[0].targets[0], ast.Name) and len(body[1].targets) == 1 and isinstance(body[1].targets[0], ast.Name):
+            p1 = _parse_sum1_pred(body[0].value)
+            p2 = _parse_sum1_pred(body[1].value)
+            rv = body[2].value
+            if (
+                p1 and p2 and isinstance(rv, ast.BinOp) and isinstance(rv.op, ast.Add)
+                and isinstance(rv.left, ast.Name) and isinstance(rv.right, ast.Name)
+                and {rv.left.id, rv.right.id} == {body[0].targets[0].id, body[1].targets[0].id}
+                and body[0].targets[0].id != body[1].targets[0].id
+            ):
+                return {"kind": "str_multi_count", "p1": p1, "p2": p2}
+    return None
+
+
+def detect_a66_dict_comp_ret(func_def: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """Alpha.66 Phase G1: Recognize fresh dictionary comprehension returns:
+      - {x: <int expr of x> for x in xs [if x <cmp> thr]}  (list[int], [int]) -> dict[int, int]
+      - {s: len(s) for s in xs [if s.startswith(pfx)]}     (list[str], [str]) -> dict[str, int]
+      - {k: v for k, v in zip(ks, vs)}                    (list[int], list[int]) -> dict[int, int]
+    """
+    if func_def.args.vararg or func_def.args.kwarg or func_def.args.kwonlyargs or func_def.args.defaults:
+        return None
+    if func_def.returns is None:
+        return None
+    ret_s = ast.unparse(func_def.returns).replace(" ", "")
+    args = func_def.args.args
+    anns = [ast.unparse(a.annotation).replace(" ", "") if a.annotation else "" for a in args]
+    body = func_def.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+        body = body[1:]
+    if len(body) != 1 or not isinstance(body[0], ast.Return) or not isinstance(body[0].value, ast.DictComp):
+        return None
+    dc = body[0].value
+    if len(dc.generators) != 1 or getattr(dc.generators[0], "is_async", 0):
+        return None
+    g0 = dc.generators[0]
+
+    # Case 1: dict[int, int] from list[int]
+    if ret_s == "dict[int,int]" and anns in (["list[int]"], ["list[int]", "int"]) and isinstance(g0.target, ast.Name) and isinstance(g0.iter, ast.Name) and g0.iter.id == args[0].arg:
+        xv = g0.target.id
+        if isinstance(dc.key, ast.Name) and dc.key.id == xv and len(g0.ifs) <= 1:
+            # Value form: x, x*x, a*x+b
+            vf = None
+            va = vb = 0
+            ve = dc.value
+            if isinstance(ve, ast.Name) and ve.id == xv:
+                vf = "id"
+            elif isinstance(ve, ast.BinOp) and isinstance(ve.op, ast.Mult) and isinstance(ve.left, ast.Name) and isinstance(ve.right, ast.Name) and ve.left.id == xv and ve.right.id == xv:
+                vf = "sq"
+            elif isinstance(ve, ast.BinOp) and isinstance(ve.op, ast.Mult) and isinstance(ve.left, ast.Name) and ve.left.id == xv and isinstance(ve.right, ast.Constant) and type(ve.right.value) is int and abs(ve.right.value) <= 1000000:
+                vf, va, vb = "affine", int(ve.right.value), 0
+            elif isinstance(ve, ast.BinOp) and isinstance(ve.op, ast.Mult) and isinstance(ve.right, ast.Name) and ve.right.id == xv and isinstance(ve.left, ast.Constant) and type(ve.left.value) is int and abs(ve.left.value) <= 1000000:
+                vf, va, vb = "affine", int(ve.left.value), 0
+            elif isinstance(ve, ast.Call) and isinstance(ve.func, ast.Name) and ve.func.id == "abs" and len(ve.args) == 1 and isinstance(ve.args[0], ast.Name) and ve.args[0].id == xv:
+                vf = "abs"
+            elif isinstance(ve, ast.BinOp) and isinstance(ve.op, ast.Add) and isinstance(ve.right, ast.Constant) and type(ve.right.value) is int and abs(ve.right.value) <= 1000000:
+                if isinstance(ve.left, ast.BinOp) and isinstance(ve.left.op, ast.Mult) and isinstance(ve.left.left, ast.Name) and ve.left.left.id == xv and isinstance(ve.left.right, ast.Constant) and type(ve.left.right.value) is int and abs(ve.left.right.value) <= 1000000:
+                    vf, va, vb = "affine", int(ve.left.right.value), int(ve.right.value)
+            if vf is not None:
+                op_sym = None
+                if len(g0.ifs) == 1 and len(args) == 2:
+                    if0 = g0.ifs[0]
+                    if (
+                        isinstance(if0, ast.Compare) and len(if0.ops) == 1 and len(if0.comparators) == 1
+                        and isinstance(if0.left, ast.Name) and if0.left.id == xv
+                        and isinstance(if0.comparators[0], ast.Name) and if0.comparators[0].id == args[1].arg
+                        and isinstance(if0.ops[0], (ast.Gt, ast.GtE, ast.Lt, ast.LtE, ast.Eq, ast.NotEq))
+                    ):
+                        op_sym = {ast.Gt: ">", ast.GtE: ">=", ast.Lt: "<", ast.LtE: "<=", ast.Eq: "==", ast.NotEq: "!="}[type(if0.ops[0])]
+                    else:
+                        return None
+                elif len(g0.ifs) == 0 and len(args) == 1:
+                    pass
+                else:
+                    return None
+                return {"kind": "dict_comp_ii", "vform": vf, "a": va, "b": vb, "op": op_sym}
+
+    # Case 2: dict[str, int] `{s: len(s) for s in xs [if s.startswith(pfx)]}`
+    if ret_s == "dict[str,int]" and anns in (["list[str]"], ["list[str]", "str"]) and isinstance(g0.target, ast.Name) and isinstance(g0.iter, ast.Name) and g0.iter.id == args[0].arg:
+        sv = g0.target.id
+        if (
+            isinstance(dc.key, ast.Name) and dc.key.id == sv
+            and isinstance(dc.value, ast.Call) and isinstance(dc.value.func, ast.Name) and dc.value.func.id == "len"
+            and len(dc.value.args) == 1 and isinstance(dc.value.args[0], ast.Name) and dc.value.args[0].id == sv
+            and len(g0.ifs) <= 1
+        ):
+            has_pfx = False
+            if len(g0.ifs) == 1 and len(args) == 2:
+                if0 = g0.ifs[0]
+                if (
+                    isinstance(if0, ast.Call) and isinstance(if0.func, ast.Attribute) and if0.func.attr == "startswith"
+                    and isinstance(if0.func.value, ast.Name) and if0.func.value.id == sv
+                    and not if0.keywords and len(if0.args) == 1
+                    and isinstance(if0.args[0], ast.Name) and if0.args[0].id == args[1].arg
+                ):
+                    has_pfx = True
+                else:
+                    return None
+            elif len(g0.ifs) == 0 and len(args) == 1:
+                pass
+            else:
+                return None
+            return {"kind": "dict_comp_s_len", "has_pfx": has_pfx}
+
+    # Case 3: dict[int, int] `{k: v for k, v in zip(ks, vs)}`
+    if (
+        ret_s == "dict[int,int]" and anns == ["list[int]", "list[int]"] and not g0.ifs
+        and isinstance(g0.target, ast.Tuple) and len(g0.target.elts) == 2
+        and all(isinstance(e, ast.Name) for e in g0.target.elts)
+        and isinstance(g0.iter, ast.Call) and isinstance(g0.iter.func, ast.Name) and g0.iter.func.id == "zip"
+        and not g0.iter.keywords and len(g0.iter.args) == 2
+        and isinstance(g0.iter.args[0], ast.Name) and g0.iter.args[0].id == args[0].arg
+        and isinstance(g0.iter.args[1], ast.Name) and g0.iter.args[1].id == args[1].arg
+        and isinstance(dc.key, ast.Name) and dc.key.id == g0.target.elts[0].id  # type: ignore[attr-defined]
+        and isinstance(dc.value, ast.Name) and dc.value.id == g0.target.elts[1].id  # type: ignore[attr-defined]
+    ):
+        return {"kind": "dict_comp_zip_ii"}
+
+    return None
+
+
+def detect_a66_tuple3_ret(func_def: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """Alpha.66 Phase G2: Recognize single-pass scalar 3-tuple returns:
+      (min(xs), max(xs), sum(xs))  or  (len(xs), sum(xs), max(xs))
+    for `xs: list[int] -> tuple[int, int, int]` or `xs: list[float] -> tuple[float, float, float]`.
+    """
+    args = func_def.args.args
+    if len(args) != 1 or func_def.args.vararg or func_def.args.kwarg or func_def.args.kwonlyargs or func_def.args.defaults:
+        return None
+    if func_def.returns is None or args[0].annotation is None:
+        return None
+    ann = ast.unparse(args[0].annotation).replace(" ", "")
+    ret_s = ast.unparse(func_def.returns).replace(" ", "")
+    if ann == "list[int]" and ret_s == "tuple[int,int,int]":
+        elem = "int"
+    elif ann == "list[float]" and ret_s == "tuple[float,float,float]":
+        elem = "float"
+    else:
+        return None
+    xs_nm = args[0].arg
+    body = func_def.body
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+        body = body[1:]
+    if len(body) != 1 or not isinstance(body[0], ast.Return) or not isinstance(body[0].value, ast.Tuple) or len(body[0].value.elts) != 3:
+        return None
+    tags = []
+    for e in body[0].value.elts:
+        if (
+            isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id in ("min", "max", "sum", "len")
+            and not e.keywords and len(e.args) == 1 and isinstance(e.args[0], ast.Name) and e.args[0].id == xs_nm
+        ):
+            tags.append(e.func.id)
+        else:
+            return None
+    if tags == ["min", "max", "sum"]:
+        return {"kind": "tuple3_mms", "elem": elem}
+    if tags == ["len", "sum", "max"] and elem == "int":
+        return {"kind": "tuple3_lsm", "elem": "int"}
+    return None
+
+
+# ===========================================================================
+# Alpha.67 Phase C/D/H: C41, C43, C44, C45, C46, C48 + Static DX Analyzer
+# ===========================================================================
+
+def _a67_strip_doc(stmts: List[ast.stmt]) -> List[ast.stmt]:
+    if stmts and isinstance(stmts[0], ast.Expr) and isinstance(stmts[0].value, ast.Constant) and isinstance(stmts[0].value.value, str):
+        return stmts[1:]
+    return stmts
+
+
+def _a67_ann_str(node: Optional[ast.AST]) -> str:
+    return ast.unparse(node).replace(" ", "") if node is not None else ""
+
+
+def _a67_cmp_sym(op: ast.cmpop) -> Optional[str]:
+    return {
+        ast.Gt: ">",
+        ast.GtE: ">=",
+        ast.Lt: "<",
+        ast.LtE: "<=",
+        ast.Eq: "==",
+        ast.NotEq: "!=",
+    }.get(type(op))
+
+
+def _a67_is_exact_int_lit(node: ast.expr) -> Optional[int]:
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return int(node.value)
+    if (
+        isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant) and type(node.operand.value) is int
+    ):
+        return -int(node.operand.value)
+    return None
+
+
+def _a68_parse_val_xform(expr: ast.expr, v_param: str, idx_var: str) -> Optional[Tuple[int, int]]:
+    """Parse v_param[idx_var], v_param[idx_var] +/- C, or C * v_param[idx_var] -> (scale, bias)."""
+    def _is_vsub(n: ast.expr) -> bool:
+        return (
+            isinstance(n, ast.Subscript)
+            and isinstance(n.value, ast.Name) and n.value.id == v_param
+            and isinstance(n.slice, ast.Name) and n.slice.id == idx_var
+        )
+    if _is_vsub(expr):
+        return (1, 0)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub)):
+        sign = 1 if isinstance(expr.op, ast.Add) else -1
+        c = _a67_is_exact_int_lit(expr.right)
+        if _is_vsub(expr.left) and c is not None and abs(c) <= 1_000_000_000:
+            return (1, sign * c)
+        if sign == 1:
+            c2 = _a67_is_exact_int_lit(expr.left)
+            if _is_vsub(expr.right) and c2 is not None and abs(c2) <= 1_000_000_000:
+                return (1, c2)
+        if isinstance(expr.left, ast.BinOp) and isinstance(expr.left.op, ast.Mult) and c is not None and abs(c) <= 1_000_000_000:
+            cl = _a67_is_exact_int_lit(expr.left.left)
+            cr = _a67_is_exact_int_lit(expr.left.right)
+            if _is_vsub(expr.left.left) and cr is not None and abs(cr) <= 1_000_000:
+                return (cr, sign * c)
+            if _is_vsub(expr.left.right) and cl is not None and abs(cl) <= 1_000_000:
+                return (cl, sign * c)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
+        cl = _a67_is_exact_int_lit(expr.left)
+        cr = _a67_is_exact_int_lit(expr.right)
+        if _is_vsub(expr.left) and cr is not None and abs(cr) <= 1_000_000:
+            return (cr, 0)
+        if _is_vsub(expr.right) and cl is not None and abs(cl) <= 1_000_000:
+            return (cl, 0)
+    return None
+
+
+def _a68_parse_inc_expr(expr: ast.expr, v_var: str) -> Optional[Tuple[str, int, int]]:
+    """Classify dict increment RHS: ('cnt', step, 0) or ('sum', scale, bias)."""
+    c = _a67_is_exact_int_lit(expr)
+    if c is not None and abs(c) <= 1_000_000:
+        return ("cnt", c, 0)
+    if isinstance(expr, ast.Name) and expr.id == v_var:
+        return ("sum", 1, 0)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub)):
+        sign = 1 if isinstance(expr.op, ast.Add) else -1
+        c2 = _a67_is_exact_int_lit(expr.right)
+        if isinstance(expr.left, ast.Name) and expr.left.id == v_var and c2 is not None and abs(c2) <= 1_000_000_000:
+            return ("sum", 1, sign * c2)
+        if sign == 1:
+            cl = _a67_is_exact_int_lit(expr.left)
+            if isinstance(expr.right, ast.Name) and expr.right.id == v_var and cl is not None and abs(cl) <= 1_000_000_000:
+                return ("sum", 1, cl)
+        if isinstance(expr.left, ast.BinOp) and isinstance(expr.left.op, ast.Mult) and c2 is not None and abs(c2) <= 1_000_000_000:
+            ma = _a67_is_exact_int_lit(expr.left.left)
+            mb = _a67_is_exact_int_lit(expr.left.right)
+            if isinstance(expr.left.left, ast.Name) and expr.left.left.id == v_var and mb is not None and abs(mb) <= 1_000_000:
+                return ("sum", mb, sign * c2)
+            if isinstance(expr.left.right, ast.Name) and expr.left.right.id == v_var and ma is not None and abs(ma) <= 1_000_000:
+                return ("sum", ma, sign * c2)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
+        ma = _a67_is_exact_int_lit(expr.left)
+        mb = _a67_is_exact_int_lit(expr.right)
+        if isinstance(expr.left, ast.Name) and expr.left.id == v_var and mb is not None and abs(mb) <= 1_000_000:
+            return ("sum", mb, 0)
+        if isinstance(expr.right, ast.Name) and expr.right.id == v_var and ma is not None and abs(ma) <= 1_000_000:
+            return ("sum", ma, 0)
+    return None
+
+
+def detect_a67_grouped_agg_fusion(func_def: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """C43 (Alpha.68 generalized): Single-pass grouped aggregation by int or str key.
+
+    Supports:
+      - 1..4 result dicts (dict return or tuple[dict, ...])
+      - `for i in range(len(keys)):` (any order of k/v loads, affine v transforms)
+        OR `for k, v in zip(keys, vals):`
+      - Optional leading `if not keys: return ({}, ...)` empty guard
+      - `d[k] = d.get(k, 0) + expr` OR `if k in d: d[k] += expr else: d[k] = expr`
+      - `if k not in d or v < d[k]: d[k] = v` (min) / `>` (max)
+      - Optional filter `if v <cmp> thr/const:` OR `if k <cmp> const:` (int keys)
+    """
+    args = func_def.args.args
+    if func_def.args.vararg or func_def.args.kwarg or func_def.args.kwonlyargs or func_def.args.defaults:
+        return None
+    if len(args) not in (2, 3):
+        return None
+    k_ann = _a67_ann_str(args[0].annotation)
+    v_ann = _a67_ann_str(args[1].annotation)
+    if k_ann not in ("list[int]", "list[str]") or v_ann != "list[int]":
+        return None
+    has_thr = len(args) == 3
+    if has_thr and _a67_ann_str(args[2].annotation) != "int":
+        return None
+    k_param, v_param = args[0].arg, args[1].arg
+    thr_param = args[2].arg if has_thr else None
+    body = _a67_strip_doc(func_def.body)
+    if len(body) < 3:
+        return None
+
+    # Optional leading empty guard: `if not keys: return ({}, ...)`
+    has_empty_guard = False
+    empty_guard_n = 0
+    if isinstance(body[0], ast.If) and not body[0].orelse and len(body[0].body) == 1 and isinstance(body[0].body[0], ast.Return):
+        gt = body[0].test
+        gv = body[0].body[0].value
+        is_empty_chk = (
+            (isinstance(gt, ast.UnaryOp) and isinstance(gt.op, ast.Not) and isinstance(gt.operand, ast.Name) and gt.operand.id == k_param)
+            or (
+                isinstance(gt, ast.Compare) and len(gt.ops) == 1 and isinstance(gt.ops[0], ast.Eq)
+                and isinstance(gt.left, ast.Call) and isinstance(gt.left.func, ast.Name) and gt.left.func.id == "len"
+                and len(gt.left.args) == 1 and isinstance(gt.left.args[0], ast.Name) and gt.left.args[0].id == k_param
+                and _a67_is_exact_int_lit(gt.comparators[0]) == 0
+            )
+        )
+        if is_empty_chk:
+            if isinstance(gv, ast.Dict) and not gv.keys:
+                has_empty_guard, empty_guard_n = True, 1
+            elif isinstance(gv, ast.Tuple) and all(isinstance(e, ast.Dict) and not e.keys for e in gv.elts):
+                has_empty_guard, empty_guard_n = True, len(gv.elts)
+            if has_empty_guard:
+                body = body[1:]
+                if len(body) < 3:
+                    return None
+
+    ret = body[-1]
+    loop = body[-2]
+    if not isinstance(ret, ast.Return) or not isinstance(loop, ast.For) or loop.orelse:
+        return None
+    is_single_dict = False
+    if isinstance(ret.value, ast.Tuple) and (2 <= len(ret.value.elts) <= 4):
+        ret_elts = list(ret.value.elts)
+    elif isinstance(ret.value, ast.Name):
+        ret_elts = [ret.value]
+        is_single_dict = True
+    else:
+        return None
+    if has_empty_guard and empty_guard_n != len(ret_elts):
+        return None
+
+    # Empty dict initializations
+    inits: Dict[str, str] = {}
+    for st in body[:-2]:
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) and isinstance(st.value, ast.Dict) and not st.value.keys:
+            inits[st.targets[0].id] = "dict"
+        elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and isinstance(st.value, ast.Dict) and not st.value.keys:
+            inits[st.target.id] = "dict"
+        else:
+            return None
+    ret_names: List[str] = []
+    for e in ret_elts:
+        if not isinstance(e, ast.Name) or e.id not in inits:
+            return None
+        ret_names.append(e.id)
+    if len(set(ret_names)) != len(ret_names) or set(ret_names) != set(inits.keys()):
+        return None
+
+    # Recognize loop header: `for i in range(len(ks))` OR `for k, v in zip(ks, vs)`
+    lb = loop.body
+    k_var = v_var = None
+    val_scale, val_bias = 1, 0
+    is_zip = False
+    generalized = has_empty_guard or is_single_dict
+    if (
+        isinstance(loop.target, ast.Tuple) and len(loop.target.elts) == 2
+        and isinstance(loop.target.elts[0], ast.Name) and isinstance(loop.target.elts[1], ast.Name)
+        and isinstance(loop.iter, ast.Call) and isinstance(loop.iter.func, ast.Name) and loop.iter.func.id == "zip"
+        and not loop.iter.keywords and len(loop.iter.args) == 2
+        and isinstance(loop.iter.args[0], ast.Name) and loop.iter.args[0].id == k_param
+        and isinstance(loop.iter.args[1], ast.Name) and loop.iter.args[1].id == v_param
+    ):
+        k_var, v_var = loop.target.elts[0].id, loop.target.elts[1].id
+        is_zip = True
+        generalized = True
+        upd_stmts = lb
+    elif (
+        isinstance(loop.target, ast.Name)
+        and isinstance(loop.iter, ast.Call) and isinstance(loop.iter.func, ast.Name) and loop.iter.func.id == "range"
+        and not loop.iter.keywords and len(loop.iter.args) == 1
+        and isinstance(loop.iter.args[0], ast.Call) and isinstance(loop.iter.args[0].func, ast.Name) and loop.iter.args[0].func.id == "len"
+        and not loop.iter.args[0].keywords and len(loop.iter.args[0].args) == 1
+        and isinstance(loop.iter.args[0].args[0], ast.Name) and loop.iter.args[0].args[0].id == k_param
+    ):
+        idx_var = loop.target.id
+        pos = 0
+        while pos < 2 and pos < len(lb):
+            st = lb[pos]
+            if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                tname = st.targets[0].id
+                if (
+                    isinstance(st.value, ast.Subscript) and isinstance(st.value.value, ast.Name)
+                    and st.value.value.id == k_param and isinstance(st.value.slice, ast.Name) and st.value.slice.id == idx_var
+                    and k_var is None
+                ):
+                    k_var = tname
+                    pos += 1
+                    continue
+                if v_var is None:
+                    vx = _a68_parse_val_xform(st.value, v_param, idx_var)
+                    if vx is not None:
+                        v_var = tname
+                        val_scale, val_bias = vx
+                        if vx != (1, 0):
+                            generalized = True
+                        pos += 1
+                        continue
+            break
+        if k_var is None or v_var is None:
+            return None
+        upd_stmts = lb[pos:]
+    else:
+        return None
+
+    if k_var == v_var or k_var in inits or v_var in inits:
+        return None
+    if not upd_stmts:
+        return None
+
+    # Optional filter `if v <cmp> thr/const:` OR `if k <cmp> const:` (int keys)
+    filt_op: Optional[str] = None
+    filt_const: Optional[int] = None
+    filt_uses_thr = False
+    filt_subject = "v"
+    if len(upd_stmts) == 1 and isinstance(upd_stmts[0], ast.If) and not upd_stmts[0].orelse:
+        test = upd_stmts[0].test
+        if isinstance(test, ast.Compare) and len(test.ops) == 1 and len(test.comparators) == 1 and isinstance(test.left, ast.Name):
+            op_s = _a67_cmp_sym(test.ops[0])
+            if op_s is None:
+                return None
+            if test.left.id == v_var:
+                filt_subject = "v"
+            elif test.left.id == k_var and k_ann == "list[int]":
+                filt_subject = "k"
+                generalized = True
+            else:
+                return None
+            rhs = test.comparators[0]
+            lit = _a67_is_exact_int_lit(rhs)
+            if lit is not None:
+                filt_op, filt_const = op_s, lit
+            elif has_thr and isinstance(rhs, ast.Name) and rhs.id == thr_param:
+                filt_op, filt_uses_thr = op_s, True
+            else:
+                return None
+            upd_stmts = upd_stmts[0].body
+        else:
+            return None
+    elif has_thr:
+        return None
+
+    if len(upd_stmts) != len(ret_names):
+        return None
+    roles: Dict[str, str] = {}
+    cnt_step = 1
+    sum_scale = 1
+    sum_bias = 0
+    for st in upd_stmts:
+        # Form A: d[k] = d.get(k, 0) + expr  (including left-assoc d.get(k, 0) + v +/- C)
+        if (
+            isinstance(st, ast.Assign) and len(st.targets) == 1
+            and isinstance(st.targets[0], ast.Subscript)
+            and isinstance(st.targets[0].value, ast.Name)
+            and st.targets[0].value.id in inits
+            and isinstance(st.targets[0].slice, ast.Name) and st.targets[0].slice.id == k_var
+            and isinstance(st.value, ast.BinOp) and isinstance(st.value.op, (ast.Add, ast.Sub))
+        ):
+            dn = st.targets[0].value.id
+            l, r = st.value.left, st.value.right
+            _flattened = False
+            if (
+                isinstance(l, ast.BinOp) and isinstance(l.op, ast.Add)
+                and isinstance(l.left, ast.Call) and isinstance(l.left.func, ast.Attribute)
+                and isinstance(l.left.func.value, ast.Name) and l.left.func.value.id == dn
+                and l.left.func.attr == "get" and not l.left.keywords and len(l.left.args) == 2
+                and isinstance(l.left.args[0], ast.Name) and l.left.args[0].id == k_var
+                and _a67_is_exact_int_lit(l.left.args[1]) == 0
+                and _a67_is_exact_int_lit(r) is not None
+            ):
+                l = l.left
+                r = ast.BinOp(left=st.value.left.right, op=st.value.op, right=r)
+                _flattened = True
+            if (
+                (_flattened or isinstance(st.value.op, ast.Add))
+                and isinstance(l, ast.Call) and isinstance(l.func, ast.Attribute)
+                and isinstance(l.func.value, ast.Name) and l.func.value.id == dn
+                and l.func.attr == "get" and not l.keywords and len(l.args) == 2
+                and isinstance(l.args[0], ast.Name) and l.args[0].id == k_var
+                and _a67_is_exact_int_lit(l.args[1]) == 0
+                and dn not in roles
+            ):
+                parsed = _a68_parse_inc_expr(r, v_var)
+                if parsed is not None:
+                    kind, a1, a2 = parsed
+                    if kind == "cnt":
+                        if cnt_step != 1 and a1 != cnt_step:
+                            return None
+                        if a1 != 1 and any(rv == "cnt" for rv in roles.values()):
+                            return None
+                        cnt_step = a1
+                        if a1 != 1:
+                            generalized = True
+                        roles[dn] = "cnt"
+                        continue
+                    else:
+                        if any(rv == "sum" for rv in roles.values()):
+                            return None
+                        sum_scale, sum_bias = a1, a2
+                        if (a1, a2) != (1, 0):
+                            generalized = True
+                        roles[dn] = "sum"
+                        continue
+            return None
+        # Form B: if k in d: d[k] += expr else: d[k] = expr
+        if (
+            isinstance(st, ast.If) and len(st.body) == 1 and len(st.orelse) == 1
+            and isinstance(st.test, ast.Compare) and len(st.test.ops) == 1 and isinstance(st.test.ops[0], ast.In)
+            and isinstance(st.test.left, ast.Name) and st.test.left.id == k_var
+            and isinstance(st.test.comparators[0], ast.Name) and st.test.comparators[0].id in inits
+        ):
+            dn = st.test.comparators[0].id
+            b0, e0 = st.body[0], st.orelse[0]
+            if (
+                dn not in roles
+                and isinstance(b0, ast.AugAssign) and isinstance(b0.op, ast.Add)
+                and isinstance(b0.target, ast.Subscript) and isinstance(b0.target.value, ast.Name) and b0.target.value.id == dn
+                and isinstance(b0.target.slice, ast.Name) and b0.target.slice.id == k_var
+                and isinstance(e0, ast.Assign) and len(e0.targets) == 1
+                and isinstance(e0.targets[0], ast.Subscript) and isinstance(e0.targets[0].value, ast.Name) and e0.targets[0].value.id == dn
+                and isinstance(e0.targets[0].slice, ast.Name) and e0.targets[0].slice.id == k_var
+                and ast.dump(b0.value) == ast.dump(e0.value)
+            ):
+                parsed = _a68_parse_inc_expr(b0.value, v_var)
+                if parsed is not None:
+                    kind, a1, a2 = parsed
+                    generalized = True
+                    if kind == "cnt":
+                        if a1 != 1 and any(rv == "cnt" for rv in roles.values()):
+                            return None
+                        cnt_step = a1
+                        roles[dn] = "cnt"
+                        continue
+                    else:
+                        if any(rv == "sum" for rv in roles.values()):
+                            return None
+                        sum_scale, sum_bias = a1, a2
+                        roles[dn] = "sum"
+                        continue
+            return None
+        # Form C: if k not in d or v < d[k]: d[k] = v  (or > for max)
+        if (
+            isinstance(st, ast.If) and not st.orelse and len(st.body) == 1
+            and isinstance(st.body[0], ast.Assign) and len(st.body[0].targets) == 1
+            and isinstance(st.body[0].targets[0], ast.Subscript)
+            and isinstance(st.body[0].targets[0].value, ast.Name)
+            and st.body[0].targets[0].value.id in inits
+            and isinstance(st.body[0].targets[0].slice, ast.Name) and st.body[0].targets[0].slice.id == k_var
+            and isinstance(st.body[0].value, ast.Name) and st.body[0].value.id == v_var
+            and isinstance(st.test, ast.BoolOp) and isinstance(st.test.op, ast.Or) and len(st.test.values) == 2
+        ):
+            dn = st.body[0].targets[0].value.id
+            c0, c1 = st.test.values
+            if (
+                isinstance(c0, ast.Compare) and len(c0.ops) == 1 and isinstance(c0.ops[0], ast.NotIn)
+                and isinstance(c0.left, ast.Name) and c0.left.id == k_var
+                and isinstance(c0.comparators[0], ast.Name) and c0.comparators[0].id == dn
+                and isinstance(c1, ast.Compare) and len(c1.ops) == 1
+                and isinstance(c1.left, ast.Name) and c1.left.id == v_var
+                and isinstance(c1.comparators[0], ast.Subscript)
+                and isinstance(c1.comparators[0].value, ast.Name) and c1.comparators[0].value.id == dn
+                and isinstance(c1.comparators[0].slice, ast.Name) and c1.comparators[0].slice.id == k_var
+            ):
+                if isinstance(c1.ops[0], ast.Lt) and dn not in roles:
+                    roles[dn] = "min"
+                    continue
+                if isinstance(c1.ops[0], ast.Gt) and dn not in roles:
+                    roles[dn] = "max"
+                    continue
+        return None
+
+    if len(roles) != len(ret_names):
+        return None
+    role_order = [roles[nm] for nm in ret_names]
+    return {
+        "key_type": "int" if k_ann == "list[int]" else "str",
+        "roles": role_order,
+        "has_thr": has_thr,
+        "filt_op": filt_op,
+        "filt_const": filt_const,
+        "filt_uses_thr": filt_uses_thr,
+        "filt_subject": filt_subject,
+        "val_scale": val_scale,
+        "val_bias": val_bias,
+        "sum_scale": sum_scale,
+        "sum_bias": sum_bias,
+        "cnt_step": cnt_step,
+        "is_single_dict": is_single_dict,
+        "is_zip": is_zip,
+        "generalized": generalized,
+    }
+
+def detect_a67_repeated_join_idx(func_def: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """C44: Recognize duplicate-aware conditional equality join aggregation returning (sum_w, count) or sum_w.
+
+    Matches:
+      def f(a: list[int], b: list[int], wb: list[int][, thr: int]) -> tuple[int, int] | int:
+          total = 0; hits = 0
+          for x in a:
+              for j in range(len(b)):
+                  if x == b[j] [and wb[j] <cmp> thr]:
+                      total += wb[j]
+                      hits += 1
+          return (total, hits)  # or return total
+    Preserves duplicate multiplicity of BOTH a and b using recoverable _IntSnapMap (sum + count per key).
+    """
+    args = func_def.args.args
+    if func_def.args.vararg or func_def.args.kwarg or func_def.args.kwonlyargs or func_def.args.defaults:
+        return None
+    if len(args) not in (3, 4):
+        return None
+    if any(_a67_ann_str(args[i].annotation) != "list[int]" for i in range(3)):
+        return None
+    has_thr = len(args) == 4
+    if has_thr and _a67_ann_str(args[3].annotation) != "int":
+        return None
+    ret_s = _a67_ann_str(func_def.returns)
+    if ret_s not in ("tuple[int,int]", "int"):
+        return None
+    a_p, b_p, w_p = args[0].arg, args[1].arg, args[2].arg
+    thr_p = args[3].arg if has_thr else None
+    body = _a67_strip_doc(func_def.body)
+    if len(body) < 3:
+        return None
+    ret = body[-1]
+    outer = body[-2]
+    if not isinstance(ret, ast.Return) or not isinstance(outer, ast.For) or outer.orelse:
+        return None
+    if not (isinstance(outer.target, ast.Name) and isinstance(outer.iter, ast.Name) and outer.iter.id == a_p):
+        return None
+    if len(outer.body) != 1 or not isinstance(outer.body[0], ast.For) or outer.body[0].orelse:
+        return None
+    inner = outer.body[0]
+    if not (
+        isinstance(inner.target, ast.Name)
+        and isinstance(inner.iter, ast.Call) and isinstance(inner.iter.func, ast.Name) and inner.iter.func.id == "range"
+        and not inner.iter.keywords and len(inner.iter.args) == 1
+        and isinstance(inner.iter.args[0], ast.Call) and isinstance(inner.iter.args[0].func, ast.Name) and inner.iter.args[0].func.id == "len"
+        and not inner.iter.args[0].keywords and len(inner.iter.args[0].args) == 1
+        and isinstance(inner.iter.args[0].args[0], ast.Name) and inner.iter.args[0].args[0].id == b_p
+    ):
+        return None
+    x_v, j_v = outer.target.id, inner.target.id
+    if len(inner.body) != 1 or not isinstance(inner.body[0], ast.If) or inner.body[0].orelse:
+        return None
+    if_n = inner.body[0]
+
+    def _is_sub(e: ast.expr, arr: str) -> bool:
+        return isinstance(e, ast.Subscript) and isinstance(e.value, ast.Name) and e.value.id == arr and isinstance(e.slice, ast.Name) and e.slice.id == j_v
+
+    # Check condition: `x == b[j]` or `x == b[j] and wb[j] <cmp> (thr|const)`
+    filt_op = None
+    filt_const = None
+    filt_uses_thr = False
+    test = if_n.test
+    eq_node = test
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And) and len(test.values) == 2:
+        eq_node, f_node = test.values
+        if isinstance(f_node, ast.Compare) and len(f_node.ops) == 1 and _is_sub(f_node.left, w_p):
+            op_s = _a67_cmp_sym(f_node.ops[0])
+            rv = f_node.comparators[0]
+            lit = _a67_is_exact_int_lit(rv)
+            if op_s and lit is not None:
+                filt_op, filt_const = op_s, lit
+            elif op_s and has_thr and isinstance(rv, ast.Name) and rv.id == thr_p:
+                filt_op, filt_uses_thr = op_s, True
+            else:
+                return None
+        else:
+            return None
+    elif has_thr:
+        return None
+    if not (
+        isinstance(eq_node, ast.Compare) and len(eq_node.ops) == 1 and isinstance(eq_node.ops[0], ast.Eq)
+        and (
+            (isinstance(eq_node.left, ast.Name) and eq_node.left.id == x_v and _is_sub(eq_node.comparators[0], b_p))
+            or (_is_sub(eq_node.left, b_p) and isinstance(eq_node.comparators[0], ast.Name) and eq_node.comparators[0].id == x_v)
+        )
+    ):
+        return None
+
+    # Accumulator inits
+    inits: Set[str] = set()
+    for st in body[:-2]:
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) and _a67_is_exact_int_lit(st.value) == 0:
+            inits.add(st.targets[0].id)
+        elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and _a67_ann_str(st.annotation) == "int" and st.value is not None and _a67_is_exact_int_lit(st.value) == 0:
+            inits.add(st.target.id)
+        else:
+            return None
+    sum_var = cnt_var = None
+    for st in if_n.body:
+        if isinstance(st, ast.AugAssign) and isinstance(st.op, ast.Add) and isinstance(st.target, ast.Name) and st.target.id in inits:
+            if _is_sub(st.value, w_p) and sum_var is None:
+                sum_var = st.target.id
+                continue
+            if _a67_is_exact_int_lit(st.value) == 1 and cnt_var is None:
+                cnt_var = st.target.id
+                continue
+        return None
+    if ret_s == "tuple[int,int]":
+        if sum_var is None or cnt_var is None or not isinstance(ret.value, ast.Tuple) or len(ret.value.elts) != 2:
+            return None
+        if not (isinstance(ret.value.elts[0], ast.Name) and isinstance(ret.value.elts[1], ast.Name)):
+            return None
+        pair = (ret.value.elts[0].id, ret.value.elts[1].id)
+        if pair == (sum_var, cnt_var):
+            swap = False
+        elif pair == (cnt_var, sum_var):
+            swap = True
+        else:
+            return None
+        return {
+            "kind": "join_pair",
+            "swap": swap,
+            "has_thr": has_thr,
+            "filt_op": filt_op,
+            "filt_const": filt_const,
+            "filt_uses_thr": filt_uses_thr,
+        }
+    if sum_var is not None and cnt_var is None and isinstance(ret.value, ast.Name) and ret.value.id == sum_var and filt_op is not None:
+        return {
+            "kind": "join_sum",
+            "swap": False,
+            "has_thr": has_thr,
+            "filt_op": filt_op,
+            "filt_const": filt_const,
+            "filt_uses_thr": filt_uses_thr,
+        }
+    return None
+
+
+def detect_a67_streaming_multi_red(func_def: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """C45: Eliminate temporary filtered list for multi-stat single-pass reductions.
+
+    Matches:
+      def f(xs: list[int], thr: int) -> tuple[int, int, int, int]:
+          t = [x for x in xs if x <cmp> thr]
+          return (len(t), sum(t), min(t), max(t))   # or (len, sum, max) or (min, max, sum)
+      OR float:
+      def f(xs: list[float], thr: float) -> tuple[int, float, float, float]:
+          t = [x for x in xs if x <cmp> thr]
+          return (len(t), sum(t), min(t), max(t))
+    Preserves ValueError on empty filtered result (matches Python min/max!).
+    """
+    args = func_def.args.args
+    if len(args) != 2 or func_def.args.vararg or func_def.args.kwarg or func_def.args.kwonlyargs or func_def.args.defaults:
+        return None
+    a0, a1 = _a67_ann_str(args[0].annotation), _a67_ann_str(args[1].annotation)
+    if (a0, a1) == ("list[int]", "int"):
+        elem = "int"
+    elif (a0, a1) == ("list[float]", "float"):
+        elem = "float"
+    else:
+        return None
+    xs_p, thr_p = args[0].arg, args[1].arg
+    body = _a67_strip_doc(func_def.body)
+    if len(body) != 2:
+        return None
+    st0, ret = body
+    if not (isinstance(st0, ast.Assign) and len(st0.targets) == 1 and isinstance(st0.targets[0], ast.Name) and isinstance(st0.value, ast.ListComp)):
+        return None
+    t_nm = st0.targets[0].id
+    lc = st0.value
+    if len(lc.generators) != 1 or getattr(lc.generators[0], "is_async", 0):
+        return None
+    g0 = lc.generators[0]
+    if not (isinstance(g0.target, ast.Name) and isinstance(g0.iter, ast.Name) and g0.iter.id == xs_p and len(g0.ifs) == 1):
+        return None
+    xv = g0.target.id
+    if not (isinstance(lc.elt, ast.Name) and lc.elt.id == xv):
+        return None
+    cond = g0.ifs[0]
+    if not (
+        isinstance(cond, ast.Compare) and len(cond.ops) == 1
+        and isinstance(cond.left, ast.Name) and cond.left.id == xv
+        and isinstance(cond.comparators[0], ast.Name) and cond.comparators[0].id == thr_p
+    ):
+        return None
+    op_s = _a67_cmp_sym(cond.ops[0])
+    if not op_s:
+        return None
+    if not (isinstance(ret, ast.Return) and isinstance(ret.value, ast.Tuple) and len(ret.value.elts) in (3, 4)):
+        return None
+    tags = []
+    for e in ret.value.elts:
+        if (
+            isinstance(e, ast.Call) and isinstance(e.func, ast.Name) and e.func.id in ("len", "sum", "min", "max")
+            and not e.keywords and len(e.args) == 1 and isinstance(e.args[0], ast.Name) and e.args[0].id == t_nm
+        ):
+            tags.append(e.func.id)
+        else:
+            return None
+    if tags not in (["len", "sum", "min", "max"], ["min", "max", "sum"], ["len", "sum", "max"]):
+        return None
+    return {"elem": elem, "op": op_s, "tags": tags}
+
+
+def detect_a67_str_scan_fusion(func_def: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """C46: Single-pass 2-4 predicate Unicode character classification & count fusion.
+
+    Supports sum(1 for ch in s if <pred>) summed together where <pred> is:
+      - ch.isdigit() / ch.isalpha() / ch.isspace() / ch.isupper() / ch.islower()
+      - ord(ch) <cmp> <int>
+      - ch == '<1-char>' / ch != '<1-char>'
+    """
+    args = func_def.args.args
+    if len(args) != 1 or func_def.args.vararg or func_def.args.kwarg or func_def.args.kwonlyargs or func_def.args.defaults:
+        return None
+    if _a67_ann_str(args[0].annotation) != "str" or _a67_ann_str(func_def.returns) != "int":
+        return None
+    s_nm = args[0].arg
+    body = _a67_strip_doc(func_def.body)
+    if len(body) != 1 or not isinstance(body[0], ast.Return) or body[0].value is None:
+        return None
+
+    def _flatten_add(e: ast.expr) -> List[ast.expr]:
+        if isinstance(e, ast.BinOp) and isinstance(e.op, ast.Add):
+            return _flatten_add(e.left) + _flatten_add(e.right)
+        return [e]
+
+    terms = _flatten_add(body[0].value)
+    if not (2 <= len(terms) <= 4):
+        return None
+
+    def _parse_pred(call: ast.expr) -> Optional[Tuple[str, Any]]:
+        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "sum" and not call.keywords and len(call.args) == 1):
+            return None
+        gen = call.args[0]
+        if not (isinstance(gen, (ast.GeneratorExp, ast.ListComp)) and len(gen.generators) == 1 and not getattr(gen.generators[0], "is_async", 0)):
+            return None
+        if _a67_is_exact_int_lit(gen.elt) != 1:
+            return None
+        g0 = gen.generators[0]
+        if not (isinstance(g0.target, ast.Name) and isinstance(g0.iter, ast.Name) and g0.iter.id == s_nm and len(g0.ifs) == 1):
+            return None
+        cv = g0.target.id
+        cond = g0.ifs[0]
+        if (
+            isinstance(cond, ast.Call) and isinstance(cond.func, ast.Attribute)
+            and isinstance(cond.func.value, ast.Name) and cond.func.value.id == cv
+            and not cond.args and not cond.keywords
+            and cond.func.attr in ("isdigit", "isalpha", "isspace", "isupper", "islower")
+        ):
+            # Restrict exact Unicode fallback: isdigit/isalpha/isspace/isupper/islower are exact on ASCII;
+            # non-ASCII chars trigger clean Python fallback to preserve 100% Unicode semantics.
+            return ("ascii_method", cond.func.attr)
+        if isinstance(cond, ast.Compare) and len(cond.ops) == 1 and len(cond.comparators) == 1:
+            op_s = _a67_cmp_sym(cond.ops[0])
+            if not op_s:
+                return None
+            l0, r0 = cond.left, cond.comparators[0]
+            if (
+                isinstance(l0, ast.Call) and isinstance(l0.func, ast.Name) and l0.func.id == "ord"
+                and not l0.keywords and len(l0.args) == 1 and isinstance(l0.args[0], ast.Name) and l0.args[0].id == cv
+            ):
+                cp = _a67_is_exact_int_lit(r0)
+                if cp is not None:
+                    return ("ord_cmp", (op_s, cp))
+            if op_s in ("==", "!=") and isinstance(l0, ast.Name) and l0.id == cv and isinstance(r0, ast.Constant) and isinstance(r0.value, str) and len(r0.value) == 1:
+                return ("ord_cmp", (op_s, ord(r0.value)))
+        return None
+
+    preds = []
+    has_method = False
+    for t in terms:
+        pr = _parse_pred(t)
+        if pr is None:
+            return None
+        if pr[0] == "ascii_method":
+            has_method = True
+        preds.append(pr)
+    # Only claim C46 when it uses a method predicate OR >=3 predicates (2 simple ord_cmp stay on C40!)
+    if not has_method and len(preds) < 3:
+        return None
+    return {"preds": preds, "has_ascii_method": has_method}
+
+
+def try_specialize_repeated_pure_helper(
+    func_def: ast.FunctionDef,
+    helper_map: Dict[str, ast.FunctionDef],
+    max_sites: int = 4,
+    max_helper_nodes: int = 25,
+) -> List[str]:
+    """C48: Specialize repeated pure single-expression helper calls with constant scalar args.
+
+    Replaces `h(a, 10) + h(a, 20)` inside `func_def` when `h` is a pure 1-return helper
+    with <= max_helper_nodes AST nodes, returning the list of specialized helper names
+    so the caller attaches live rebinding guards!
+    """
+    if not helper_map:
+        return []
+    eligible: Dict[str, Tuple[List[str], ast.expr]] = {}
+    for hnm, hfn in helper_map.items():
+        if hfn.args.vararg or hfn.args.kwarg or hfn.args.kwonlyargs or hfn.args.defaults:
+            continue
+        if hfn.decorator_list:
+            continue
+        hb = _a67_strip_doc(hfn.body)
+        if len(hb) != 1 or not isinstance(hb[0], ast.Return) or hb[0].value is None:
+            continue
+        if sum(1 for _ in ast.walk(hb[0].value)) > max_helper_nodes:
+            continue
+        params = [a.arg for a in hfn.args.args]
+        # Verify body only references params, safe arithmetic, constants
+        ok = True
+        for sub in ast.walk(hb[0].value):
+            if isinstance(sub, ast.Name) and sub.id not in params:
+                ok = False; break
+            if isinstance(sub, (ast.Call, ast.Attribute, ast.Subscript, ast.ListComp, ast.GeneratorExp, ast.Lambda)):
+                ok = False; break
+            if isinstance(sub, ast.BinOp) and not isinstance(sub.op, (ast.Add, ast.Sub, ast.Mult)):
+                ok = False; break
+            if isinstance(sub, ast.UnaryOp) and not isinstance(sub.op, (ast.UAdd, ast.USub)):
+                ok = False; break
+        if ok and params:
+            eligible[hnm] = (params, hb[0].value)
+
+    if not eligible:
+        return []
+
+    # Count call sites with at least 1 constant int/float arg
+    call_counts: Dict[str, int] = {}
+    for sub in ast.walk(func_def):
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in eligible and not sub.keywords:
+            params, _ = eligible[sub.func.id]
+            if len(sub.args) == len(params) and any(isinstance(a, ast.Constant) and type(a.value) in (int, float) for a in sub.args):
+                call_counts[sub.func.id] = call_counts.get(sub.func.id, 0) + 1
+
+    to_spec = {nm for nm, cnt in call_counts.items() if 2 <= cnt <= max_sites}
+    if not to_spec:
+        return []
+
+    used_guards: Set[str] = set()
+
+    def _subst_multi(expr: ast.expr, mapping: Dict[str, ast.expr]) -> ast.expr:
+        out = copy.deepcopy(expr)
+        for pnm, repl in mapping.items():
+            out = _a66_subst_name(out, pnm, repl)
+        return out
+
+    class _SpecTransformer(ast.NodeTransformer):
+        def visit_Call(self, node: ast.Call) -> ast.AST:
+            self.generic_visit(node)
+            if isinstance(node.func, ast.Name) and node.func.id in to_spec and not node.keywords:
+                params, ret_expr = eligible[node.func.id]
+                if len(node.args) == len(params) and all(isinstance(a, (ast.Name, ast.Constant)) for a in node.args):
+                    used_guards.add(node.func.id)
+                    mapping = {pnm: arg for pnm, arg in zip(params, node.args)}
+                    return ast.copy_location(_subst_multi(ret_expr, mapping), node)
+            return node
+
+    _SpecTransformer().visit(func_def)
+    ast.fix_missing_locations(func_def)
+    return sorted(used_guards)
+
+
+
+def detect_a68_tuple_list_ret(func_def: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """Alpha.68 Phase F: Recognize fixed-shape tuple[list[int], list[int]] partition/split
+    and tuple[dict[int|str, int], int] grouped count + total matched count.
+    """
+    args = func_def.args.args
+    if func_def.args.vararg or func_def.args.kwarg or func_def.args.kwonlyargs or func_def.args.defaults:
+        return None
+    body = _a67_strip_doc(func_def.body)
+    if len(body) < 4:
+        return None
+    ret = body[-1]
+    loop = body[-2]
+    if not isinstance(ret, ast.Return) or not isinstance(ret.value, ast.Tuple) or len(ret.value.elts) != 2:
+        return None
+    if not isinstance(loop, ast.For) or loop.orelse:
+        return None
+
+    # Pattern 1: split/partition list[int] -> tuple[list[int], list[int]]
+    if len(args) in (1, 2) and _a67_ann_str(args[0].annotation) == "list[int]":
+        has_thr = len(args) == 2
+        if not has_thr or _a67_ann_str(args[1].annotation) == "int":
+            xs_p = args[0].arg
+            thr_p = args[1].arg if has_thr else None
+            if (
+                isinstance(loop.target, ast.Name)
+                and isinstance(loop.iter, ast.Name) and loop.iter.id == xs_p
+                and all(isinstance(e, ast.Name) for e in ret.value.elts)
+            ):
+                l0, l1 = ret.value.elts[0].id, ret.value.elts[1].id
+                if l0 != l1 and len(body) == 4:
+                    inits_ok = True
+                    seen_l = set()
+                    for st in body[:-2]:
+                        nm = None
+                        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) and isinstance(st.value, ast.List) and not st.value.elts:
+                            nm = st.targets[0].id
+                        elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and isinstance(st.value, ast.List) and not st.value.elts:
+                            nm = st.target.id
+                        if nm is None or nm not in (l0, l1):
+                            inits_ok = False
+                            break
+                        seen_l.add(nm)
+                    xv = loop.target.id
+                    if inits_ok and seen_l == {l0, l1} and len(loop.body) == 1 and isinstance(loop.body[0], ast.If):
+                        ifs = loop.body[0]
+                        if (
+                            isinstance(ifs.test, ast.Compare) and len(ifs.test.ops) == 1 and len(ifs.test.comparators) == 1
+                            and isinstance(ifs.test.left, ast.Name) and ifs.test.left.id == xv
+                            and len(ifs.body) == 1 and len(ifs.orelse) == 1
+                        ):
+                            op_s = _a67_cmp_sym(ifs.test.ops[0])
+                            rhs = ifs.test.comparators[0]
+                            lit = _a67_is_exact_int_lit(rhs)
+                            uses_thr = bool(has_thr and isinstance(rhs, ast.Name) and rhs.id == thr_p)
+                            def _app_target(st: ast.stmt) -> Optional[str]:
+                                if (
+                                    isinstance(st, ast.Expr) and isinstance(st.value, ast.Call)
+                                    and isinstance(st.value.func, ast.Attribute) and st.value.func.attr == "append"
+                                    and isinstance(st.value.func.value, ast.Name)
+                                    and not st.value.keywords and len(st.value.args) == 1
+                                    and isinstance(st.value.args[0], ast.Name) and st.value.args[0].id == xv
+                                ):
+                                    return st.value.func.value.id
+                                return None
+                            t_true, t_false = _app_target(ifs.body[0]), _app_target(ifs.orelse[0])
+                            if op_s is not None and (lit is not None or uses_thr) and {t_true, t_false} == {l0, l1}:
+                                return {
+                                    "kind": "partition_int",
+                                    "op": op_s,
+                                    "const": lit,
+                                    "uses_thr": uses_thr,
+                                    "has_thr": has_thr,
+                                    "true_first": (t_true == l0),
+                                }
+
+    # Pattern 2: grouped dict + total matched count -> tuple[dict[int, int], int]
+    if len(args) in (2, 3) and _a67_ann_str(args[0].annotation) == "list[int]" and _a67_ann_str(args[1].annotation) == "list[int]":
+        has_thr = len(args) == 3
+        if not has_thr or _a67_ann_str(args[2].annotation) == "int":
+            ks_p, vs_p = args[0].arg, args[1].arg
+            thr_p = args[2].arg if has_thr else None
+            if (
+                len(body) == 4
+                and isinstance(ret.value.elts[0], ast.Name) and isinstance(ret.value.elts[1], ast.Name)
+                and isinstance(loop.target, ast.Tuple) and len(loop.target.elts) == 2
+                and isinstance(loop.target.elts[0], ast.Name) and isinstance(loop.target.elts[1], ast.Name)
+                and isinstance(loop.iter, ast.Call) and isinstance(loop.iter.func, ast.Name) and loop.iter.func.id == "zip"
+                and not loop.iter.keywords and len(loop.iter.args) == 2
+                and isinstance(loop.iter.args[0], ast.Name) and loop.iter.args[0].id == ks_p
+                and isinstance(loop.iter.args[1], ast.Name) and loop.iter.args[1].id == vs_p
+            ):
+                dn, tn = ret.value.elts[0].id, ret.value.elts[1].id
+                kv, vv = loop.target.elts[0].id, loop.target.elts[1].id
+                d_ok = t_ok = False
+                for st in body[:-2]:
+                    if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                        if st.targets[0].id == dn and isinstance(st.value, ast.Dict) and not st.value.keys:
+                            d_ok = True
+                        elif st.targets[0].id == tn and _a67_is_exact_int_lit(st.value) == 0:
+                            t_ok = True
+                    elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name):
+                        if st.target.id == dn and isinstance(st.value, ast.Dict) and not st.value.keys:
+                            d_ok = True
+                        elif st.target.id == tn and st.value is not None and _a67_is_exact_int_lit(st.value) == 0:
+                            t_ok = True
+                if d_ok and t_ok:
+                    ub = loop.body
+                    fop = fconst = None
+                    f_thr = False
+                    if len(ub) == 1 and isinstance(ub[0], ast.If) and not ub[0].orelse:
+                        tc = ub[0].test
+                        if isinstance(tc, ast.Compare) and len(tc.ops) == 1 and len(tc.comparators) == 1 and isinstance(tc.left, ast.Name) and tc.left.id == vv:
+                            op_s = _a67_cmp_sym(tc.ops[0])
+                            lit = _a67_is_exact_int_lit(tc.comparators[0])
+                            if op_s is not None and lit is not None:
+                                fop, fconst = op_s, lit
+                            elif op_s is not None and has_thr and isinstance(tc.comparators[0], ast.Name) and tc.comparators[0].id == thr_p:
+                                fop, f_thr = op_s, True
+                            else:
+                                return None
+                            ub = ub[0].body
+                        else:
+                            return None
+                    elif has_thr:
+                        return None
+                    if len(ub) == 2:
+                        role = None
+                        saw_tot = False
+                        for st in ub:
+                            if (
+                                isinstance(st, ast.AugAssign) and isinstance(st.op, ast.Add)
+                                and isinstance(st.target, ast.Name) and st.target.id == tn
+                                and _a67_is_exact_int_lit(st.value) == 1
+                            ):
+                                saw_tot = True
+                            elif (
+                                isinstance(st, ast.Assign) and len(st.targets) == 1
+                                and isinstance(st.targets[0], ast.Subscript) and isinstance(st.targets[0].value, ast.Name) and st.targets[0].value.id == dn
+                                and isinstance(st.targets[0].slice, ast.Name) and st.targets[0].slice.id == kv
+                                and isinstance(st.value, ast.BinOp) and isinstance(st.value.op, ast.Add)
+                                and isinstance(st.value.left, ast.Call) and isinstance(st.value.left.func, ast.Attribute)
+                                and isinstance(st.value.left.func.value, ast.Name) and st.value.left.func.value.id == dn
+                                and st.value.left.func.attr == "get" and len(st.value.left.args) == 2
+                                and isinstance(st.value.left.args[0], ast.Name) and st.value.left.args[0].id == kv
+                                and _a67_is_exact_int_lit(st.value.left.args[1]) == 0
+                            ):
+                                if isinstance(st.value.right, ast.Name) and st.value.right.id == vv:
+                                    role = "sum"
+                                elif _a67_is_exact_int_lit(st.value.right) == 1:
+                                    role = "cnt"
+                        if saw_tot and role is not None:
+                            return {
+                                "kind": "dict_and_total_int",
+                                "role": role,
+                                "has_thr": has_thr,
+                                "filt_op": fop,
+                                "filt_const": fconst,
+                                "filt_uses_thr": f_thr,
+                            }
+    return None
+
+
+def detect_a68_cond_dict_comp(func_def: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """Alpha.68 Phase F/G: Recognize filtered/affine zip dict comprehension:
+      def f(ks: list[int], vs: list[int][, thr: int]) -> dict[int, int]:
+          return {k: v * a + b for k, v in zip(ks, vs) [if v <cmp> thr/const]}
+    """
+    if func_def.args.vararg or func_def.args.kwarg or func_def.args.kwonlyargs or func_def.args.defaults:
+        return None
+    if func_def.returns is None:
+        return None
+    ret_s = _a67_ann_str(func_def.returns)
+    if ret_s != "dict[int,int]":
+        return None
+    args = func_def.args.args
+    if len(args) not in (2, 3):
+        return None
+    if _a67_ann_str(args[0].annotation) != "list[int]" or _a67_ann_str(args[1].annotation) != "list[int]":
+        return None
+    has_thr = len(args) == 3
+    if has_thr and _a67_ann_str(args[2].annotation) != "int":
+        return None
+    body = _a67_strip_doc(func_def.body)
+    if len(body) != 1 or not isinstance(body[0], ast.Return) or not isinstance(body[0].value, ast.DictComp):
+        return None
+    dc = body[0].value
+    if len(dc.generators) != 1 or getattr(dc.generators[0], "is_async", 0):
+        return None
+    g0 = dc.generators[0]
+    if not (
+        isinstance(g0.target, ast.Tuple) and len(g0.target.elts) == 2
+        and isinstance(g0.target.elts[0], ast.Name) and isinstance(g0.target.elts[1], ast.Name)
+        and isinstance(g0.iter, ast.Call) and isinstance(g0.iter.func, ast.Name) and g0.iter.func.id == "zip"
+        and not g0.iter.keywords and len(g0.iter.args) == 2
+        and isinstance(g0.iter.args[0], ast.Name) and g0.iter.args[0].id == args[0].arg
+        and isinstance(g0.iter.args[1], ast.Name) and g0.iter.args[1].id == args[1].arg
+        and len(g0.ifs) <= 1
+    ):
+        return None
+    kv, vv = g0.target.elts[0].id, g0.target.elts[1].id
+    if not (isinstance(dc.key, ast.Name) and dc.key.id == kv):
+        return None
+    parsed = _a68_parse_inc_expr(dc.value, vv)
+    if parsed is None or parsed[0] != "sum":
+        return None
+    va, vb = parsed[1], parsed[2]
+    fop = fconst = None
+    f_thr = False
+    if len(g0.ifs) == 1:
+        tc = g0.ifs[0]
+        if not (isinstance(tc, ast.Compare) and len(tc.ops) == 1 and len(tc.comparators) == 1 and isinstance(tc.left, ast.Name) and tc.left.id == vv):
+            return None
+        fop = _a67_cmp_sym(tc.ops[0])
+        if fop is None:
+            return None
+        lit = _a67_is_exact_int_lit(tc.comparators[0])
+        if lit is not None:
+            fconst = lit
+        elif has_thr and isinstance(tc.comparators[0], ast.Name) and tc.comparators[0].id == args[2].arg:
+            f_thr = True
+        else:
+            return None
+    elif has_thr:
+        return None
+    if not has_thr and fop is None and va == 1 and vb == 0:
+        return None  # let existing a66_dict_comp handle plain {k: v for k, v in zip(ks, vs)}
+    return {
+        "has_thr": has_thr,
+        "a": va,
+        "b": vb,
+        "filt_op": fop,
+        "filt_const": fconst,
+        "filt_uses_thr": f_thr,
+    }
+
+
+def _a69_is_exact_float_lit(node: ast.expr) -> Optional[float]:
+    if isinstance(node, ast.Constant) and type(node.value) is float:
+        return float(node.value)
+    if (
+        isinstance(node, ast.UnaryOp)
+        and isinstance(node.op, ast.USub)
+        and isinstance(node.operand, ast.Constant)
+        and type(node.operand.value) is float
+    ):
+        return -float(node.operand.value)
+    return None
+
+
+def _a69_parse_float_dict_update(
+    stmt: ast.stmt,
+    inits: Set[str],
+    k_var: str,
+    v_var: str,
+) -> Optional[Tuple[str, str]]:
+    """Return (dict_name, role) for float grouped agg: sum, sub, cnt, min, max."""
+    # Form A: d[k] = d.get(k, 0.0) +/- v  (or + 1.0)
+    if (
+        isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Subscript)
+        and isinstance(stmt.targets[0].value, ast.Name)
+        and stmt.targets[0].value.id in inits
+        and isinstance(stmt.targets[0].slice, ast.Name)
+        and stmt.targets[0].slice.id == k_var
+        and isinstance(stmt.value, ast.BinOp)
+        and isinstance(stmt.value.op, (ast.Add, ast.Sub))
+        and isinstance(stmt.value.left, ast.Call)
+        and isinstance(stmt.value.left.func, ast.Attribute)
+        and stmt.value.left.func.attr == "get"
+        and isinstance(stmt.value.left.func.value, ast.Name)
+        and stmt.value.left.func.value.id == stmt.targets[0].value.id
+        and not stmt.value.left.keywords
+        and len(stmt.value.left.args) == 2
+        and isinstance(stmt.value.left.args[0], ast.Name)
+        and stmt.value.left.args[0].id == k_var
+        and _a69_is_exact_float_lit(stmt.value.left.args[1]) == 0.0
+    ):
+        dn = stmt.targets[0].value.id
+        rhs = stmt.value.right
+        if isinstance(rhs, ast.Name) and rhs.id == v_var:
+            return (dn, "sum" if isinstance(stmt.value.op, ast.Add) else "sub")
+        if isinstance(stmt.value.op, ast.Add) and _a69_is_exact_float_lit(rhs) == 1.0:
+            return (dn, "cnt_f")
+        return None
+    # Form B: if k in d: d[k] += v (or -= v) else: d[k] = v (or -v)
+    if (
+        isinstance(stmt, ast.If)
+        and len(stmt.body) == 1
+        and len(stmt.orelse) == 1
+        and isinstance(stmt.test, ast.Compare)
+        and len(stmt.test.ops) == 1
+        and isinstance(stmt.test.ops[0], ast.In)
+        and isinstance(stmt.test.left, ast.Name)
+        and stmt.test.left.id == k_var
+        and isinstance(stmt.test.comparators[0], ast.Name)
+        and stmt.test.comparators[0].id in inits
+    ):
+        dn = stmt.test.comparators[0].id
+        b0, e0 = stmt.body[0], stmt.orelse[0]
+        if (
+            isinstance(b0, ast.AugAssign)
+            and isinstance(b0.op, (ast.Add, ast.Sub))
+            and isinstance(b0.target, ast.Subscript)
+            and isinstance(b0.target.value, ast.Name)
+            and b0.target.value.id == dn
+            and isinstance(b0.target.slice, ast.Name)
+            and b0.target.slice.id == k_var
+            and isinstance(b0.value, ast.Name)
+            and b0.value.id == v_var
+            and isinstance(e0, ast.Assign)
+            and len(e0.targets) == 1
+            and isinstance(e0.targets[0], ast.Subscript)
+            and isinstance(e0.targets[0].value, ast.Name)
+            and e0.targets[0].value.id == dn
+            and isinstance(e0.targets[0].slice, ast.Name)
+            and e0.targets[0].slice.id == k_var
+        ):
+            if isinstance(b0.op, ast.Add) and isinstance(e0.value, ast.Name) and e0.value.id == v_var:
+                return (dn, "sum")
+            if (
+                isinstance(b0.op, ast.Sub)
+                and isinstance(e0.value, ast.UnaryOp)
+                and isinstance(e0.value.op, ast.USub)
+                and isinstance(e0.value.operand, ast.Name)
+                and e0.value.operand.id == v_var
+            ):
+                return (dn, "sub")
+        return None
+    # Form C: if k not in d or v < d[k]: d[k] = v  (or > for max)
+    if (
+        isinstance(stmt, ast.If)
+        and not stmt.orelse
+        and len(stmt.body) == 1
+        and isinstance(stmt.body[0], ast.Assign)
+        and len(stmt.body[0].targets) == 1
+        and isinstance(stmt.body[0].targets[0], ast.Subscript)
+        and isinstance(stmt.body[0].targets[0].value, ast.Name)
+        and stmt.body[0].targets[0].value.id in inits
+        and isinstance(stmt.body[0].targets[0].slice, ast.Name)
+        and stmt.body[0].targets[0].slice.id == k_var
+        and isinstance(stmt.body[0].value, ast.Name)
+        and stmt.body[0].value.id == v_var
+        and isinstance(stmt.test, ast.BoolOp)
+        and isinstance(stmt.test.op, ast.Or)
+        and len(stmt.test.values) == 2
+    ):
+        dn = stmt.body[0].targets[0].value.id
+        c0, c1 = stmt.test.values
+        if (
+            isinstance(c0, ast.Compare) and len(c0.ops) == 1 and isinstance(c0.ops[0], ast.NotIn)
+            and isinstance(c0.left, ast.Name) and c0.left.id == k_var
+            and isinstance(c0.comparators[0], ast.Name) and c0.comparators[0].id == dn
+            and isinstance(c1, ast.Compare) and len(c1.ops) == 1
+            and isinstance(c1.left, ast.Name) and c1.left.id == v_var
+            and isinstance(c1.comparators[0], ast.Subscript)
+            and isinstance(c1.comparators[0].value, ast.Name) and c1.comparators[0].value.id == dn
+            and isinstance(c1.comparators[0].slice, ast.Name) and c1.comparators[0].slice.id == k_var
+        ):
+            if isinstance(c1.ops[0], ast.Lt):
+                return (dn, "min")
+            if isinstance(c1.ops[0], ast.Gt):
+                return (dn, "max")
+    return None
+
+
+def detect_a69_float_grouped_agg(func_def: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """Alpha.69 Pass: Single-pass grouped float aggregation by int key (sum/sub/min/max/cnt_f).
+
+    Supports:
+      def f(ks: list[int], vs: list[float][, thr: float]) -> dict[int, float] | tuple[dict[int, float], ...]
+    Handles IEEE-754 addition, subtraction (d[k] = d.get(k, 0.0) - v), min, max, optional v filter,
+    range(len(ks)) or zip(ks, vs), and optional leading `if not ks: return ...` guard.
+    Does NOT touch dict[int, int] subtraction (preserving Alpha.68 negative control u68_31).
+    """
+    args = func_def.args.args
+    if func_def.args.vararg or func_def.args.kwarg or func_def.args.kwonlyargs or func_def.args.defaults:
+        return None
+    if len(args) not in (2, 3):
+        return None
+    if _a67_ann_str(args[0].annotation) != "list[int]" or _a67_ann_str(args[1].annotation) != "list[float]":
+        return None
+    has_thr = len(args) == 3
+    if has_thr and _a67_ann_str(args[2].annotation) != "float":
+        return None
+    ret_s = _a67_ann_str(func_def.returns)
+    if ret_s not in ("dict[int,float]", "tuple[dict[int,float],dict[int,float]]", "tuple[dict[int,float],dict[int,float],dict[int,float]]"):
+        return None
+    k_param, v_param = args[0].arg, args[1].arg
+    thr_param = args[2].arg if has_thr else None
+    body = _a67_strip_doc(func_def.body)
+    if len(body) < 3:
+        return None
+    # Optional leading empty guard
+    if isinstance(body[0], ast.If) and not body[0].orelse and len(body[0].body) == 1 and isinstance(body[0].body[0], ast.Return):
+        gt, gv = body[0].test, body[0].body[0].value
+        if (
+            isinstance(gt, ast.UnaryOp) and isinstance(gt.op, ast.Not)
+            and isinstance(gt.operand, ast.Name) and gt.operand.id == k_param
+            and (
+                (isinstance(gv, ast.Dict) and not gv.keys)
+                or (isinstance(gv, ast.Tuple) and all(isinstance(e, ast.Dict) and not e.keys for e in gv.elts))
+            )
+        ):
+            body = body[1:]
+            if len(body) < 3:
+                return None
+    ret, loop = body[-1], body[-2]
+    if not isinstance(ret, ast.Return) or not isinstance(loop, ast.For) or loop.orelse:
+        return None
+    is_single = False
+    if isinstance(ret.value, ast.Name):
+        is_single = True
+        ret_names = [ret.value.id]
+    elif isinstance(ret.value, ast.Tuple) and 2 <= len(ret.value.elts) <= 3 and all(isinstance(e, ast.Name) for e in ret.value.elts):
+        ret_names = [e.id for e in ret.value.elts]  # type: ignore[union-attr]
+    else:
+        return None
+    if len(set(ret_names)) != len(ret_names):
+        return None
+    inits: Set[str] = set()
+    for st in body[:-2]:
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) and isinstance(st.value, ast.Dict) and not st.value.keys:
+            inits.add(st.targets[0].id)
+        elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and isinstance(st.value, ast.Dict) and not st.value.keys:
+            inits.add(st.target.id)
+        else:
+            return None
+    if inits != set(ret_names):
+        return None
+
+    # Parse loop header: zip(ks, vs) or range(len(ks))
+    lbody = loop.body
+    if (
+        isinstance(loop.target, ast.Tuple) and len(loop.target.elts) == 2
+        and all(isinstance(e, ast.Name) for e in loop.target.elts)
+        and isinstance(loop.iter, ast.Call) and isinstance(loop.iter.func, ast.Name) and loop.iter.func.id == "zip"
+        and not loop.iter.keywords and len(loop.iter.args) == 2
+        and isinstance(loop.iter.args[0], ast.Name) and loop.iter.args[0].id == k_param
+        and isinstance(loop.iter.args[1], ast.Name) and loop.iter.args[1].id == v_param
+    ):
+        k_var, v_var = loop.target.elts[0].id, loop.target.elts[1].id  # type: ignore[union-attr]
+        is_zip = True
+        upd_stmts = lbody
+    elif (
+        isinstance(loop.target, ast.Name)
+        and isinstance(loop.iter, ast.Call) and isinstance(loop.iter.func, ast.Name) and loop.iter.func.id == "range"
+        and not loop.iter.keywords and len(loop.iter.args) == 1
+        and isinstance(loop.iter.args[0], ast.Call) and isinstance(loop.iter.args[0].func, ast.Name) and loop.iter.args[0].func.id == "len"
+        and len(loop.iter.args[0].args) == 1 and isinstance(loop.iter.args[0].args[0], ast.Name) and loop.iter.args[0].args[0].id == k_param
+        and len(lbody) >= 3
+    ):
+        idx_v = loop.target.id
+        is_zip = False
+        k_var = v_var = None
+        for st in lbody[:2]:
+            if (
+                isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name)
+                and isinstance(st.value, ast.Subscript) and isinstance(st.value.value, ast.Name)
+                and isinstance(st.value.slice, ast.Name) and st.value.slice.id == idx_v
+            ):
+                if st.value.value.id == k_param and k_var is None:
+                    k_var = st.targets[0].id
+                elif st.value.value.id == v_param and v_var is None:
+                    v_var = st.targets[0].id
+                else:
+                    return None
+            else:
+                return None
+        if not k_var or not v_var:
+            return None
+        upd_stmts = lbody[2:]
+    else:
+        return None
+
+    filt_op = filt_const = None
+    filt_uses_thr = False
+    if len(upd_stmts) == 1 and isinstance(upd_stmts[0], ast.If) and not upd_stmts[0].orelse:
+        ft = upd_stmts[0].test
+        if (
+            isinstance(ft, ast.Compare) and len(ft.ops) == 1 and len(ft.comparators) == 1
+            and isinstance(ft.left, ast.Name) and ft.left.id == v_var
+        ):
+            filt_op = _a67_cmp_sym(ft.ops[0])
+            if filt_op is None:
+                return None
+            flit = _a69_is_exact_float_lit(ft.comparators[0])
+            if flit is not None:
+                filt_const = flit
+            elif has_thr and isinstance(ft.comparators[0], ast.Name) and ft.comparators[0].id == thr_param:
+                filt_uses_thr = True
+            else:
+                return None
+            upd_stmts = upd_stmts[0].body
+        else:
+            return None
+    if has_thr and not filt_uses_thr:
+        return None
+    if not upd_stmts:
+        return None
+
+    roles: Dict[str, str] = {}
+    for st in upd_stmts:
+        parsed = _a69_parse_float_dict_update(st, inits, k_var, v_var)
+        if parsed is None:
+            return None
+        dn, rl = parsed
+        if dn in roles:
+            return None
+        roles[dn] = rl
+    if len(roles) != len(ret_names):
+        return None
+    return {
+        "roles": [roles[nm] for nm in ret_names],
+        "is_single": is_single,
+        "is_zip": is_zip,
+        "has_thr": has_thr,
+        "filt_op": filt_op,
+        "filt_const": filt_const,
+        "filt_uses_thr": filt_uses_thr,
+    }
+
+
+def detect_a69_weighted_grouped_int_agg(func_def: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """Alpha.69 Pass: 3-arg runtime-weighted grouped int sum + optional count.
+
+    def f(ks: list[int], vs: list[int], w: int) -> tuple[dict[int, int], dict[int, int]] | dict[int, int]
+    where sum updates are d[k] = d.get(k, 0) + w * v (or v * w) and count is d[k] = d.get(k, 0) + 1.
+    """
+    args = func_def.args.args
+    if func_def.args.vararg or func_def.args.kwarg or func_def.args.kwonlyargs or func_def.args.defaults:
+        return None
+    if len(args) != 3:
+        return None
+    if _a67_ann_str(args[0].annotation) != "list[int]" or _a67_ann_str(args[1].annotation) != "list[int]" or _a67_ann_str(args[2].annotation) != "int":
+        return None
+    ret_s = _a67_ann_str(func_def.returns)
+    if ret_s not in ("dict[int,int]", "tuple[dict[int,int],dict[int,int]]"):
+        return None
+    k_param, v_param, w_param = args[0].arg, args[1].arg, args[2].arg
+    body = _a67_strip_doc(func_def.body)
+    if len(body) < 3:
+        return None
+    ret, loop = body[-1], body[-2]
+    if not isinstance(ret, ast.Return) or not isinstance(loop, ast.For) or loop.orelse:
+        return None
+    is_single = isinstance(ret.value, ast.Name)
+    if is_single:
+        ret_names = [ret.value.id]  # type: ignore[union-attr]
+    elif isinstance(ret.value, ast.Tuple) and len(ret.value.elts) == 2 and all(isinstance(e, ast.Name) for e in ret.value.elts):
+        ret_names = [e.id for e in ret.value.elts]  # type: ignore[union-attr]
+    else:
+        return None
+    if len(set(ret_names)) != len(ret_names):
+        return None
+    inits: Set[str] = set()
+    for st in body[:-2]:
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) and isinstance(st.value, ast.Dict) and not st.value.keys:
+            inits.add(st.targets[0].id)
+        else:
+            return None
+    if inits != set(ret_names):
+        return None
+    if not (
+        isinstance(loop.target, ast.Tuple) and len(loop.target.elts) == 2
+        and all(isinstance(e, ast.Name) for e in loop.target.elts)
+        and isinstance(loop.iter, ast.Call) and isinstance(loop.iter.func, ast.Name) and loop.iter.func.id == "zip"
+        and not loop.iter.keywords and len(loop.iter.args) == 2
+        and isinstance(loop.iter.args[0], ast.Name) and loop.iter.args[0].id == k_param
+        and isinstance(loop.iter.args[1], ast.Name) and loop.iter.args[1].id == v_param
+    ):
+        return None
+    k_var, v_var = loop.target.elts[0].id, loop.target.elts[1].id  # type: ignore[union-attr]
+    roles: Dict[str, str] = {}
+    has_weighted = False
+    for st in loop.body:
+        if not (
+            isinstance(st, ast.Assign) and len(st.targets) == 1
+            and isinstance(st.targets[0], ast.Subscript)
+            and isinstance(st.targets[0].value, ast.Name) and st.targets[0].value.id in inits
+            and isinstance(st.targets[0].slice, ast.Name) and st.targets[0].slice.id == k_var
+            and isinstance(st.value, ast.BinOp) and isinstance(st.value.op, ast.Add)
+            and isinstance(st.value.left, ast.Call) and isinstance(st.value.left.func, ast.Attribute)
+            and st.value.left.func.attr == "get"
+            and isinstance(st.value.left.func.value, ast.Name) and st.value.left.func.value.id == st.targets[0].value.id
+            and not st.value.left.keywords and len(st.value.left.args) == 2
+            and isinstance(st.value.left.args[0], ast.Name) and st.value.left.args[0].id == k_var
+            and _a67_is_exact_int_lit(st.value.left.args[1]) == 0
+        ):
+            return None
+        dn = st.targets[0].value.id
+        if dn in roles:
+            return None
+        rhs = st.value.right
+        if _a67_is_exact_int_lit(rhs) == 1:
+            roles[dn] = "cnt"
+        elif (
+            isinstance(rhs, ast.BinOp) and isinstance(rhs.op, ast.Mult)
+            and isinstance(rhs.left, ast.Name) and isinstance(rhs.right, ast.Name)
+            and {rhs.left.id, rhs.right.id} == {w_param, v_var}
+        ):
+            roles[dn] = "wsum"
+            has_weighted = True
+        else:
+            return None
+    if not has_weighted or len(roles) != len(ret_names):
+        return None
+    return {"roles": [roles[nm] for nm in ret_names], "is_single": is_single}
+
+
+def detect_a69_tuple_float_ret(func_def: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """Alpha.69 Pass:
+      1) partition_float: def f(xs: list[float][, thr: float]) -> tuple[list[float], list[float]]
+      2) stream_stats_float: def f(xs: list[float]) -> tuple[float, float, float]
+         returning permutation of (min, max, sum) or (sum, sum_sq, float_cnt) with empty guard.
+    """
+    args = func_def.args.args
+    if func_def.args.vararg or func_def.args.kwarg or func_def.args.kwonlyargs or func_def.args.defaults:
+        return None
+    ret_s = _a67_ann_str(func_def.returns)
+    body = _a67_strip_doc(func_def.body)
+
+    # Pattern 1: partition list[float] -> tuple[list[float], list[float]]
+    if ret_s == "tuple[list[float],list[float]]" and len(args) in (1, 2) and _a67_ann_str(args[0].annotation) == "list[float]":
+        has_thr = len(args) == 2
+        if (not has_thr or _a67_ann_str(args[1].annotation) == "float") and len(body) >= 4:
+            ret, loop = body[-1], body[-2]
+            if isinstance(ret, ast.Return) and isinstance(ret.value, ast.Tuple) and len(ret.value.elts) == 2 and all(isinstance(e, ast.Name) for e in ret.value.elts) and isinstance(loop, ast.For) and not loop.orelse:
+                a_nm, b_nm = ret.value.elts[0].id, ret.value.elts[1].id  # type: ignore[union-attr]
+                if a_nm != b_nm:
+                    inits = set()
+                    ok_init = True
+                    for st in body[:-2]:
+                        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) and isinstance(st.value, ast.List) and not st.value.elts:
+                            inits.add(st.targets[0].id)
+                        elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and isinstance(st.value, ast.List) and not st.value.elts:
+                            inits.add(st.target.id)
+                        else:
+                            ok_init = False
+                            break
+                    if (
+                        ok_init and inits == {a_nm, b_nm}
+                        and isinstance(loop.target, ast.Name) and isinstance(loop.iter, ast.Name) and loop.iter.id == args[0].arg
+                        and len(loop.body) == 1 and isinstance(loop.body[0], ast.If)
+                        and len(loop.body[0].body) == 1 and len(loop.body[0].orelse) == 1
+                    ):
+                        xv = loop.target.id
+                        br = loop.body[0]
+                        if isinstance(br.test, ast.Compare) and len(br.test.ops) == 1 and len(br.test.comparators) == 1 and isinstance(br.test.left, ast.Name) and br.test.left.id == xv:
+                            op_s = _a67_cmp_sym(br.test.ops[0])
+                            flit = _a69_is_exact_float_lit(br.test.comparators[0])
+                            uses_thr = has_thr and isinstance(br.test.comparators[0], ast.Name) and br.test.comparators[0].id == args[1].arg
+                            if op_s is not None and (uses_thr or (not has_thr and flit is not None)):
+                                def _is_app(st_a: ast.stmt) -> Optional[str]:
+                                    if (
+                                        isinstance(st_a, ast.Expr) and isinstance(st_a.value, ast.Call)
+                                        and isinstance(st_a.value.func, ast.Attribute) and st_a.value.func.attr == "append"
+                                        and isinstance(st_a.value.func.value, ast.Name) and st_a.value.func.value.id in inits
+                                        and not st_a.value.keywords and len(st_a.value.args) == 1
+                                        and isinstance(st_a.value.args[0], ast.Name) and st_a.value.args[0].id == xv
+                                    ):
+                                        return st_a.value.func.value.id
+                                    return None
+                                ta, fa = _is_app(br.body[0]), _is_app(br.orelse[0])
+                                if ta and fa and ta != fa:
+                                    return {
+                                        "kind": "partition_float",
+                                        "has_thr": has_thr,
+                                        "op": op_s,
+                                        "const": flit,
+                                        "uses_thr": uses_thr,
+                                        "true_first": (ta == a_nm),
+                                    }
+
+    # Pattern 2: single-pass streaming float summary (min, max, sum) with empty guard
+    if ret_s == "tuple[float,float,float]" and len(args) == 1 and _a67_ann_str(args[0].annotation) == "list[float]" and len(body) >= 6:
+        xs_p = args[0].arg
+        g = body[0]
+        if (
+            isinstance(g, ast.If) and not g.orelse and len(g.body) == 1 and isinstance(g.body[0], ast.Return)
+            and isinstance(g.test, ast.UnaryOp) and isinstance(g.test.op, ast.Not)
+            and isinstance(g.test.operand, ast.Name) and g.test.operand.id == xs_p
+            and isinstance(g.body[0].value, ast.Tuple) and len(g.body[0].value.elts) == 3
+        ):
+            ev = [_a69_is_exact_float_lit(e) for e in g.body[0].value.elts]
+            if all(v == 0.0 for v in ev):
+                rest = body[1:]
+                ret, loop = rest[-1], rest[-2]
+                if (
+                    isinstance(ret, ast.Return) and isinstance(ret.value, ast.Tuple)
+                    and len(ret.value.elts) == 3 and all(isinstance(e, ast.Name) for e in ret.value.elts)
+                    and isinstance(loop, ast.For) and not loop.orelse
+                    and isinstance(loop.target, ast.Name) and isinstance(loop.iter, ast.Name) and loop.iter.id == xs_p
+                ):
+                    inits_f: Dict[str, str] = {}
+                    ok_i = True
+                    for st in rest[:-2]:
+                        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name):
+                            vn = st.targets[0].id
+                            if _a69_is_exact_float_lit(st.value) == 0.0:
+                                inits_f[vn] = "zero"
+                            elif (
+                                isinstance(st.value, ast.Subscript) and isinstance(st.value.value, ast.Name)
+                                and st.value.value.id == xs_p and _a67_is_exact_int_lit(st.value.slice) == 0
+                            ):
+                                inits_f[vn] = "first"
+                            else:
+                                ok_i = False
+                                break
+                        else:
+                            ok_i = False
+                            break
+                    ret_names = [e.id for e in ret.value.elts]  # type: ignore[union-attr]
+                    if ok_i and len(set(ret_names)) == 3 and set(ret_names) == set(inits_f.keys()):
+                        xv = loop.target.id
+                        roles_f: Dict[str, str] = {}
+                        ok_b = True
+                        for st in loop.body:
+                            if (
+                                isinstance(st, ast.AugAssign) and isinstance(st.op, ast.Add)
+                                and isinstance(st.target, ast.Name) and st.target.id in inits_f and inits_f[st.target.id] == "zero"
+                            ):
+                                if isinstance(st.value, ast.Name) and st.value.id == xv:
+                                    roles_f[st.target.id] = "sum"
+                                elif (
+                                    isinstance(st.value, ast.BinOp) and isinstance(st.value.op, ast.Mult)
+                                    and isinstance(st.value.left, ast.Name) and st.value.left.id == xv
+                                    and isinstance(st.value.right, ast.Name) and st.value.right.id == xv
+                                ):
+                                    roles_f[st.target.id] = "sum_sq"
+                                else:
+                                    ok_b = False
+                                    break
+                            elif (
+                                isinstance(st, ast.If) and not st.orelse and len(st.body) == 1
+                                and isinstance(st.test, ast.Compare) and len(st.test.ops) == 1
+                                and isinstance(st.test.left, ast.Name) and st.test.left.id == xv
+                                and isinstance(st.test.comparators[0], ast.Name)
+                                and st.test.comparators[0].id in inits_f and inits_f[st.test.comparators[0].id] == "first"
+                                and isinstance(st.body[0], ast.Assign) and len(st.body[0].targets) == 1
+                                and isinstance(st.body[0].targets[0], ast.Name) and st.body[0].targets[0].id == st.test.comparators[0].id
+                                and isinstance(st.body[0].value, ast.Name) and st.body[0].value.id == xv
+                            ):
+                                tn = st.test.comparators[0].id
+                                if isinstance(st.test.ops[0], ast.Lt):
+                                    roles_f[tn] = "min"
+                                elif isinstance(st.test.ops[0], ast.Gt):
+                                    roles_f[tn] = "max"
+                                else:
+                                    ok_b = False
+                                    break
+                            else:
+                                ok_b = False
+                                break
+                        if ok_b and set(roles_f.keys()) == set(ret_names) and len(set(roles_f.values())) == 3:
+                            return {
+                                "kind": "stream_stats_float",
+                                "roles": [roles_f[nm] for nm in ret_names],
+                            }
+    return None
+
+
+def _a70_parse_float_affine(expr: ast.expr, v_var: str) -> Optional[Tuple[float, float]]:
+    """Parse v, v * a, a * v, v + b, v - b, v * a + b, v * a - b, a * v + b, a * v - b."""
+    if isinstance(expr, ast.Name) and expr.id == v_var:
+        return (1.0, 0.0)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Mult):
+        fl = _a69_is_exact_float_lit(expr.left)
+        fr = _a69_is_exact_float_lit(expr.right)
+        if isinstance(expr.left, ast.Name) and expr.left.id == v_var and fr is not None:
+            return (fr, 0.0)
+        if isinstance(expr.right, ast.Name) and expr.right.id == v_var and fl is not None:
+            return (fl, 0.0)
+        return None
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, (ast.Add, ast.Sub)):
+        fb = _a69_is_exact_float_lit(expr.right)
+        if fb is None:
+            return None
+        b = fb if isinstance(expr.op, ast.Add) else -fb
+        base = _a70_parse_float_affine(expr.left, v_var)
+        if base is not None and base[1] == 0.0:
+            return (base[0], b)
+    return None
+
+
+def detect_a70_str_float_grouped_agg(func_def: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """Alpha.70 Pass: Single-pass grouped float aggregation by str key (sum/sub/min/max/cnt_f)."""
+    args = func_def.args.args
+    if func_def.args.vararg or func_def.args.kwarg or func_def.args.kwonlyargs or func_def.args.defaults:
+        return None
+    if len(args) not in (2, 3):
+        return None
+    if _a67_ann_str(args[0].annotation) != "list[str]" or _a67_ann_str(args[1].annotation) != "list[float]":
+        return None
+    has_thr = len(args) == 3
+    if has_thr and _a67_ann_str(args[2].annotation) != "float":
+        return None
+    ret_s = _a67_ann_str(func_def.returns)
+    if ret_s not in ("dict[str,float]", "tuple[dict[str,float],dict[str,float]]", "tuple[dict[str,float],dict[str,float],dict[str,float]]"):
+        return None
+    k_param, v_param = args[0].arg, args[1].arg
+    thr_param = args[2].arg if has_thr else None
+    body = _a67_strip_doc(func_def.body)
+    if len(body) < 3:
+        return None
+    if isinstance(body[0], ast.If) and not body[0].orelse and len(body[0].body) == 1 and isinstance(body[0].body[0], ast.Return):
+        gt, gv = body[0].test, body[0].body[0].value
+        if (
+            isinstance(gt, ast.UnaryOp) and isinstance(gt.op, ast.Not)
+            and isinstance(gt.operand, ast.Name) and gt.operand.id == k_param
+            and ((isinstance(gv, ast.Dict) and not gv.keys) or (isinstance(gv, ast.Tuple) and all(isinstance(e, ast.Dict) and not e.keys for e in gv.elts)))
+        ):
+            body = body[1:]
+            if len(body) < 3:
+                return None
+    ret, loop = body[-1], body[-2]
+    if not isinstance(ret, ast.Return) or not isinstance(loop, ast.For) or loop.orelse:
+        return None
+    is_single = isinstance(ret.value, ast.Name)
+    if is_single:
+        ret_names = [ret.value.id]  # type: ignore[union-attr]
+    elif isinstance(ret.value, ast.Tuple) and 2 <= len(ret.value.elts) <= 3 and all(isinstance(e, ast.Name) for e in ret.value.elts):
+        ret_names = [e.id for e in ret.value.elts]  # type: ignore[union-attr]
+    else:
+        return None
+    if len(set(ret_names)) != len(ret_names):
+        return None
+    inits: Set[str] = set()
+    for st in body[:-2]:
+        if isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name) and isinstance(st.value, ast.Dict) and not st.value.keys:
+            inits.add(st.targets[0].id)
+        elif isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and isinstance(st.value, ast.Dict) and not st.value.keys:
+            inits.add(st.target.id)
+        else:
+            return None
+    if inits != set(ret_names):
+        return None
+    lbody = loop.body
+    if (
+        isinstance(loop.target, ast.Tuple) and len(loop.target.elts) == 2
+        and all(isinstance(e, ast.Name) for e in loop.target.elts)
+        and isinstance(loop.iter, ast.Call) and isinstance(loop.iter.func, ast.Name) and loop.iter.func.id == "zip"
+        and not loop.iter.keywords and len(loop.iter.args) == 2
+        and isinstance(loop.iter.args[0], ast.Name) and loop.iter.args[0].id == k_param
+        and isinstance(loop.iter.args[1], ast.Name) and loop.iter.args[1].id == v_param
+    ):
+        k_var, v_var = loop.target.elts[0].id, loop.target.elts[1].id  # type: ignore[union-attr]
+        upd_stmts = lbody
+    elif (
+        isinstance(loop.target, ast.Name)
+        and isinstance(loop.iter, ast.Call) and isinstance(loop.iter.func, ast.Name) and loop.iter.func.id == "range"
+        and not loop.iter.keywords and len(loop.iter.args) == 1
+        and isinstance(loop.iter.args[0], ast.Call) and isinstance(loop.iter.args[0].func, ast.Name) and loop.iter.args[0].func.id == "len"
+        and len(loop.iter.args[0].args) == 1 and isinstance(loop.iter.args[0].args[0], ast.Name) and loop.iter.args[0].args[0].id == k_param
+        and len(lbody) >= 3
+    ):
+        idx_v = loop.target.id
+        k_var = v_var = None
+        for st in lbody[:2]:
+            if (
+                isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name)
+                and isinstance(st.value, ast.Subscript) and isinstance(st.value.value, ast.Name)
+                and isinstance(st.value.slice, ast.Name) and st.value.slice.id == idx_v
+            ):
+                if st.value.value.id == k_param and k_var is None:
+                    k_var = st.targets[0].id
+                elif st.value.value.id == v_param and v_var is None:
+                    v_var = st.targets[0].id
+                else:
+                    return None
+            else:
+                return None
+        if not k_var or not v_var:
+            return None
+        upd_stmts = lbody[2:]
+    else:
+        return None
+    filt_op = filt_const = None
+    filt_uses_thr = False
+    if len(upd_stmts) == 1 and isinstance(upd_stmts[0], ast.If) and not upd_stmts[0].orelse:
+        ft = upd_stmts[0].test
+        if isinstance(ft, ast.Compare) and len(ft.ops) == 1 and len(ft.comparators) == 1 and isinstance(ft.left, ast.Name) and ft.left.id == v_var:
+            filt_op = _a67_cmp_sym(ft.ops[0])
+            if filt_op is None:
+                return None
+            flit = _a69_is_exact_float_lit(ft.comparators[0])
+            if flit is not None:
+                filt_const = flit
+            elif has_thr and isinstance(ft.comparators[0], ast.Name) and ft.comparators[0].id == thr_param:
+                filt_uses_thr = True
+            else:
+                return None
+            upd_stmts = upd_stmts[0].body
+        else:
+            return None
+    if has_thr and not filt_uses_thr:
+        return None
+    if not upd_stmts:
+        return None
+    roles: Dict[str, str] = {}
+    for st in upd_stmts:
+        parsed = _a69_parse_float_dict_update(st, inits, k_var, v_var)
+        if parsed is None or parsed[0] in roles:
+            return None
+        roles[parsed[0]] = parsed[1]
+    if len(roles) != len(ret_names):
+        return None
+    return {
+        "roles": [roles[nm] for nm in ret_names],
+        "is_single": is_single,
+        "has_thr": has_thr,
+        "filt_op": filt_op,
+        "filt_const": filt_const,
+        "filt_uses_thr": filt_uses_thr,
+    }
+
+
+def detect_a70_cond_dict_comp_ext(func_def: ast.FunctionDef) -> Optional[Dict[str, Any]]:
+    """Alpha.70 Pass: Filtered/affine zip dict comprehension for:
+      - (list[int], list[float][, float]) -> dict[int, float]
+      - (list[str], list[int][, int])     -> dict[str, int]
+      - (list[str], list[float][, float]) -> dict[str, float]
+    """
+    if func_def.args.vararg or func_def.args.kwarg or func_def.args.kwonlyargs or func_def.args.defaults:
+        return None
+    args = func_def.args.args
+    if len(args) not in (2, 3) or func_def.returns is None:
+        return None
+    ka, va_s = _a67_ann_str(args[0].annotation), _a67_ann_str(args[1].annotation)
+    ret_s = _a67_ann_str(func_def.returns)
+    mode_map = {
+        ("list[int]", "list[float]", "dict[int,float]"): ("int", "float"),
+        ("list[str]", "list[int]", "dict[str,int]"): ("str", "int"),
+        ("list[str]", "list[float]", "dict[str,float]"): ("str", "float"),
+    }
+    if (ka, va_s, ret_s) not in mode_map:
+        return None
+    k_tp, v_tp = mode_map[(ka, va_s, ret_s)]
+    has_thr = len(args) == 3
+    if has_thr and _a67_ann_str(args[2].annotation) != v_tp:
+        return None
+    body = _a67_strip_doc(func_def.body)
+    if len(body) != 1 or not isinstance(body[0], ast.Return) or not isinstance(body[0].value, ast.DictComp):
+        return None
+    dc = body[0].value
+    if len(dc.generators) != 1 or getattr(dc.generators[0], "is_async", 0):
+        return None
+    g0 = dc.generators[0]
+    if not (
+        isinstance(g0.target, ast.Tuple) and len(g0.target.elts) == 2
+        and isinstance(g0.target.elts[0], ast.Name) and isinstance(g0.target.elts[1], ast.Name)
+        and isinstance(g0.iter, ast.Call) and isinstance(g0.iter.func, ast.Name) and g0.iter.func.id == "zip"
+        and not g0.iter.keywords and len(g0.iter.args) == 2
+        and isinstance(g0.iter.args[0], ast.Name) and g0.iter.args[0].id == args[0].arg
+        and isinstance(g0.iter.args[1], ast.Name) and g0.iter.args[1].id == args[1].arg
+        and len(g0.ifs) <= 1
+    ):
+        return None
+    kv, vv = g0.target.elts[0].id, g0.target.elts[1].id
+    if not (isinstance(dc.key, ast.Name) and dc.key.id == kv):
+        return None
+    if v_tp == "float":
+        aff = _a70_parse_float_affine(dc.value, vv)
+        if aff is None:
+            return None
+        ca, cb = aff[0], aff[1]
+    else:
+        parsed_i = _a68_parse_inc_expr(dc.value, vv)
+        if parsed_i is None or parsed_i[0] != "sum":
+            return None
+        ca, cb = parsed_i[1], parsed_i[2]
+    fop = fconst = None
+    f_thr = False
+    if len(g0.ifs) == 1:
+        tc = g0.ifs[0]
+        if not (isinstance(tc, ast.Compare) and len(tc.ops) == 1 and len(tc.comparators) == 1 and isinstance(tc.left, ast.Name) and tc.left.id == vv):
+            return None
+        fop = _a67_cmp_sym(tc.ops[0])
+        if fop is None:
+            return None
+        lit = _a69_is_exact_float_lit(tc.comparators[0]) if v_tp == "float" else _a67_is_exact_int_lit(tc.comparators[0])
+        if lit is not None:
+            fconst = lit
+        elif has_thr and isinstance(tc.comparators[0], ast.Name) and tc.comparators[0].id == args[2].arg:
+            f_thr = True
+        else:
+            return None
+    elif has_thr:
+        return None
+    return {"k_type": k_tp, "v_type": v_tp, "has_thr": has_thr, "a": ca, "b": cb, "filt_op": fop, "filt_const": fconst, "filt_uses_thr": f_thr}
+
+def analyze_module_for_dx(source: str, filename: str = "<module>") -> Dict[str, Any]:
+    """Phase N: Pure AST static analysis report (NEVER executes arbitrary user code)."""
+    from ._pass_ir import OptimizationCandidate, build_pass_plan, choose_adaptive_lookup_strategy, estimate_workspace_bytes
+
+    tree = ast.parse(source, filename=filename)
+    helpers: Dict[str, ast.FunctionDef] = {}
+    funcs: List[ast.FunctionDef] = []
+    for n in tree.body:
+        if isinstance(n, ast.FunctionDef):
+            funcs.append(n)
+            helpers[n.name] = n
+
+    reports = []
+    for fn in funcs:
+        is_decorated = any(
+            (isinstance(d, ast.Name) and d.id == "hotloop")
+            or (isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == "hotloop")
+            for d in fn.decorator_list
+        )
+        cands: List[OptimizationCandidate] = []
+        unsupported: List[str] = []
+        suggestions: List[str] = []
+
+        # Detect unsupported Python constructs statically
+        for sub in ast.walk(fn):
+            if isinstance(sub, ast.Yield):
+                unsupported.append("generator/yield")
+            elif isinstance(sub, (ast.AsyncFunctionDef, ast.Await)):
+                unsupported.append("async/await")
+            elif isinstance(sub, ast.Try):
+                unsupported.append("try/except block")
+            elif isinstance(sub, ast.Lambda):
+                unsupported.append("lambda expression")
+            elif isinstance(sub, ast.FunctionDef) and sub is not fn:
+                unsupported.append("nested function definition")
+            elif isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in ("eval", "exec", "getattr", "setattr", "__import__"):
+                unsupported.append(f"dynamic builtin {sub.func.id}()")
+
+        if fn.args.vararg or fn.args.kwarg:
+            unsupported.append("varargs/kwargs signature")
+
+        # Probe Alpha.66 / Alpha.67 passes cleanly
+        if detect_a67_grouped_agg_fusion(fn) is not None:
+            cands.append(OptimizationCandidate(
+                pass_id="C43", family="fusion", complexity_from="O(k*N)", complexity_to="O(N)",
+                estimated_mem_bytes=estimate_workspace_bytes("grouped_agg_fusion_minimal", 1024, span=len((detect_a67_grouped_agg_fusion(fn) or {}).get("roles", [1, 2]))),
+                profitability_score=3.5, output_type="tuple[dict,...]",
+            ))
+        if detect_a67_repeated_join_idx(fn) is not None:
+            cands.append(OptimizationCandidate(
+                pass_id="C44", family="algorithmic", complexity_from="O(N*M)", complexity_to="O(N+M)",
+                estimated_mem_bytes=estimate_workspace_bytes("repeated_join_idx", 1024),
+                profitability_score=4.5, output_type="tuple[int,int]|int",
+            ))
+        if detect_a67_streaming_multi_red(fn) is not None:
+            cands.append(OptimizationCandidate(
+                pass_id="C45", family="streaming", complexity_from="O(N)+alloc", complexity_to="O(N) 0-alloc",
+                estimated_mem_bytes=0, profitability_score=3.2, output_type="tuple",
+            ))
+        if detect_a67_str_scan_fusion(fn) is not None:
+            cands.append(OptimizationCandidate(
+                pass_id="C46", family="fusion", complexity_from="O(k*N)", complexity_to="O(N)",
+                estimated_mem_bytes=0, profitability_score=3.0, output_type="int",
+            ))
+        if detect_a66_multi_rolling_stats(fn) is not None:
+            cands.append(OptimizationCandidate(
+                pass_id="C39", family="algorithmic", complexity_from="O(N*W)", complexity_to="O(N)",
+                estimated_mem_bytes=estimate_workspace_bytes("multi_rolling_stats", 1024),
+                profitability_score=4.0, output_type="tuple[int,int]",
+            ))
+        if detect_a66_str_multi_count(fn) is not None:
+            cands.append(OptimizationCandidate(
+                pass_id="C40", family="fusion", complexity_from="O(2*N)", complexity_to="O(N)",
+                estimated_mem_bytes=0, profitability_score=2.5, output_type="int",
+            ))
+        if detect_a66_dict_comp_ret(fn) is not None:
+            cands.append(OptimizationCandidate(
+                pass_id="G1", family="specialization", complexity_from="PyDict loop", complexity_to="native _fc_ dict",
+                estimated_mem_bytes=0, profitability_score=2.0, output_type="dict",
+            ))
+        if detect_a66_tuple3_ret(fn) is not None:
+            cands.append(OptimizationCandidate(
+                pass_id="G2", family="fusion", complexity_from="O(3*N)", complexity_to="O(N)",
+                estimated_mem_bytes=0, profitability_score=2.8, output_type="tuple3",
+            ))
+        if detect_reusable_int_membership_index(fn) is not None:
+            strat, est_b, _ = choose_adaptive_lookup_strategy(256, 1024, span=1024)
+            cands.append(OptimizationCandidate(
+                pass_id="C37+C41", family="algorithmic", complexity_from="O(N*M)", complexity_to=f"O(N+M) [{strat}]",
+                estimated_mem_bytes=est_b, profitability_score=4.2, output_type="int",
+            ))
+
+        _c43_spec = detect_a67_grouped_agg_fusion(fn)
+        if _c43_spec is not None and not any(c.pass_id == "C43" for c in cands):
+            cands.append(OptimizationCandidate(
+                pass_id="C43", family="fusion", complexity_from="O(k*N)", complexity_to="O(N)",
+                estimated_mem_bytes=estimate_workspace_bytes("grouped_agg_fusion_minimal", 1024, span=len(_c43_spec["roles"])),
+                estimated_compile_cost=1.4, profitability_score=3.5, output_type="tuple[dict,...]",
+                source_lines=(fn.lineno, getattr(fn, "end_lineno", fn.lineno)),
+            ))
+        if detect_a68_tuple_list_ret(fn) is not None:
+            cands.append(OptimizationCandidate(
+                pass_id="A68_TUPLE_COLL", family="fusion", complexity_from="PyLoop", complexity_to="O(N) native tuple",
+                estimated_mem_bytes=estimate_workspace_bytes("tuple_list_ret", 1024),
+                estimated_compile_cost=1.1, profitability_score=3.1, output_type="tuple[list|dict,...]",
+                source_lines=(fn.lineno, getattr(fn, "end_lineno", fn.lineno)),
+            ))
+        if detect_a68_cond_dict_comp(fn) is not None:
+            cands.append(OptimizationCandidate(
+                pass_id="A68_COND_DICT", family="specialization", complexity_from="PyDictComp", complexity_to="O(N) native _fc_",
+                estimated_mem_bytes=0, estimated_compile_cost=0.9, profitability_score=2.6, output_type="dict[int,int]",
+                source_lines=(fn.lineno, getattr(fn, "end_lineno", fn.lineno)),
+            ))
+        if detect_a69_float_grouped_agg(fn) is not None:
+            cands.append(OptimizationCandidate(
+                pass_id="A69_FLT_GAGG", family="fusion", complexity_from="O(k*N)", complexity_to="O(N) native float dict",
+                estimated_mem_bytes=estimate_workspace_bytes("grouped_agg_fusion_minimal", 1024, span=len((detect_a69_float_grouped_agg(fn) or {}).get("roles", [1]))),
+                estimated_compile_cost=1.2, profitability_score=3.4, output_type="dict[int,float]|tuple",
+                source_lines=(fn.lineno, getattr(fn, "end_lineno", fn.lineno)),
+            ))
+        if detect_a69_weighted_grouped_int_agg(fn) is not None:
+            cands.append(OptimizationCandidate(
+                pass_id="A69_WG_INT", family="fusion", complexity_from="O(k*N)", complexity_to="O(N) weighted int dict",
+                estimated_mem_bytes=estimate_workspace_bytes("grouped_agg_fusion_minimal", 1024, span=2),
+                estimated_compile_cost=1.2, profitability_score=3.3, output_type="dict[int,int]|tuple",
+                source_lines=(fn.lineno, getattr(fn, "end_lineno", fn.lineno)),
+            ))
+        if detect_a69_tuple_float_ret(fn) is not None:
+            _tf_s = detect_a69_tuple_float_ret(fn) or {}
+            cands.append(OptimizationCandidate(
+                pass_id="A69_TFLT", family="streaming" if _tf_s.get("kind") == "stream_stats_float" else "specialization",
+                complexity_from="PyLoop", complexity_to="O(N) native float tuple",
+                estimated_mem_bytes=0, estimated_compile_cost=1.0, profitability_score=3.1,
+                output_type="tuple[float,...]|tuple[list[float],list[float]]",
+                source_lines=(fn.lineno, getattr(fn, "end_lineno", fn.lineno)),
+            ))
+        if detect_a70_str_float_grouped_agg(fn) is not None:
+            cands.append(OptimizationCandidate(
+                pass_id="A70_STR_FLT_GAGG", family="fusion", complexity_from="O(k*N)", complexity_to="O(N) str->float dict",
+                estimated_mem_bytes=estimate_workspace_bytes("grouped_agg_fusion_minimal", 1024, span=len((detect_a70_str_float_grouped_agg(fn) or {}).get("roles", [1]))),
+                estimated_compile_cost=1.3, profitability_score=3.4, output_type="dict[str,float]|tuple",
+                source_lines=(fn.lineno, getattr(fn, "end_lineno", fn.lineno)),
+            ))
+        if detect_a70_cond_dict_comp_ext(fn) is not None:
+            _cd_s = detect_a70_cond_dict_comp_ext(fn) or {}
+            cands.append(OptimizationCandidate(
+                pass_id="A70_CDICT_EXT", family="specialization", complexity_from="PyDictComp", complexity_to="O(N) native _fc_",
+                estimated_mem_bytes=0, estimated_compile_cost=0.9, profitability_score=2.7,
+                output_type=f"dict[{_cd_s.get('k_type')},{_cd_s.get('v_type')}]",
+                source_lines=(fn.lineno, getattr(fn, "end_lineno", fn.lineno)),
+            ))
+
+        # Collect same-module call dependencies statically
+        _all_mod_fns = {n.name for n in tree.body if isinstance(n, ast.FunctionDef)}
+        _called_helpers = sorted({
+            sub.func.id for sub in ast.walk(fn)
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in _all_mod_fns and sub.func.id != fn.name
+        })
+
+        # Generic loop / annotation hints
+        has_loops = any(isinstance(sub, (ast.For, ast.While, ast.ListComp, ast.DictComp, ast.GeneratorExp)) for sub in ast.walk(fn))
+        missing_anns = [a.arg for a in fn.args.args if a.annotation is None]
+        if missing_anns:
+            suggestions.append(f"Add type annotations on args ({', '.join(missing_anns)}) to unlock native specialization.")
+        if fn.returns is None:
+            suggestions.append("Add return type annotation to improve native eligibility.")
+        elif "tuple[dict" in _a67_ann_str(fn.returns) and not any(c.pass_id in ("C43", "A68_TUPLE_COLL") for c in cands):
+            suggestions.append("Use supported grouped-agg or (dict, total) form for tuple[dict,...] native lowering.")
+        if "try/except block" in unsupported:
+            suggestions.append("Move try/except error handling outside the hot loop kernel so the inner loop can compile natively.")
+        if has_loops and not is_decorated and not unsupported:
+            suggestions.append("Candidate for @hotloop (contains loops/comprehensions with no detected blockers).")
+
+        plan = build_pass_plan(cands)
+        selected = plan["selected"]
+        rejected = plan["rejected"]
+        eligible = (not unsupported) and (bool(selected) or (has_loops and not missing_anns))
+        reports.append({
+            "name": fn.name,
+            "lineno": fn.lineno,
+            "decorated": is_decorated,
+            "eligible": eligible,
+            "verification_state": "static_only_not_executed",
+            "estimated_workspace_bytes": plan["total_estimated_mem_bytes"],
+            "estimated_compile_cost": plan["total_estimated_compile_cost"],
+            "pass_plan_key": plan["deterministic_key"],
+            "compile_dependencies": _called_helpers,
+            "selected_optimizations": selected,
+            "rejected_optimizations": rejected,
+            "unsupported_constructs": sorted(set(unsupported)),
+            "suggestions": suggestions,
+            "complexity_summary": "; ".join(f"{c['pass_id']}:{c['complexity_from']}->{c['complexity_to']}" for c in selected) or "unchanged",
+            "profitability_hint": "likely_profitable_above_dispatch_floor" if selected else ("requires_benchmark_check" if eligible and has_loops else "fallback_expected"),
+            "may_benefit": eligible and has_loops,
+        })
+
+    return {
+        "file": filename,
+        "static_only": True,
+        "executed_user_code": False,
+        "function_count": len(reports),
+        "eligible_count": sum(1 for r in reports if r["eligible"]),
+        "decorated_count": sum(1 for r in reports if r["decorated"]),
+        "functions": reports,
+    }

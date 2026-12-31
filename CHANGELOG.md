@@ -7,21 +7,6 @@ Versioning follows [Semantic Versioning](https://semver.org/).
 
 ---
 
-## [0.3.0a58] - Unreleased Public Prerelease Candidate (since v0.3.0a44)
-
-Cumulative experimental developer preview consolidating Alpha.45–Alpha.58 (`RELEASE_NOTES_v0.3.0-alpha.58.md`):
-- **Alpha.58**: Read-only `dict`/`set` parameters (`dict[int,int]`, `dict[str,int]`, `dict[int,float]`, `set[int]`, `set[str]`) via 13-slot C-API table (`g_hl_pyds_table`) + auto-snapshot (`6.42×` dict / `4.95×` set at `N=1000, K=10000`); cost model (`hotloop/_cost_model.py`); B2 SIMD guard & B3 index-map `>= 32` threshold; F1 producer-consumer fusion (`0` heap allocs on `pc_sum_f1`); F2 shared-predicate fusion (`# hotloop:f58_shared_pred_fused:2`); 64 KB AVX2 `_utf8_find_bytes` (`4.38×` vs CPython on 7.6 KB Hindi/English span); 32 new holdouts (`504` cumulative).
-- **Alpha.57**: NumPy `f64`/`i64` dual specialization, consecutive-loop fusion, repeated-index map hoisting (`_py_fidx_index_` marked raising), historical holdout runner.
-- **Alpha.56**: Ternary dict inference, NumPy MRF fusion, dual-deque rolling extrema, `match` keyword handling, `tools/bench_memory.py`.
-- **Alpha.55**: Monotonic-deque `sliding-window-extrema-O(N)` and multilingual Unicode suite.
-- **Alpha.54**: UTF-8 SIMD+cursor search and G1 multi-reduction fusion with wrapping `UInt64` add + Neumaier step.
-- **Alpha.53**: `sliding-window-count-O(N)`, return-origin dict key type fix, `HOTLOOP_NO_FAST_DISPATCH=1` verification.
-- **Alpha.51–52**: Function-scoped analysis cache keys, typing generic normalization, empty-dict inference, Mojo body reachability DCE, short-ASCII fast path.
-- **Alpha.45–50**: Pass C16 (`arith-periodic-count-O(1)`), Pass C17 (`dict-single-probe-update`), collision-safe Mojo keyword mangling, helper kwargs binding, `explain` updates.
-- **Benchmark & verification (`ee52bc18`)**: `17/20` wins vs strongest tested Python-facing competitor (up from `16/20`), `20/20` vs CPython, `19/20` vs Codon PyExt & live `@codon.jit`; `689/689` pytest, `253/253` ASan/UBSan + LSan `rc=0`, `252/252` `HOTLOOP_NO_AVX2=1`, `7,254` canonical+NumPy checks, `910,000` cumulative stress calls. M1 remains open.
-
----
-
 ## [0.3.0a50.dev0] - Unreleased Engineering Consolidation (since v0.3.0a44)
 
 Cumulative verified engineering improvements across Alpha.45–Alpha.50 (internal candidate; not published):

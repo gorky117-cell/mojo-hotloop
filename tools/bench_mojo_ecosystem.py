@@ -252,7 +252,7 @@ def main():
                 "mojojojo": "NOT_EXECUTED", "mojosub": "NOT_EXECUTED",
             })
             print(f"  {nm:24s} b={be:6s} hl={h_us:7.3f}us cpy={p_us:8.3f}us spd={p_us/h_us:7.2f}x")
-    out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path("ecosystem_report.json")
+    out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else pathlib.Path(tempfile.gettempdir()) / "hotloop_ecosystem_harness.json"
     out.write_text(json.dumps(report, indent=2))
     print(f"Saved {out}")
 

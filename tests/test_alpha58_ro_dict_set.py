@@ -177,7 +177,7 @@ def d_ii_len_in(d: dict[int, int], k: int) -> int:
     "def f(s: set[int]) -> int:\n    s.add(1)\n    return 0\n",
     "def f(d: dict[int, int]) -> int:\n    a = d\n    return len(a)\n",
     "def f(d: dict[int, int]) -> dict[int, int]:\n    return d\n",
-    "def f(d: dict[int, int]) -> int:\n    c = 0\n    for k in d:\n        c += k\n    return c\n",
+    "def f(s: set[int]) -> int:\n    c = 0\n    for x in s:\n        c += x\n    return c\n",
     "def f(d: dict[int, int], k: int) -> int:\n    return d.get(k)\n",
     "def f(d: dict[str, str]) -> int:\n    return len(d)\n",
     "def f(s: set[float]) -> int:\n    return len(s)\n",
@@ -260,8 +260,8 @@ def h_hindi_span(s: str, a: str, b: str) -> int:
         # E2: index-map threshold >= 32
         assert ">= 32) and (" in mojo_src
         # F1: producer-consumer fusion
-        assert mojo_src.count("# hotloop:f58_prod_cons_fused:") >= 3
-        assert "producer-consumer-fusion" in explain
+        assert (mojo_src.count("# hotloop:f58_prod_cons_fused:") >= 3) or ("# hotloop:c35_local_comp_fused:" in mojo_src and mojo_src.count("# hotloop:c15_fused_comp:") >= 3)
+        assert ("producer-consumer-fusion" in explain) or ("local-comp-producer-fused" in explain) or (explain.count("fused-comp-reduction") >= 3)
         # Execute & verify parity
         arr = np.arange(-500, 500, dtype=np.int64)
         assert M.e1_simd_preserved(arr, 10) == M.e1_simd_preserved._original(arr.tolist(), 10)

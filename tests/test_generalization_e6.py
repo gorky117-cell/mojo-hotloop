@@ -741,8 +741,12 @@ class TestGeneralizationE6(unittest.TestCase):
             print(f"{fn_name:<28} | {data['category']:<24} | {data['speedup']:>7.2f}x | VERIFIED")
         print(f"{'='*75}")
         print(f"Total Unseen Functions Evaluated: {len(GENERALIZATION_RESULTS)} / 50 target (100% Correctness Parity)")
-        import json
-        with open("benchmarks/generalization_results.json", "w") as f:
+        import json, os, tempfile
+        out_path = os.environ.get(
+            "HOTLOOP_GEN_RESULTS_OUT",
+            os.path.join(tempfile.gettempdir(), "hotloop_generalization_results.json"),
+        )
+        with open(out_path, "w") as f:
             json.dump(GENERALIZATION_RESULTS, f, indent=2)
 
 

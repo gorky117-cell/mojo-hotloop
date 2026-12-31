@@ -127,7 +127,7 @@ def main():
             "speedup_vs_rf": speedup_vs_rf,
         }
 
-    out_file = str(_Path(__file__).resolve().parents[2] / "examples/ocr_matcher/bench_results.json")
+    out_file = str(_Path(__file__).resolve().parent / "bench_results.json")
     with open(out_file, "w") as f:
         json.dump(results, f, indent=2)
     print(f"\n[✓] Stage D4 benchmarks saved to {out_file}")

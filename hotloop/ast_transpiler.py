@@ -468,6 +468,32 @@ def parse_type_annotation(node: Optional[ast.AST]) -> Tuple[str, str, Optional[s
     raise ASTTranspileError(f"Unsupported type annotation expression: {type(node).__name__}")
 
 
+def parse_return_type_annotation(node: Optional[ast.AST]) -> Tuple[str, str, Optional[str]]:
+    """Alpha.68 Phase F: parse return annotations including fixed-shape nested tuple[...].
+
+    Supports scalars, list[T], dict[K, V] (for collection-return kernels), and fixed-shape
+    tuple[...] combinations of scalars, list[T], and dict[K, V].
+    """
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return parse_return_type_annotation(ast.parse(node.value, mode="eval").body)
+    if isinstance(node, ast.Subscript):
+        _sa = node.value.attr if (isinstance(node.value, ast.Attribute) and isinstance(node.value.value, ast.Name) and node.value.value.id == "typing") else None
+        _sn = node.value.id if isinstance(node.value, ast.Name) else _sa
+        if _sn in ("tuple", "Tuple") and isinstance(node.slice, ast.Tuple) and node.slice.elts:
+            sub_py: List[str] = []
+            sub_mj: List[str] = []
+            for elt in node.slice.elts:
+                ep, em, _ = parse_return_type_annotation(elt)
+                sub_py.append(ep)
+                sub_mj.append(em)
+            return f"tuple[{', '.join(sub_py)}]", f"Tuple[{', '.join(sub_mj)}]", None
+        if _sn in ("dict", "Dict") and isinstance(node.slice, ast.Tuple) and len(node.slice.elts) == 2:
+            kp, km, _ = parse_type_annotation(node.slice.elts[0])
+            vp, vm, _ = parse_type_annotation(node.slice.elts[1])
+            return f"dict[{kp}, {vp}]", f"Dict[{km}, {vm}]", None
+    return parse_type_annotation(node)
+
+
 def parse_local_dict_type(node: Optional[ast.AST]) -> Optional[Tuple[str, str, str]]:
     """Parse local-only typed dict annotation (`dict[int|str, int|float|bool|str]`)."""
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -495,10 +521,11 @@ _RO_PYDS_MAP = {
     ("dict", "int", "int"): ("dict[int,int]", "_RoDictII"),
     ("dict", "str", "int"): ("dict[str,int]", "_RoDictSI"),
     ("dict", "int", "float"): ("dict[int,float]", "_RoDictIF"),
+    ("dict", "str", "float"): ("dict[str,float]", "_RoDictSF"),
     ("set", "int", ""): ("set[int]", "_RoSetI"),
     ("set", "str", ""): ("set[str]", "_RoSetS"),
 }
-_RO_PYDS_MOJO_TYPES = frozenset({"_RoDictII", "_RoDictSI", "_RoDictIF", "_RoSetI", "_RoSetS"})
+_RO_PYDS_MOJO_TYPES = frozenset({"_RoDictII", "_RoDictSI", "_RoDictIF", "_RoDictSF", "_RoSetI", "_RoSetS"})
 
 
 def parse_ro_dict_set_param(node: Optional[ast.AST]) -> Optional[Tuple[str, str, Optional[str]]]:
@@ -537,6 +564,586 @@ def parse_ro_dict_set_param(node: Optional[ast.AST]) -> Optional[Tuple[str, str,
             return None
         spec = _RO_PYDS_MAP.get(("set", kp, ""))
         return (spec[0], spec[1], None) if spec is not None else None
+    return None
+
+
+
+def _try_emit_direct_pylist_reduction(
+    func_def: ast.FunctionDef,
+    args: List[Tuple[str, str, str, Optional[str]]],
+    safe_ptr_names: Set[str],
+    ret_mojo_type: str,
+) -> Optional[str]:
+    """Alpha.62 Phase C/E: Emit zero-alloc single-pass PyList_ITEMS fused reduction body for _fc_bx_*.
+
+    Eliminates the 2-pass unboxing + heap List[Int]/List[Float64] allocation when a single read-only
+    list[int]/list[float] argument feeds a pure single-pass reduction:
+      A) Float64 sum loop: `acc = <flt_const>; for x in xs: acc += <poly(x)>; return acc`
+         or `for i in range(len(xs)): acc += <poly(xs[i])>; return acc`
+      B) Int sum comp/gen: `return sum([<id|affine|sq> for x in xs [if x <cmp> scalar_int]])`
+      C) Int multi-red: `lo = min(xs); hi = max(xs); s = sum(xs); return <int expr of lo/hi/s>`
+    """
+    if len(safe_ptr_names) != 1:
+        return None
+    seq_name = next(iter(safe_ptr_names))
+    seq_idx = -1
+    seq_elem = ""
+    other_args: List[Tuple[int, str, str]] = []
+    for idx, (nm, pt, mt, et) in enumerate(args):
+        if nm == seq_name:
+            seq_idx = idx
+            seq_elem = et or ""
+        else:
+            if mt not in ("Int", "Float64"):
+                return None
+            other_args.append((idx, nm, mt))
+    if seq_idx < 0 or seq_elem not in ("int", "float"):
+        return None
+    body = func_def.body
+    # Strip optional docstring
+    if body and isinstance(body[0], ast.Expr) and isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str):
+        body = body[1:]
+    if not body:
+        return None
+
+    # --- Helper: inline exact PyLong small-1-limb unpack statement ---
+    def _pylong_unbox_stmt(p_var: str, out_var: str, ind: str) -> List[str]:
+        return [
+            f"{ind}if _raw_ob_type_addr({p_var}) != _fc_tp_int_tp:",
+            f'{ind}    raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")',
+            f"{ind}var _t_{out_var} = Pointer(to={p_var}).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]",
+            f"{ind}var {out_var}: Int",
+            f"{ind}if (_t_{out_var} == 1) | (((_t_{out_var} ^ 8) & ~2) == 0):",
+            f"{ind}    var _d_{out_var} = Int(Pointer(to={p_var}).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6]) & -Int(_t_{out_var} >> 3)",
+            f"{ind}    var _m_{out_var} = -Int((_t_{out_var} >> 1) & 1)",
+            f"{ind}    {out_var} = (_d_{out_var} ^ _m_{out_var}) - _m_{out_var}",
+            f"{ind}else:",
+            f"{ind}    {out_var} = _capi_unbox_int_val({p_var}, _t_{out_var})",
+        ]
+
+    # --- Case A: Float64 single-pass accumulation loop (c01 / c10 class) ---
+    if seq_elem == "float" and ret_mojo_type == "Float64" and len(body) == 3 and not other_args:
+        s0, s1, s2 = body
+        if (
+            isinstance(s0, ast.Assign) and len(s0.targets) == 1 and isinstance(s0.targets[0], ast.Name)
+            and isinstance(s0.value, ast.Constant) and type(s0.value.value) is float
+            and isinstance(s1, ast.For) and not s1.orelse and isinstance(s1.target, ast.Name) and len(s1.body) == 1
+            and isinstance(s2, ast.Return) and isinstance(s2.value, ast.Name) and s2.value.id == s0.targets[0].id
+        ):
+            acc_n = s0.targets[0].id
+            init_f = repr(float(s0.value.value))
+            lp_tgt = s1.target.id
+            aug = s1.body[0]
+            if isinstance(aug, ast.AugAssign) and isinstance(aug.target, ast.Name) and aug.target.id == acc_n and isinstance(aug.op, ast.Add):
+                is_direct = isinstance(s1.iter, ast.Name) and s1.iter.id == seq_name
+                is_rng = (
+                    isinstance(s1.iter, ast.Call) and isinstance(s1.iter.func, ast.Name) and s1.iter.func.id == "range"
+                    and not s1.iter.keywords and len(s1.iter.args) == 1
+                    and isinstance(s1.iter.args[0], ast.Call) and isinstance(s1.iter.args[0].func, ast.Name)
+                    and s1.iter.args[0].func.id == "len" and not s1.iter.args[0].keywords
+                    and len(s1.iter.args[0].args) == 1 and isinstance(s1.iter.args[0].args[0], ast.Name)
+                    and s1.iter.args[0].args[0].id == seq_name
+                )
+                if is_direct or is_rng:
+                    def _emit_fexpr(n: ast.expr, xv: str) -> Optional[str]:
+                        if isinstance(n, ast.Constant) and type(n.value) in (int, float) and type(n.value) is not bool:
+                            return repr(float(n.value))
+                        if is_direct and isinstance(n, ast.Name) and n.id == lp_tgt:
+                            return xv
+                        if (
+                            is_rng and isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name) and n.value.id == seq_name
+                            and isinstance(n.slice, ast.Name) and n.slice.id == lp_tgt
+                        ):
+                            return xv
+                        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.USub):
+                            sub = _emit_fexpr(n.operand, xv)
+                            return f"(-{sub})" if sub is not None else None
+                        if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Add, ast.Sub, ast.Mult)):
+                            l = _emit_fexpr(n.left, xv)
+                            r = _emit_fexpr(n.right, xv)
+                            if l is not None and r is not None:
+                                op = "+" if isinstance(n.op, ast.Add) else ("-" if isinstance(n.op, ast.Sub) else "*")
+                                return f"({l} {op} {r})"
+                        return None
+                    e0 = _emit_fexpr(aug.value, "_x0")
+                    e1 = _emit_fexpr(aug.value, "_x1")
+                    e2 = _emit_fexpr(aug.value, "_x2")
+                    e3 = _emit_fexpr(aug.value, "_x3")
+                    es = _emit_fexpr(aug.value, "_xs")
+                    if e0 is not None and e1 is not None and e2 is not None and e3 is not None and es is not None:
+                        return "\n".join([
+                            "    # hotloop:c22_pylist_direct_scan:float_sum",
+                            f"    var _dl_p = args_ptr[unsafe_offset={seq_idx}]",
+                            "    var _dl_n = _raw_list_size(_dl_p)",
+                            f"    var _dl_acc: Float64 = {init_f}",
+                            "    if _dl_n > 0:",
+                            "        var _dl_items = _raw_list_items(_dl_p)",
+                            "        var _dl_i: Int = 0",
+                            "        while _dl_i + 4 <= _dl_n:",
+                            "            var _p0 = _dl_items[unsafe_offset=_dl_i]",
+                            "            var _p1 = _dl_items[unsafe_offset=_dl_i + 1]",
+                            "            var _p2 = _dl_items[unsafe_offset=_dl_i + 2]",
+                            "            var _p3 = _dl_items[unsafe_offset=_dl_i + 3]",
+                            "            if ((_raw_ob_type_addr(_p0) ^ _fc_tp_float_tp) | (_raw_ob_type_addr(_p1) ^ _fc_tp_float_tp) | (_raw_ob_type_addr(_p2) ^ _fc_tp_float_tp) | (_raw_ob_type_addr(_p3) ^ _fc_tp_float_tp)) != 0:",
+                            '                raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")',
+                            "            var _x0 = Pointer(to=_p0).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]",
+                            "            var _x1 = Pointer(to=_p1).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]",
+                            "            var _x2 = Pointer(to=_p2).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]",
+                            "            var _x3 = Pointer(to=_p3).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]",
+                            f"            _dl_acc = _dl_acc + {e0}",
+                            f"            _dl_acc = _dl_acc + {e1}",
+                            f"            _dl_acc = _dl_acc + {e2}",
+                            f"            _dl_acc = _dl_acc + {e3}",
+                            "            _dl_i += 4",
+                            "        while _dl_i < _dl_n:",
+                            "            var _ps = _dl_items[unsafe_offset=_dl_i]",
+                            "            if _raw_ob_type_addr(_ps) != _fc_tp_float_tp:",
+                            '                raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")',
+                            "            var _xs = Pointer(to=_ps).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]",
+                            f"            _dl_acc = _dl_acc + {es}",
+                            "            _dl_i += 1",
+                            '    var _fp = external_call["PyFloat_FromDouble", PyObjectPtr](_dl_acc)',
+                            "    if not _fp:",
+                            '        external_call["PyErr_Clear", NoneType]()',
+                            '        raise Error("MemoryError")',
+                            "    return _fp",
+                        ])
+
+    # --- Case A2 (Alpha.66 Phase C/J8): Stateful single-pass list[float] recurrence loop ---
+    # Zero heap List[Float64] allocation & single pass over PyList_ITEMS (exact IEEE-754 left-to-right).
+    if seq_elem == "float" and ret_mojo_type == "Float64" and len(body) >= 4:
+        _a2_ok = all(mt == "Float64" for _, _, mt in other_args)
+        if _a2_ok:
+            _a2_idx = 0
+            _a2_n_var: Optional[str] = None
+            _a2_empty_ret: Optional[str] = None
+            _a2_inits: List[Tuple[str, ast.expr]] = []
+            _a2_loop: Optional[ast.For] = None
+            _a2_ret_var: Optional[str] = None
+            _a2_bad = False
+            # Optional `n = len(seq)` (Assign or AnnAssign)
+            _s0 = body[_a2_idx]
+            if (
+                isinstance(_s0, (ast.Assign, ast.AnnAssign))
+                and isinstance(_s0.value, ast.Call) and isinstance(_s0.value.func, ast.Name) and _s0.value.func.id == "len"
+                and not _s0.value.keywords and len(_s0.value.args) == 1
+                and isinstance(_s0.value.args[0], ast.Name) and _s0.value.args[0].id == seq_name
+            ):
+                _t0 = _s0.targets[0] if isinstance(_s0, ast.Assign) and len(_s0.targets) == 1 else (_s0.target if isinstance(_s0, ast.AnnAssign) else None)
+                if isinstance(_t0, ast.Name):
+                    _a2_n_var = _t0.id
+                    _a2_idx += 1
+            # Optional `if n == 0: return <flt_const>` (or `if len(seq) == 0:`)
+            if _a2_idx < len(body) and isinstance(body[_a2_idx], ast.If):
+                _if0 = body[_a2_idx]
+                if (
+                    not _if0.orelse and len(_if0.body) == 1 and isinstance(_if0.body[0], ast.Return)
+                    and isinstance(_if0.body[0].value, ast.Constant)
+                    and type(_if0.body[0].value.value) in (int, float) and type(_if0.body[0].value.value) is not bool
+                    and isinstance(_if0.test, ast.Compare) and len(_if0.test.ops) == 1 and isinstance(_if0.test.ops[0], ast.Eq)
+                    and len(_if0.test.comparators) == 1 and isinstance(_if0.test.comparators[0], ast.Constant)
+                    and type(_if0.test.comparators[0].value) is int and _if0.test.comparators[0].value == 0
+                    and (
+                        (_a2_n_var is not None and isinstance(_if0.test.left, ast.Name) and _if0.test.left.id == _a2_n_var)
+                        or (isinstance(_if0.test.left, ast.Call) and isinstance(_if0.test.left.func, ast.Name) and _if0.test.left.func.id == "len"
+                            and len(_if0.test.left.args) == 1 and isinstance(_if0.test.left.args[0], ast.Name) and _if0.test.left.args[0].id == seq_name)
+                    )
+                ):
+                    _a2_empty_ret = repr(float(_if0.body[0].value.value))
+                    _a2_idx += 1
+            # Collect pure float init assignments before the single for loop
+            while _a2_idx < len(body) and isinstance(body[_a2_idx], (ast.Assign, ast.AnnAssign)):
+                _sa = body[_a2_idx]
+                _ta = _sa.targets[0] if isinstance(_sa, ast.Assign) and len(_sa.targets) == 1 else (_sa.target if isinstance(_sa, ast.AnnAssign) else None)
+                if not isinstance(_ta, ast.Name) or _sa.value is None:
+                    _a2_bad = True
+                    break
+                _a2_inits.append((_ta.id, _sa.value))
+                _a2_idx += 1
+            if not _a2_bad and _a2_idx + 2 == len(body) and isinstance(body[_a2_idx], ast.For) and isinstance(body[_a2_idx + 1], ast.Return):
+                _lp = body[_a2_idx]
+                _rt = body[_a2_idx + 1]
+                if (
+                    not _lp.orelse and isinstance(_lp.target, ast.Name) and len(_lp.body) == 1
+                    and isinstance(_rt.value, ast.Name) and isinstance(_lp.iter, ast.Call)
+                    and isinstance(_lp.iter.func, ast.Name) and _lp.iter.func.id == "range"
+                    and not _lp.iter.keywords
+                ):
+                    _start_i = -1
+                    _rargs = _lp.iter.args
+                    _end_ok = False
+                    if len(_rargs) == 1:
+                        _start_i = 0
+                        _end_n = _rargs[0]
+                    elif len(_rargs) == 2 and isinstance(_rargs[0], ast.Constant) and type(_rargs[0].value) is int and _rargs[0].value in (0, 1):
+                        _start_i = int(_rargs[0].value)
+                        _end_n = _rargs[1]
+                    else:
+                        _end_n = None
+                    if _end_n is not None:
+                        _end_ok = (
+                            (_a2_n_var is not None and isinstance(_end_n, ast.Name) and _end_n.id == _a2_n_var)
+                            or (isinstance(_end_n, ast.Call) and isinstance(_end_n.func, ast.Name) and _end_n.func.id == "len"
+                                and not _end_n.keywords and len(_end_n.args) == 1
+                                and isinstance(_end_n.args[0], ast.Name) and _end_n.args[0].id == seq_name)
+                        )
+                    if _end_ok and _a2_inits:
+                        _st0 = _lp.body[0]
+                        _state_nm = _rt.value.id
+                        _rhs_step: Optional[ast.expr] = None
+                        if isinstance(_st0, ast.Assign) and len(_st0.targets) == 1 and isinstance(_st0.targets[0], ast.Name) and _st0.targets[0].id == _state_nm:
+                            _rhs_step = _st0.value
+                        elif isinstance(_st0, ast.AugAssign) and isinstance(_st0.target, ast.Name) and _st0.target.id == _state_nm and isinstance(_st0.op, (ast.Add, ast.Sub, ast.Mult)):
+                            _rhs_step = ast.BinOp(left=ast.Name(id=_state_nm, ctx=ast.Load()), op=_st0.op, right=_st0.value)
+                        if _rhs_step is not None:
+                            _float_arg_map = {nm: f"_fa_{i}" for i, nm, _ in other_args}
+                            _locals_map: Dict[str, str] = {}
+                            _need_x0 = False
+                            _a2_init_lines: List[str] = []
+                            def _em_a2(nd: ast.expr, allow_seq0: bool, allow_seqi: bool, ivar: str, xivar: str) -> Optional[str]:
+                                nonlocal _need_x0
+                                if isinstance(nd, ast.Constant) and type(nd.value) in (int, float) and type(nd.value) is not bool:
+                                    return repr(float(nd.value))
+                                if isinstance(nd, ast.Name):
+                                    if nd.id in _locals_map:
+                                        return _locals_map[nd.id]
+                                    if nd.id in _float_arg_map:
+                                        return _float_arg_map[nd.id]
+                                    return None
+                                if isinstance(nd, ast.Subscript) and isinstance(nd.value, ast.Name) and nd.value.id == seq_name:
+                                    if allow_seq0 and isinstance(nd.slice, ast.Constant) and type(nd.slice.value) is int and nd.slice.value == 0:
+                                        _need_x0 = True
+                                        return "_dl_x0"
+                                    if allow_seqi and isinstance(nd.slice, ast.Name) and nd.slice.id == ivar:
+                                        return xivar
+                                    return None
+                                if isinstance(nd, ast.UnaryOp) and isinstance(nd.op, ast.USub):
+                                    sub = _em_a2(nd.operand, allow_seq0, allow_seqi, ivar, xivar)
+                                    return f"(-{sub})" if sub is not None else None
+                                if isinstance(nd, ast.BinOp) and isinstance(nd.op, (ast.Add, ast.Sub, ast.Mult)):
+                                    l = _em_a2(nd.left, allow_seq0, allow_seqi, ivar, xivar)
+                                    r = _em_a2(nd.right, allow_seq0, allow_seqi, ivar, xivar)
+                                    if l is not None and r is not None:
+                                        op = "+" if isinstance(nd.op, ast.Add) else ("-" if isinstance(nd.op, ast.Sub) else "*")
+                                        return f"({l} {op} {r})"
+                                return None
+                            _init_ok = True
+                            for _lv, _le in _a2_inits:
+                                _ec = _em_a2(_le, True, False, _lp.target.id, "_dl_xi")
+                                if _ec is None:
+                                    _init_ok = False
+                                    break
+                                _mv = f"_lv_{_lv}"
+                                _a2_init_lines.append(f"    var {_mv}: Float64 = {_ec}")
+                                _locals_map[_lv] = _mv
+                            if _init_ok and _state_nm in _locals_map and (not _need_x0 or _a2_empty_ret is not None):
+                                _step_c = _em_a2(_rhs_step, False, True, _lp.target.id, "_dl_xi")
+                                if _step_c is not None:
+                                    _arg_checks = [
+                                        f"    var _fa_{i}: Float64 = _capi_check_float_ptr(args_ptr[unsafe_offset={i}], _fc_tp_float_tp)"
+                                        for i, _, _ in other_args
+                                    ]
+                                    _empty_block = (
+                                        [f"    if _dl_n == 0:", f'        var _fpe = external_call["PyFloat_FromDouble", PyObjectPtr]({_a2_empty_ret})', "        if not _fpe:", '            external_call["PyErr_Clear", NoneType]()', '            raise Error("MemoryError")', "        return _fpe"]
+                                        if _a2_empty_ret is not None
+                                        else []
+                                    )
+                                    _x0_lines = (
+                                        [
+                                            "    var _dl_p0 = _dl_items[unsafe_offset=0]",
+                                            "    if _raw_ob_type_addr(_dl_p0) != _fc_tp_float_tp:",
+                                            '        raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")',
+                                            "    var _dl_x0 = Pointer(to=_dl_p0).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]",
+                                        ]
+                                        if _need_x0
+                                        else []
+                                    )
+                                    _out_a2 = [
+                                        "    # hotloop:a66_f64_direct_scan:stateful_recurrence",
+                                        *_arg_checks,
+                                        f"    var _dl_p = args_ptr[unsafe_offset={seq_idx}]",
+                                        "    var _dl_n = _raw_list_size(_dl_p)",
+                                        *_empty_block,
+                                        "    var _dl_items = _raw_list_items(_dl_p)",
+                                        *_x0_lines,
+                                        *_a2_init_lines,
+                                        f"    var _dl_i: Int = {_start_i}",
+                                        "    while _dl_i < _dl_n:",
+                                        "        var _pi = _dl_items[unsafe_offset=_dl_i]",
+                                        "        if _raw_ob_type_addr(_pi) != _fc_tp_float_tp:",
+                                        '            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")',
+                                        "        var _dl_xi = Pointer(to=_pi).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]",
+                                        f"        {_locals_map[_state_nm]} = {_step_c}",
+                                        "        _dl_i += 1",
+                                        f'    var _fp_a2 = external_call["PyFloat_FromDouble", PyObjectPtr]({_locals_map[_state_nm]})',
+                                        "    if not _fp_a2:",
+                                        '        external_call["PyErr_Clear", NoneType]()',
+                                        '        raise Error("MemoryError")',
+                                        "    return _fp_a2",
+                                    ]
+                                    return "\n".join(_out_a2)
+
+    # --- Case B: Int sum([<id|affine|sq> for x in xs [if x <op> scalar_int]]) or single-use `tmp=[...]; return sum(tmp)` ---
+    _fcbx_comp: Optional[ast.expr] = None
+    if seq_elem == "int" and ret_mojo_type == "Int":
+        if len(body) == 1 and isinstance(body[0], ast.Return):
+            _rv_b = body[0].value
+            if (
+                isinstance(_rv_b, ast.Call) and isinstance(_rv_b.func, ast.Name) and _rv_b.func.id == "sum"
+                and not _rv_b.keywords and len(_rv_b.args) == 1
+                and isinstance(_rv_b.args[0], (ast.ListComp, ast.GeneratorExp))
+            ):
+                _fcbx_comp = _rv_b.args[0]
+        elif (
+            len(body) == 2
+            and isinstance(body[0], ast.Assign) and len(body[0].targets) == 1 and isinstance(body[0].targets[0], ast.Name)
+            and isinstance(body[0].value, ast.ListComp)
+            and isinstance(body[1], ast.Return) and isinstance(body[1].value, ast.Call)
+            and isinstance(body[1].value.func, ast.Name) and body[1].value.func.id == "sum"
+            and not body[1].value.keywords and len(body[1].value.args) == 1
+            and isinstance(body[1].value.args[0], ast.Name)
+            and body[1].value.args[0].id == body[0].targets[0].id
+        ):
+            _fcbx_comp = body[0].value
+    if _fcbx_comp is not None:
+        if True:
+            comp = _fcbx_comp
+            if len(comp.generators) == 1 and len(comp.generators[0].ifs) <= 1:
+                g0 = comp.generators[0]
+                if (
+                    isinstance(g0.target, ast.Name) and isinstance(g0.iter, ast.Name) and g0.iter.id == seq_name
+                    and not getattr(g0, "is_async", 0)
+                ):
+                    wcls = _opt_analysis.analyze_int_sum_wrap_bound(g0.target.id, comp.elt)
+                    if wcls is not None:
+                        w_form, w_a, w_b = wcls
+                        other_int = {nm: (idx, mt) for idx, nm, mt in other_args}
+                        pred_ok = len(g0.ifs) == 0
+                        pred_sym = ""
+                        pred_rhs = ""
+                        pred_arg_unbox: List[str] = []
+                        if len(g0.ifs) == 1:
+                            if0 = g0.ifs[0]
+                            if isinstance(if0, ast.Compare) and len(if0.ops) == 1 and len(if0.comparators) == 1:
+                                op0 = if0.ops[0]
+                                if isinstance(op0, (ast.Gt, ast.GtE, ast.Lt, ast.LtE, ast.Eq, ast.NotEq)):
+                                    l0, r0 = if0.left, if0.comparators[0]
+                                    lt = isinstance(l0, ast.Name) and l0.id == g0.target.id
+                                    rt = isinstance(r0, ast.Name) and r0.id == g0.target.id
+                                    oth = r0 if lt else (l0 if rt else None)
+                                    if oth is not None and lt != rt:
+                                        op_m = {ast.Gt: ">", ast.GtE: ">=", ast.Lt: "<", ast.LtE: "<=", ast.Eq: "==", ast.NotEq: "!="}
+                                        op_f = {ast.Gt: "<", ast.GtE: "<=", ast.Lt: ">", ast.LtE: ">=", ast.Eq: "==", ast.NotEq: "!="}
+                                        pred_sym = op_m[type(op0)] if lt else op_f[type(op0)]
+                                        if isinstance(oth, ast.Constant) and type(oth.value) is int and abs(oth.value) <= 9223372036854775807:
+                                            pred_rhs = str(int(oth.value))
+                                            pred_ok = True
+                                        elif isinstance(oth, ast.Name) and oth.id in other_int and other_int[oth.id][1] == "Int":
+                                            oidx = other_int[oth.id][0]
+                                            pred_arg_unbox = _pylong_unbox_stmt(f"args_ptr[unsafe_offset={oidx}]", "_dl_thr", "    ")
+                                            pred_rhs = "_dl_thr"
+                                            pred_ok = True
+                        if pred_ok and (len(other_args) == 0 or (len(other_args) == 1 and pred_arg_unbox)):
+                            tf = "_wx" if w_form == "id" else ("Int(UInt64(_wx) * UInt64(_wx))" if w_form == "sq" else f"(Int(UInt64(_wx) * UInt64(Int({w_a}))) + {w_b})")
+                            _simd_term = (
+                                "(_wv * _wv).cast[DType.uint64]()"
+                                if w_form == "sq"
+                                else (
+                                    "_wv.cast[DType.uint64]()"
+                                    if w_form == "id"
+                                    else f"((_wv.cast[DType.uint64]() * SIMD[DType.uint64, 4](UInt64(Int({w_a})))) + SIMD[DType.uint64, 4](UInt64(Int({w_b}))))"
+                                )
+                            )
+                            _simd_op_map = {">": "gt", ">=": "ge", "<": "lt", "<=": "le", "==": "eq", "!=": "ne"}
+                            if pred_sym:
+                                _simd_acc_line = (
+                                    f"                _dl_av = _dl_av + ({_simd_term} & _wv.{_simd_op_map[pred_sym]}(_dl_tv_rhs).select(SIMD[DType.uint64, 4](0xFFFFFFFFFFFFFFFF), SIMD[DType.uint64, 4](0)))"
+                                )
+                            else:
+                                _simd_acc_line = f"                _dl_av = _dl_av + {_simd_term}"
+                            def _b_acc_line(wv: str) -> str:
+                                if w_form == "sq":
+                                    _uw = f"(UInt64({wv}) * UInt64({wv}))"
+                                    return f"({_uw} & (UInt64(0) - UInt64(Int({wv} {pred_sym} {pred_rhs}))))" if pred_sym else _uw
+                                t_w = wv if w_form == "id" else f"(Int(UInt64({wv}) * UInt64(Int({w_a}))) + {w_b})"
+                                if pred_sym:
+                                    return f"(UInt64({t_w}) & (UInt64(0) - UInt64(Int({wv} {pred_sym} {pred_rhs}))))"
+                                return f"UInt64({t_w})"
+                            lines_b = [
+                                f"    # hotloop:c22_pylist_direct_scan:int_sum_{w_form}",
+                                "    # hotloop:c47_layout_num_kernel:pylist_branchless_u4",
+                                "    # hotloop:a68_c09_ilp4:tag_le11_4acc",
+                                "    # hotloop:a70_c09_zero_safe_tag11",
+                                "    # hotloop:a70_c09_simd4_i64",
+                                *pred_arg_unbox,
+                                f"    var _dl_p = args_ptr[unsafe_offset={seq_idx}]",
+                                "    var _dl_n = _raw_list_size(_dl_p)",
+                                "    var _dl_acc: UInt64 = UInt64(0)",
+                                "    if _dl_n > 0:",
+                                "        var _dl_items = _raw_list_items(_dl_p)",
+                                "        var _dl_abs_or: UInt64 = UInt64(0)",
+                                "        var _dl_av = SIMD[DType.uint64, 4](0)",
+                                "        var _dl_ov = SIMD[DType.uint64, 4](0)",
+                                *( [f"        var _dl_tv_rhs = SIMD[DType.int64, 4](Int64({pred_rhs}))"] if pred_sym else [] ),
+                                "        var _dl_i: Int = 0",
+                                "        while _dl_i + 4 <= _dl_n:",
+                                "            var _p0 = _dl_items[unsafe_offset=_dl_i]",
+                                "            var _p1 = _dl_items[unsafe_offset=_dl_i + 1]",
+                                "            var _p2 = _dl_items[unsafe_offset=_dl_i + 2]",
+                                "            var _p3 = _dl_items[unsafe_offset=_dl_i + 3]",
+                                "            if ((_raw_ob_type_addr(_p0) ^ _fc_tp_int_tp) | (_raw_ob_type_addr(_p1) ^ _fc_tp_int_tp) | (_raw_ob_type_addr(_p2) ^ _fc_tp_int_tp) | (_raw_ob_type_addr(_p3) ^ _fc_tp_int_tp)) != 0:",
+                                '                raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")',
+                                "            var _t0 = Pointer(to=_p0).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]",
+                                "            var _t1 = Pointer(to=_p1).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]",
+                                "            var _t2 = Pointer(to=_p2).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]",
+                                "            var _t3 = Pointer(to=_p3).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]",
+                                "            if UInt64(_t0 | _t1 | _t2 | _t3) <= UInt64(11):",
+                                "                var _d0 = Int64(Pointer(to=_p0).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])",
+                                "                var _d1 = Int64(Pointer(to=_p1).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])",
+                                "                var _d2 = Int64(Pointer(to=_p2).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])",
+                                "                var _d3 = Int64(Pointer(to=_p3).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])",
+                                "                var _tv = SIMD[DType.int64, 4](Int64(_t0), Int64(_t1), Int64(_t2), Int64(_t3))",
+                                "                var _dv = SIMD[DType.int64, 4](_d0, _d1, _d2, _d3)",
+                                "                _dl_ov = _dl_ov | _dv.cast[DType.uint64]()",
+                                "                var _mv = -((_tv >> 1) & 1)",
+                                "                var _wv = (_dv ^ _mv) - _mv",
+                                _simd_acc_line,
+                                "                _dl_i += 4",
+                                "                continue",
+                                "            break",
+                                "        _dl_acc = _dl_av.reduce_add()",
+                                "        _dl_abs_or = _dl_ov.reduce_or()",
+                                "        while _dl_i < _dl_n:",
+                                "            var _pi = _dl_items[unsafe_offset=_dl_i]",
+                                "            if _raw_ob_type_addr(_pi) != _fc_tp_int_tp:",
+                                '                raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")',
+                                "            var _ti = Pointer(to=_pi).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]",
+                                "            var _wx: Int",
+                                "            if ((_ti - 8) & ~2) == 0:",
+                                "                var _di = Int(Pointer(to=_pi).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])",
+                                "                _dl_abs_or = _dl_abs_or | UInt64(_di)",
+                                "                var _mi = -Int((_ti >> 1) & 1)",
+                                "                _wx = (_di ^ _mi) - _mi",
+                                "            elif _ti == 1:",
+                                "                _wx = 0",
+                                "            else:",
+                                "                _wx = _capi_unbox_int_val(_pi, _ti)",
+                                "                var _sx = _wx >> 63",
+                                "                _dl_abs_or = _dl_abs_or | (UInt64(_wx ^ _sx) - UInt64(_sx))",
+                                f"            _dl_acc = _dl_acc + {_b_acc_line('_wx')}",
+                                "            _dl_i += 1",
+                                "        var _dl_per: Int = 4398046511104 if _dl_n <= 1048576 else (4611686018427387904 // _dl_n)",
+                            ]
+                            if w_form == "sq":
+                                lines_b.extend([
+                                    "        var _dl_lim: Int = 65536 if _dl_n <= 1048576 else 0",
+                                    "        var _dl_ovf: Bool = _dl_abs_or > UInt64(_dl_lim)",
+                                    "        if _dl_ovf and _dl_abs_or <= UInt64(3037000499):",
+                                    "            var _dl_ma: Int = Int(_dl_abs_or)",
+                                    "            if (_dl_ma * _dl_ma) <= (4611686018427387904 // _dl_n):",
+                                    "                _dl_ovf = False",
+                                ])
+                            elif w_form == "id":
+                                lines_b.append("        var _dl_ovf: Bool = _dl_abs_or > UInt64(_dl_per)")
+                            else:
+                                aa, ab = abs(w_a), abs(w_b)
+                                lines_b.extend([
+                                    f"        var _dl_ovf: Bool = (_dl_per <= {ab})",
+                                    "        if not _dl_ovf:",
+                                    f"            var _dl_lim: Int = (_dl_per - {ab}) // {aa}",
+                                    "            if _dl_abs_or > UInt64(_dl_lim):",
+                                    "                _dl_ovf = True",
+                                ])
+                            lines_b.extend([
+                                "        if _dl_ovf:",
+                                '            raise Error("HOTLOOP_INTEGER_OVERFLOW: native sum bound exceeded")',
+                                "    var _dl_res: Int = Int(_dl_acc)",
+                                '    var _lp = external_call["PyLong_FromLong", PyObjectPtr](_dl_res)',
+                                "    if not _lp:",
+                                '        external_call["PyErr_Clear", NoneType]()',
+                                '        raise Error("MemoryError")',
+                                "    return _lp",
+                            ])
+                            return "\n".join(lines_b)
+
+    # --- Case C: Int g1 multi-reduction (min/max/sum on list[int], c07 class) ---
+    if seq_elem == "int" and ret_mojo_type == "Int" and not other_args and len(body) >= 3 and isinstance(body[-1], ast.Return) and body[-1].value is not None:
+        reds: List[Tuple[str, str]] = []
+        ok_mrf = True
+        for st in body[:-1]:
+            if (
+                isinstance(st, ast.Assign) and len(st.targets) == 1 and isinstance(st.targets[0], ast.Name)
+                and isinstance(st.value, ast.Call) and isinstance(st.value.func, ast.Name)
+                and st.value.func.id in ("min", "max", "sum") and not st.value.keywords and len(st.value.args) == 1
+                and isinstance(st.value.args[0], ast.Name) and st.value.args[0].id == seq_name
+            ):
+                reds.append((st.targets[0].id, st.value.func.id))
+            else:
+                ok_mrf = False
+                break
+        if ok_mrf and len(reds) >= 2:
+            rmap = {nm: op for nm, op in reds}
+            if len(rmap) == len(reds):
+                def _emit_iexpr(n: ast.expr) -> Optional[str]:
+                    if isinstance(n, ast.Constant) and type(n.value) is int and abs(n.value) <= 9223372036854775807:
+                        return str(int(n.value))
+                    if isinstance(n, ast.Name) and n.id in rmap:
+                        return f"_mr_{rmap[n.id]}"
+                    if isinstance(n, ast.BinOp) and isinstance(n.op, (ast.Add, ast.Sub, ast.Mult)):
+                        l = _emit_iexpr(n.left)
+                        r = _emit_iexpr(n.right)
+                        if l is not None and r is not None:
+                            fn = "_checked_add" if isinstance(n.op, ast.Add) else ("_checked_sub" if isinstance(n.op, ast.Sub) else "_checked_mul")
+                            return f"{fn}({l}, {r})"
+                    return None
+                ret_e = _emit_iexpr(body[-1].value)
+                if ret_e is not None:
+                    has_mm = any(op in ("min", "max") for _, op in reds)
+                    lines_c = [
+                        "    # hotloop:c22_pylist_direct_scan:int_multi_red",
+                        f"    var _dl_p = args_ptr[unsafe_offset={seq_idx}]",
+                        "    var _dl_n = _raw_list_size(_dl_p)",
+                        "    var _mr_min: Int = 0",
+                        "    var _mr_max: Int = 0",
+                        "    var _mr_sum: Int = 0",
+                    ]
+                    if has_mm:
+                        first_mm = next(op for _, op in reds if op in ("min", "max"))
+                        lines_c.extend([
+                            "    if _dl_n == 0:",
+                            f'        raise Error("HOTLOOP_VALUE_ERROR: {first_mm}() iterable argument is empty")',
+                        ])
+                    lines_c.extend([
+                        "    if _dl_n > 0:",
+                        "        var _dl_items = _raw_list_items(_dl_p)",
+                        "        var _p0 = _dl_items[unsafe_offset=0]",
+                        *_pylong_unbox_stmt("_p0", "_x0", "        "),
+                        "        _mr_min = _x0",
+                        "        _mr_max = _x0",
+                        "        var _dl_acc: UInt64 = UInt64(_x0)",
+                        "        for _dl_i in range(1, _dl_n):",
+                        "            var _pi = _dl_items[unsafe_offset=_dl_i]",
+                        *_pylong_unbox_stmt("_pi", "_wx", "            "),
+                        "            if _wx < _mr_min: _mr_min = _wx",
+                        "            if _wx > _mr_max: _mr_max = _wx",
+                        "            _dl_acc = _dl_acc + UInt64(_wx)",
+                    ])
+                    if any(op == "sum" for _, op in reds):
+                        lines_c.extend([
+                            "        var _dl_bnd: Int = 4398046511104 if _dl_n <= 1048576 else (4611686018427387904 // _dl_n)",
+                            "        if _mr_min < -_dl_bnd or _mr_max > _dl_bnd:",
+                            '            raise Error("HOTLOOP_INTEGER_OVERFLOW: native sum bound exceeded")',
+                            "        _mr_sum = Int(_dl_acc)",
+                        ])
+                    lines_c.extend([
+                        f"    var _dl_res: Int = {ret_e}",
+                        '    var _lp = external_call["PyLong_FromLong", PyObjectPtr](_dl_res)',
+                        "    if not _lp:",
+                        '        external_call["PyErr_Clear", NoneType]()',
+                        '        raise Error("MemoryError")',
+                        "    return _lp",
+                    ])
+                    return "\n".join(lines_c)
     return None
 
 
@@ -580,8 +1187,24 @@ def _validate_ro_pyds_usage(func_def: ast.FunctionDef, ro_pyds: Dict[str, str]) 
             gpar = pmap.get(id(par))
             if isinstance(gpar, ast.Call) and gpar.func is par and not gpar.keywords and len(gpar.args) == 2:
                 continue
+        if is_dict and isinstance(par, ast.For) and par.iter is nd and isinstance(par.target, ast.Name) and not par.orelse:
+            continue
+        if is_dict and isinstance(par, ast.Attribute) and par.value is nd and par.attr in ("keys", "values", "items"):
+            cpar = pmap.get(id(par))
+            if isinstance(cpar, ast.Call) and cpar.func is par and not cpar.keywords and not cpar.args:
+                fpar = pmap.get(id(cpar))
+                if isinstance(fpar, ast.For) and fpar.iter is cpar and not fpar.orelse:
+                    if par.attr in ("keys", "values") and isinstance(fpar.target, ast.Name):
+                        continue
+                    if (
+                        par.attr == "items"
+                        and isinstance(fpar.target, ast.Tuple)
+                        and len(fpar.target.elts) == 2
+                        and all(isinstance(e, ast.Name) for e in fpar.target.elts)
+                    ):
+                        continue
         raise ASTTranspileError(
-            f"Read-only dict/set parameter '{nm}' only supports lookup (d[k], d.get(k, default)), membership (in / not in), and len()"
+            f"Read-only dict/set parameter '{nm}' only supports lookup (d[k], d.get(k, default)), membership (in / not in), len(), and for-iteration (keys/values/items)"
         )
 
 
@@ -662,6 +1285,23 @@ def _capi_set_err_out(e: Error, err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin
 @no_inline
 def _raise_span_err(msg: StringLiteral) raises -> Tuple[Int, Int]:
     raise Error(msg)
+
+
+@always_inline
+def _hl_alloc_fits(count: Int, elem_bytes: Int, cap_bytes: Int = 268435456) -> Bool:
+    if count < 0 or elem_bytes <= 0 or cap_bytes < 0:
+        return False
+    if count == 0:
+        return True
+    return count <= (cap_bytes // elem_bytes)
+
+@always_inline
+def _hl_try_alloc_i128(count: Int) -> Optional[UnsafePointer[Int128, MutAnyOrigin]]:
+    return external_call["calloc", Optional[UnsafePointer[Int128, MutAnyOrigin]]](count, 16)
+
+@always_inline
+def _hl_free_i128(ptr: UnsafePointer[Int128, MutAnyOrigin]):
+    external_call["free", NoneType](ptr)
 
 @always_inline
 def _checked_add(a: Int, b: Int) raises -> Int:
@@ -1614,6 +2254,83 @@ def _py_ord(s: String) raises -> Int:
 @always_inline
 def _py_ord(cp: Codepoint) -> Int:
     return Int(cp)
+
+@always_inline
+def _hl_utf8_cnt_nonascii(s: StringSlice) -> Int:
+    var p = s.unsafe_ptr()
+    var n = s.byte_length()
+    var c: Int = 0
+    var i: Int = 0
+    while i + 32 <= n:
+        var v = p.unsafe_load[width=32](i)
+        c += Int(v.ge(UInt8(0xC0)).cast[DType.uint8]().reduce_add())
+        i += 32
+    while i + 8 <= n:
+        var v = p.unsafe_load[width=8](i)
+        c += Int(v.ge(UInt8(0xC0)).cast[DType.uint8]().reduce_add())
+        i += 8
+    while i < n:
+        if p[unsafe_offset=i] >= UInt8(0xC0):
+            c += 1
+        i += 1
+    return c
+
+@always_inline
+def _hl_utf8_cnt_ascii(s: StringSlice) -> Int:
+    var p = s.unsafe_ptr()
+    var n = s.byte_length()
+    var c: Int = 0
+    var i: Int = 0
+    while i + 32 <= n:
+        var v = p.unsafe_load[width=32](i)
+        c += Int(v.lt(UInt8(0x80)).cast[DType.uint8]().reduce_add())
+        i += 32
+    while i + 8 <= n:
+        var v = p.unsafe_load[width=8](i)
+        c += Int(v.lt(UInt8(0x80)).cast[DType.uint8]().reduce_add())
+        i += 8
+    while i < n:
+        if p[unsafe_offset=i] < UInt8(0x80):
+            c += 1
+        i += 1
+    return c
+
+def _hl_utf8_cnt_pred(s: StringSlice, op_code: Int, k: Int) -> Int:
+    var p = s.unsafe_ptr()
+    var n = s.byte_length()
+    var c: Int = 0
+    var i: Int = 0
+    while i < n:
+        var b0 = Int(p[unsafe_offset=i])
+        var cp: Int
+        if b0 < 0x80:
+            cp = b0
+            i += 1
+        elif b0 < 0xE0:
+            cp = ((b0 & 0x1F) << 6) | (Int(p[unsafe_offset=i + 1]) & 0x3F)
+            i += 2
+        elif b0 < 0xF0:
+            cp = ((b0 & 0x0F) << 12) | ((Int(p[unsafe_offset=i + 1]) & 0x3F) << 6) | (Int(p[unsafe_offset=i + 2]) & 0x3F)
+            i += 3
+        else:
+            cp = ((b0 & 0x07) << 18) | ((Int(p[unsafe_offset=i + 1]) & 0x3F) << 12) | ((Int(p[unsafe_offset=i + 2]) & 0x3F) << 6) | (Int(p[unsafe_offset=i + 3]) & 0x3F)
+            i += 4
+        var hit: Bool
+        if op_code == 0:
+            hit = cp > k
+        elif op_code == 1:
+            hit = cp >= k
+        elif op_code == 2:
+            hit = cp < k
+        elif op_code == 3:
+            hit = cp <= k
+        elif op_code == 4:
+            hit = cp == k
+        else:
+            hit = cp != k
+        if hit:
+            c += 1
+    return c
 
 # Fixed C signatures: double op(double), double atan2(double, double).
 # No borrowed storage, Python callback or GIL release crosses these calls.
@@ -6475,8 +7192,9 @@ def _py_str_mul(s: StringSlice, n: Int) raises -> String:
     var blen = s.byte_length()
     if n <= 0 or blen == 0:
         return String()
-    if n > 1073741824 // max(1, blen):
-        raise Error("HOTLOOP_VALUE_ERROR: repeated string too large")
+    # hotloop:f62_alloc_guard:str_repeat
+    if n > 268435456 // max(1, blen):
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: repeated string exceeds safe native cap")
     var total = blen * n
     var buf = _ByteBuf(total)
     for _ in range(n):
@@ -6897,6 +7615,102 @@ def _py_fhist_count_strview(hs: Dict[String, Int], use_hs: Bool, xs: _PyListStrV
     return _py_list_count_strview(xs, v)
 
 @always_inline
+def _hl_snap_set_from_ptr_int(xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, stride: Int, mut out_map: _IntSnapSet) -> Bool:
+    if n <= 0 or n > 4194304:
+        return False
+    var _mn_k = xs[unsafe_offset=0]
+    var _mx_k = _mn_k
+    for _i_d in range(1, n):
+        var _kv_d = xs[unsafe_offset=_i_d * stride]
+        if _kv_d < _mn_k: _mn_k = _kv_d
+        if _kv_d > _mx_k: _mx_k = _kv_d
+    var _sp128 = Int128(_mx_k) - Int128(_mn_k) + Int128(1)
+    if _sp128 > Int128(0) and _sp128 <= Int128(65536) and _sp128 <= Int128(n * 8):
+        var _sp = Int(_sp128)
+        var pr_opt = external_call["calloc", Optional[UnsafePointer[UInt8, MutAnyOrigin]]](_sp, 1)
+        if pr_opt:
+            var pr_p = pr_opt.unsafe_value()
+            for _i_d in range(n):
+                pr_p[unsafe_offset=xs[unsafe_offset=_i_d * stride] - _mn_k] = UInt8(1)
+            if out_map.keys_addr != 0:
+                external_call["free", NoneType](UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=out_map.keys_addr))
+            if out_map.pres_addr != 0:
+                external_call["free", NoneType](UnsafePointer[UInt8, MutAnyOrigin](unsafe_from_address=out_map.pres_addr))
+            out_map.keys_addr = 0
+            out_map.pres_addr = Int(pr_p)
+            out_map.is_dense = True
+            out_map.min_k = _mn_k
+            out_map.span = _sp
+            out_map.has_zero = False
+            return True
+    var nslots = _hl_next_pow2(n * 2)
+    var mask = nslots - 1
+    var tk_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](nslots, 8)
+    if not tk_opt:
+        return False
+    var tk_p = tk_opt.unsafe_value()
+    var has_z = False
+    var max_probes = n * 8 + 16
+    var probes = 0
+    for i in range(n):
+        var k = xs[unsafe_offset=i * stride]
+        if k == 0:
+            has_z = True
+            continue
+        var idx = _hl_int_hash_slot(k, mask)
+        while tk_p[unsafe_offset=idx] != 0:
+            if tk_p[unsafe_offset=idx] == k:
+                break
+            probes += 1
+            if probes > max_probes:
+                external_call["free", NoneType](tk_p)
+                return False
+            idx = (idx + 1) & mask
+        tk_p[unsafe_offset=idx] = k
+    if out_map.keys_addr != 0:
+        external_call["free", NoneType](UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=out_map.keys_addr))
+    if out_map.pres_addr != 0:
+        external_call["free", NoneType](UnsafePointer[UInt8, MutAnyOrigin](unsafe_from_address=out_map.pres_addr))
+    out_map.keys_addr = Int(tk_p)
+    out_map.pres_addr = 0
+    out_map.mask = mask
+    out_map.has_zero = has_z
+    out_map.is_dense = False
+    return True
+
+def _hl_snap_set_from_list_int(xs: List[Int], mut out_map: _IntSnapSet) -> Bool:
+    var n = len(xs)
+    if n <= 0:
+        return False
+    return _hl_snap_set_from_ptr_int(xs.unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin](), n, 1, out_map)
+
+@always_inline
+def _py_snap_contains_int(hs: _IntSnapSet, use_hs: Bool, xs: List[Int], v: Int) -> Bool:
+    if use_hs:
+        return hs.contains(v)
+    return _py_list_contains_int(xs, v)
+
+@always_inline
+def _py_snap_contains_ptr_int(hs: _IntSnapSet, use_hs: Bool, xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, v: Int) -> Bool:
+    if use_hs:
+        return hs.contains(v)
+    return _py_ptr_contains_int(xs, n, v)
+
+@always_inline
+def _py_snap_contains_sptr_int(hs: _IntSnapSet, use_hs: Bool, xs: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, stride: Int, v: Int) -> Bool:
+    if use_hs:
+        return hs.contains(v)
+    return _py_sptr_contains_int(xs, n, stride, v)
+
+def _pyds_batch_sum_get_ii(d: _RoDictII, keys: UnsafePointer[Int, ImmUntrackedOrigin], n: Int, stride: Int, dflt: Int) raises -> Int:
+    var fn_a = _pyds_slot(d._tbl, 21)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, UnsafePointer[Int, ImmUntrackedOrigin], Int, Int, Int, UnsafePointer[Int, MutAnyOrigin]) thin abi("C") -> Int]()[]
+    var out_v: Int = 0
+    var rc = f(d._obj, keys, n, stride, dflt, Pointer(to=out_v).unsafe_origin_cast[MutAnyOrigin]())
+    if rc == 1:
+        return out_v
+    raise Error("HOTLOOP_PYTHON_SEMANTICS: ro dict batch lookup fallback")
+
 def _py_hset_contains_int(hs: Dict[Int, UInt8], use_hs: Bool, xs: List[Int], v: Int) -> Bool:
     if use_hs:
         return v in hs
@@ -6962,6 +7776,13 @@ struct _RoDictIF(ImplicitlyCopyable, Copyable, Movable):
         self._obj = obj
         self._tbl = tbl
 
+struct _RoDictSF(ImplicitlyCopyable, Copyable, Movable):
+    var _obj: PyObjectPtr
+    var _tbl: Int
+    def __init__(out self, obj: PyObjectPtr, tbl: Int):
+        self._obj = obj
+        self._tbl = tbl
+
 struct _RoSetI(ImplicitlyCopyable, Copyable, Movable):
     var _obj: PyObjectPtr
     var _tbl: Int
@@ -7002,6 +7823,12 @@ def _capi_check_ro_dict_ptr_if(p: PyObjectPtr, tbl: Int) raises -> _RoDictIF:
     if _raw_ob_type_addr(p) != _pyds_slot(tbl, 9):
         raise Error("HOTLOOP_PYTHON_SEMANTICS: native dict entry requires an exact dict")
     return _RoDictIF(p, tbl)
+
+@always_inline
+def _capi_check_ro_dict_ptr_sf(p: PyObjectPtr, tbl: Int) raises -> _RoDictSF:
+    if _raw_ob_type_addr(p) != _pyds_slot(tbl, 9):
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: native dict entry requires an exact dict")
+    return _RoDictSF(p, tbl)
 
 @always_inline
 def _capi_check_ro_set_ptr_i(p: PyObjectPtr, tbl: Int) raises -> _RoSetI:
@@ -7090,6 +7917,50 @@ def _pyds_dict_get_if_def(d: _RoDictIF, k: Int, def_v: Float64) raises -> Float6
     raise Error("HOTLOOP_PYTHON_SEMANTICS: dict value requires Python fallback")
 
 @always_inline
+def _pyds_dict_get_sf(d: _RoDictSF, k: String) raises -> Float64:
+    var out_v: Float64 = 0.0
+    var fn_a = _pyds_slot(d._tbl, 13)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, UnsafePointer[UInt8, ImmUntrackedOrigin], Int, Pointer[Float64, MutAnyOrigin]) thin abi("C") -> Int]()[]
+    var kp = k.as_bytes().unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var rc = f(d._obj, kp, k.byte_length(), Pointer(to=out_v).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]())
+    if rc == 1:
+        return out_v
+    if rc == 0:
+        raise Error("HOTLOOP_KEY_ERROR_STR: " + k)
+    raise Error("HOTLOOP_PYTHON_SEMANTICS: dict value requires Python fallback")
+
+@always_inline
+def _pyds_dict_get_sf_def(d: _RoDictSF, k: String, def_v: Float64) raises -> Float64:
+    var out_v: Float64 = 0.0
+    var fn_a = _pyds_slot(d._tbl, 13)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, UnsafePointer[UInt8, ImmUntrackedOrigin], Int, Pointer[Float64, MutAnyOrigin]) thin abi("C") -> Int]()[]
+    var kp = k.as_bytes().unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var rc = f(d._obj, kp, k.byte_length(), Pointer(to=out_v).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]())
+    if rc == 1:
+        return out_v
+    if rc == 0:
+        return def_v
+    raise Error("HOTLOOP_PYTHON_SEMANTICS: dict value requires Python fallback")
+
+@always_inline
+def _pyds_dict_contains_sf(d: _RoDictSF, k: String) raises -> Bool:
+    var fn_a = _pyds_slot(d._tbl, 4)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, UnsafePointer[UInt8, ImmUntrackedOrigin], Int) thin abi("C") -> Int]()[]
+    var kp = k.as_bytes().unsafe_ptr().unsafe_origin_cast[ImmUntrackedOrigin]()
+    var rc = f(d._obj, kp, k.byte_length())
+    if rc == 1:
+        return True
+    if rc == 0:
+        return False
+    raise Error("HOTLOOP_PYTHON_SEMANTICS: dict membership requires Python fallback")
+
+@always_inline
+def _pyds_dict_len_sf(d: _RoDictSF) -> Int:
+    var fn_a = _pyds_slot(d._tbl, 7)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr) thin abi("C") -> Int]()[]
+    return f(d._obj)
+
+@always_inline
 def _pyds_dict_contains_i(d: _RoDictII, k: Int) raises -> Bool:
     var fn_a = _pyds_slot(d._tbl, 3)
     var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, Int) thin abi("C") -> Int]()[]
@@ -7155,6 +8026,30 @@ def _pyds_dict_len_if(d: _RoDictIF) -> Int:
     return f(d._obj)
 
 @always_inline
+def _pyds_dict_next_ii(d: _RoDictII, mut pos: Int, mut out_k: Int, mut out_v: Int) -> Int:
+    var fn_a = _pyds_slot(d._tbl, 17)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, Pointer[Int, MutAnyOrigin], Pointer[Int, MutAnyOrigin], Pointer[Int, MutAnyOrigin]) thin abi("C") -> Int]()[]
+    return f(d._obj, Pointer(to=pos).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](), Pointer(to=out_k).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](), Pointer(to=out_v).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]())
+
+@always_inline
+def _pyds_dict_next_if(d: _RoDictIF, mut pos: Int, mut out_k: Int, mut out_v: Float64) -> Int:
+    var fn_a = _pyds_slot(d._tbl, 18)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, Pointer[Int, MutAnyOrigin], Pointer[Int, MutAnyOrigin], Pointer[Float64, MutAnyOrigin]) thin abi("C") -> Int]()[]
+    return f(d._obj, Pointer(to=pos).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](), Pointer(to=out_k).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](), Pointer(to=out_v).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]())
+
+@always_inline
+def _pyds_dict_next_si(d: _RoDictSI, mut pos: Int, mut out_kp: UnsafePointer[UInt8, ImmUntrackedOrigin], mut out_kl: Int, mut out_v: Int) -> Int:
+    var fn_a = _pyds_slot(d._tbl, 19)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, Pointer[Int, MutAnyOrigin], Pointer[UnsafePointer[UInt8, ImmUntrackedOrigin], MutAnyOrigin], Pointer[Int, MutAnyOrigin], Pointer[Int, MutAnyOrigin]) thin abi("C") -> Int]()[]
+    return f(d._obj, Pointer(to=pos).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](), Pointer(to=out_kp).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](), Pointer(to=out_kl).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](), Pointer(to=out_v).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]())
+
+@always_inline
+def _pyds_dict_next_sf(d: _RoDictSF, mut pos: Int, mut out_kp: UnsafePointer[UInt8, ImmUntrackedOrigin], mut out_kl: Int, mut out_v: Float64) -> Int:
+    var fn_a = _pyds_slot(d._tbl, 20)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, Pointer[Int, MutAnyOrigin], Pointer[UnsafePointer[UInt8, ImmUntrackedOrigin], MutAnyOrigin], Pointer[Int, MutAnyOrigin], Pointer[Float64, MutAnyOrigin]) thin abi("C") -> Int]()[]
+    return f(d._obj, Pointer(to=pos).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](), Pointer(to=out_kp).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](), Pointer(to=out_kl).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin](), Pointer(to=out_v).unsafe_mut_cast[True]().unsafe_origin_cast[MutAnyOrigin]())
+
+@always_inline
 def _pyds_set_len_i(s: _RoSetI) -> Int:
     var fn_a = _pyds_slot(s._tbl, 8)
     var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr) thin abi("C") -> Int]()[]
@@ -7166,35 +8061,397 @@ def _pyds_set_len_s(s: _RoSetS) -> Int:
     var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr) thin abi("C") -> Int]()[]
     return f(s._obj)
 
-def _pyds_snap_dict_ii(d: _RoDictII, mut out_map: Dict[Int, Int], cap: Int) -> Bool:
+@always_inline
+def _hl_int_hash_slot(k: Int, mask: Int) -> Int:
+    var h = UInt64(k) * UInt64(0x9E3779B97F4A7C15)
+    h ^= h >> 30
+    return Int(h) & mask
+
+struct _IntSnapMap(Movable):
+    var keys_addr: Int
+    var vals_addr: Int
+    var mask: Int
+    var has_zero: Bool
+    var zero_val: Int
+    var is_dense: Bool
+    var min_k: Int
+    var span: Int
+    var pres_addr: Int
+
+    def __init__(out self):
+        self.keys_addr = 0
+        self.vals_addr = 0
+        self.mask = 0
+        self.has_zero = False
+        self.zero_val = 0
+        self.is_dense = False
+        self.min_k = 0
+        self.span = 0
+        self.pres_addr = 0
+
+    def __deinit__(deinit self):
+        if self.keys_addr != 0:
+            external_call["free", NoneType](UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=self.keys_addr))
+        if self.vals_addr != 0:
+            external_call["free", NoneType](UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=self.vals_addr))
+        if self.pres_addr != 0:
+            external_call["free", NoneType](UnsafePointer[UInt8, MutAnyOrigin](unsafe_from_address=self.pres_addr))
+
+    @always_inline
+    def find_or_def(self, k: Int, def_v: Int) -> Int:
+        if self.is_dense:
+            var off = k - self.min_k
+            if UInt64(off) < UInt64(self.span):
+                if UnsafePointer[UInt8, MutAnyOrigin](unsafe_from_address=self.pres_addr)[unsafe_offset=off] != 0:
+                    return UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=self.vals_addr)[unsafe_offset=off]
+            return def_v
+        if k == 0:
+            return self.zero_val if self.has_zero else def_v
+        var m = self.mask
+        var kp = UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=self.keys_addr)
+        var vp = UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=self.vals_addr)
+        var idx = _hl_int_hash_slot(k, m)
+        while True:
+            var ek = kp[unsafe_offset=idx]
+            if ek == k:
+                return vp[unsafe_offset=idx]
+            if ek == 0:
+                return def_v
+            idx = (idx + 1) & m
+
+    @always_inline
+    def find_idx(self, k: Int) -> Int:
+        if self.is_dense:
+            var off = k - self.min_k
+            if UInt64(off) < UInt64(self.span):
+                if UnsafePointer[UInt8, MutAnyOrigin](unsafe_from_address=self.pres_addr)[unsafe_offset=off] != 0:
+                    return off
+            return -1
+        var m = self.mask
+        var kp = UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=self.keys_addr)
+        var idx = _hl_int_hash_slot(k, m)
+        while True:
+            var ek = kp[unsafe_offset=idx]
+            if ek == k:
+                return idx
+            if ek == 0:
+                return -1
+            idx = (idx + 1) & m
+
+struct _IntSnapFMap(Movable):
+    var keys_addr: Int
+    var vals_addr: Int
+    var mask: Int
+    var has_zero: Bool
+    var zero_val: Float64
+
+    def __init__(out self):
+        self.keys_addr = 0
+        self.vals_addr = 0
+        self.mask = 0
+        self.has_zero = False
+        self.zero_val = 0.0
+
+    def __deinit__(deinit self):
+        if self.keys_addr != 0:
+            external_call["free", NoneType](UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=self.keys_addr))
+        if self.vals_addr != 0:
+            external_call["free", NoneType](UnsafePointer[Float64, MutAnyOrigin](unsafe_from_address=self.vals_addr))
+
+    @always_inline
+    def find_or_def(self, k: Int, def_v: Float64) -> Float64:
+        if k == 0:
+            return self.zero_val if self.has_zero else def_v
+        var m = self.mask
+        var kp = UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=self.keys_addr)
+        var vp = UnsafePointer[Float64, MutAnyOrigin](unsafe_from_address=self.vals_addr)
+        var idx = _hl_int_hash_slot(k, m)
+        while True:
+            var ek = kp[unsafe_offset=idx]
+            if ek == k:
+                return vp[unsafe_offset=idx]
+            if ek == 0:
+                return def_v
+            idx = (idx + 1) & m
+
+    @always_inline
+    def find_idx(self, k: Int) -> Int:
+        var m = self.mask
+        var kp = UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=self.keys_addr)
+        var idx = _hl_int_hash_slot(k, m)
+        while True:
+            var ek = kp[unsafe_offset=idx]
+            if ek == k:
+                return idx
+            if ek == 0:
+                return -1
+            idx = (idx + 1) & m
+
+struct _IntSnapSet(Movable):
+    var keys_addr: Int
+    var mask: Int
+    var has_zero: Bool
+    var is_dense: Bool
+    var min_k: Int
+    var span: Int
+    var pres_addr: Int
+
+    def __init__(out self):
+        self.keys_addr = 0
+        self.mask = 0
+        self.has_zero = False
+        self.is_dense = False
+        self.min_k = 0
+        self.span = 0
+        self.pres_addr = 0
+
+    def __deinit__(deinit self):
+        if self.keys_addr != 0:
+            external_call["free", NoneType](UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=self.keys_addr))
+        if self.pres_addr != 0:
+            external_call["free", NoneType](UnsafePointer[UInt8, MutAnyOrigin](unsafe_from_address=self.pres_addr))
+
+    @always_inline
+    def contains(self, k: Int) -> Bool:
+        if self.is_dense:
+            var off = k - self.min_k
+            if UInt64(off) < UInt64(self.span):
+                return UnsafePointer[UInt8, MutAnyOrigin](unsafe_from_address=self.pres_addr)[unsafe_offset=off] != 0
+            return False
+        if k == 0:
+            return self.has_zero
+        var m = self.mask
+        var kp = UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=self.keys_addr)
+        var idx = _hl_int_hash_slot(k, m)
+        while True:
+            var ek = kp[unsafe_offset=idx]
+            if ek == k:
+                return True
+            if ek == 0:
+                return False
+            idx = (idx + 1) & m
+
+struct _HlPairRing(Movable):
+    var addr: Int
+    var cap: Int
+
+    def __init__(out self):
+        self.addr = 0
+        self.cap = 0
+
+    def __deinit__(deinit self):
+        if self.addr != 0:
+            external_call["free", NoneType](UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=self.addr))
+
+struct _HlIntWorkspace(Movable):
+    # hotloop:f66_workspace_reuse:int_scratch
+    var addr: Int
+    var cap: Int
+
+    def __init__(out self):
+        self.addr = 0
+        self.cap = 0
+
+    def __deinit__(deinit self):
+        if self.addr != 0:
+            external_call["free", NoneType](UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=self.addr))
+
+    def ensure_cap(mut self, need: Int) raises -> UnsafePointer[Int, MutAnyOrigin]:
+        if need <= 0:
+            return UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=self.addr)
+        if need > 33554432:
+            raise Error("HOTLOOP_MEMORY_LIMIT: workspace cap 256 MiB exceeded")
+        if self.addr != 0 and self.cap >= need:
+            return UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=self.addr)
+        if self.addr != 0:
+            external_call["free", NoneType](UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=self.addr))
+            self.addr = 0
+            self.cap = 0
+        var opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](need, 8)
+        if not opt:
+            raise Error("MemoryError")
+        var p = opt.unsafe_value()
+        self.addr = Int(p)
+        self.cap = need
+        return p
+
+def _pyds_snap_dict_ii(d: _RoDictII, mut out_map: _IntSnapMap, cap: Int) -> Bool:
     var n = _pyds_dict_len_ii(d)
-    if n < 0 or n > cap:
+    if n <= 0 or n > cap:
         return False
-    var ks = List[Int](length=n, fill=0)
-    var vs = List[Int](length=n, fill=0)
+    var ks_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](n, 8)
+    if not ks_opt:
+        return False
+    var ks_p = ks_opt.unsafe_value()
+    var vs_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](n, 8)
+    if not vs_opt:
+        external_call["free", NoneType](ks_p)
+        return False
+    var vs_p = vs_opt.unsafe_value()
     var fn_a = _pyds_slot(d._tbl, 11)
     var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, UnsafePointer[Int, MutAnyOrigin], UnsafePointer[Int, MutAnyOrigin], Int) thin abi("C") -> Int]()[]
-    var cnt = f(d._obj, ks.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](), vs.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](), n)
+    var cnt = f(d._obj, ks_p, vs_p, n)
     if cnt != n:
+        external_call["free", NoneType](ks_p)
+        external_call["free", NoneType](vs_p)
         return False
-    out_map = Dict[Int, Int](capacity=n)
+    var _mn_k = ks_p[unsafe_offset=0]
+    var _mx_k = _mn_k
+    for _i_d in range(1, cnt):
+        var _kv_d = ks_p[unsafe_offset=_i_d]
+        if _kv_d < _mn_k: _mn_k = _kv_d
+        if _kv_d > _mx_k: _mx_k = _kv_d
+    var _sp128 = Int128(_mx_k) - Int128(_mn_k) + Int128(1)
+    if _sp128 > Int128(0) and _sp128 <= Int128(65536) and _sp128 <= Int128(cnt * 8):
+        var _sp = Int(_sp128)
+        var pr_opt = external_call["calloc", Optional[UnsafePointer[UInt8, MutAnyOrigin]]](_sp, 1)
+        var dv_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](_sp, 8)
+        if pr_opt and dv_opt:
+            var pr_p = pr_opt.unsafe_value()
+            var dv_p = dv_opt.unsafe_value()
+            for _i_d in range(cnt):
+                var _off_d = ks_p[unsafe_offset=_i_d] - _mn_k
+                pr_p[unsafe_offset=_off_d] = UInt8(1)
+                dv_p[unsafe_offset=_off_d] = vs_p[unsafe_offset=_i_d]
+            external_call["free", NoneType](ks_p)
+            external_call["free", NoneType](vs_p)
+            if out_map.keys_addr != 0:
+                external_call["free", NoneType](UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=out_map.keys_addr))
+            if out_map.vals_addr != 0:
+                external_call["free", NoneType](UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=out_map.vals_addr))
+            if out_map.pres_addr != 0:
+                external_call["free", NoneType](UnsafePointer[UInt8, MutAnyOrigin](unsafe_from_address=out_map.pres_addr))
+            out_map.keys_addr = 0
+            out_map.vals_addr = Int(dv_p)
+            out_map.pres_addr = Int(pr_p)
+            out_map.is_dense = True
+            out_map.min_k = _mn_k
+            out_map.span = _sp
+            out_map.has_zero = False
+            return True
+        if pr_opt: external_call["free", NoneType](pr_opt.unsafe_value())
+        if dv_opt: external_call["free", NoneType](dv_opt.unsafe_value())
+    var nslots = _hl_next_pow2(n * 2)
+    var mask = nslots - 1
+    var tk_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](nslots, 8)
+    if not tk_opt:
+        external_call["free", NoneType](ks_p)
+        external_call["free", NoneType](vs_p)
+        return False
+    var tk_p = tk_opt.unsafe_value()
+    var tv_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](nslots, 8)
+    if not tv_opt:
+        external_call["free", NoneType](tk_p)
+        external_call["free", NoneType](ks_p)
+        external_call["free", NoneType](vs_p)
+        return False
+    var tv_p = tv_opt.unsafe_value()
+    var has_z = False
+    var z_val = 0
+    var max_probes = n * 8 + 16
+    var probes = 0
     for i in range(cnt):
-        out_map[ks[i]] = vs[i]
+        var k = ks_p[unsafe_offset=i]
+        var v = vs_p[unsafe_offset=i]
+        if k == 0:
+            has_z = True
+            z_val = v
+            continue
+        var idx = _hl_int_hash_slot(k, mask)
+        while tk_p[unsafe_offset=idx] != 0:
+            probes += 1
+            if probes > max_probes:
+                external_call["free", NoneType](tk_p)
+                external_call["free", NoneType](tv_p)
+                external_call["free", NoneType](ks_p)
+                external_call["free", NoneType](vs_p)
+                return False
+            idx = (idx + 1) & mask
+        tk_p[unsafe_offset=idx] = k
+        tv_p[unsafe_offset=idx] = v
+    external_call["free", NoneType](ks_p)
+    external_call["free", NoneType](vs_p)
+    if out_map.keys_addr != 0:
+        external_call["free", NoneType](UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=out_map.keys_addr))
+    if out_map.vals_addr != 0:
+        external_call["free", NoneType](UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=out_map.vals_addr))
+    out_map.keys_addr = Int(tk_p)
+    out_map.vals_addr = Int(tv_p)
+    out_map.mask = mask
+    out_map.has_zero = has_z
+    out_map.zero_val = z_val
     return True
 
-def _pyds_snap_set_i(s: _RoSetI, mut out_map: Dict[Int, UInt8], cap: Int) -> Bool:
+def _pyds_snap_set_i(s: _RoSetI, mut out_map: _IntSnapSet, cap: Int) -> Bool:
     var n = _pyds_set_len_i(s)
-    if n < 0 or n > cap:
+    if n <= 0 or n > cap:
         return False
-    var ks = List[Int](length=n, fill=0)
+    var ks_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](n, 8)
+    if not ks_opt:
+        return False
+    var ks_p = ks_opt.unsafe_value()
     var fn_a = _pyds_slot(s._tbl, 12)
     var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, UnsafePointer[Int, MutAnyOrigin], Int) thin abi("C") -> Int]()[]
-    var cnt = f(s._obj, ks.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](), n)
+    var cnt = f(s._obj, ks_p, n)
     if cnt != n:
+        external_call["free", NoneType](ks_p)
         return False
-    out_map = Dict[Int, UInt8](capacity=n)
+    var _mn_k = ks_p[unsafe_offset=0]
+    var _mx_k = _mn_k
+    for _i_d in range(1, cnt):
+        var _kv_d = ks_p[unsafe_offset=_i_d]
+        if _kv_d < _mn_k: _mn_k = _kv_d
+        if _kv_d > _mx_k: _mx_k = _kv_d
+    var _sp128 = Int128(_mx_k) - Int128(_mn_k) + Int128(1)
+    if _sp128 > Int128(0) and _sp128 <= Int128(65536) and _sp128 <= Int128(cnt * 8):
+        var _sp = Int(_sp128)
+        var pr_opt = external_call["calloc", Optional[UnsafePointer[UInt8, MutAnyOrigin]]](_sp, 1)
+        if pr_opt:
+            var pr_p = pr_opt.unsafe_value()
+            for _i_d in range(cnt):
+                pr_p[unsafe_offset=ks_p[unsafe_offset=_i_d] - _mn_k] = UInt8(1)
+            external_call["free", NoneType](ks_p)
+            if out_map.keys_addr != 0:
+                external_call["free", NoneType](UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=out_map.keys_addr))
+            if out_map.pres_addr != 0:
+                external_call["free", NoneType](UnsafePointer[UInt8, MutAnyOrigin](unsafe_from_address=out_map.pres_addr))
+            out_map.keys_addr = 0
+            out_map.pres_addr = Int(pr_p)
+            out_map.is_dense = True
+            out_map.min_k = _mn_k
+            out_map.span = _sp
+            out_map.has_zero = False
+            return True
+    var nslots = _hl_next_pow2(n * 2)
+    var mask = nslots - 1
+    var tk_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](nslots, 8)
+    if not tk_opt:
+        external_call["free", NoneType](ks_p)
+        return False
+    var tk_p = tk_opt.unsafe_value()
+    var has_z = False
+    var max_probes = n * 8 + 16
+    var probes = 0
     for i in range(cnt):
-        out_map[ks[i]] = UInt8(1)
+        var k = ks_p[unsafe_offset=i]
+        if k == 0:
+            has_z = True
+            continue
+        var idx = _hl_int_hash_slot(k, mask)
+        while tk_p[unsafe_offset=idx] != 0:
+            probes += 1
+            if probes > max_probes:
+                external_call["free", NoneType](tk_p)
+                external_call["free", NoneType](ks_p)
+                return False
+            idx = (idx + 1) & mask
+        tk_p[unsafe_offset=idx] = k
+    external_call["free", NoneType](ks_p)
+    if out_map.keys_addr != 0:
+        external_call["free", NoneType](UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=out_map.keys_addr))
+    out_map.keys_addr = Int(tk_p)
+    out_map.mask = mask
+    out_map.has_zero = has_z
     return True
 
 @always_inline
@@ -7202,7 +8459,7 @@ def _pyds_snap_get_ii(
     d: _RoDictII,
     mut done: Bool,
     mut ok: Bool,
-    mut smap: Dict[Int, Int],
+    mut smap: _IntSnapMap,
     trip: Int,
     k: Int,
 ) raises -> Int:
@@ -7212,10 +8469,14 @@ def _pyds_snap_get_ii(
         if n >= 16 and n <= 65536 and trip >= 2 * n:
             ok = _pyds_snap_dict_ii(d, smap, n)
     if ok:
-        try:
-            return smap[k]
-        except:
+        if (not smap.is_dense) and k == 0:
+            if smap.has_zero:
+                return smap.zero_val
             raise Error("HOTLOOP_KEY_ERROR_INT: " + String(k))
+        var idx = smap.find_idx(k)
+        if idx >= 0:
+            return UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=smap.vals_addr)[unsafe_offset=idx]
+        raise Error("HOTLOOP_KEY_ERROR_INT: " + String(k))
     return _pyds_dict_get_ii(d, k)
 
 @always_inline
@@ -7223,7 +8484,7 @@ def _pyds_snap_get_ii_def(
     d: _RoDictII,
     mut done: Bool,
     mut ok: Bool,
-    mut smap: Dict[Int, Int],
+    mut smap: _IntSnapMap,
     trip: Int,
     k: Int,
     def_v: Int,
@@ -7234,10 +8495,7 @@ def _pyds_snap_get_ii_def(
         if n >= 16 and n <= 65536 and trip >= 2 * n:
             ok = _pyds_snap_dict_ii(d, smap, n)
     if ok:
-        try:
-            return smap[k]
-        except:
-            return def_v
+        return smap.find_or_def(k, def_v)
     return _pyds_dict_get_ii_def(d, k, def_v)
 
 @always_inline
@@ -7245,7 +8503,7 @@ def _pyds_snap_dict_contains_i(
     d: _RoDictII,
     mut done: Bool,
     mut ok: Bool,
-    mut smap: Dict[Int, Int],
+    mut smap: _IntSnapMap,
     trip: Int,
     k: Int,
 ) raises -> Bool:
@@ -7255,15 +8513,466 @@ def _pyds_snap_dict_contains_i(
         if n >= 16 and n <= 65536 and trip >= 2 * n:
             ok = _pyds_snap_dict_ii(d, smap, n)
     if ok:
-        return k in smap
+        return smap.has_zero if ((not smap.is_dense) and k == 0) else (smap.find_idx(k) >= 0)
     return _pyds_dict_contains_i(d, k)
+
+def _pyds_snap_dict_if(d: _RoDictIF, mut out_map: _IntSnapFMap, cap: Int) -> Bool:
+    var n = _pyds_dict_len_if(d)
+    if n <= 0 or n > cap:
+        return False
+    var ks_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](n, 8)
+    if not ks_opt:
+        return False
+    var ks_p = ks_opt.unsafe_value()
+    var vs_opt = external_call["calloc", Optional[UnsafePointer[Float64, MutAnyOrigin]]](n, 8)
+    if not vs_opt:
+        external_call["free", NoneType](ks_p)
+        return False
+    var vs_p = vs_opt.unsafe_value()
+    var fn_a = _pyds_slot(d._tbl, 14)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, UnsafePointer[Int, MutAnyOrigin], UnsafePointer[Float64, MutAnyOrigin], Int) thin abi("C") -> Int]()[]
+    var cnt = f(d._obj, ks_p, vs_p, n)
+    if cnt != n:
+        external_call["free", NoneType](ks_p)
+        external_call["free", NoneType](vs_p)
+        return False
+    var nslots = _hl_next_pow2(n * 2)
+    var mask = nslots - 1
+    var tk_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](nslots, 8)
+    if not tk_opt:
+        external_call["free", NoneType](ks_p)
+        external_call["free", NoneType](vs_p)
+        return False
+    var tk_p = tk_opt.unsafe_value()
+    var tv_opt = external_call["calloc", Optional[UnsafePointer[Float64, MutAnyOrigin]]](nslots, 8)
+    if not tv_opt:
+        external_call["free", NoneType](tk_p)
+        external_call["free", NoneType](ks_p)
+        external_call["free", NoneType](vs_p)
+        return False
+    var tv_p = tv_opt.unsafe_value()
+    var has_z = False
+    var z_val: Float64 = 0.0
+    var max_probes = n * 8 + 16
+    var probes = 0
+    for i in range(cnt):
+        var k = ks_p[unsafe_offset=i]
+        var v = vs_p[unsafe_offset=i]
+        if k == 0:
+            has_z = True
+            z_val = v
+            continue
+        var idx = _hl_int_hash_slot(k, mask)
+        while tk_p[unsafe_offset=idx] != 0:
+            probes += 1
+            if probes > max_probes:
+                external_call["free", NoneType](tk_p)
+                external_call["free", NoneType](tv_p)
+                external_call["free", NoneType](ks_p)
+                external_call["free", NoneType](vs_p)
+                return False
+            idx = (idx + 1) & mask
+        tk_p[unsafe_offset=idx] = k
+        tv_p[unsafe_offset=idx] = v
+    external_call["free", NoneType](ks_p)
+    external_call["free", NoneType](vs_p)
+    if out_map.keys_addr != 0:
+        external_call["free", NoneType](UnsafePointer[Int, MutAnyOrigin](unsafe_from_address=out_map.keys_addr))
+    if out_map.vals_addr != 0:
+        external_call["free", NoneType](UnsafePointer[Float64, MutAnyOrigin](unsafe_from_address=out_map.vals_addr))
+    out_map.keys_addr = Int(tk_p)
+    out_map.vals_addr = Int(tv_p)
+    out_map.mask = mask
+    out_map.has_zero = has_z
+    out_map.zero_val = z_val
+    return True
+
+@always_inline
+def _pyds_snap_get_if(
+    d: _RoDictIF,
+    mut done: Bool,
+    mut ok: Bool,
+    mut smap: _IntSnapFMap,
+    trip: Int,
+    k: Int,
+) raises -> Float64:
+    if not done:
+        done = True
+        var n = _pyds_dict_len_if(d)
+        if n >= 16 and n <= 65536 and trip >= 2 * n:
+            ok = _pyds_snap_dict_if(d, smap, n)
+    if ok:
+        if k == 0:
+            if smap.has_zero:
+                return smap.zero_val
+            raise Error("HOTLOOP_KEY_ERROR_INT: " + String(k))
+        var idx = smap.find_idx(k)
+        if idx >= 0:
+            return UnsafePointer[Float64, MutAnyOrigin](unsafe_from_address=smap.vals_addr)[unsafe_offset=idx]
+        raise Error("HOTLOOP_KEY_ERROR_INT: " + String(k))
+    return _pyds_dict_get_if(d, k)
+
+@always_inline
+def _pyds_snap_get_if_def(
+    d: _RoDictIF,
+    mut done: Bool,
+    mut ok: Bool,
+    mut smap: _IntSnapFMap,
+    trip: Int,
+    k: Int,
+    def_v: Float64,
+) raises -> Float64:
+    if not done:
+        done = True
+        var n = _pyds_dict_len_if(d)
+        if n >= 16 and n <= 65536 and trip >= 2 * n:
+            ok = _pyds_snap_dict_if(d, smap, n)
+    if ok:
+        return smap.find_or_def(k, def_v)
+    return _pyds_dict_get_if_def(d, k, def_v)
+
+@always_inline
+def _pyds_snap_dict_contains_if(
+    d: _RoDictIF,
+    mut done: Bool,
+    mut ok: Bool,
+    mut smap: _IntSnapFMap,
+    trip: Int,
+    k: Int,
+) raises -> Bool:
+    if not done:
+        done = True
+        var n = _pyds_dict_len_if(d)
+        if n >= 16 and n <= 65536 and trip >= 2 * n:
+            ok = _pyds_snap_dict_if(d, smap, n)
+    if ok:
+        return smap.has_zero if k == 0 else (smap.find_idx(k) >= 0)
+    return _pyds_dict_contains_if(d, k)
+
+@always_inline
+def _hl_str_hash_salted(kp: UnsafePointer[UInt8, _], kl: Int, seed: UInt64) -> UInt64:
+    var h: UInt64 = seed ^ UInt64(kl)
+    var i: Int = 0
+    while i + 8 <= kl:
+        var w = kp.unsafe_load[width=8](i).cast[DType.uint64]()
+        var v: UInt64 = w[0] | (w[1] << 8) | (w[2] << 16) | (w[3] << 24) | (w[4] << 32) | (w[5] << 40) | (w[6] << 48) | (w[7] << 56)
+        h = (h ^ v) * UInt64(0x9E3779B97F4A7C15)
+        h ^= h >> 29
+        i += 8
+    while i < kl:
+        h = (h ^ UInt64(kp[unsafe_offset=i])) * UInt64(0x100000001B3)
+        i += 1
+    h ^= h >> 30
+    h *= UInt64(0xBF58476D1CE4E5B9)
+    h ^= h >> 27
+    return h
+
+@always_inline
+def _hl_bytes_eq(a: UnsafePointer[UInt8, _], b: UnsafePointer[UInt8, _], n: Int) -> Bool:
+    var i: Int = 0
+    while i + 8 <= n:
+        var va = a.unsafe_load[width=8](i)
+        var vb = b.unsafe_load[width=8](i)
+        if not va.eq(vb).reduce_and():
+            return False
+        i += 8
+    while i < n:
+        if a[unsafe_offset=i] != b[unsafe_offset=i]:
+            return False
+        i += 1
+    return True
+
+@always_inline
+def _hl_next_pow2(x: Int) -> Int:
+    var p: Int = 8
+    while p < x:
+        p <<= 1
+    return p
+
+struct _StrSnapF(Movable):
+    var buf: List[UInt8]
+    var offs: List[Int]
+    var lens: List[Int]
+    var vals: List[Float64]
+    var slots: List[Int]
+    var mask: Int
+    var seed: UInt64
+
+    def __init__(out self):
+        self.buf = List[UInt8]()
+        self.offs = List[Int]()
+        self.lens = List[Int]()
+        self.vals = List[Float64]()
+        self.slots = List[Int]()
+        self.mask = 0
+        self.seed = UInt64(0xCBF29CE484222325)
+
+    @always_inline
+    def find_ptr(self, kp: UnsafePointer[UInt8, _], kl: Int) -> Int:
+        var m = self.mask
+        var idx = Int(_hl_str_hash_salted(kp, kl, self.seed)) & m
+        var sp = self.slots.unsafe_ptr()
+        var op = self.offs.unsafe_ptr()
+        var lp = self.lens.unsafe_ptr()
+        var bp = self.buf.unsafe_ptr()
+        while True:
+            var e = sp[unsafe_offset=idx]
+            if e < 0:
+                return -1
+            if lp[unsafe_offset=e] == kl and _hl_bytes_eq(bp.unsafe_offset(op[unsafe_offset=e]), kp, kl):
+                return e
+            idx = (idx + 1) & m
+
+struct _StrSnapI(Movable):
+    var buf: List[UInt8]
+    var offs: List[Int]
+    var lens: List[Int]
+    var vals: List[Int]
+    var slots: List[Int]
+    var mask: Int
+    var seed: UInt64
+
+    def __init__(out self):
+        self.buf = List[UInt8]()
+        self.offs = List[Int]()
+        self.lens = List[Int]()
+        self.vals = List[Int]()
+        self.slots = List[Int]()
+        self.mask = 0
+        self.seed = UInt64(0xCBF29CE484222325)
+
+    @always_inline
+    def find_ptr(self, kp: UnsafePointer[UInt8, _], kl: Int) -> Int:
+        var m = self.mask
+        var idx = Int(_hl_str_hash_salted(kp, kl, self.seed)) & m
+        var sp = self.slots.unsafe_ptr()
+        var op = self.offs.unsafe_ptr()
+        var lp = self.lens.unsafe_ptr()
+        var bp = self.buf.unsafe_ptr()
+        while True:
+            var e = sp[unsafe_offset=idx]
+            if e < 0:
+                return -1
+            if lp[unsafe_offset=e] == kl and _hl_bytes_eq(bp.unsafe_offset(op[unsafe_offset=e]), kp, kl):
+                return e
+            idx = (idx + 1) & m
+
+def _pyds_snap_dict_sf(d: _RoDictSF, mut out_map: _StrSnapF, cap: Int) -> Bool:
+    var n = _pyds_dict_len_sf(d)
+    if n <= 0 or n > cap:
+        return False
+    var fn_a = _pyds_slot(d._tbl, 15)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, UnsafePointer[UInt8, MutAnyOrigin], Int, UnsafePointer[Int, MutAnyOrigin], UnsafePointer[Int, MutAnyOrigin], UnsafePointer[Float64, MutAnyOrigin], Int) thin abi("C") -> Int]()[]
+    var f_sz = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, Int, Int, Int, Int, Int, Int) thin abi("C") -> Int]()[]
+    var max_bytes = 4194304
+    var total_b = f_sz(d._obj, 0, max_bytes, 0, 0, 0, n)
+    if total_b < 0:
+        return False
+    var buf = List[UInt8](length=max(total_b, 1), fill=UInt8(0))
+    var offs = List[Int](length=n, fill=0)
+    var lens = List[Int](length=n, fill=0)
+    var vs = List[Float64](length=n, fill=0.0)
+    var cnt = f(
+        d._obj,
+        buf.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+        total_b,
+        offs.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+        lens.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+        vs.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+        n,
+    )
+    if cnt != n:
+        return False
+    var nslots = _hl_next_pow2(n * 2)
+    var mask = nslots - 1
+    var slots = List[Int](length=nslots, fill=-1)
+    var seed = UInt64(0xCBF29CE484222325) ^ (UInt64(Pointer(to=d._obj).unsafe_bitcast[Int]()[]) * UInt64(0x9E3779B97F4A7C15))
+    var bp = buf.unsafe_ptr()
+    var sp = slots.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]()
+    var op = offs.unsafe_ptr()
+    var lp = lens.unsafe_ptr()
+    var max_probes = n * 8 + 16
+    var probes = 0
+    for i in range(cnt):
+        var kl = lp[unsafe_offset=i]
+        var idx = Int(_hl_str_hash_salted(bp.unsafe_offset(op[unsafe_offset=i]), kl, seed)) & mask
+        while sp[unsafe_offset=idx] >= 0:
+            probes += 1
+            if probes > max_probes:
+                return False
+            idx = (idx + 1) & mask
+        sp[unsafe_offset=idx] = i
+    out_map.buf = buf^
+    out_map.offs = offs^
+    out_map.lens = lens^
+    out_map.vals = vs^
+    out_map.slots = slots^
+    out_map.mask = mask
+    out_map.seed = seed
+    return True
+
+def _pyds_snap_dict_si(d: _RoDictSI, mut out_map: _StrSnapI, cap: Int) -> Bool:
+    var n = _pyds_dict_len_si(d)
+    if n <= 0 or n > cap:
+        return False
+    var fn_a = _pyds_slot(d._tbl, 16)
+    var f = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, UnsafePointer[UInt8, MutAnyOrigin], Int, UnsafePointer[Int, MutAnyOrigin], UnsafePointer[Int, MutAnyOrigin], UnsafePointer[Int, MutAnyOrigin], Int) thin abi("C") -> Int]()[]
+    var f_sz = Pointer(to=fn_a).unsafe_bitcast[def(PyObjectPtr, Int, Int, Int, Int, Int, Int) thin abi("C") -> Int]()[]
+    var max_bytes = 4194304
+    var total_b = f_sz(d._obj, 0, max_bytes, 0, 0, 0, n)
+    if total_b < 0:
+        return False
+    var buf = List[UInt8](length=max(total_b, 1), fill=UInt8(0))
+    var offs = List[Int](length=n, fill=0)
+    var lens = List[Int](length=n, fill=0)
+    var vs = List[Int](length=n, fill=0)
+    var cnt = f(
+        d._obj,
+        buf.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+        total_b,
+        offs.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+        lens.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+        vs.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin](),
+        n,
+    )
+    if cnt != n:
+        return False
+    var nslots = _hl_next_pow2(n * 2)
+    var mask = nslots - 1
+    var slots = List[Int](length=nslots, fill=-1)
+    var seed = UInt64(0xCBF29CE484222325) ^ (UInt64(Pointer(to=d._obj).unsafe_bitcast[Int]()[]) * UInt64(0x9E3779B97F4A7C15))
+    var bp = buf.unsafe_ptr()
+    var sp = slots.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]()
+    var op = offs.unsafe_ptr()
+    var lp = lens.unsafe_ptr()
+    var max_probes = n * 8 + 16
+    var probes = 0
+    for i in range(cnt):
+        var kl = lp[unsafe_offset=i]
+        var idx = Int(_hl_str_hash_salted(bp.unsafe_offset(op[unsafe_offset=i]), kl, seed)) & mask
+        while sp[unsafe_offset=idx] >= 0:
+            probes += 1
+            if probes > max_probes:
+                return False
+            idx = (idx + 1) & mask
+        sp[unsafe_offset=idx] = i
+    out_map.buf = buf^
+    out_map.offs = offs^
+    out_map.lens = lens^
+    out_map.vals = vs^
+    out_map.slots = slots^
+    out_map.mask = mask
+    out_map.seed = seed
+    return True
+
+@always_inline
+def _pyds_snap_get_sf(d: _RoDictSF, mut done: Bool, mut ok: Bool, mut smap: _StrSnapF, trip: Int, k: StringSlice) raises -> Float64:
+    if not done:
+        done = True
+        var n = _pyds_dict_len_sf(d)
+        if n >= 8 and n <= 65536 and trip >= 2 * n:
+            ok = _pyds_snap_dict_sf(d, smap, n)
+    if ok:
+        var e = smap.find_ptr(k.unsafe_ptr(), k.byte_length())
+        if e >= 0:
+            return smap.vals.unsafe_ptr()[unsafe_offset=e]
+        raise Error("HOTLOOP_KEY_ERROR_STR: " + String(k))
+    return _pyds_dict_get_sf(d, String(k))
+
+@always_inline
+def _pyds_snap_get_sf(d: _RoDictSF, mut done: Bool, mut ok: Bool, mut smap: _StrSnapF, trip: Int, k: String) raises -> Float64:
+    return _pyds_snap_get_sf(d, done, ok, smap, trip, StringSlice(unsafe_from_utf8=Span(unsafe_ptr=k.as_bytes().unsafe_ptr(), length=k.byte_length())))
+
+@always_inline
+def _pyds_snap_get_sf_def(d: _RoDictSF, mut done: Bool, mut ok: Bool, mut smap: _StrSnapF, trip: Int, k: StringSlice, def_v: Float64) raises -> Float64:
+    if not done:
+        done = True
+        var n = _pyds_dict_len_sf(d)
+        if n >= 8 and n <= 65536 and trip >= 2 * n:
+            ok = _pyds_snap_dict_sf(d, smap, n)
+    if ok:
+        var e = smap.find_ptr(k.unsafe_ptr(), k.byte_length())
+        if e >= 0:
+            return smap.vals.unsafe_ptr()[unsafe_offset=e]
+        return def_v
+    return _pyds_dict_get_sf_def(d, String(k), def_v)
+
+@always_inline
+def _pyds_snap_get_sf_def(d: _RoDictSF, mut done: Bool, mut ok: Bool, mut smap: _StrSnapF, trip: Int, k: String, def_v: Float64) raises -> Float64:
+    return _pyds_snap_get_sf_def(d, done, ok, smap, trip, StringSlice(unsafe_from_utf8=Span(unsafe_ptr=k.as_bytes().unsafe_ptr(), length=k.byte_length())), def_v)
+
+@always_inline
+def _pyds_snap_dict_contains_sf(d: _RoDictSF, mut done: Bool, mut ok: Bool, mut smap: _StrSnapF, trip: Int, k: StringSlice) raises -> Bool:
+    if not done:
+        done = True
+        var n = _pyds_dict_len_sf(d)
+        if n >= 8 and n <= 65536 and trip >= 2 * n:
+            ok = _pyds_snap_dict_sf(d, smap, n)
+    if ok:
+        return smap.find_ptr(k.unsafe_ptr(), k.byte_length()) >= 0
+    return _pyds_dict_contains_sf(d, String(k))
+
+@always_inline
+def _pyds_snap_dict_contains_sf(d: _RoDictSF, mut done: Bool, mut ok: Bool, mut smap: _StrSnapF, trip: Int, k: String) raises -> Bool:
+    return _pyds_snap_dict_contains_sf(d, done, ok, smap, trip, StringSlice(unsafe_from_utf8=Span(unsafe_ptr=k.as_bytes().unsafe_ptr(), length=k.byte_length())))
+
+@always_inline
+def _pyds_snap_get_si(d: _RoDictSI, mut done: Bool, mut ok: Bool, mut smap: _StrSnapI, trip: Int, k: StringSlice) raises -> Int:
+    if not done:
+        done = True
+        var n = _pyds_dict_len_si(d)
+        if n >= 8 and n <= 65536 and trip >= 2 * n:
+            ok = _pyds_snap_dict_si(d, smap, n)
+    if ok:
+        var e = smap.find_ptr(k.unsafe_ptr(), k.byte_length())
+        if e >= 0:
+            return smap.vals.unsafe_ptr()[unsafe_offset=e]
+        raise Error("HOTLOOP_KEY_ERROR_STR: " + String(k))
+    return _pyds_dict_get_si(d, String(k))
+
+@always_inline
+def _pyds_snap_get_si(d: _RoDictSI, mut done: Bool, mut ok: Bool, mut smap: _StrSnapI, trip: Int, k: String) raises -> Int:
+    return _pyds_snap_get_si(d, done, ok, smap, trip, StringSlice(unsafe_from_utf8=Span(unsafe_ptr=k.as_bytes().unsafe_ptr(), length=k.byte_length())))
+
+@always_inline
+def _pyds_snap_get_si_def(d: _RoDictSI, mut done: Bool, mut ok: Bool, mut smap: _StrSnapI, trip: Int, k: StringSlice, def_v: Int) raises -> Int:
+    if not done:
+        done = True
+        var n = _pyds_dict_len_si(d)
+        if n >= 8 and n <= 65536 and trip >= 2 * n:
+            ok = _pyds_snap_dict_si(d, smap, n)
+    if ok:
+        var e = smap.find_ptr(k.unsafe_ptr(), k.byte_length())
+        if e >= 0:
+            return smap.vals.unsafe_ptr()[unsafe_offset=e]
+        return def_v
+    return _pyds_dict_get_si_def(d, String(k), def_v)
+
+@always_inline
+def _pyds_snap_get_si_def(d: _RoDictSI, mut done: Bool, mut ok: Bool, mut smap: _StrSnapI, trip: Int, k: String, def_v: Int) raises -> Int:
+    return _pyds_snap_get_si_def(d, done, ok, smap, trip, StringSlice(unsafe_from_utf8=Span(unsafe_ptr=k.as_bytes().unsafe_ptr(), length=k.byte_length())), def_v)
+
+@always_inline
+def _pyds_snap_dict_contains_si(d: _RoDictSI, mut done: Bool, mut ok: Bool, mut smap: _StrSnapI, trip: Int, k: StringSlice) raises -> Bool:
+    if not done:
+        done = True
+        var n = _pyds_dict_len_si(d)
+        if n >= 8 and n <= 65536 and trip >= 2 * n:
+            ok = _pyds_snap_dict_si(d, smap, n)
+    if ok:
+        return smap.find_ptr(k.unsafe_ptr(), k.byte_length()) >= 0
+    return _pyds_dict_contains_s(d, String(k))
+
+@always_inline
+def _pyds_snap_dict_contains_si(d: _RoDictSI, mut done: Bool, mut ok: Bool, mut smap: _StrSnapI, trip: Int, k: String) raises -> Bool:
+    return _pyds_snap_dict_contains_si(d, done, ok, smap, trip, StringSlice(unsafe_from_utf8=Span(unsafe_ptr=k.as_bytes().unsafe_ptr(), length=k.byte_length())))
 
 @always_inline
 def _pyds_snap_set_contains_i(
     s: _RoSetI,
     mut done: Bool,
     mut ok: Bool,
-    mut smap: Dict[Int, UInt8],
+    mut smap: _IntSnapSet,
     trip: Int,
     k: Int,
 ) raises -> Bool:
@@ -7273,7 +8982,7 @@ def _pyds_snap_set_contains_i(
         if n >= 16 and n <= 65536 and trip >= 2 * n:
             ok = _pyds_snap_set_i(s, smap, n)
     if ok:
-        return k in smap
+        return smap.contains(k)
     return _pyds_set_contains_i(s, k)
 
 @always_inline
@@ -7699,7 +9408,12 @@ def _py_list_pop[T: Copyable & Movable](mut xs: List[T], has_idx: Bool, idx_in: 
 def _py_list_repeat[T: Copyable](val: T, count: Int) raises -> List[T]:
     if count <= 0:
         return List[T]()
-    if count > 67108864:
+    from std.sys import size_of
+    var _es: Int = size_of[T]()
+    if _es < 1:
+        _es = 1
+    # hotloop:f62_alloc_guard:list_repeat
+    if count > (268435456 // _es):
         raise Error("HOTLOOP_PYTHON_SEMANTICS: list repeat exceeds native cap")
     return List[T](length=count, fill=val)
 
@@ -9494,6 +11208,10 @@ class MojoASTTranspiler:
         self._want_direct_pystr: bool = False
         self._direct_pystr_tmps: Set[str] = set()
         self.licm_expr_map: Dict[str, str] = {}
+        self.inv_scaled_thr_map: Dict[str, str] = {}
+        self.inv_scaled_thr_updates: Dict[str, List[Tuple[str, str]]] = {}
+        self.bool_licm_map: Dict[str, str] = {}
+        self.u32_lcg_map: Dict[str, str] = {}
         self.len_licm_map: Dict[str, str] = {}
         self.red_licm_map: Dict[Tuple[str, str], Tuple[str, str, str, str]] = {}
         self.strq_licm_map: Dict[Tuple[str, str, str], Tuple[str, str]] = {}
@@ -9503,6 +11221,7 @@ class MojoASTTranspiler:
         self.count_hist_map: Dict[str, Tuple[str, str, str, str, str, str, str]] = {}
         self.index_map_hoist: Dict[str, Tuple[str, str, str, str, str, str]] = {}
         self.ro_pyds_snap_hoist: Dict[str, Tuple[str, str, str, str, str]] = {}
+        self.c36_licm_map: Dict[str, str] = {}
         self.immutable_seq_vars: Set[str] = set()
         self.hoisted_membership_sets: Dict[str, Tuple[str, str, str, str]] = {}
         self._ptr_uses_vmath: bool = False
@@ -10342,6 +12061,8 @@ class MojoASTTranspiler:
             return ("String", "Int")
         if mojo_t == "_RoDictIF":
             return ("Int", "Float64")
+        if mojo_t == "_RoDictSF":
+            return ("String", "Float64")
         return None
 
     @staticmethod
@@ -10480,6 +12201,21 @@ class MojoASTTranspiler:
                 return f"String({kc})"
             raise ASTTranspileError(f"Incompatible dict key type '{kt}' for str key")
         raise ASTTranspileError(f"Unsupported dict key type '{k_mj}'")
+
+    def _coerce_ro_str_key_slice(self, key_node: ast.expr) -> str:
+        kt = self._infer_expr_mojo_type(key_node)
+        kc = self.visit_expr(key_node)
+        if kt == "_PyStr":
+            return f"{kc}.as_slice()"
+        if kt == "_ByteSpan":
+            return f"StringSlice(unsafe_from_utf8=Span(unsafe_ptr={kc}._ptr.unsafe_offset({kc}._start), length={kc}._len))"
+        if kt == "String":
+            return kc
+        if kt == "_StrView":
+            return f"{kc}.as_slice()"
+        if kt == "Codepoint":
+            return f"String({kc})"
+        raise ASTTranspileError(f"Incompatible dict key type '{kt}' for str key")
 
     def _analyze_dict_iter(self, iter_node: ast.AST) -> Optional[Tuple[str, ast.expr, str, str]]:
         if isinstance(iter_node, ast.Call) and isinstance(iter_node.func, ast.Attribute) and not iter_node.args and not iter_node.keywords:
@@ -11652,6 +13388,178 @@ class MojoASTTranspiler:
             return None
         return (uvar, idx_var, lb_expr, is_strict, dedup)
 
+    def _collect_inv_scaled_thresholds(
+        self,
+        stmts: List[ast.stmt],
+        body_mutated: Set[str],
+        orig_names: Set[str],
+    ) -> List[Tuple[str, str, str]]:
+        """Alpha.69 Pass: Cache `s * inv` (or `inv * s`) IEEE-754 float products in loops.
+
+        When a scalar Float64 variable `s` is mutated only via simple `s = <rhs>` assignments
+        and compared against `s * inv` where `inv` is a loop-invariant Float64 expression
+        (already hoisted in licm_expr_map or an invariant Float64 Name/Constant),
+        precomputing `var _sthr_k = s * inv` and refreshing immediately after each `s = <rhs>`
+        is 100% bit-exact under `--fp-mode contract=off` and eliminates the per-iteration multiply.
+        Returns list of (dump_key, state_var, inv_mojo_expr).
+        """
+        if self._no_pre_stmt_depth > 0:
+            return []
+        mut_all = body_mutated | orig_names
+        # Disallow any variable mutated via AugAssign, multi-target Assign, Delete, For target, NamedExpr, AnnAssign
+        bad_vars: Set[str] = set()
+        assign_counts: Dict[str, int] = {}
+        for st in stmts:
+            for nd in _opt_analysis.fast_walk(st):
+                if isinstance(nd, ast.AugAssign) and isinstance(nd.target, ast.Name):
+                    bad_vars.add(nd.target.id)
+                elif isinstance(nd, ast.For):
+                    bad_vars |= _opt_analysis.collect_assigned_names(nd.target)
+                elif isinstance(nd, ast.NamedExpr) and isinstance(nd.target, ast.Name):
+                    bad_vars.add(nd.target.id)
+                elif isinstance(nd, ast.Delete):
+                    for t in nd.targets:
+                        if isinstance(t, ast.Name):
+                            bad_vars.add(t.id)
+                elif isinstance(nd, ast.AnnAssign) and isinstance(nd.target, ast.Name):
+                    bad_vars.add(nd.target.id)
+                elif isinstance(nd, ast.Assign):
+                    if len(nd.targets) != 1 or not isinstance(nd.targets[0], ast.Name):
+                        for t in nd.targets:
+                            bad_vars |= _opt_analysis.collect_assigned_names(t)
+                    else:
+                        nm = nd.targets[0].id
+                        assign_counts[nm] = assign_counts.get(nm, 0) + 1
+        found: List[Tuple[str, str, str]] = []
+        seen_dk: Set[str] = set(self.inv_scaled_thr_map.keys())
+        for st in stmts:
+            for nd in _opt_analysis.fast_walk(st):
+                if not isinstance(nd, ast.Compare):
+                    continue
+                for sub_e in [nd.left, *nd.comparators]:
+                    if not (isinstance(sub_e, ast.BinOp) and isinstance(sub_e.op, ast.Mult)):
+                        continue
+                    dk = ast.dump(sub_e)
+                    if dk in seen_dk:
+                        continue
+                    pair = None
+                    for a_e, b_e in ((sub_e.left, sub_e.right), (sub_e.right, sub_e.left)):
+                        if (
+                            isinstance(a_e, ast.Name)
+                            and a_e.id in body_mutated
+                            and a_e.id not in bad_vars
+                            and a_e.id not in orig_names
+                            and assign_counts.get(a_e.id, 0) >= 1
+                            and self.var_types.get(a_e.id) == "Float64"
+                            and any(a_e.id in sc for sc in self.scopes)
+                        ):
+                            b_dk = ast.dump(b_e)
+                            if b_dk in self.licm_expr_map:
+                                pair = (a_e.id, self.licm_expr_map[b_dk])
+                                break
+                            if (
+                                isinstance(b_e, ast.Name)
+                                and b_e.id not in mut_all
+                                and self.var_types.get(b_e.id) == "Float64"
+                            ):
+                                pair = (a_e.id, b_e.id)
+                                break
+                            if isinstance(b_e, ast.Constant) and type(b_e.value) is float:
+                                pair = (a_e.id, repr(b_e.value))
+                                break
+                    if pair is not None:
+                        seen_dk.add(dk)
+                        found.append((dk, pair[0], pair[1]))
+        return found
+
+    def _collect_bool_licm(
+        self,
+        stmts: List[ast.stmt],
+        body_mutated: Set[str],
+        orig_names: Set[str],
+    ) -> List[Tuple[ast.Compare, str]]:
+        """Alpha.69 Pass: Hoist pure loop-invariant scalar Float64 comparisons."""
+        if self._no_pre_stmt_depth > 0:
+            return []
+        mut_all = body_mutated | orig_names
+        seen: Set[str] = set(self.bool_licm_map.keys())
+        found: List[Tuple[ast.Compare, str]] = []
+        for st in stmts:
+            for nd in _opt_analysis.fast_walk(st):
+                if not (isinstance(nd, ast.Compare) and len(nd.ops) == 1 and len(nd.comparators) == 1):
+                    continue
+                if not isinstance(nd.ops[0], (ast.Gt, ast.GtE, ast.Lt, ast.LtE, ast.Eq, ast.NotEq)):
+                    continue
+                l, r = nd.left, nd.comparators[0]
+                l_ok = (isinstance(l, ast.Name) and l.id not in mut_all and self.var_types.get(l.id) == "Float64") or (isinstance(l, ast.Constant) and type(l.value) is float)
+                r_ok = (isinstance(r, ast.Name) and r.id not in mut_all and self.var_types.get(r.id) == "Float64") or (isinstance(r, ast.Constant) and type(r.value) is float)
+                if not (l_ok and r_ok):
+                    continue
+                if not (isinstance(l, ast.Name) or isinstance(r, ast.Name)):
+                    continue
+                dk = ast.dump(nd)
+                if dk not in seen:
+                    seen.add(dk)
+                    found.append((nd, dk))
+        return found
+
+    def _collect_u32_lcg_vars(
+        self,
+        stmts: List[ast.stmt],
+        body_mutated: Set[str],
+        orig_names: Set[str],
+    ) -> List[Tuple[str, int, int]]:
+        """Alpha.69 Pass: Narrow `x = (A * x + C) & 0xFFFFFFFF` recurrences to wrapping UInt32."""
+        if self._no_pre_stmt_depth > 0:
+            return []
+        arg_set = set(self.arg_names) if hasattr(self, "arg_names") else set()
+        found: List[Tuple[str, int, int]] = []
+        seen: Set[str] = set(self.u32_lcg_map.keys())
+        for st in stmts:
+            for nd in _opt_analysis.fast_walk(st):
+                if not (isinstance(nd, ast.Assign) and len(nd.targets) == 1 and isinstance(nd.targets[0], ast.Name)):
+                    continue
+                xn = nd.targets[0].id
+                if xn in seen or xn in orig_names or xn in arg_set or self.var_types.get(xn) != "Int":
+                    continue
+                if not any(xn in sc for sc in self.scopes):
+                    continue
+                val = nd.value
+                if not (
+                    isinstance(val, ast.BinOp) and isinstance(val.op, ast.BitAnd)
+                    and isinstance(val.right, ast.Constant) and type(val.right.value) is int and val.right.value == 0xFFFFFFFF
+                    and isinstance(val.left, ast.BinOp) and isinstance(val.left.op, ast.Add)
+                    and isinstance(val.left.right, ast.Constant) and type(val.left.right.value) is int and 0 <= val.left.right.value <= 0xFFFFFFFF
+                    and isinstance(val.left.left, ast.BinOp) and isinstance(val.left.left.op, ast.Mult)
+                ):
+                    continue
+                ml, mr = val.left.left.left, val.left.left.right
+                a_lit = None
+                if isinstance(ml, ast.Constant) and type(ml.value) is int and 0 < ml.value <= 0xFFFFFFFF and isinstance(mr, ast.Name) and mr.id == xn:
+                    a_lit = ml.value
+                elif isinstance(mr, ast.Constant) and type(mr.value) is int and 0 < mr.value <= 0xFFFFFFFF and isinstance(ml, ast.Name) and ml.id == xn:
+                    a_lit = mr.value
+                if a_lit is None:
+                    continue
+                c_lit = val.left.right.value
+                # Ensure xn is assigned ONLY by this exact statement in the entire loop
+                asn_cnt = 0
+                bad = False
+                for st2 in stmts:
+                    for n2 in _opt_analysis.fast_walk(st2):
+                        if isinstance(n2, ast.AugAssign) and isinstance(n2.target, ast.Name) and n2.target.id == xn:
+                            bad = True
+                        elif isinstance(n2, ast.NamedExpr) and isinstance(n2.target, ast.Name) and n2.target.id == xn:
+                            bad = True
+                        elif isinstance(n2, ast.Assign) and any(xn in _opt_analysis.collect_assigned_names(t) for t in n2.targets):
+                            asn_cnt += 1
+                            if n2 is not nd:
+                                bad = True
+                if not bad and asn_cnt == 1 and nd in stmts:
+                    seen.add(xn)
+                    found.append((xn, a_lit, c_lit))
+        return found
+
     def _collect_float_licm(self, stmts: List[ast.stmt], loop_mutated: Set[str]) -> List[Tuple[ast.BinOp, str]]:
         """Collect pure loop-invariant scalar Float64 (+, -, *) expressions safe to hoist before a loop."""
         declared = {n for s in self.scopes for n in s}
@@ -11695,36 +13603,77 @@ class MojoASTTranspiler:
 
     def _estimate_for_trip_expr(self, iter_node: ast.expr, body_mutated: Set[str]) -> Optional[str]:
         """Return a pure side-effect-free Mojo expression estimating `for` trip count, or None."""
+        def _pure_seq_len_expr(ex: ast.expr) -> Optional[str]:
+            if (
+                isinstance(ex, ast.Call)
+                and isinstance(ex.func, ast.Name)
+                and ex.func.id == "len"
+                and not ex.keywords
+                and len(ex.args) == 1
+                and isinstance(ex.args[0], ast.Name)
+            ):
+                an = self._resolve_var_name(ex.args[0].id)
+                if an in body_mutated:
+                    return None
+                if an in self.active_ptr_lens:
+                    return self.active_ptr_lens[an]
+                if an in self.unicode_ptr_vars:
+                    return f"_py_len_{an}"
+                if an in self.byte_stream_vars or self.var_types.get(an) == "_ByteSpan":
+                    return f"{an}._len"
+                vt = self.var_types.get(an, "")
+                if vt.startswith(("List[", "Dict[", "Set[")) or vt in ("String", "_PyStr", "_PyListStrView", "_StrView"):
+                    return self.len_licm_map.get(an, f"_len({an})")
+                if vt in ("_RoDictII", "_RoDictSI", "_RoDictIF", "_RoDictSF"):
+                    sfx = {"_RoDictII": "ii", "_RoDictSI": "si", "_RoDictIF": "if", "_RoDictSF": "sf"}[vt]
+                    return f"_pyds_dict_len_{sfx}({an})"
+                if vt in ("_RoSetI", "_RoSetS"):
+                    return f"_pyds_set_len_{'i' if vt == '_RoSetI' else 's'}({an})"
+            return None
+
         def _is_pure_int_node(ex: ast.expr) -> bool:
-            for nd in _opt_analysis.fast_walk(ex):
-                if isinstance(nd, ast.Name):
-                    if nd.id in body_mutated or self.var_types.get(nd.id) not in ("Int", "Bool"):
-                        return False
-                elif isinstance(nd, ast.Constant):
-                    if type(nd.value) not in (int, bool):
-                        return False
-                elif isinstance(nd, (ast.BinOp, ast.UnaryOp, ast.expr_context, ast.operator, ast.unaryop)):
-                    continue
-                else:
-                    return False
-            return True
+            if _pure_seq_len_expr(ex) is not None:
+                return True
+            if isinstance(ex, ast.BinOp) and isinstance(ex.op, (ast.Add, ast.Sub, ast.Mult)) and _is_pure_int_node(ex.left) and _is_pure_int_node(ex.right):
+                return True
+            if isinstance(ex, ast.UnaryOp) and isinstance(ex.op, (ast.UAdd, ast.USub)) and _is_pure_int_node(ex.operand):
+                return True
+            if isinstance(ex, ast.Name):
+                return ex.id not in body_mutated and self.var_types.get(ex.id) in ("Int", "Bool")
+            if isinstance(ex, ast.Constant):
+                return type(ex.value) in (int, bool)
+            return False
+
+        def _emit_pure_int_node(ex: ast.expr) -> str:
+            le = _pure_seq_len_expr(ex)
+            if le is not None:
+                return le
+            if isinstance(ex, ast.BinOp):
+                op_s = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*"}.get(type(ex.op))
+                if op_s is not None:
+                    return f"({_emit_pure_int_node(ex.left)} {op_s} {_emit_pure_int_node(ex.right)})"
+            if isinstance(ex, ast.UnaryOp) and isinstance(ex.op, ast.USub):
+                return f"(-{_emit_pure_int_node(ex.operand)})"
+            if isinstance(ex, ast.UnaryOp) and isinstance(ex.op, ast.UAdd):
+                return _emit_pure_int_node(ex.operand)
+            return self.visit_expr(ex)
 
         if isinstance(iter_node, ast.Call) and isinstance(iter_node.func, ast.Name) and not iter_node.keywords:
             cid = iter_node.func.id
             if cid == "range" and 1 <= len(iter_node.args) <= 3:
                 if len(iter_node.args) == 1:
                     if _is_pure_int_node(iter_node.args[0]):
-                        return self.visit_expr(iter_node.args[0])
+                        return _emit_pure_int_node(iter_node.args[0])
                     return None
                 if len(iter_node.args) == 2:
                     if _is_pure_int_node(iter_node.args[0]) and _is_pure_int_node(iter_node.args[1]):
-                        return f"({self.visit_expr(iter_node.args[1])} - {self.visit_expr(iter_node.args[0])})"
+                        return f"({_emit_pure_int_node(iter_node.args[1])} - {_emit_pure_int_node(iter_node.args[0])})"
                     return None
                 st_c = _opt_analysis._is_exact_int_const(iter_node.args[2])
                 if st_c == 1 and _is_pure_int_node(iter_node.args[0]) and _is_pure_int_node(iter_node.args[1]):
-                    return f"({self.visit_expr(iter_node.args[1])} - {self.visit_expr(iter_node.args[0])})"
+                    return f"({_emit_pure_int_node(iter_node.args[1])} - {_emit_pure_int_node(iter_node.args[0])})"
                 if st_c == -1 and _is_pure_int_node(iter_node.args[0]) and _is_pure_int_node(iter_node.args[1]):
-                    return f"({self.visit_expr(iter_node.args[0])} - {self.visit_expr(iter_node.args[1])})"
+                    return f"({_emit_pure_int_node(iter_node.args[0])} - {_emit_pure_int_node(iter_node.args[1])})"
                 return None
             if cid in ("enumerate", "reversed") and len(iter_node.args) == 1 and isinstance(iter_node.args[0], ast.Name):
                 iter_node = iter_node.args[0]
@@ -11910,6 +13859,10 @@ class MojoASTTranspiler:
             _bs_pre = None
         self.unicode_ord_vars = set()
         self.licm_expr_map = {}
+        self.inv_scaled_thr_map = {}
+        self.inv_scaled_thr_updates = {}
+        self.bool_licm_map = {}
+        self.u32_lcg_map = {}
         self.len_licm_map = {}
         self.red_licm_map = {}
         self.strq_licm_map = {}
@@ -12299,6 +14252,10 @@ class MojoASTTranspiler:
                 self._restore_bounds(snap_bounds)
                 self.dp_stack_mode = True
                 self.licm_expr_map = {}
+                self.inv_scaled_thr_map = {}
+                self.inv_scaled_thr_updates = {}
+                self.bool_licm_map = {}
+                self.u32_lcg_map = {}
                 self.len_licm_map = {}
                 self.red_licm_map = {}
                 self.strq_licm_map = {}
@@ -12581,6 +14538,33 @@ class MojoASTTranspiler:
                         body_lines.append(f"    var _utf8_cur_cp_{_rv}: Int = -1")
                         body_lines.append(f"    var _utf8_cur_b_{_rv}: Int = -1")
             try:
+                _c37_fn_idx = _opt_analysis.detect_reusable_int_membership_index(func_def)
+                if _c37_fn_idx is not None and _c37_fn_idx not in self.hoisted_membership_sets and not self.dp_stack_mode:
+                    _c37_vt = self.var_types.get(_c37_fn_idx, "")
+                    _c37_is_ptr = _c37_fn_idx in self.active_ptr_lens
+                    _c37_hv = self._next_tmp("_hset")
+                    _c37_hu = self._next_tmp("_huse")
+                    if _c37_is_ptr and _c37_vt == "UnsafePointer[Int, ImmUntrackedOrigin]":
+                        _c37_len = self.active_ptr_lens[_c37_fn_idx]
+                        _c37_st = self.active_ptr_strides.get(_c37_fn_idx, "1")
+                        _c37_kind = "sptr_int" if _c37_fn_idx in self.active_ptr_strides else "ptr_int"
+                        body_lines.extend([
+                            f"    # hotloop:c37_reusable_grouped_index:{_c37_fn_idx}",
+                            f"    var {_c37_hv} = _IntSnapSet()",
+                            f"    var {_c37_hu}: Bool = False",
+                            f"    if ({_c37_len}) >= 16:",
+                            f"        {_c37_hu} = _hl_snap_set_from_ptr_int({_c37_fn_idx}, {_c37_len}, {_c37_st}, {_c37_hv})",
+                        ])
+                        self.hoisted_membership_sets[_c37_fn_idx] = (_c37_hv, _c37_hu, "Int", _c37_kind)
+                    elif _c37_vt == "List[Int]":
+                        body_lines.extend([
+                            f"    # hotloop:c37_reusable_grouped_index:{_c37_fn_idx}",
+                            f"    var {_c37_hv} = _IntSnapSet()",
+                            f"    var {_c37_hu}: Bool = False",
+                            f"    if len({_c37_fn_idx}) >= 16:",
+                            f"        {_c37_hu} = _hl_snap_set_from_list_int({_c37_fn_idx}, {_c37_hv})",
+                        ])
+                        self.hoisted_membership_sets[_c37_fn_idx] = (_c37_hv, _c37_hu, "Int", "list_int")
                 body_lines.extend(self._emit_stmt_block(func_def.body))
             finally:
                 self.bounded_safe_binops = set()
@@ -13085,6 +15069,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                         "_RoDictII": "_capi_check_ro_dict_ptr_ii",
                         "_RoDictSI": "_capi_check_ro_dict_ptr_si",
                         "_RoDictIF": "_capi_check_ro_dict_ptr_if",
+                        "_RoDictSF": "_capi_check_ro_dict_ptr_sf",
                         "_RoSetI": "_capi_check_ro_set_ptr_i",
                         "_RoSetS": "_capi_check_ro_set_ptr_s",
                     }
@@ -13147,6 +15132,7 @@ def {slow_fn_name}({", ".join(slow_args)}) raises -> {_slow_ret_t}:
                     "_RoDictII": "_capi_check_ro_dict_ptr_ii",
                     "_RoDictSI": "_capi_check_ro_dict_ptr_si",
                     "_RoDictIF": "_capi_check_ro_dict_ptr_if",
+                    "_RoDictSF": "_capi_check_ro_dict_ptr_sf",
                     "_RoSetI": "_capi_check_ro_set_ptr_i",
                     "_RoSetS": "_capi_check_ro_set_ptr_s",
                 }
@@ -13875,25 +15861,31 @@ def {tagged_slow_name}({", ".join(ts_args)}) raises -> Tuple[{_ts_ret_t}, Int, I
                     f"_raw_ob_type_addr(args_ptr[unsafe_offset={idx}]) == _fc_tp_list_tp"
                     for _, _, _, _, idx in safe_coll_args
                 )
-                _bx_helper_body = "\n".join(
-                    _dedent_fc_helper(sub)
-                    for item in [*fc_capi_boxed_convs, fc_boxed_call]
-                    for sub in item.splitlines()
-                )
+                _direct_dl_body = _try_emit_direct_pylist_reduction(func_def, args, safe_ptr_names, ret_mojo_type)
+                if _direct_dl_body is not None:
+                    _bx_helper_body = _direct_dl_body
+                else:
+                    _bx_helper_body = "\n".join(
+                        _dedent_fc_helper(sub)
+                        for item in [*fc_capi_boxed_convs, fc_boxed_call]
+                        for sub in item.splitlines()
+                    )
                 _bx_tp = "\n".join(
                     ("    " + d[8:] if d.startswith("        ") else d)
                     for d in _prune_fc_tp(fc_tp_decl, _bx_helper_body).splitlines()
                     if d.strip()
                 )
                 _bx_parts = [_bx_tp, _bx_helper_body] if _bx_tp else [_bx_helper_body]
+                _bx_dec = "@always_inline" if _direct_dl_body is not None else "@no_inline"
+                _bx_mark = f"    # hotloop:a69_fc_bx_inline:{func_def.name}\n" if _direct_dl_body is not None else ""
                 _fc_helpers.append(
-                    f"""@no_inline
+                    f"""{_bx_dec}
 def _fc_bx_{func_def.name}(
     pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
     args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
     types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
 ) raises -> PyObjectPtr:
-{chr(10).join(_bx_parts)}"""
+{_bx_mark}{chr(10).join(_bx_parts)}"""
                 )
                 _fc_fast_list_block = (
                     f"        if {_fc_list_fast_cond}:\n"
@@ -14052,7 +16044,26 @@ def _fc_mx_{func_def.name}(
     except e:
         return _capi_set_err_out(e, err_out)"""
                 else:
-                    _fc_tp_used = _prune_fc_tp(fc_tp_decl, *fc_capi_convs, fc_call_block)
+                    _fc_capi_convs_use = fc_capi_convs
+                    if (
+                        len(fc_capi_convs) >= 2
+                        and all("_capi_check_float_ptr(" in _l and ", _fc_tp_float_tp)" in _l for _l in fc_capi_convs)
+                    ):
+                        _f_names = []
+                        _f_checks = []
+                        _f_loads = []
+                        for _fi, _fl in enumerate(fc_capi_convs):
+                            _nm_f = _fl.strip().split(" = ")[0].replace("var ", "").strip()
+                            _f_names.append(_nm_f)
+                            _f_checks.append(f"(_raw_ob_type_addr(args_ptr[unsafe_offset={_fi}]) ^ _fc_tp_float_tp)")
+                            _f_loads.append(f"        var {_nm_f} = Pointer(to=args_ptr[unsafe_offset={_fi}]).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]")
+                        _fc_capi_convs_use = [
+                            "        # hotloop:a66_fc_batched_float_guard",
+                            f"        if ({' | '.join(_f_checks)}) != 0:",
+                            '            raise Error("HOTLOOP_PYTHON_SEMANTICS: input type requires Python")',
+                            *_f_loads,
+                        ]
+                    _fc_tp_used = _prune_fc_tp(fc_tp_decl, *_fc_capi_convs_use, fc_call_block)
                     fc_code = f"""def _fc_{func_def.name}(
     pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
     ctx_obj: PyObjectPtr,
@@ -14063,7 +16074,7 @@ def _fc_mx_{func_def.name}(
 ) abi("C") -> PyObjectPtr:
     try:
 {_fc_tp_used}
-{chr(10).join(fc_capi_convs)}
+{chr(10).join(_fc_capi_convs_use)}
 {fc_call_block}
     except e:
         return _capi_set_err_out(e, err_out)"""
@@ -14324,7 +16335,9 @@ def _fc_mx_{func_def.name}(
         lines_f = loop_code.splitlines()
         if lines_f:
             for_idx = next((k for k, ln in enumerate(lines_f) if ln.lstrip().startswith(("for ", "while "))), 0)
-            upd_ind = "\n".join("    " + ul for ul in ptr_np_upd.splitlines())
+            lead = len(lines_f[for_idx]) - len(lines_f[for_idx].lstrip(" "))
+            pad = " " * (lead + 4)
+            upd_ind = "\n".join(pad + ul.lstrip(" ") for ul in ptr_np_upd.splitlines())
             lines_f.insert(for_idx + 1, upd_ind)
             return "\n".join(lines_f)
         return loop_code
@@ -16264,6 +18277,235 @@ def _fc_mx_{func_def.name}(
                             _simd_src = self._emit_ptr_int_simd_for(_synth_for, _is_plan)
                             self._pre_stmt_lines.extend(_simd_src.splitlines())
                             return res_v
+                        # Alpha.61 Pass C20: wrapping Int64/UInt64 fused sum with single post-loop bound check
+                        if (
+                            start_arg is None
+                            and len(_sc.ifs) <= 1
+                            and isinstance(_sc.target, ast.Name)
+                            and isinstance(_sc.iter, ast.Name)
+                            and _sc.iter.id in self.active_ptr_lens
+                            and _sc.iter.id not in self.active_ptr_strides
+                            and self._no_pre_stmt_depth == 0
+                        ):
+                            _wrap_cls = _opt_analysis.analyze_int_sum_wrap_bound(_sc.target.id, elt_node)
+                            if _wrap_cls is not None:
+                                _w_form, _w_a, _w_b = _wrap_cls
+                                _w_seq = _sc.iter.id
+                                _w_len = self.active_ptr_lens[_w_seq]
+                                _w_t = _sc.target.id
+                                # Validate optional filter predicate is a pure single compare on _w_t vs scalar Int
+                                _w_pred_ok = (len(_sc.ifs) == 0)
+                                _w_pred_code = ""
+                                _w_pred_op = ""
+                                _w_pred_rhs_c = ""
+                                _w_pred_rhs_node = None
+                                if len(_sc.ifs) == 1:
+                                    _if0 = _sc.ifs[0]
+                                    if isinstance(_if0, ast.Compare) and len(_if0.ops) == 1 and len(_if0.comparators) == 1:
+                                        _op0 = _if0.ops[0]
+                                        if isinstance(_op0, (ast.Gt, ast.GtE, ast.Lt, ast.LtE, ast.Eq, ast.NotEq)):
+                                            _l0, _r0 = _if0.left, _if0.comparators[0]
+                                            _l_is_t = isinstance(_l0, ast.Name) and _l0.id == _w_t
+                                            _r_is_t = isinstance(_r0, ast.Name) and _r0.id == _w_t
+                                            _other = _r0 if _l_is_t else (_l0 if _r_is_t else None)
+                                            if _other is not None and (_l_is_t != _r_is_t):
+                                                _ok_other = (
+                                                    (isinstance(_other, ast.Constant) and type(_other.value) is int)
+                                                    or (isinstance(_other, ast.Name) and _other.id != _w_t and _other.id in self.pure_int_vars and self.var_types.get(_other.id) == "Int")
+                                                )
+                                                if _ok_other:
+                                                    _w_pred_ok = True
+                                                    _w_pred_rhs_node = _other
+                                                    _op_map = {ast.Gt: ">", ast.GtE: ">=", ast.Lt: "<", ast.LtE: "<=", ast.Eq: "==", ast.NotEq: "!="}
+                                                    _op_flip = {ast.Gt: "<", ast.GtE: "<=", ast.Lt: ">", ast.LtE: ">=", ast.Eq: "==", ast.NotEq: "!="}
+                                                    _osym = _op_map[type(_op0)] if _l_is_t else _op_flip[type(_op0)]
+                                                    _oc = self.visit_expr(_other)
+                                                    _w_pred_code = f"(_wx {_osym} {_oc})"
+                                                    _w_pred_op = _osym
+                                                    _w_pred_rhs_c = _oc
+                                if _w_pred_ok:
+                                    _wi = self._next_tmp("_wsum_i")
+                                    _wlo = self._next_tmp("_wsum_lo")
+                                    _whi = self._next_tmp("_wsum_hi")
+                                    _wacc = self._next_tmp("_wsum_acc")
+                                    _wlim = self._next_tmp("_wsum_lim")
+                                    _wper = self._next_tmp("_wsum_per")
+                                    _wma = self._next_tmp("_wsum_ma")
+                                    _wvi = self._next_tmp("_wsum_vi")
+                                    _wvs = self._next_tmp("_wsum_vs")
+                                    _w_term_fast = (
+                                        "_wx"
+                                        if _w_form == "id"
+                                        else ("Int(UInt64(_wx) * UInt64(_wx))" if _w_form == "sq" else f"(Int(UInt64(_wx) * UInt64({_w_a})) + {_w_b})")
+                                    )
+                                    _w_term_chk = (
+                                        "_wvx"
+                                        if _w_form == "id"
+                                        else ("_checked_mul(_wvx, _wvx)" if _w_form == "sq" else f"_checked_add(_checked_mul(_wvx, {_w_a}), {_w_b})")
+                                    )
+                                    _whits = self._next_tmp("_wsum_hits")
+                                    _simd_op_map = {">": "gt", ">=": "ge", "<": "lt", "<=": "le", "==": "eq", "!=": "ne"}
+                                    _can_c20_simd = (_w_seq in self.active_ptr_lens and _w_seq not in self.active_ptr_strides)
+                                    _w_lines = [
+                                        f"{ind}# hotloop:c20_wrap_sum_red:{_w_form}",
+                                        f"{ind}if {_w_len} > 0:",
+                                        f"{ind}    var {_wlo}: Int = {_w_seq}[unsafe_offset=0]",
+                                        f"{ind}    var {_whi}: Int = {_wlo}",
+                                        f"{ind}    var {_wacc}: UInt64 = UInt64(0)",
+                                    ]
+                                    if _w_pred_code and sum_np_hit_v:
+                                        _w_lines.append(f"{ind}    var {_whits}: UInt64 = UInt64(0)")
+                                    if _can_c20_simd:
+                                        _si = self._next_tmp("_wsum_si")
+                                        _vlo = self._next_tmp("_wsum_vlo")
+                                        _vhi = self._next_tmp("_wsum_vhi")
+                                        _vacc = self._next_tmp("_wsum_vacc")
+                                        _vhits = self._next_tmp("_wsum_vhits")
+                                        _vv = self._next_tmp("_wsum_vv")
+                                        _vu = self._next_tmp("_wsum_vu")
+                                        _vt = self._next_tmp("_wsum_vt")
+                                        _vm = self._next_tmp("_wsum_vm")
+                                        _vthr = self._next_tmp("_wsum_vthr")
+                                        _w_simd_term = (
+                                            _vu
+                                            if _w_form == "id"
+                                            else (f"({_vu} * {_vu})" if _w_form == "sq" else f"({_vu} * SIMD[DType.uint64, 4](UInt64(Int({_w_a}))) + SIMD[DType.uint64, 4](UInt64(Int({_w_b}))))")
+                                        )
+                                        _w_lines.extend([
+                                            f"{ind}    # hotloop:c20_simd_wrap_sum:{_w_form}",
+                                            f"{ind}    var {_si}: Int = 0",
+                                            f"{ind}    if {_w_len} >= 16:",
+                                            f"{ind}        var {_vlo} = SIMD[DType.int64, 4]({_wlo})",
+                                            f"{ind}        var {_vhi} = SIMD[DType.int64, 4]({_whi})",
+                                            f"{ind}        var {_vacc} = SIMD[DType.uint64, 4](0)",
+                                        ])
+                                        if _w_pred_code:
+                                            if sum_np_hit_v:
+                                                _w_lines.append(f"{ind}        var {_vhits} = SIMD[DType.uint64, 4](0)")
+                                            _w_lines.append(f"{ind}        var {_vthr} = SIMD[DType.int64, 4]({_w_pred_rhs_c})")
+                                        _w_lines.extend([
+                                            f"{ind}        while {_si} + 4 <= {_w_len}:",
+                                            f"{ind}            var {_vv} = {_w_seq}.unsafe_load[width=4]({_si}).cast[DType.int64]()",
+                                            f"{ind}            {_vlo} = {_vv}.lt({_vlo}).select({_vv}, {_vlo})",
+                                            f"{ind}            {_vhi} = {_vv}.gt({_vhi}).select({_vv}, {_vhi})",
+                                            f"{ind}            var {_vu} = {_vv}.cast[DType.uint64]()",
+                                            f"{ind}            var {_vt} = {_w_simd_term}",
+                                        ])
+                                        if _w_pred_code:
+                                            _sop = _simd_op_map[_w_pred_op]
+                                            _w_lines.append(f"{ind}            var {_vm} = {_vv}.{_sop}({_vthr})")
+                                            if sum_np_hit_v:
+                                                _w_lines.append(f"{ind}            {_vhits} = {_vhits} | {_vm}.select(SIMD[DType.uint64, 4](1), SIMD[DType.uint64, 4](0))")
+                                            _w_lines.append(f"{ind}            {_vacc} = {_vacc} + {_vm}.select({_vt}, SIMD[DType.uint64, 4](0))")
+                                        else:
+                                            _w_lines.append(f"{ind}            {_vacc} = {_vacc} + {_vt}")
+                                        _w_lines.extend([
+                                            f"{ind}            {_si} += 4",
+                                            f"{ind}        {_wlo} = Int({_vlo}.reduce_min())",
+                                            f"{ind}        {_whi} = Int({_vhi}.reduce_max())",
+                                            f"{ind}        {_wacc} = {_vacc}.reduce_add()",
+                                        ])
+                                        if _w_pred_code and sum_np_hit_v:
+                                            _w_lines.append(f"{ind}        {_whits} = {_vhits}[0] | {_vhits}[1] | {_vhits}[2] | {_vhits}[3]")
+                                        _w_lines.extend([
+                                            f"{ind}    for {_wi} in range({_si}, {_w_len}):",
+                                            f"{ind}        var _wx: Int = {_w_seq}[unsafe_offset={_wi}]",
+                                            f"{ind}        {_wlo} = min({_wlo}, _wx)",
+                                            f"{ind}        {_whi} = max({_whi}, _wx)",
+                                        ])
+                                    else:
+                                        _w_lines.extend([
+                                            f"{ind}    for {_wi} in range({_w_len}):",
+                                            f"{ind}        var _wx: Int = {_w_seq}[unsafe_offset={_wi}]",
+                                            f"{ind}        {_wlo} = min({_wlo}, _wx)",
+                                            f"{ind}        {_whi} = max({_whi}, _wx)",
+                                        ])
+                                    if _w_pred_code:
+                                        _w_lines.append(f"{ind}        var _wtk: UInt64 = UInt64(Int({_w_pred_code}))")
+                                        if sum_np_hit_v:
+                                            _w_lines.append(f"{ind}        {_whits} = {_whits} | _wtk")
+                                        _w_lines.append(f"{ind}        {_wacc} = {_wacc} + (_wtk * UInt64({_w_term_fast}))")
+                                    else:
+                                        _w_lines.append(f"{ind}        {_wacc} = {_wacc} + UInt64({_w_term_fast})")
+                                    if sum_np_hit_v:
+                                        if _w_pred_code:
+                                            _w_lines.append(f"{ind}    {sum_np_hit_v} = {sum_np_hit_v} or (_np_{_w_seq} and {_whits} != 0)")
+                                        else:
+                                            _w_lines.append(f"{ind}    {sum_np_hit_v} = {sum_np_hit_v} or _np_{_w_seq}")
+                                    _np_g = f"(not _np_{_w_seq}) and " if (self.ptr_np_tracking and sum_np_hit_v) else ""
+                                    _w_lines.append(f"{ind}    var {_wper}: Int = 4398046511104 if {_w_len} <= 1048576 else (4611686018427387904 // {_w_len})")
+                                    if _w_form == "sq":
+                                        _w_lines.extend([
+                                            f"{ind}    var {_wlim}: Int = 65536 if {_w_len} <= 1048576 else 0",
+                                            f"{ind}    var _wovf_{_wi}: Bool = ({_wlo} == -9223372036854775808) or ({_whi} == -9223372036854775808)",
+                                            f"{ind}    if not _wovf_{_wi}:",
+                                            f"{ind}        var {_wma}: Int = -{_wlo} if -{_wlo} > {_whi} else {_whi}",
+                                            f"{ind}        if {_wma} > {_wlim}:",
+                                            f"{ind}            if {_wma} > 3037000499 or ({_wma} * {_wma}) > (4611686018427387904 // {_w_len}):",
+                                            f"{ind}                _wovf_{_wi} = True",
+                                        ])
+                                    elif _w_form == "id":
+                                        _w_lines.append(f"{ind}    var _wovf_{_wi}: Bool = ({_wlo} < -{_wper}) or ({_whi} > {_wper})")
+                                    else:
+                                        _abs_a = abs(_w_a)
+                                        _abs_b = abs(_w_b)
+                                        _w_lines.extend([
+                                            f"{ind}    var _wovf_{_wi}: Bool = ({_wper} <= {_abs_b})",
+                                            f"{ind}    if not _wovf_{_wi}:",
+                                            f"{ind}        var {_wlim}: Int = ({_wper} - {_abs_b}) // {_abs_a}",
+                                            f"{ind}        if ({_wlo} < -{_wlim}) or ({_whi} > {_wlim}):",
+                                            f"{ind}            _wovf_{_wi} = True",
+                                        ])
+                                    _w_lines.extend([
+                                        f"{ind}    if {_np_g}_wovf_{_wi}:",
+                                        f"{ind}        var {_wvs}: Int = 0",
+                                        f"{ind}        for {_wvi} in range({_w_len}):",
+                                        f"{ind}            var _wvx: Int = {_w_seq}[unsafe_offset={_wvi}]",
+                                    ])
+                                    if _w_pred_code:
+                                        _w_pred_chk = _w_pred_code.replace("_wx", "_wvx")
+                                        _w_lines.append(f"{ind}            if {_w_pred_chk}:")
+                                        _w_lines.append(f"{ind}                {_wvs} = _checked_add({_wvs}, {_w_term_chk})")
+                                    else:
+                                        _w_lines.append(f"{ind}            {_wvs} = _checked_add({_wvs}, {_w_term_chk})")
+                                    _w_lines.extend([
+                                        f"{ind}        {res_v} = {_wvs}",
+                                        f"{ind}    else:",
+                                        f"{ind}        {res_v} = Int({_wacc})",
+                                    ])
+                                    self._pre_stmt_lines.extend(_w_lines)
+                                    return res_v
+        if (
+            kind == "sum"
+            and acc_type == "Int"
+            and start_arg is None
+            and len(generators) == 1
+            and len(generators[0].ifs) == 1
+            and isinstance(generators[0].target, ast.Name)
+            and isinstance(elt_node, ast.Constant)
+            and type(elt_node.value) is int
+            and elt_node.value == 1
+            and self._no_pre_stmt_depth == 0
+        ):
+            _sg_iter_t = self._infer_expr_mojo_type(generators[0].iter)
+            if _sg_iter_t in ("String", "_PyStr", "_ByteSpan", "_StrView"):
+                _sg_cmp = _opt_analysis._match_ord_cmp_const(
+                    generators[0].ifs[0],
+                    generators[0].target.id,
+                    {k for sc_s in self.scopes for k in sc_s},
+                )
+                if _sg_cmp is not None:
+                    _sg_op, _sg_k, _sg_mode = _sg_cmp
+                    _sg_op_code = {">": 0, ">=": 1, "<": 2, "<=": 3, "==": 4, "!=": 5}[_sg_op]
+                    _sg_sl = self._emit_utf8_slice_expr(generators[0].iter)
+                    self._pre_stmt_lines.append(f"{ind}# hotloop:c21_utf8_cp_count:{_sg_mode}")
+                    if _sg_mode == "swar_nonascii":
+                        self._pre_stmt_lines.append(f"{ind}{res_v} = _hl_utf8_cnt_nonascii({_sg_sl})")
+                    elif _sg_mode == "swar_ascii":
+                        self._pre_stmt_lines.append(f"{ind}{res_v} = _hl_utf8_cnt_ascii({_sg_sl})")
+                    else:
+                        self._pre_stmt_lines.append(f"{ind}{res_v} = _hl_utf8_cnt_pred({_sg_sl}, {_sg_op_code}, {_sg_k})")
+                    return res_v
         elif kind == "join":
             assert val_node is not None
             sep_lit: Optional[str] = val_node.value if (isinstance(val_node, ast.Constant) and isinstance(val_node.value, str)) else None
@@ -16365,6 +18607,12 @@ def _fc_mx_{func_def.name}(
                 if _cap_e:
                     _cap_v = self._next_tmp("_lcc")
                     self._pre_stmt_lines.append(f"{_res_ind}var {_cap_v}: Int = {_cap_e}")
+                    if kind == "listcomp" and not comp.ifs and len(generators) == 1 and elt_t in ("Int", "Float64", "Bool", "String"):
+                        _elem_sz = 1 if elt_t == "Bool" else (24 if elt_t == "String" else 8)
+                        _max_el = _cost_model.NATIVE_ALLOC_MAX_BYTES // _elem_sz
+                        self._pre_stmt_lines.append(f"{_res_ind}# hotloop:f61_alloc_guard:listcomp")
+                        self._pre_stmt_lines.append(f"{_res_ind}if {_cap_v} > {_max_el}:")
+                        self._pre_stmt_lines.append(f'{_res_ind}    raise Error("HOTLOOP_PYTHON_SEMANTICS: native list allocation exceeds safe limit")')
                     self._pre_stmt_lines.append(f"{_res_ind}if {_cap_v} > 0:")
                     self._pre_stmt_lines.append(
                         f"{_res_ind}    {res_v}.reserve({_cap_v} if {_cap_v} <= 65536 else 65536)"
@@ -16772,6 +19020,11 @@ def _fc_mx_{func_def.name}(
             return None
         if elem_t not in ("Int", "Float64"):
             return None
+        # Alpha.59 Phase B: Bitwise ops in fused loops require exact Int element and operands.
+        _fus_has_bw, _fus_bw_names = _opt_analysis.clf_loops_have_bitwise(loops)
+        if _fus_has_bw:
+            if elem_t != "Int" or any(self.var_types.get(_bn) != "Int" for _bn in _fus_bw_names):
+                return None
         # Alpha.58 Phase E1: Skip scalar fusion when any constituent pointer loop
         # already qualifies for 4-wide AVX2 SIMD (fixes Alpha.57 B2 0.373x regression).
         _any_simd = False
@@ -16805,8 +19058,10 @@ def _fc_mx_{func_def.name}(
                         _nd.id = "__hl_sp_x__"
                 if ast.dump(_c0) == ast.dump(_c1):
                     _shared_pred_info = (_fn0.body[0], _fn1.body[0])
-        _fus_mode, _ = _cost_model.choose_loop_fusion(is_ptr, _any_simd, _shared_pred_info is not None)
-        if _fus_mode == "unfused_simd":
+        _fus_mode, _ = _cost_model.choose_loop_fusion(
+            is_ptr, _any_simd, _shared_pred_info is not None, has_bitwise=_fus_has_bw
+        )
+        if _fus_mode in ("unfused_simd", "unfused_bitwise_unprofitable"):
             return None
         # Verify every pre_init target isn't already bound in outer scope (let visit_stmt handle safely)
         ind = self.indent()
@@ -16866,7 +19121,31 @@ def _fc_mx_{func_def.name}(
         for pi in pre_inits:
             out.append(self.visit_stmt(pi))
         out.append(f"{ind}var {n_v}: Int = {len_expr}")
-        out.append(f"{ind}for {i_v} in range({n_v}):")
+        _clf_unit_ctrs: List[str] = []
+        _clf_all_unit_or_flt = True
+        for _seg_lv, _seg_fn in loops:
+            for _nd in _opt_analysis.fast_walk(ast.Module(body=_seg_fn.body, type_ignores=[])):
+                if isinstance(_nd, ast.AugAssign) and isinstance(_nd.target, ast.Name) and self.var_types.get(_nd.target.id) == "Int":
+                    if isinstance(_nd.op, ast.Add) and isinstance(_nd.value, ast.Constant) and type(_nd.value.value) is int and _nd.value.value == 1:
+                        if _nd.target.id not in _clf_unit_ctrs:
+                            _clf_unit_ctrs.append(_nd.target.id)
+                    else:
+                        _clf_all_unit_or_flt = False
+                elif isinstance(_nd, ast.BinOp) and isinstance(_nd.op, (ast.Add, ast.Sub, ast.Mult)):
+                    _lt = self._infer_expr_mojo_type(_nd.left) if not (isinstance(_nd.left, ast.Name) and _nd.left.id == _seg_lv) else elem_t
+                    _rt = self._infer_expr_mojo_type(_nd.right) if not (isinstance(_nd.right, ast.Name) and _nd.right.id == _seg_lv) else elem_t
+                    if _lt == "Int" or _rt == "Int":
+                        _clf_all_unit_or_flt = False
+        _clf_safe_cnt = bool(_clf_unit_ctrs and _clf_all_unit_or_flt and elem_t == "Float64")
+        if _clf_safe_cnt:
+            _g_parts = [f"{n_v} <= 1048576"] + [f"({cn} >= -4611686018427387904 and {cn} <= 4611686018427387904)" for cn in _clf_unit_ctrs]
+            out.append(f"{ind}if {' and '.join(_g_parts)}:")
+            self.indent_level += 1
+            self._proven_safe_int_depth += 1
+            _f_b_ind = self.indent()
+            out.append(f"{_f_b_ind}for {i_v} in range({n_v}):")
+        else:
+            out.append(f"{ind}for {i_v} in range({n_v}):")
         self.indent_level += 1
         b_ind = self.indent()
         out.append(f"{b_ind}var {x_v}: {elem_t} = {idx_expr.format(idx=i_v)}")
@@ -16890,10 +19169,84 @@ def _fc_mx_{func_def.name}(
                 for nd in _opt_analysis.fast_walk(seg_mod):
                     if isinstance(nd, ast.Name) and nd.id == lv:
                         nd.id = alias_v
-                out.extend(self._emit_stmt_block(seg_mod.body))
+                _seg_emitted = self._emit_stmt_block(seg_mod.body)
+                if _clf_safe_cnt:
+                    _seg_emitted = [_fln for _chk in _seg_emitted for _fln in _chk.splitlines()]
+                    _bl_out: List[str] = []
+                    _si_k = 0
+                    while _si_k < len(_seg_emitted):
+                        _ln_a = _seg_emitted[_si_k]
+                        _m_if = re.match(r"^(\s*)if\s+(.+):\s*$", _ln_a)
+                        if _m_if and _si_k + 1 < len(_seg_emitted):
+                            _if_ind = _m_if.group(1)
+                            _m_inc = re.match(r"^(\s*)([A-Za-z_]\w*)\s*\+=\s*1\s*$", _seg_emitted[_si_k + 1])
+                            if (
+                                _m_inc
+                                and len(_m_inc.group(1)) > len(_if_ind)
+                                and _m_inc.group(2) in _clf_unit_ctrs
+                            ):
+                                _nxt_same = (
+                                    _si_k + 2 >= len(_seg_emitted)
+                                    or (
+                                        not _seg_emitted[_si_k + 2].lstrip().startswith(("else:", "elif "))
+                                        and len(_seg_emitted[_si_k + 2]) - len(_seg_emitted[_si_k + 2].lstrip(" ")) <= len(_if_ind)
+                                    )
+                                )
+                                if _nxt_same:
+                                    _bl_out.append(f"{_if_ind}{_m_inc.group(2)} += Int({_m_if.group(2)})")
+                                    _si_k += 2
+                                    continue
+                                if (
+                                    _si_k + 2 < len(_seg_emitted)
+                                    and len(_seg_emitted[_si_k + 2]) - len(_seg_emitted[_si_k + 2].lstrip(" ")) > len(_if_ind)
+                                    and _seg_emitted[_si_k + 2].strip() == f"_hotloop_origin_np_{_m_inc.group(2)} = _hotloop_origin_np_{_m_inc.group(2)}"
+                                    and (
+                                        _si_k + 3 >= len(_seg_emitted)
+                                        or (
+                                            not _seg_emitted[_si_k + 3].lstrip().startswith(("else:", "elif "))
+                                            and len(_seg_emitted[_si_k + 3]) - len(_seg_emitted[_si_k + 3].lstrip(" ")) <= len(_if_ind)
+                                        )
+                                    )
+                                ):
+                                    _bl_out.append(f"{_if_ind}{_m_inc.group(2)} += Int({_m_if.group(2)})")
+                                    _si_k += 3
+                                    continue
+                        _bl_out.append(_ln_a)
+                        _si_k += 1
+                    _seg_emitted = _bl_out
+                out.extend(_seg_emitted)
         finally:
             self._pop_block_scope()
             self.indent_level -= 1
+            if _clf_safe_cnt:
+                self._proven_safe_int_depth -= 1
+                self.indent_level -= 1
+                # Emit checked fallback branch when n > 1M or initial counter near INT64 limits
+                out.append(f"{ind}else:")
+                out.append(f"{ind}    for {i_v} in range({n_v}):")
+                self.indent_level += 2
+                _fb_ind = self.indent()
+                out.append(f"{_fb_ind}var {x_v}: {elem_t} = {idx_expr.format(idx=i_v)}")
+                self.scopes.append(set())
+                try:
+                    for seg_idx, (lv, fnode) in enumerate(loops):
+                        alias_v = self._next_tmp(f"_clf_fbv{seg_idx}")
+                        out.append(f"{_fb_ind}var {alias_v}: {elem_t} = {x_v}")
+                        self.var_types[alias_v] = elem_t
+                        self.scopes[-1].add(alias_v)
+                        if self.ptr_np_tracking:
+                            out.append(f"{_fb_ind}var {self.ptr_np_prefix}{alias_v}: Bool = _np_{seq_name}")
+                            self.ptr_np_vars.add(alias_v)
+                        seg_mod = _clone_ast(ast.Module(body=fnode.body, type_ignores=[]))
+                        for nd in _opt_analysis.fast_walk(seg_mod):
+                            if isinstance(nd, ast.Name) and nd.id == lv:
+                                nd.id = alias_v
+                        out.extend(self._emit_stmt_block(seg_mod.body))
+                        self.var_types.pop(alias_v, None)
+                        self.ptr_np_vars.discard(alias_v)
+                finally:
+                    self._pop_block_scope()
+                    self.indent_level -= 2
             for av, old_t in saved_vt.items():
                 if old_t is not None:
                     self.var_types[av] = old_t
@@ -17039,11 +19392,46 @@ def _fc_mx_{func_def.name}(
             if not hi_chk_v:
                 hi_chk_v = self._next_tmp("_mrf_hchk")
                 out.append(f"{ind}    var {hi_chk_v}: Int = {x0_v}")
-        out.append(f"{ind}    for {i_v} in range(1, {n_v}):")
+        _g1_can_simd = (has_int_sum and seq_name in self.active_ptr_lens and seq_name not in self.active_ptr_strides)
+        _g1_start_expr = "1"
+        if _g1_can_simd:
+            _g_si = self._next_tmp("_mrf_si")
+            _g_vlo = self._next_tmp("_mrf_vlo")
+            _g_vhi = self._next_tmp("_mrf_vhi")
+            _g_vs = self._next_tmp("_mrf_vsum")
+            _g_vv = self._next_tmp("_mrf_vv")
+            _g_sum_accs = [acc_names[t] for t, op, _, _ in items if op == "sum"]
+            _g_min_accs = [acc_names[t] for t, op, _, _ in items if op == "min"]
+            _g_max_accs = [acc_names[t] for t, op, _, _ in items if op == "max"]
+            out.extend([
+                f"{ind}    # hotloop:g1_simd_multi_red",
+                f"{ind}    var {_g_si}: Int = 1",
+                f"{ind}    if {n_v} >= 16:",
+                f"{ind}        var {_g_vlo} = SIMD[DType.int64, 4]({x0_v})",
+                f"{ind}        var {_g_vhi} = SIMD[DType.int64, 4]({x0_v})",
+                f"{ind}        var {_g_vs} = SIMD[DType.uint64, 4](0)",
+                f"{ind}        while {_g_si} + 4 <= {n_v}:",
+                f"{ind}            var {_g_vv} = {seq_name}.unsafe_load[width=4]({_g_si}).cast[DType.int64]()",
+                f"{ind}            {_g_vlo} = {_g_vv}.lt({_g_vlo}).select({_g_vv}, {_g_vlo})",
+                f"{ind}            {_g_vhi} = {_g_vv}.gt({_g_vhi}).select({_g_vv}, {_g_vhi})",
+                f"{ind}            {_g_vs} = {_g_vs} + {_g_vv}.cast[DType.uint64]()",
+                f"{ind}            {_g_si} += 4",
+                f"{ind}        var _mrf_rlo_{_g_si}: Int = Int({_g_vlo}.reduce_min())",
+                f"{ind}        var _mrf_rhi_{_g_si}: Int = Int({_g_vhi}.reduce_max())",
+                f"{ind}        var _mrf_rs_{_g_si}: UInt64 = UInt64({x0_v}) + {_g_vs}.reduce_add()",
+                f"{ind}        {lo_chk_v} = _mrf_rlo_{_g_si}",
+                f"{ind}        {hi_chk_v} = _mrf_rhi_{_g_si}",
+            ])
+            for _ma in _g_min_accs:
+                out.append(f"{ind}        {_ma} = _mrf_rlo_{_g_si}")
+            for _xa in _g_max_accs:
+                out.append(f"{ind}        {_xa} = _mrf_rhi_{_g_si}")
+            for _sa in _g_sum_accs:
+                out.append(f"{ind}        {_sa} = Int(_mrf_rs_{_g_si})")
+            _g1_start_expr = _g_si
+        out.append(f"{ind}    for {i_v} in range({_g1_start_expr}, {n_v}):")
         out.append(f"{ind}        var {x_v}: {elem_t} = {idx_expr.format(idx=i_v)}")
         if has_int_sum:
-            # Range-proven branchless loop: if min/max stay within +-2^62 // n,
-            # NO partial sum can overflow Int64 (abs(S_k) <= k*max(|lo|,|hi|) <= 2^62).
             if not any(op == "min" for _, op, _, _ in items):
                 out.append(f"{ind}        if {x_v} < {lo_chk_v}:")
                 out.append(f"{ind}            {lo_chk_v} = {x_v}")
@@ -17069,7 +19457,7 @@ def _fc_mx_{func_def.name}(
             vi_v = self._next_tmp("_mrf_vi")
             vs_v = self._next_tmp("_mrf_vs")
             _np_guard_pfx = f"(not _np_{seq_name}) and " if _mrf_np_track else ""
-            out.append(f"{ind}    var {bnd_v}: Int = 4611686018427387904 // {n_v}")
+            out.append(f"{ind}    var {bnd_v}: Int = 4398046511104 if {n_v} <= 1048576 else (4611686018427387904 // {n_v})")
             out.append(f"{ind}    if {_np_guard_pfx}({lo_chk_v} < -{bnd_v} or {hi_chk_v} > {bnd_v}):")
             out.append(f"{ind}        var {vs_v}: Int = {x0_v}")
             out.append(f"{ind}        for {vi_v} in range(1, {n_v}):")
@@ -19004,8 +21392,20 @@ def _fc_mx_{func_def.name}(
                             inferred_annot = f": {dt}"
                 elif isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name) and node.value.func.id == "set":
                     st_vt = self._infer_expr_mojo_type(node.value)
+                    _inferred_es = False
+                    if not st_vt and not node.value.args and not node.value.keywords and self._cur_func_def is not None:
+                        _es_cand = _opt_analysis.infer_empty_set_type(self._cur_func_def, var_name, self.var_types)
+                        if _es_cand is not None:
+                            st_vt = _es_cand
+                            _inferred_es = True
                     if not st_vt:
                         raise ASTTranspileError("Empty set() requires type annotation (e.g. s: set[int] = set())")
+                    if _inferred_es:
+                        expr_code = f"# hotloop:a62_inferred_empty_set:{st_vt}\n{self.indent()}var {var_name}: {self._mojo_decl_type(st_vt)} = {self._mojo_decl_type(st_vt)}()"
+                        if not is_declared:
+                            self.var_types[var_name] = st_vt
+                            self.scopes[-1].add(var_name)
+                        return expr_code
                     expr_code = self.visit_expr(node.value)
                     if expr_code in self._owned_tmps:
                         expr_code = f"{expr_code}^"
@@ -19094,9 +21494,33 @@ def _fc_mx_{func_def.name}(
                     self._propagate_assign_bounds(var_name, node.value)
                     return f"{self.indent()}var {var_name}{inferred_annot} = {expr_code}"
                 else:
+                    if (
+                        self.u32_lcg_map
+                        and var_name in self.u32_lcg_map
+                        and isinstance(node.value, ast.BinOp)
+                        and isinstance(node.value.op, ast.BitAnd)
+                        and isinstance(node.value.right, ast.Constant)
+                        and type(node.value.right.value) is int
+                        and node.value.right.value == 0xFFFFFFFF
+                        and isinstance(node.value.left, ast.BinOp)
+                        and isinstance(node.value.left.op, ast.Add)
+                        and isinstance(node.value.left.right, ast.Constant)
+                        and type(node.value.left.right.value) is int
+                        and isinstance(node.value.left.left, ast.BinOp)
+                        and isinstance(node.value.left.left.op, ast.Mult)
+                    ):
+                        _lu_t = self.u32_lcg_map[var_name]
+                        _ml, _mr = node.value.left.left.left, node.value.left.left.right
+                        _a_c = _ml.value if isinstance(_ml, ast.Constant) else _mr.value
+                        _c_c = node.value.left.right.value
+                        return f"{self.indent()}{_lu_t} = UInt32({_a_c}) * {_lu_t} + UInt32({_c_c})"
                     self._invalidate_bounds({var_name})
                     self._propagate_assign_bounds(var_name, node.value)
-                    return f"{self.indent()}{var_name} = {expr_code}"
+                    _out_a = f"{self.indent()}{var_name} = {expr_code}"
+                    if self.inv_scaled_thr_updates and var_name in self.inv_scaled_thr_updates:
+                        _rfs = [f"{self.indent()}{_stv} = {var_name} * {_stic}" for _stv, _stic in self.inv_scaled_thr_updates[var_name]]
+                        return "\n".join([_out_a, *_rfs])
+                    return _out_a
             else:
                 raise ASTTranspileError(f"Unsupported assignment target: {type(target).__name__}")
 
@@ -19516,6 +21940,517 @@ def _fc_mx_{func_def.name}(
             return "\n".join(lines)
 
         elif isinstance(node, ast.For):
+            # Alpha.62 Phase A: Zero-alloc PyDict_Next iteration for read-only dict params (.keys/.values/.items/bare)
+            _ro_di_mode = ""
+            _ro_di_name = ""
+            if isinstance(node.iter, ast.Name) and self.var_types.get(node.iter.id, "").startswith("_RoDict"):
+                _ro_di_mode = "keys"
+                _ro_di_name = node.iter.id
+            elif (
+                isinstance(node.iter, ast.Call)
+                and isinstance(node.iter.func, ast.Attribute)
+                and isinstance(node.iter.func.value, ast.Name)
+                and node.iter.func.attr in ("keys", "values", "items")
+                and not node.iter.args and not node.iter.keywords
+                and self.var_types.get(node.iter.func.value.id, "").startswith("_RoDict")
+            ):
+                _ro_di_mode = node.iter.func.attr
+                _ro_di_name = node.iter.func.value.id
+            if _ro_di_mode and not node.orelse:
+                _rd_t = self.var_types[_ro_di_name]
+                _rd_map = {
+                    "_RoDictII": ("_pyds_dict_next_ii", "Int", "Int", False),
+                    "_RoDictIF": ("_pyds_dict_next_if", "Int", "Float64", False),
+                    "_RoDictSI": ("_pyds_dict_next_si", "String", "Int", True),
+                    "_RoDictSF": ("_pyds_dict_next_sf", "String", "Float64", True),
+                }
+                _rd_fn, _rd_kt, _rd_vt, _rd_strk = _rd_map[_rd_t]
+                _ind_rd = self.indent()
+                _pos_v = self._next_tmp("_rd_pos")
+                _rc_v = self._next_tmp("_rd_rc")
+                _kv_tmp = self._next_tmp("_rd_k")
+                _vv_tmp = self._next_tmp("_rd_v")
+                _kp_tmp = self._next_tmp("_rd_kp")
+                _kl_tmp = self._next_tmp("_rd_kl")
+                _dm_tmp = self._next_tmp("_rd_dm")
+                _rd_lines = [
+                    f"{_ind_rd}# hotloop:a62_ro_dict_iter:{_ro_di_mode}",
+                    f"{_ind_rd}var {_pos_v}: Int = 0",
+                    f"{_ind_rd}var {_vv_tmp}: {_rd_vt} = {'0' if _rd_vt == 'Int' else '0.0'}",
+                ]
+                if _rd_strk:
+                    _rd_lines.extend([
+                        f"{_ind_rd}var {_dm_tmp}: UInt8 = 0",
+                        f"{_ind_rd}var {_kp_tmp}: UnsafePointer[UInt8, ImmUntrackedOrigin] = Pointer(to={_dm_tmp}).unsafe_bitcast[UnsafePointer[UInt8, ImmUntrackedOrigin]]()[]",
+                        f"{_ind_rd}var {_kl_tmp}: Int = 0",
+                    ])
+                else:
+                    _rd_lines.append(f"{_ind_rd}var {_kv_tmp}: Int = 0")
+                _rd_lines.append(f"{_ind_rd}while True:")
+                if _rd_strk:
+                    _rd_lines.append(f"{_ind_rd}    var {_rc_v} = {_rd_fn}({_ro_di_name}, {_pos_v}, {_kp_tmp}, {_kl_tmp}, {_vv_tmp})")
+                else:
+                    _rd_lines.append(f"{_ind_rd}    var {_rc_v} = {_rd_fn}({_ro_di_name}, {_pos_v}, {_kv_tmp}, {_vv_tmp})")
+                _rd_lines.extend([
+                    f"{_ind_rd}    if {_rc_v} == 0: break",
+                    f'{_ind_rd}    if {_rc_v} < 0: raise Error("HOTLOOP_PYTHON_SEMANTICS: dict entry requires Python fallback")',
+                ])
+                _saved_vt_rd: Dict[str, Optional[str]] = {}
+                self.scopes.append(set())
+                self.indent_level += 1
+                try:
+                    _bi_rd = self.indent()
+                    _bind_pairs: List[Tuple[str, str, str]] = []
+                    if _ro_di_mode == "keys" and isinstance(node.target, ast.Name):
+                        _ke = (f'String(unsafe_from_utf8=Span(unsafe_ptr={_kp_tmp}, length={_kl_tmp}))' if _rd_strk else _kv_tmp)
+                        _bind_pairs.append((node.target.id, _rd_kt, _ke))
+                    elif _ro_di_mode == "values" and isinstance(node.target, ast.Name):
+                        _bind_pairs.append((node.target.id, _rd_vt, _vv_tmp))
+                    elif _ro_di_mode == "items" and isinstance(node.target, ast.Tuple) and len(node.target.elts) == 2:
+                        _kn = node.target.elts[0].id
+                        _vn = node.target.elts[1].id
+                        _ke = (f'String(unsafe_from_utf8=Span(unsafe_ptr={_kp_tmp}, length={_kl_tmp}))' if _rd_strk else _kv_tmp)
+                        _bind_pairs.append((_kn, _rd_kt, _ke))
+                        _bind_pairs.append((_vn, _rd_vt, _vv_tmp))
+                    for _bn, _bt, _be in _bind_pairs:
+                        _saved_vt_rd[_bn] = self.var_types.get(_bn)
+                        if any(_bn in sc for sc in self.scopes[:-1]):
+                            _rd_lines.append(f"{_bi_rd}{_bn} = {_be}")
+                        else:
+                            _rd_lines.append(f"{_bi_rd}var {_bn}: {_bt} = {_be}")
+                            self.scopes[-1].add(_bn)
+                        self.var_types[_bn] = _bt
+                        if self.ptr_np_tracking and _bn in self.ptr_np_vars:
+                            _rd_lines.append(f"{_bi_rd}{self.ptr_np_prefix}{_bn} = False")
+                    _rd_lines.extend(self._emit_stmt_block(node.body))
+                finally:
+                    self._pop_block_scope()
+                    self.indent_level -= 1
+                    for _bn, _old_t in _saved_vt_rd.items():
+                        if _old_t is None:
+                            self.var_types.pop(_bn, None)
+                        else:
+                            self.var_types[_bn] = _old_t
+                return "\n".join(_rd_lines)
+
+            # Alpha.62 Pass C23: O(N^2) duplicate-index counting -> O(N) len(xs) - len(set(xs))
+            _int_seq_c23 = {
+                k for k, vt in self.var_types.items()
+                if vt == "List[Int]" or (k in self.active_ptr_lens and k not in self.active_ptr_strides and vt == "UnsafePointer[Int, ImmUntrackedOrigin]")
+            }
+            _str_seq_c23 = {
+                k for k, vt in self.var_types.items()
+                if vt in ("List[String]", "List[_PyStr]", "_PyListStrView")
+            }
+            _c23_plan = (
+                None
+                if (self.dp_stack_mode or self._no_pre_stmt_depth > 0 or not self.immutable_seq_vars)
+                else _opt_analysis.analyze_dup_count_loop(node, self.immutable_seq_vars, self.pure_int_vars, _int_seq_c23, _str_seq_c23)
+            )
+            if _c23_plan is not None and any(_c23_plan["acc_var"] in sc for sc in self.scopes):
+                _c23_seq = _c23_plan["seq_var"]
+                _c23_acc = _c23_plan["acc_var"]
+                _c23_kind = _c23_plan["kind"]
+                _c23_len = self.active_ptr_lens[_c23_seq] if _c23_seq in self.active_ptr_lens else f"len({_c23_seq})"
+                _c23_n = self._next_tmp("_dup_n")
+                _c23_set = self._next_tmp("_dup_seen")
+                _c23_i = self._next_tmp("_dup_i")
+                _c23_j = self._next_tmp("_dup_j")
+                _ind_c23 = self.indent()
+                _c23_vt = self.var_types.get(_c23_seq, "")
+                if _c23_kind == "int":
+                    _c23_set_t = "Dict[Int, UInt8]"
+                    _c23_el = f"{_c23_seq}[unsafe_offset={_c23_i}]" if _c23_seq in self.active_ptr_lens else f"{_c23_seq}[{_c23_i}]"
+                else:
+                    _c23_set_t = "Dict[String, UInt8]"
+                    if _c23_vt == "_PyListStrView":
+                        _c23_el = f"{_c23_seq}[{_c23_i}].to_string()"
+                    elif _c23_vt == "List[_PyStr]":
+                        _c23_el = f"{_c23_seq}[{_c23_i}].to_string()"
+                    else:
+                        _c23_el = f"{_c23_seq}[{_c23_i}].copy()"
+                _c23_raw_eq = (
+                    f"{_c23_seq}[unsafe_offset={_c23_i}] == {_c23_seq}[unsafe_offset={_c23_j}]"
+                    if _c23_seq in self.active_ptr_lens
+                    else (
+                        f"({_c23_seq}[{_c23_i}].to_string() == {_c23_seq}[{_c23_j}].to_string())"
+                        if _c23_vt in ("List[_PyStr]", "_PyListStrView")
+                        else f"{_c23_seq}[{_c23_i}] == {_c23_seq}[{_c23_j}]"
+                    )
+                )
+                _c23_lines = [
+                    f"{_ind_c23}# hotloop:c23_dup_count_o_n:{_c23_kind}",
+                    f"{_ind_c23}# hotloop:f62_alloc_guard:dup_set",
+                    f"{_ind_c23}var {_c23_n}: Int = {_c23_len}",
+                    f"{_ind_c23}if {_c23_n} >= 64 and {_c23_n} <= 1048576:",
+                    f"{_ind_c23}    var {_c23_set} = {_c23_set_t}()",
+                    f"{_ind_c23}    for {_c23_i} in range({_c23_n}):",
+                    f"{_ind_c23}        {_c23_set}[{_c23_el}] = 1",
+                    f"{_ind_c23}    {_c23_acc} = _checked_add({_c23_acc}, {_c23_n} - len({_c23_set}))",
+                ]
+                if self.ptr_np_tracking and _c23_acc in self.ptr_np_vars:
+                    _c23_lines.append(f"{_ind_c23}    {self.ptr_np_prefix}{_c23_acc} = False")
+                _c23_lines.extend([
+                    f"{_ind_c23}else:",
+                    f"{_ind_c23}    for {_c23_i} in range({_c23_n}):",
+                    f"{_ind_c23}        for {_c23_j} in range({_c23_i} + 1, {_c23_n}):",
+                    f"{_ind_c23}            if {_c23_raw_eq}:",
+                    f"{_ind_c23}                {_c23_acc} = _checked_add({_c23_acc}, 1)",
+                ])
+                if self.ptr_np_tracking and _c23_acc in self.ptr_np_vars:
+                    _c23_lines.append(f"{_ind_c23}                {self.ptr_np_prefix}{_c23_acc} = False")
+                _c23_lines.append(f"{_ind_c23}                break")
+                if self.origin_plan is not None and _c23_acc in self.origin_plan.tags:
+                    _c23_lines.append(f"{_ind_c23}{self.origin_plan.tags[_c23_acc]} = -1")
+                    _c23_lines.append(f"{_ind_c23}{self.origin_plan.slots[_c23_acc]} = -1")
+                self._last_simd_emitted = True
+                return "\n".join(_c23_lines)
+
+
+            _all_int_c22 = self.pure_int_vars | {k for k, vt in self.var_types.items() if vt == "Int"} | ({node.target.id} if isinstance(node.target, ast.Name) else set())
+            # Alpha.64 Pass C27: Repeated range-sum queries -> O(N+Q) recoverable Int128 prefix sums
+            _c27_plan = (
+                None
+                if (self.dp_stack_mode or self._no_pre_stmt_depth > 0 or not self.immutable_seq_vars)
+                else _opt_analysis.analyze_range_query_prefix(node, self.immutable_seq_vars, _all_int_c22, _int_seq_c23)
+            )
+            if _c27_plan is not None and any(_c27_plan["acc_var"] in sc for sc in self.scopes):
+                _rq_xs = _c27_plan["xs_var"]
+                _rq_lo = _c27_plan["lo_var"]
+                _rq_hi = _c27_plan["hi_var"]
+                _rq_ql = _c27_plan["q_len_var"]
+                _rq_acc = _c27_plan["acc_var"]
+                _rq_n_expr = self.active_ptr_lens[_rq_xs] if _rq_xs in self.active_ptr_lens else f"len({_rq_xs})"
+                _rq_q_expr = self.active_ptr_lens[_rq_ql] if _rq_ql in self.active_ptr_lens else f"len({_rq_ql})"
+                _rq_lo_len_expr = self.active_ptr_lens[_rq_lo] if _rq_lo in self.active_ptr_lens else f"len({_rq_lo})"
+                _rq_hi_len_expr = self.active_ptr_lens[_rq_hi] if _rq_hi in self.active_ptr_lens else f"len({_rq_hi})"
+                _rq_read_xs = (lambda ix: f"{_rq_xs}[unsafe_offset={ix}]") if _rq_xs in self.active_ptr_lens else (lambda ix: f"{_rq_xs}[{ix}]")
+                _rq_read_lo = (lambda ix: f"{_rq_lo}[unsafe_offset={ix}]") if _rq_lo in self.active_ptr_lens else (lambda ix: f"{_rq_lo}[{ix}]")
+                _rq_read_hi = (lambda ix: f"{_rq_hi}[unsafe_offset={ix}]") if _rq_hi in self.active_ptr_lens else (lambda ix: f"{_rq_hi}[{ix}]")
+                _rq_n = self._next_tmp("_rq_n")
+                _rq_qn = self._next_tmp("_rq_qn")
+                _rq_pref = self._next_tmp("_rq_pref")
+                _rq_i = self._next_tmp("_rq_i")
+                _rq_q = self._next_tmp("_rq_q")
+                _rq_l = self._next_tmp("_rq_l")
+                _rq_r = self._next_tmp("_rq_r")
+                _rq_d = self._next_tmp("_rq_d")
+                _rq_k = self._next_tmp("_rq_k")
+                _ind_rq = self.indent()
+                _c27_lines = [
+                    f"{_ind_rq}# hotloop:c27_range_query_prefix_o_nq:int",
+                    f"{_ind_rq}# hotloop:e64_recoverable_calloc:prefix_i128",
+                    f"{_ind_rq}var {_rq_n}: Int = {_rq_n_expr}",
+                    f"{_ind_rq}var {_rq_qn}: Int = {_rq_q_expr}",
+                    f"{_ind_rq}if ({_rq_lo_len_expr}) < {_rq_qn} or ({_rq_hi_len_expr}) < {_rq_qn}:",
+                    f'{_ind_rq}    raise Error("HOTLOOP_PYTHON_SEMANTICS: query bounds length mismatch deferred to Python")',
+                    f"{_ind_rq}if {_rq_n} >= 32 and {_rq_qn} >= 4 and {_rq_n} <= 1048576 and _hl_alloc_fits({_rq_n} + 1, 16, 268435456):",
+                    f"{_ind_rq}    var {_rq_pref}_opt = _hl_try_alloc_i128({_rq_n} + 1)",
+                    f"{_ind_rq}    if not {_rq_pref}_opt:",
+                    f'{_ind_rq}        raise Error("MemoryError")',
+                    f"{_ind_rq}    var {_rq_pref} = {_rq_pref}_opt.unsafe_value()",
+                    f"{_ind_rq}    try:",
+                    f"{_ind_rq}        {_rq_pref}[unsafe_offset=0] = Int128(0)",
+                    f"{_ind_rq}        for {_rq_i} in range({_rq_n}):",
+                    f"{_ind_rq}            {_rq_pref}[unsafe_offset={_rq_i} + 1] = {_rq_pref}[unsafe_offset={_rq_i}] + Int128({_rq_read_xs(_rq_i)})",
+                    f"{_ind_rq}        for {_rq_q} in range({_rq_qn}):",
+                    f"{_ind_rq}            var {_rq_l}: Int = {_rq_read_lo(_rq_q)}",
+                    f"{_ind_rq}            var {_rq_r}: Int = {_rq_read_hi(_rq_q)}",
+                    f"{_ind_rq}            if {_rq_l} < 0 or {_rq_r} < 0:",
+                    f'{_ind_rq}                raise Error("HOTLOOP_PYTHON_SEMANTICS: negative range slice deferred to Python")',
+                    f"{_ind_rq}            if {_rq_l} > {_rq_n}: {_rq_l} = {_rq_n}",
+                    f"{_ind_rq}            if {_rq_r} > {_rq_n}: {_rq_r} = {_rq_n}",
+                    f"{_ind_rq}            if {_rq_r} > {_rq_l}:",
+                    f"{_ind_rq}                var {_rq_d}: Int128 = {_rq_pref}[unsafe_offset={_rq_r}] - {_rq_pref}[unsafe_offset={_rq_l}]",
+                    f"{_ind_rq}                if {_rq_d} < Int128(-9223372036854775807) - Int128(1) or {_rq_d} > Int128(9223372036854775807):",
+                    f'{_ind_rq}                    raise Error("HOTLOOP_INTEGER_OVERFLOW: range sum exceeds native range")',
+                    f"{_ind_rq}                {_rq_acc} = _checked_add({_rq_acc}, Int({_rq_d}))",
+                    f"{_ind_rq}    finally:",
+                    f"{_ind_rq}        _hl_free_i128({_rq_pref})",
+                ]
+                if self.ptr_np_tracking and _rq_acc in self.ptr_np_vars:
+                    _c27_lines.append(f"{_ind_rq}    {self.ptr_np_prefix}{_rq_acc} = False")
+                _c27_lines.extend([
+                    f"{_ind_rq}else:",
+                    f"{_ind_rq}    for {_rq_q} in range({_rq_qn}):",
+                    f"{_ind_rq}        var {_rq_l}: Int = {_rq_read_lo(_rq_q)}",
+                    f"{_ind_rq}        var {_rq_r}: Int = {_rq_read_hi(_rq_q)}",
+                    f"{_ind_rq}        if {_rq_l} < 0 or {_rq_r} < 0:",
+                    f'{_ind_rq}            raise Error("HOTLOOP_PYTHON_SEMANTICS: negative range slice deferred to Python")',
+                    f"{_ind_rq}        if {_rq_l} > {_rq_n}: {_rq_l} = {_rq_n}",
+                    f"{_ind_rq}        if {_rq_r} > {_rq_n}: {_rq_r} = {_rq_n}",
+                    f"{_ind_rq}        for {_rq_k} in range({_rq_l}, {_rq_r}):",
+                    f"{_ind_rq}            {_rq_acc} = _checked_add({_rq_acc}, {_rq_read_xs(_rq_k)})",
+                ])
+                if self.ptr_np_tracking and _rq_acc in self.ptr_np_vars:
+                    _c27_lines.append(f"{_ind_rq}            {self.ptr_np_prefix}{_rq_acc} = False")
+                if self.origin_plan is not None and _rq_acc in self.origin_plan.tags:
+                    _c27_lines.append(f"{_ind_rq}{self.origin_plan.tags[_rq_acc]} = -1")
+                    _c27_lines.append(f"{_ind_rq}{self.origin_plan.slots[_rq_acc]} = -1")
+                self._last_simd_emitted = True
+                return "\n".join(_c27_lines)
+
+            # Alpha.64 Pass C28: O(N*M) equality nested-loop join -> expected O(N+M) hash-map aggregation
+            _c28_plan = (
+                None
+                if (self.dp_stack_mode or self._no_pre_stmt_depth > 0 or not self.immutable_seq_vars)
+                else _opt_analysis.analyze_nested_join_match(node, self.immutable_seq_vars, _all_int_c22, _int_seq_c23)
+            )
+            if _c28_plan is not None and any(_c28_plan["acc_var"] in sc for sc in self.scopes):
+                _jn_a = _c28_plan["a_var"]
+                _jn_b = _c28_plan["b_var"]
+                _jn_wb = _c28_plan["wb_var"]
+                _jn_acc = _c28_plan["acc_var"]
+                _jn_na_c = self.active_ptr_lens[_jn_a] if _jn_a in self.active_ptr_lens else f"len({_jn_a})"
+                _jn_nb_c = self.active_ptr_lens[_jn_b] if _jn_b in self.active_ptr_lens else f"len({_jn_b})"
+                _jn_wb_len_c = (self.active_ptr_lens[_jn_wb] if _jn_wb in self.active_ptr_lens else f"len({_jn_wb})") if _jn_wb is not None else None
+                _jn_ra = (lambda ix: f"{_jn_a}[unsafe_offset={ix}]") if _jn_a in self.active_ptr_lens else (lambda ix: f"{_jn_a}[{ix}]")
+                _jn_rb = (lambda ix: f"{_jn_b}[unsafe_offset={ix}]") if _jn_b in self.active_ptr_lens else (lambda ix: f"{_jn_b}[{ix}]")
+                _jn_rwb = ((lambda ix: f"{_jn_wb}[unsafe_offset={ix}]") if _jn_wb in self.active_ptr_lens else (lambda ix: f"{_jn_wb}[{ix}]")) if _jn_wb is not None else None
+                _jn_na = self._next_tmp("_jn_na")
+                _jn_nb = self._next_tmp("_jn_nb")
+                _jn_map = self._next_tmp("_jn_map")
+                _jn_i = self._next_tmp("_jn_i")
+                _jn_j = self._next_tmp("_jn_j")
+                _jn_k = self._next_tmp("_jn_k")
+                _jn_w = self._next_tmp("_jn_w")
+                _ind_jn = self.indent()
+                _w_expr = _jn_rwb(_jn_j) if _jn_rwb is not None else "1"
+                _c28_kind = "weighted" if _jn_wb is not None else "count"
+                _c28_lines = [
+                    f"{_ind_jn}# hotloop:c28_nested_join_o_nm:{_c28_kind}",
+                    f"{_ind_jn}# hotloop:e63_alloc_guard:join_map",
+                    f"{_ind_jn}var {_jn_na}: Int = {_jn_na_c}",
+                    f"{_ind_jn}var {_jn_nb}: Int = {_jn_nb_c}",
+                ]
+                if _jn_wb_len_c is not None:
+                    _c28_lines.append(f"{_ind_jn}if {_jn_na} > 0 and ({_jn_wb_len_c}) < {_jn_nb}:")
+                    _c28_lines.append(f'{_ind_jn}    raise Error("HOTLOOP_PYTHON_SEMANTICS: weight length mismatch deferred to Python")')
+                _c28_lines.extend([
+                    f"{_ind_jn}if {_jn_na} >= 32 and {_jn_nb} >= 32 and {_jn_nb} <= 1048576 and _hl_alloc_fits({_jn_nb}, 24, 268435456):",
+                    f"{_ind_jn}    var {_jn_map} = Dict[Int, Int]()",
+                    f"{_ind_jn}    for {_jn_j} in range({_jn_nb}):",
+                    f"{_ind_jn}        var {_jn_k}: Int = {_jn_rb(_jn_j)}",
+                    f"{_ind_jn}        {_jn_map}[{_jn_k}] = _checked_add({_jn_map}.get({_jn_k}, 0), {_w_expr})",
+                    f"{_ind_jn}    for {_jn_i} in range({_jn_na}):",
+                    f"{_ind_jn}        var {_jn_w}: Int = {_jn_map}.get({_jn_ra(_jn_i)}, 0)",
+                    f"{_ind_jn}        if {_jn_w} != 0:",
+                    f"{_ind_jn}            {_jn_acc} = _checked_add({_jn_acc}, {_jn_w})",
+                ])
+                if self.ptr_np_tracking and _jn_acc in self.ptr_np_vars:
+                    _c28_lines.append(f"{_ind_jn}    {self.ptr_np_prefix}{_jn_acc} = False")
+                _c28_lines.extend([
+                    f"{_ind_jn}else:",
+                    f"{_ind_jn}    for {_jn_i} in range({_jn_na}):",
+                    f"{_ind_jn}        for {_jn_j} in range({_jn_nb}):",
+                    f"{_ind_jn}            if {_jn_ra(_jn_i)} == {_jn_rb(_jn_j)}:",
+                    f"{_ind_jn}                {_jn_acc} = _checked_add({_jn_acc}, {_w_expr})",
+                ])
+                if self.ptr_np_tracking and _jn_acc in self.ptr_np_vars:
+                    _c28_lines.append(f"{_ind_jn}                {self.ptr_np_prefix}{_jn_acc} = False")
+                if self.origin_plan is not None and _jn_acc in self.origin_plan.tags:
+                    _c28_lines.append(f"{_ind_jn}{self.origin_plan.tags[_jn_acc]} = -1")
+                    _c28_lines.append(f"{_ind_jn}{self.origin_plan.slots[_jn_acc]} = -1")
+                self._last_simd_emitted = True
+                return "\n".join(_c28_lines)
+
+            # Alpha.63 Pass C26: O(N^2) two-sum pair counting -> expected O(N) complement hash map
+            _c26_plan = (
+                None
+                if (self.dp_stack_mode or self._no_pre_stmt_depth > 0 or not self.immutable_seq_vars)
+                else _opt_analysis.analyze_pair_sum_count_loop(node, self.immutable_seq_vars, self.pure_int_vars, _int_seq_c23)
+            )
+            if _c26_plan is not None and any(_c26_plan["acc_var"] in sc for sc in self.scopes):
+                _c26_seq = _c26_plan["seq_var"]
+                _c26_acc = _c26_plan["acc_var"]
+                _c26_tgt_c = self.visit_expr(_c26_plan["target_expr"])
+                _c26_len = self.active_ptr_lens[_c26_seq] if _c26_seq in self.active_ptr_lens else f"len({_c26_seq})"
+                _c26_read = (lambda ix: f"{_c26_seq}[unsafe_offset={ix}]") if _c26_seq in self.active_ptr_lens else (lambda ix: f"{_c26_seq}[{ix}]")
+                _c26_n = self._next_tmp("_ps_n")
+                _c26_tgt = self._next_tmp("_ps_tgt")
+                _c26_map = self._next_tmp("_ps_cnt")
+                _c26_i = self._next_tmp("_ps_i")
+                _c26_j = self._next_tmp("_ps_j")
+                _c26_x = self._next_tmp("_ps_x")
+                _c26_need = self._next_tmp("_ps_need")
+                _c26_c = self._next_tmp("_ps_c")
+                _ind_c26 = self.indent()
+                _c26_lines = [
+                    f"{_ind_c26}# hotloop:c26_pair_count_o_n:int",
+                    f"{_ind_c26}# hotloop:e63_alloc_guard:pair_map",
+                    f"{_ind_c26}var {_c26_n}: Int = {_c26_len}",
+                    f"{_ind_c26}var {_c26_tgt}: Int = {_c26_tgt_c}",
+                    f"{_ind_c26}if {_c26_n} >= 64 and {_c26_n} <= 1048576 and _hl_alloc_fits({_c26_n}, 24, 268435456):",
+                    f"{_ind_c26}    var {_c26_map} = Dict[Int, Int]()",
+                    f"{_ind_c26}    for {_c26_i} in range({_c26_n}):",
+                    f"{_ind_c26}        var {_c26_x}: Int = {_c26_read(_c26_i)}",
+                    f"{_ind_c26}        var {_c26_need}: Int = _checked_sub({_c26_tgt}, {_c26_x})",
+                    f"{_ind_c26}        var {_c26_c}: Int = {_c26_map}.get({_c26_need}, 0)",
+                    f"{_ind_c26}        if {_c26_c} > 0:",
+                    f"{_ind_c26}            {_c26_acc} = _checked_add({_c26_acc}, {_c26_c})",
+                    f"{_ind_c26}        {_c26_map}[{_c26_x}] = {_c26_map}.get({_c26_x}, 0) + 1",
+                ]
+                if self.ptr_np_tracking and _c26_acc in self.ptr_np_vars:
+                    _c26_lines.append(f"{_ind_c26}    {self.ptr_np_prefix}{_c26_acc} = False")
+                _c26_lines.extend([
+                    f"{_ind_c26}else:",
+                    f"{_ind_c26}    for {_c26_i} in range({_c26_n}):",
+                    f"{_ind_c26}        for {_c26_j} in range({_c26_i} + 1, {_c26_n}):",
+                    f"{_ind_c26}            if _checked_add({_c26_read(_c26_i)}, {_c26_read(_c26_j)}) == {_c26_tgt}:",
+                    f"{_ind_c26}                {_c26_acc} = _checked_add({_c26_acc}, 1)",
+                ])
+                if self.ptr_np_tracking and _c26_acc in self.ptr_np_vars:
+                    _c26_lines.append(f"{_ind_c26}                {self.ptr_np_prefix}{_c26_acc} = False")
+                if self.origin_plan is not None and _c26_acc in self.origin_plan.tags:
+                    _c26_lines.append(f"{_ind_c26}{self.origin_plan.tags[_c26_acc]} = -1")
+                    _c26_lines.append(f"{_ind_c26}{self.origin_plan.slots[_c26_acc]} = -1")
+                self._last_simd_emitted = True
+                return "\n".join(_c26_lines)
+
+            # Alpha.63 Pass C25: O(N^2) suffix min/max/sum -> O(N) backward pass
+            _c25_plan = (
+                None
+                if (self.dp_stack_mode or self._no_pre_stmt_depth > 0 or not self.immutable_seq_vars or len(node.body) != 1)
+                else _opt_analysis.analyze_suffix_int_op(node, self.immutable_seq_vars, _all_int_c22, _int_seq_c23)
+            )
+            if _c25_plan is not None and any(_c25_plan["acc_var"] in sc for sc in self.scopes):
+                _s_seq = _c25_plan["seq_var"]
+                _s_op = _c25_plan["op"]
+                _s_d = int(_c25_plan["delta"])
+                _s_acc = _c25_plan["acc_var"]
+                _s_st_c = self.visit_expr(_c25_plan["start_expr"])
+                _s_sp_c = self.visit_expr(_c25_plan["stop_expr"])
+                _s_len_c = self.active_ptr_lens[_s_seq] if _s_seq in self.active_ptr_lens else f"len({_s_seq})"
+                _s_read = (lambda ix: f"{_s_seq}[unsafe_offset={ix}]") if _s_seq in self.active_ptr_lens else (lambda ix: f"{_s_seq}[{ix}]")
+                _s_st = self._next_tmp("_sfx_st")
+                _s_sp = self._next_tmp("_sfx_sp")
+                _s_n = self._next_tmp("_sfx_n")
+                _s_i = self._next_tmp("_sfx_i")
+                _s_lo = self._next_tmp("_sfx_lo")
+                _s_cur = self._next_tmp("_sfx_cur")
+                _s_has = self._next_tmp("_sfx_has")
+                _s_hi_idx = self._next_tmp("_sfx_hi")
+                _s_k = self._next_tmp("_sfx_k")
+                _s_x = self._next_tmp("_sfx_x")
+                _ind_s = self.indent()
+                if _s_op == "sum":
+                    _c25_lines = [
+                        f"{_ind_s}# hotloop:c25_suffix_op_o_n:sum",
+                        f"{_ind_s}var {_s_st}: Int = {_s_st_c}",
+                        f"{_ind_s}var {_s_sp}: Int = {_s_sp_c}",
+                        f"{_ind_s}var {_s_n}: Int = {_s_len_c}",
+                        f"{_ind_s}if {_s_st} < {_s_sp}:",
+                        f'{_ind_s}    if {_s_st} < 0: raise Error("HOTLOOP_PYTHON_SEMANTICS: negative suffix start deferred to Python")',
+                        f"{_ind_s}    var {_s_cur}: Int = 0",
+                        f"{_ind_s}    var {_s_hi_idx}: Int = {_s_n}",
+                        f"{_ind_s}    var {_s_i}: Int = {_s_sp} - 1",
+                        f"{_ind_s}    while {_s_i} >= {_s_st}:",
+                        f"{_ind_s}        var {_s_lo}: Int = {_s_i} + {_s_d}",
+                        f"{_ind_s}        if {_s_lo} < 0: {_s_lo} = 0",
+                        f"{_ind_s}        if {_s_lo} > {_s_n}: {_s_lo} = {_s_n}",
+                        f"{_ind_s}        while {_s_hi_idx} > {_s_lo}:",
+                        f"{_ind_s}            {_s_hi_idx} -= 1",
+                        f"{_ind_s}            {_s_cur} = _checked_add({_s_cur}, {_s_read(_s_hi_idx)})",
+                        f"{_ind_s}        {_s_acc} = _checked_add({_s_acc}, {_s_cur})",
+                        f"{_ind_s}        {_s_i} -= 1",
+                    ]
+                else:
+                    _s_cmp = "<" if _s_op == "min" else ">"
+                    _c25_lines = [
+                        f"{_ind_s}# hotloop:c25_suffix_op_o_n:{_s_op}",
+                        f"{_ind_s}var {_s_st}: Int = {_s_st_c}",
+                        f"{_ind_s}var {_s_sp}: Int = {_s_sp_c}",
+                        f"{_ind_s}var {_s_n}: Int = {_s_len_c}",
+                        f"{_ind_s}if {_s_st} < {_s_sp}:",
+                        f'{_ind_s}    if {_s_st} < 0: raise Error("HOTLOOP_PYTHON_SEMANTICS: negative suffix start deferred to Python")',
+                        f"{_ind_s}    var {_s_cur}: Int = 0",
+                        f"{_ind_s}    var {_s_has}: Bool = False",
+                        f"{_ind_s}    var {_s_hi_idx}: Int = {_s_n}",
+                        f"{_ind_s}    var {_s_i}: Int = {_s_sp} - 1",
+                        f"{_ind_s}    while {_s_i} >= {_s_st}:",
+                        f"{_ind_s}        var {_s_lo}: Int = {_s_i} + {_s_d}",
+                        f"{_ind_s}        if {_s_lo} < 0: {_s_lo} = 0",
+                        f"{_ind_s}        if {_s_lo} > {_s_n}: {_s_lo} = {_s_n}",
+                        f"{_ind_s}        if {_s_lo} >= {_s_n}:",
+                        f'{_ind_s}            raise Error("HOTLOOP_VALUE_ERROR: {_s_op}() arg is an empty sequence")',
+                        f"{_ind_s}        while {_s_hi_idx} > {_s_lo}:",
+                        f"{_ind_s}            {_s_hi_idx} -= 1",
+                        f"{_ind_s}            var {_s_x}: Int = {_s_read(_s_hi_idx)}",
+                        f"{_ind_s}            if (not {_s_has}) or ({_s_x} {_s_cmp} {_s_cur}):",
+                        f"{_ind_s}                {_s_cur} = {_s_x}",
+                        f"{_ind_s}                {_s_has} = True",
+                        f"{_ind_s}        {_s_acc} = _checked_add({_s_acc}, {_s_cur})",
+                        f"{_ind_s}        {_s_i} -= 1",
+                    ]
+                if self.ptr_np_tracking and _s_acc in self.ptr_np_vars:
+                    _c25_lines.append(f"{_ind_s}    {self.ptr_np_prefix}{_s_acc} = False")
+                if self.origin_plan is not None and _s_acc in self.origin_plan.tags:
+                    _c25_lines.append(f"{_ind_s}{self.origin_plan.tags[_s_acc]} = -1")
+                    _c25_lines.append(f"{_ind_s}{self.origin_plan.slots[_s_acc]} = -1")
+                self._last_simd_emitted = True
+                return "\n".join(_c25_lines)
+
+            # Alpha.62 Pass C22: O(N^2) prefix min/max -> O(N) running extrema
+            _c22_plan = (
+                None
+                if (self.dp_stack_mode or self._no_pre_stmt_depth > 0 or not self.immutable_seq_vars or len(node.body) != 1)
+                else _opt_analysis.analyze_prefix_int_extrema(node, self.immutable_seq_vars, _all_int_c22, _int_seq_c23)
+            )
+            if _c22_plan is not None and any(_c22_plan["acc_var"] in sc for sc in self.scopes):
+                _e_seq = _c22_plan["seq_var"]
+                _e_op = _c22_plan["op"]
+                _e_d = int(_c22_plan["delta"])
+                _e_acc = _c22_plan["acc_var"]
+                _e_iv = _c22_plan["ivar"]
+                _e_st_c = self.visit_expr(_c22_plan["start_expr"])
+                _e_sp_c = self.visit_expr(_c22_plan["stop_expr"])
+                _e_len_c = self.active_ptr_lens[_e_seq] if _e_seq in self.active_ptr_lens else f"len({_e_seq})"
+                _e_st = self._next_tmp("_pfe_st")
+                _e_sp = self._next_tmp("_pfe_sp")
+                _e_cur = self._next_tmp("_pfe_cur")
+                _e_has = self._next_tmp("_pfe_has")
+                _e_k = self._next_tmp("_pfe_k")
+                _e_x = self._next_tmp("_pfe_x")
+                _e_n = self._next_tmp("_pfe_n")
+                _e_idx = f"{_e_iv}" if _e_d == 1 else f"({_e_iv} - 1)"
+                _e_read = (lambda ix: f"{_e_seq}[unsafe_offset={ix}]") if _e_seq in self.active_ptr_lens else (lambda ix: f"{_e_seq}[{ix}]")
+                _e_cmp = "<" if _e_op == "min" else ">"
+                _ind_e = self.indent()
+                _c22_lines = [
+                    f"{_ind_e}# hotloop:c22_prefix_extrema_o_n:{_e_op}",
+                    f"{_ind_e}var {_e_st}: Int = {_e_st_c}",
+                    f"{_ind_e}var {_e_sp}: Int = {_e_sp_c}",
+                    f"{_ind_e}var {_e_n}: Int = {_e_len_c}",
+                    f"{_ind_e}var {_e_has}: Bool = False",
+                    f"{_ind_e}var {_e_cur}: Int = 0",
+                    f"{_ind_e}var {_e_k}: Int = 0",
+                    f"{_ind_e}for {_e_iv} in range({_e_st}, {_e_sp}):",
+                    f"{_ind_e}    var _pfe_end_{_e_iv}: Int = {_e_iv} + {_e_d}",
+                    f"{_ind_e}    if _pfe_end_{_e_iv} > {_e_n}: _pfe_end_{_e_iv} = {_e_n}",
+                    f"{_ind_e}    if _pfe_end_{_e_iv} <= 0:",
+                    f'{_ind_e}        raise Error("HOTLOOP_VALUE_ERROR: {_e_op}() arg is an empty sequence")',
+                    f"{_ind_e}    if not {_e_has}:",
+                    f"{_ind_e}        {_e_cur} = {_e_read('0')}",
+                    f"{_ind_e}        for _pfe_j_{_e_iv} in range(1, _pfe_end_{_e_iv}):",
+                    f"{_ind_e}            var {_e_x}: Int = {_e_read(f'_pfe_j_{_e_iv}')}",
+                    f"{_ind_e}            if {_e_x} {_e_cmp} {_e_cur}: {_e_cur} = {_e_x}",
+                    f"{_ind_e}        {_e_has} = True",
+                    f"{_ind_e}        {_e_k} = _pfe_end_{_e_iv}",
+                    f"{_ind_e}    elif _pfe_end_{_e_iv} > {_e_k}:",
+                    f"{_ind_e}        while {_e_k} < _pfe_end_{_e_iv}:",
+                    f"{_ind_e}            var {_e_x}: Int = {_e_read(_e_k)}",
+                    f"{_ind_e}            if {_e_x} {_e_cmp} {_e_cur}: {_e_cur} = {_e_x}",
+                    f"{_ind_e}            {_e_k} += 1",
+                    f"{_ind_e}    {_e_acc} = _checked_add({_e_acc}, {_e_cur})",
+                ]
+                if self.ptr_np_tracking and _e_acc in self.ptr_np_vars:
+                    _c22_lines.append(f"{_ind_e}    {self.ptr_np_prefix}{_e_acc} = {self.ptr_np_prefix}{_e_acc} or _np_{_e_seq}")
+                if self.origin_plan is not None and _e_acc in self.origin_plan.tags:
+                    _c22_lines.append(f"{_ind_e}{self.origin_plan.tags[_e_acc]} = -1")
+                    _c22_lines.append(f"{_ind_e}{self.origin_plan.slots[_e_acc]} = -1")
+                self._last_simd_emitted = True
+                return "\n".join(_c22_lines)
+
             def _extract_iterated_containers(it_expr: ast.expr) -> Set[str]:
                 names: Set[str] = set()
                 for sub in _opt_analysis.fast_walk(it_expr):
@@ -19664,9 +22599,19 @@ def _fc_mx_{func_def.name}(
                     _int_seq_avail,
                 )
             )
-            _swep_plan = (
+            _c19_plan = (
                 None
                 if (_sw_plan is not None or _swc_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                else _opt_analysis.analyze_sliding_window_int_sum_sq(
+                    node,
+                    self.immutable_seq_vars,
+                    self.pure_int_vars,
+                    _int_seq_avail,
+                )
+            )
+            _swep_plan = (
+                None
+                if (_sw_plan is not None or _swc_plan is not None or _c19_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
                 else _opt_analysis.analyze_sliding_window_int_extrema_pair(
                     node,
                     self.immutable_seq_vars,
@@ -19676,7 +22621,7 @@ def _fc_mx_{func_def.name}(
             )
             _swe_plan = (
                 None
-                if (_sw_plan is not None or _swc_plan is not None or _swep_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                if (_sw_plan is not None or _swc_plan is not None or _c19_plan is not None or _swep_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
                 else _opt_analysis.analyze_sliding_window_int_extrema(
                     node,
                     self.immutable_seq_vars,
@@ -19686,7 +22631,7 @@ def _fc_mx_{func_def.name}(
             )
             _pf_plan = (
                 None
-                if (_sw_plan is not None or _swc_plan is not None or _swe_plan is not None or _swep_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                if (_sw_plan is not None or _swc_plan is not None or _c19_plan is not None or _swe_plan is not None or _swep_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
                 else _opt_analysis.analyze_prefix_int_sum(
                     node,
                     self.immutable_seq_vars,
@@ -19696,12 +22641,30 @@ def _fc_mx_{func_def.name}(
             )
             _pfc_plan = (
                 None
-                if (_sw_plan is not None or _swc_plan is not None or _swe_plan is not None or _swep_plan is not None or _pf_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                if (_sw_plan is not None or _swc_plan is not None or _c19_plan is not None or _swe_plan is not None or _swep_plan is not None or _pf_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
                 else _opt_analysis.analyze_prefix_int_count(
                     node,
                     self.immutable_seq_vars,
                     self.pure_int_vars,
                     _int_seq_avail,
+                )
+            )
+            _c18_plan = (
+                None
+                if (_sw_plan is not None or _swc_plan is not None or _c19_plan is not None or _swe_plan is not None or _swep_plan is not None or _pf_plan is not None or _pfc_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                else _opt_analysis.analyze_nested_freq_count(
+                    node,
+                    self.immutable_seq_vars,
+                    self.pure_int_vars,
+                    _int_seq_avail,
+                    str_seq_vars={
+                        _sk for _sk, _svt in self.var_types.items()
+                        if _svt in ("List[String]", "List[_PyStr]", "_PyListStrView")
+                    },
+                    bool_seq_vars={
+                        _bk for _bk, _bvt in self.var_types.items()
+                        if _bvt == "List[Bool]"
+                    },
                 )
             )
             _declared_in_scope = set()
@@ -19763,6 +22726,112 @@ def _fc_mx_{func_def.name}(
                 self._restore_bounds(snap)
                 self._invalidate_bounds(body_mutated | orig_names)
                 return "\n".join(_ar_lines)
+            # Alpha.61 Pass C21: direct UTF-8 SIMD/byte-decode count for `for ch in s: if ord(ch) <op> K: acc += 1`
+            _c21_str_vars = {
+                _sk for _sk, _svt in self.var_types.items()
+                if _svt in ("String", "_PyStr", "_ByteSpan", "_StrView")
+            }
+            _c21_int_vars = {k for k, vt in self.var_types.items() if vt == "Int"}
+            _c21_plan = (
+                None
+                if (_sw_plan is not None or _swc_plan is not None or _c19_plan is not None or _swe_plan is not None or _swep_plan is not None or _pf_plan is not None or _pfc_plan is not None or _c18_plan is not None or _ar_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0 or hoist_decls)
+                else _opt_analysis.analyze_utf8_cp_pred_count(node, _c21_str_vars, _c21_int_vars, _declared_in_scope, _declared_in_scope)
+            )
+            if _c21_plan is not None:
+                _c21_ind = self.indent()
+                _c21_acc = _c21_plan["acc_var"]
+                _c21_sl = self._emit_utf8_slice_expr(ast.Name(id=_c21_plan["str_var"], ctx=ast.Load()))
+                _c21_cnt = self._next_tmp("_c21_cnt")
+                _c21_mode = _c21_plan["mode"]
+                if _c21_mode == "swar_nonascii":
+                    _c21_call = f"_hl_utf8_cnt_nonascii({_c21_sl})"
+                elif _c21_mode == "swar_ascii":
+                    _c21_call = f"_hl_utf8_cnt_ascii({_c21_sl})"
+                else:
+                    _c21_call = f"_hl_utf8_cnt_pred({_c21_sl}, {_c21_plan['op_code']}, {_c21_plan['k']})"
+                _c21_lines = [
+                    f"{_c21_ind}# hotloop:c21_utf8_cp_count:{_c21_mode}",
+                    f"{_c21_ind}var {_c21_cnt}: Int = {_c21_call}",
+                    f"{_c21_ind}if {_c21_cnt} > 0:",
+                    f"{_c21_ind}    {_c21_acc} = _checked_add({_c21_acc}, {_c21_cnt})",
+                ]
+                if self.ptr_np_tracking and _c21_acc in self.ptr_np_vars:
+                    _c21_lines.append(f"{_c21_ind}    {self.ptr_np_prefix}{_c21_acc} = False")
+                if self.origin_plan is not None and _c21_acc in self.origin_plan.tags:
+                    _c21_lines.append(f"{_c21_ind}    {self.origin_plan.tags[_c21_acc]} = -1")
+                    _c21_lines.append(f"{_c21_ind}    {self.origin_plan.slots[_c21_acc]} = -1")
+                self._restore_bounds(snap)
+                self._invalidate_bounds(body_mutated | orig_names)
+                return "\n".join(_c21_lines)
+            # Alpha.61 hoisted linear range(n) accumulator overflow proof (eliminates per-iter _checked_add + origin reset)
+            _sra_plan = (
+                None
+                if (_sw_plan is not None or _swc_plan is not None or _c19_plan is not None or _swe_plan is not None or _swep_plan is not None or _pf_plan is not None or _pfc_plan is not None or _c18_plan is not None or _ar_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0 or hoist_decls or self._in_slow_clone)
+                else _opt_analysis.analyze_safe_range_int_accum(node, self.pure_int_vars, _declared_in_scope, _c21_int_vars, _declared_in_scope)
+            )
+            if _sra_plan is not None:
+                _sra_ind = self.indent()
+                _sra_n = self._next_tmp("_sra_n")
+                _sra_i = _sra_plan["ivar"]
+                _sra_acc = _sra_plan["acc_var"]
+                _sra_stop = self.visit_expr(_sra_plan["stop_expr"])
+                _sra_lim = _sra_plan["safe_n"]
+                _sra_lines = [
+                    f"{_sra_ind}# hotloop:c21_safe_range_acc:{_sra_lim}",
+                    f"{_sra_ind}var {_sra_n}: Int = {_sra_stop}",
+                    f"{_sra_ind}if {_sra_n} >= 0 and {_sra_n} <= {_sra_lim} and {_sra_acc} >= -4611686018427387904 and {_sra_acc} <= 4611686018427387904:",
+                ]
+                self.indent_level += 1
+                self.scopes.append(set())
+                self._proven_safe_int_depth += 1
+                _old_sra_it = self.var_types.get(_sra_i)
+                self.var_types[_sra_i] = "Int"
+                self.scopes[-1].add(_sra_i)
+                try:
+                    _sra_rhs = self.visit_expr(_sra_plan["rhs"])
+                finally:
+                    self._proven_safe_int_depth -= 1
+                    self._pop_block_scope()
+                    if _old_sra_it is not None:
+                        self.var_types[_sra_i] = _old_sra_it
+                    else:
+                        self.var_types.pop(_sra_i, None)
+                    self.indent_level -= 1
+                _sra_lines.append(f"{_sra_ind}    for {_sra_i} in range({_sra_n}):")
+                _sra_lines.append(f"{_sra_ind}        {_sra_acc} += {_sra_rhs}")
+                if self.ptr_np_tracking and _sra_acc in self.ptr_np_vars:
+                    _sra_lines.append(f"{_sra_ind}    if {_sra_n} > 0:")
+                    _sra_lines.append(f"{_sra_ind}        {self.ptr_np_prefix}{_sra_acc} = False")
+                if self.origin_plan is not None and _sra_acc in self.origin_plan.tags:
+                    _sra_lines.append(f"{_sra_ind}    if {_sra_n} > 0:")
+                    _sra_lines.append(f"{_sra_ind}        {self.origin_plan.tags[_sra_acc]} = -1")
+                    _sra_lines.append(f"{_sra_ind}        {self.origin_plan.slots[_sra_acc]} = -1")
+                # Checked fallback for n > safe_n or huge initial accumulator
+                _sra_lines.append(f"{_sra_ind}else:")
+                self.indent_level += 1
+                self.scopes.append(set())
+                _old_sra_it2 = self.var_types.get(_sra_i)
+                self.var_types[_sra_i] = "Int"
+                self.scopes[-1].add(_sra_i)
+                try:
+                    _sra_rhs_chk = self.visit_expr(_sra_plan["rhs"])
+                finally:
+                    self._pop_block_scope()
+                    if _old_sra_it2 is not None:
+                        self.var_types[_sra_i] = _old_sra_it2
+                    else:
+                        self.var_types.pop(_sra_i, None)
+                    self.indent_level -= 1
+                _sra_lines.append(f"{_sra_ind}    for {_sra_i} in range({_sra_n}):")
+                _sra_lines.append(f"{_sra_ind}        {_sra_acc} = _checked_add({_sra_acc}, {_sra_rhs_chk})")
+                if self.ptr_np_tracking and _sra_acc in self.ptr_np_vars:
+                    _sra_lines.append(f"{_sra_ind}        {self.ptr_np_prefix}{_sra_acc} = False")
+                if self.origin_plan is not None and _sra_acc in self.origin_plan.tags:
+                    _sra_lines.append(f"{_sra_ind}        {self.origin_plan.tags[_sra_acc]} = -1")
+                    _sra_lines.append(f"{_sra_ind}        {self.origin_plan.slots[_sra_acc]} = -1")
+                self._restore_bounds(snap)
+                self._invalidate_bounds(body_mutated | orig_names)
+                return "\n".join(_sra_lines)
             _asq_plan = (
                 None
                 if (_sw_plan is not None or _swc_plan is not None or _swe_plan is not None or _swep_plan is not None or _pf_plan is not None or _pfc_plan is not None or _ar_plan is not None or self.dp_stack_mode or self._no_pre_stmt_depth > 0)
@@ -19990,6 +23059,10 @@ def _fc_mx_{func_def.name}(
                     _for_else_decl.append(f"{self.indent()}var {_for_else_brk}: Bool = False")
             lines = [*hoist_decls, *_for_else_decl, *setup_l]
             prev_licm = dict(self.licm_expr_map)
+            prev_sthr = dict(self.inv_scaled_thr_map)
+            prev_sthr_upd = {k: list(v) for k, v in self.inv_scaled_thr_updates.items()}
+            prev_blicm = dict(self.bool_licm_map)
+            prev_u32_lcg = dict(self.u32_lcg_map)
             prev_len_licm = dict(self.len_licm_map)
             prev_red_licm = dict(self.red_licm_map)
             prev_strq_licm = dict(self.strq_licm_map)
@@ -19998,6 +23071,7 @@ def _fc_mx_{func_def.name}(
             prev_chist = dict(self.count_hist_map)
             prev_imap = dict(self.index_map_hoist)
             prev_rsnap = dict(self.ro_pyds_snap_hoist)
+            prev_c36 = dict(self.c36_licm_map)
             prev_hsets = dict(self.hoisted_membership_sets)
             for l_node, l_dk in licm_cands:
                 l_val = self.visit_expr(l_node)
@@ -20005,6 +23079,33 @@ def _fc_mx_{func_def.name}(
                 lines.append(f"{self.indent()}var {l_tmp}: Float64 = {l_val}")
                 self.var_types[l_tmp] = "Float64"
                 self.licm_expr_map[l_dk] = l_tmp
+            # Alpha.70 5-way quant evidence: disable inv_scaled_thr.
+            _sthr_cands: List[Tuple[str, str, str]] = []
+            for _st_dk, _st_var, _st_inv in _sthr_cands:
+                _st_tmp = self._next_tmp("_sthr")
+                lines.append(f"{self.indent()}# hotloop:a69_inv_scaled_thr:{_st_var}")
+                lines.append(f"{self.indent()}var {_st_tmp}: Float64 = {_st_var} * {_st_inv}")
+                self.var_types[_st_tmp] = "Float64"
+                self.inv_scaled_thr_map[_st_dk] = _st_tmp
+                self.inv_scaled_thr_updates.setdefault(_st_var, []).append((_st_tmp, _st_inv))
+            # Alpha.70 5-way quant evidence: disable bool_licm.
+            _blicm_cands: List[Tuple[ast.Compare, str]] = []
+            for _bl_node, _bl_dk in _blicm_cands:
+                _bl_val = self.visit_expr(_bl_node)
+                _bl_tmp = self._next_tmp("_blicm")
+                lines.append(f"{self.indent()}# hotloop:a69_bool_licm")
+                lines.append(f"{self.indent()}var {_bl_tmp}: Bool = {_bl_val}")
+                self.var_types[_bl_tmp] = "Bool"
+                self.bool_licm_map[_bl_dk] = _bl_tmp
+            # Alpha.69 ABAB measurement: UInt32->Int zero-extension hurt x86-64 (+15 us on quant_backtest); keep disabled.
+            _u32_lcg_cands: List[Tuple[str, int, int]] = []
+            _u32_lcg_writebacks: List[Tuple[str, str]] = []
+            for _lx, _la, _lc in _u32_lcg_cands:
+                _lu = self._next_tmp(f"_u32_{_lx}")
+                lines.append(f"{self.indent()}# hotloop:a69_u32_lcg:{_lx}")
+                lines.append(f"{self.indent()}var {_lu}: UInt32 = UInt32({_lx} & 4294967295)")
+                self.u32_lcg_map[_lx] = _lu
+                _u32_lcg_writebacks.append((_lx, _lu))
             for _lsv in _len_str_cands:
                 _lsv_tmp = self._next_tmp("_licm_len")
                 lines.append(f"{self.indent()}var {_lsv_tmp}: Int = _len({_lsv})")
@@ -20130,12 +23231,28 @@ def _fc_mx_{func_def.name}(
                         _hs_var = self._next_tmp("_hset")
                         _hs_use = self._next_tmp("_huse")
                         _ind_hs = self.indent()
-                        lines.extend([
-                            f"{_ind_hs}var {_hs_var} = Dict[{_mk_k}, UInt8]()",
-                            f"{_ind_hs}var {_hs_use}: Bool = (({_trip_est_c}) >= 8) and (({_mk_len_c}) >= 16)",
-                            f"{_ind_hs}if {_hs_use}:",
-                            f"{_ind_hs}    {_hs_var} = {_mk_build_c}",
-                        ])
+                        if _mk_kind in ("list_int", "ptr_int", "sptr_int"):
+                            if _mk_kind == "list_int":
+                                _snap_call = f"_hl_snap_set_from_list_int({_mh_nm}, {_hs_var})"
+                            elif _mk_kind == "ptr_int":
+                                _snap_call = f"_hl_snap_set_from_ptr_int({_mh_nm}, {_mk_len_c}, 1, {_hs_var})"
+                            else:
+                                _snap_call = f"_hl_snap_set_from_ptr_int({_mh_nm}, {_mk_len_c}, {self.active_ptr_strides[_mh_nm]}, {_hs_var})"
+                            lines.extend([
+                                f"{_ind_hs}# hotloop:c41_adaptive_algo_select:hset_dense_or_hash:{_mh_nm}",
+                                f"{_ind_hs}# hotloop:a66_hset_snap_int:{_mh_nm}",
+                                f"{_ind_hs}var {_hs_var} = _IntSnapSet()",
+                                f"{_ind_hs}var {_hs_use}: Bool = False",
+                                f"{_ind_hs}if (({_trip_est_c}) >= 8) and (({_mk_len_c}) >= 16):",
+                                f"{_ind_hs}    {_hs_use} = {_snap_call}",
+                            ])
+                        else:
+                            lines.extend([
+                                f"{_ind_hs}var {_hs_var} = Dict[{_mk_k}, UInt8]()",
+                                f"{_ind_hs}var {_hs_use}: Bool = (({_trip_est_c}) >= 8) and (({_mk_len_c}) >= 16)",
+                                f"{_ind_hs}if {_hs_use}:",
+                                f"{_ind_hs}    {_hs_var} = {_mk_build_c}",
+                            ])
                         self.hoisted_membership_sets[_mh_nm] = (_hs_var, _hs_use, _mk_k, _mk_kind)
             _chist_elig = {
                 k
@@ -20244,7 +23361,7 @@ def _fc_mx_{func_def.name}(
             if not (self.dp_stack_mode or self._no_pre_stmt_depth > 0):
                 _ro_snap_elig = {
                     k: vt for k, vt in self.var_types.items()
-                    if vt in ("_RoDictII", "_RoSetI") and k not in self.ro_pyds_snap_hoist and k not in (body_mutated | orig_names)
+                    if vt in ("_RoDictII", "_RoDictIF", "_RoDictSF", "_RoDictSI", "_RoSetI") and k not in self.ro_pyds_snap_hoist and k not in (body_mutated | orig_names)
                 }
                 if _ro_snap_elig:
                     _ro_used: Set[str] = set()
@@ -20263,7 +23380,10 @@ def _fc_mx_{func_def.name}(
                                 _rs_d = self._next_tmp("_rs_done")
                                 _rs_o = self._next_tmp("_rs_ok")
                                 _rs_m = self._next_tmp("_rs_map")
-                                _rs_mt = "Dict[Int, Int]()" if _rvt == "_RoDictII" else "Dict[Int, UInt8]()"
+                                _rs_mt = {"_RoDictII": "_IntSnapMap()", "_RoDictIF": "_IntSnapFMap()", "_RoDictSF": "_StrSnapF()", "_RoDictSI": "_StrSnapI()", "_RoSetI": "_IntSnapSet()"}[_rvt]
+                                if _rvt in ("_RoDictII", "_RoDictIF", "_RoSetI"):
+                                    lines.append(f"{_ind_rs}# hotloop:c32_flat_open_addr_snap:{_rn}")
+                                    lines.append(f"{_ind_rs}# hotloop:e65_recoverable_calloc:{_rn}")
                                 lines.extend([
                                     f"{_ind_rs}# hotloop:algo_select:ro_pyds_snap:{_rn}",
                                     f"{_ind_rs}var {_rs_d}: Bool = False",
@@ -20271,6 +23391,103 @@ def _fc_mx_{func_def.name}(
                                     f"{_ind_rs}var {_rs_m} = {_rs_mt}",
                                 ])
                                 self.ro_pyds_snap_hoist[_rn] = (_rs_d, _rs_o, _rs_m, _rs_trip_v, _rvt)
+            # Alpha.66 Phase I4: Batch C-API lookup for read-only _RoDictII `for q in qs: acc += d.get(q, dflt)`
+            if (
+                not (self.dp_stack_mode or self._no_pre_stmt_depth > 0)
+                and not node.orelse
+                and len(node.body) == 1
+                and isinstance(node.target, ast.Name)
+                and isinstance(node.body[0], ast.AugAssign)
+                and isinstance(node.body[0].op, ast.Add)
+                and isinstance(node.body[0].target, ast.Name)
+                and self.var_types.get(node.body[0].target.id) == "Int"
+                and isinstance(node.body[0].value, ast.Call)
+                and isinstance(node.body[0].value.func, ast.Attribute)
+                and node.body[0].value.func.attr == "get"
+                and isinstance(node.body[0].value.func.value, ast.Name)
+                and self.var_types.get(node.body[0].value.func.value.id) == "_RoDictII"
+                and not node.body[0].value.keywords
+                and len(node.body[0].value.args) == 2
+                and node.body[0].value.func.value.id not in body_mutated
+            ):
+                _b_d = node.body[0].value.func.value.id
+                _b_acc = node.body[0].target.id
+                _b_k, _b_def = node.body[0].value.args
+                _b_seq: Optional[str] = None
+                if isinstance(node.iter, ast.Name) and node.iter.id in self.active_ptr_lens and self.var_types.get(node.iter.id) == "UnsafePointer[Int, ImmUntrackedOrigin]" and isinstance(_b_k, ast.Name) and _b_k.id == node.target.id:
+                    _b_seq = node.iter.id
+                elif (
+                    isinstance(node.iter, ast.Call) and isinstance(node.iter.func, ast.Name) and node.iter.func.id == "range"
+                    and not node.iter.keywords and len(node.iter.args) == 1
+                    and isinstance(node.iter.args[0], ast.Call) and isinstance(node.iter.args[0].func, ast.Name) and node.iter.args[0].func.id == "len"
+                    and len(node.iter.args[0].args) == 1 and isinstance(node.iter.args[0].args[0], ast.Name)
+                    and node.iter.args[0].args[0].id in self.active_ptr_lens
+                    and self.var_types.get(node.iter.args[0].args[0].id) == "UnsafePointer[Int, ImmUntrackedOrigin]"
+                    and isinstance(_b_k, ast.Subscript) and isinstance(_b_k.value, ast.Name) and _b_k.value.id == node.iter.args[0].args[0].id
+                    and isinstance(_b_k.slice, ast.Name) and _b_k.slice.id == node.target.id
+                ):
+                    _b_seq = node.iter.args[0].args[0].id
+                if _b_seq is not None and isinstance(_b_def, (ast.Constant, ast.Name, ast.UnaryOp)):
+                    _b_def_t = self._infer_expr_type(_b_def) if hasattr(self, "_infer_expr_type") else ("Int" if (isinstance(_b_def, ast.Constant) and type(_b_def.value) is int) or (isinstance(_b_def, ast.UnaryOp) and isinstance(_b_def.op, ast.USub) and isinstance(_b_def.operand, ast.Constant) and type(_b_def.operand.value) is int) or (isinstance(_b_def, ast.Name) and self.var_types.get(_b_def.id) == "Int") else "")
+                    if _b_def_t == "Int" and _b_acc != _b_seq and _b_acc != _b_d and _b_acc != node.target.id:
+                        _b_def_c = self.visit_expr(_b_def)
+                        _b_len_c = self.active_ptr_lens[_b_seq]
+                        _b_str_c = self.active_ptr_strides.get(_b_seq, "1")
+                        _b_ind = self.indent()
+                        _b_tmp = self._next_tmp("_ro_bsum")
+                        _b_sm = self._next_tmp("_ro_sm")
+                        _b_ok = self._next_tmp("_ro_ok")
+                        _b_i = self._next_tmp("_ro_i")
+                        _b_k = self._next_tmp("_ro_k")
+                        _b_dlen = self._next_tmp("_ro_dlen")
+                        # Drop stray body-indented lines emitted earlier before the loop header
+                        _stray_b = [ln for ln in lines if ln.startswith(_b_ind + "    ")]
+                        lines[:] = [ln for ln in lines if not ln.startswith(_b_ind + "    ")]
+                        # Also strip any previously emitted empty _rs_map_ snapshot header since we own the branch cleanly
+                        _lines_clean = [ln for ln in lines if "_rs_map_" not in ln and "_rs_done_" not in ln and "_rs_ok_" not in ln and "_rs_trip_" not in ln and "ro_pyds_snap:" not in ln and "c32_flat_open_addr_snap:" not in ln and "e65_recoverable_calloc:" not in ln]
+                        lines[:] = _lines_clean
+                        _idx_e = f"{_b_i} * {_b_str_c}" if _b_str_c != "1" else _b_i
+                        lines.extend([
+                            f"{_b_ind}# hotloop:c41_adaptive_algo_select:borrowed_vs_snap:{_b_d}",
+                                f"{_b_ind}# hotloop:a66_ro_dict_batch_sum:{_b_d}",
+                            f"{_b_ind}# hotloop:c32_flat_open_addr_snap:{_b_d}",
+                            f"{_b_ind}# hotloop:e65_recoverable_calloc:{_b_d}",
+                            f"{_b_ind}# hotloop:algo_select:ro_pyds_snap:{_b_d}",
+                            f"{_b_ind}var {_b_dlen}: Int = _pyds_dict_len_ii({_b_d})",
+                            f"{_b_ind}if ({_b_len_c}) < (2 * {_b_dlen}):",
+                            f"{_b_ind}    var {_b_tmp}: Int = _pyds_batch_sum_get_ii({_b_d}, {_b_seq}, {_b_len_c}, {_b_str_c}, {_b_def_c})",
+                            f"{_b_ind}    {_b_acc} = _checked_add({_b_acc}, {_b_tmp})",
+                            *([f"{_b_ind}    if ({_b_len_c}) > 0:", f"{_b_ind}        _hotloop_origin_0 = -1", f"{_b_ind}        _hotloop_origin_0_item = -1"] if self.return_origins else []),
+                            f"{_b_ind}else:",
+                            f"{_b_ind}    var {_b_sm} = _IntSnapMap()",
+                            f"{_b_ind}    var {_b_ok}: Bool = _pyds_snap_dict_ii({_b_d}, {_b_sm}, 65536)",
+                            f"{_b_ind}    if {_b_ok}:",
+                            f"{_b_ind}        var {_b_tmp}: Int = 0",
+                            f"{_b_ind}        for {_b_i} in range({_b_len_c}):",
+                            f"{_b_ind}            var {_b_k}: Int = {_b_seq}[unsafe_offset={_idx_e}]",
+                            f"{_b_ind}            {_b_tmp} = _checked_add({_b_tmp}, {_b_sm}.find_or_def({_b_k}, {_b_def_c}))",
+                            f"{_b_ind}        {_b_acc} = _checked_add({_b_acc}, {_b_tmp})",
+                            *([f"{_b_ind}        if ({_b_len_c}) > 0:", f"{_b_ind}            _hotloop_origin_0 = -1", f"{_b_ind}            _hotloop_origin_0_item = -1"] if self.return_origins else []),
+                            f"{_b_ind}    else:",
+                            f"{_b_ind}        var {_b_tmp}: Int = _pyds_batch_sum_get_ii({_b_d}, {_b_seq}, {_b_len_c}, {_b_str_c}, {_b_def_c})",
+                            f"{_b_ind}        {_b_acc} = _checked_add({_b_acc}, {_b_tmp})",
+                            *([f"{_b_ind}        if ({_b_len_c}) > 0:", f"{_b_ind}            _hotloop_origin_0 = -1", f"{_b_ind}            _hotloop_origin_0_item = -1"] if self.return_origins else []),
+                        ])
+                        return "\n".join(lines)
+            if not (self.dp_stack_mode or self._no_pre_stmt_depth > 0):
+                _c36_flts = {k for k, vt in self.var_types.items() if vt == "Float64"}
+                _c36_cands = _opt_analysis.collect_loop_invariant_float_exprs(node.body, body_mutated | orig_names, _c36_flts)
+                if _c36_cands:
+                    _ind_c36 = self.indent()
+                    for _k36, _nd36 in _c36_cands:
+                        if _k36 in self.c36_licm_map:
+                            continue
+                        _c36_code = self.visit_expr(_nd36)
+                        _c36_tmp = self._next_tmp("_c36_inv")
+                        lines.append(f"{_ind_c36}# hotloop:c36_scalar_licm_cse:f64")
+                        lines.append(f"{_ind_c36}var {_c36_tmp}: Float64 = {_c36_code}")
+                        self.var_types[_c36_tmp] = "Float64"
+                        self.c36_licm_map[_k36] = _c36_tmp
             _sw_meta = None
             if _sw_plan is not None:
                 _sw_seq = _sw_plan["seq_var"]
@@ -20405,12 +23622,16 @@ def _fc_mx_{func_def.name}(
                 _p_hhd, _p_htl, _p_hcn = self._next_tmp("_swep_hhd"), self._next_tmp("_swep_htl"), self._next_tmp("_swep_hcn")
                 _p_lsb, _p_lhb, _p_ldq = self._next_tmp("_swep_lsb"), self._next_tmp("_swep_lhb"), self._next_tmp("_swep_ldq")
                 _p_hsb, _p_hhb, _p_hdq = self._next_tmp("_swep_hsb"), self._next_tmp("_swep_hhb"), self._next_tmp("_swep_hdq")
+                _p_lvq, _p_hvq = self._next_tmp("_swep_lvq"), self._next_tmp("_swep_hvq")
+                _p_mask_t = self._next_tmp("_swep_msk")
                 _ind_sp = self.indent()
                 lines.extend([
+                    f"{_ind_sp}# hotloop:c31_swep_val_ring:{_p_seq}",
+                    f"{_ind_sp}# hotloop:e65_recoverable_calloc:swep_ring",
                     f"{_ind_sp}var {_p_st_t}: Int = {_p_st_c}",
                     f"{_ind_sp}var {_p_sp_t}: Int = {_p_sp_c}",
                     f"{_ind_sp}var {_p_w_t}: Int = {_p_w_c}",
-                    f"{_ind_sp}var {_p_ok_t}: Bool = (({_p_w_t} >= 8) and ({_p_st_t} >= 0) and ({_p_sp_t} > {_p_st_t}) and ((Int128({_p_sp_t}) - 1 + Int128({_p_w_t})) <= Int128({_p_len_c})))",
+                    f"{_ind_sp}var {_p_ok_t}: Bool = (({_p_w_t} >= 8) and ({_p_st_t} >= 0) and ({_p_sp_t} > {_p_st_t}) and ((Int128({_p_sp_t}) - 1 + Int128({_p_w_t})) <= Int128({_p_len_c})) and ({_p_w_t} <= 1048576))",
                     f"{_ind_sp}var {_p_val_t}: Bool = False",
                     f"{_ind_sp}var {_p_li_t}: Int = 0",
                     f"{_ind_sp}var {_p_lhd}: Int = 0",
@@ -20419,25 +23640,28 @@ def _fc_mx_{func_def.name}(
                     f"{_ind_sp}var {_p_hhd}: Int = 0",
                     f"{_ind_sp}var {_p_htl}: Int = 0",
                     f"{_ind_sp}var {_p_hcn}: Int = 0",
-                    f"{_ind_sp}var {_p_cap_t}: Int = ({_p_w_t} + 1) if {_p_ok_t} else 1",
-                    f"{_ind_sp}var {_p_lsb} = stack_allocation[65, Int]()",
-                    f"{_ind_sp}var {_p_hsb} = stack_allocation[65, Int]()",
-                    f"{_ind_sp}var {_p_lhb}: List[Int] = List[Int]()",
-                    f"{_ind_sp}var {_p_hhb}: List[Int] = List[Int]()",
+                    f"{_ind_sp}var {_p_cap_t}: Int = _hl_next_pow2({_p_w_t} + 1) if {_p_ok_t} else 8",
+                    f"{_ind_sp}var {_p_mask_t}: Int = {_p_cap_t} - 1",
+                    f"{_ind_sp}var {_p_lsb} = stack_allocation[512, Int]()",
+                    f"{_ind_sp}var {_p_lhb} = _HlPairRing()",
                     f"{_ind_sp}var {_p_ldq} = {_p_lsb}.unsafe_origin_cast[MutAnyOrigin]()",
-                    f"{_ind_sp}var {_p_hdq} = {_p_hsb}.unsafe_origin_cast[MutAnyOrigin]()",
-                    f"{_ind_sp}if {_p_ok_t} and ({_p_w_t} > 64):",
-                    f"{_ind_sp}    {_p_lhb}.resize({_p_cap_t}, 0)",
-                    f"{_ind_sp}    {_p_hhb}.resize({_p_cap_t}, 0)",
-                    f"{_ind_sp}    {_p_ldq} = {_p_lhb}.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]()",
-                    f"{_ind_sp}    {_p_hdq} = {_p_hhb}.unsafe_ptr().unsafe_origin_cast[MutAnyOrigin]()",
+                    f"{_ind_sp}if {_p_ok_t} and ({_p_cap_t} > 128):",
+                    f"{_ind_sp}    var _sw_ropt = external_call[\"calloc\", Optional[UnsafePointer[Int, MutAnyOrigin]]]({_p_cap_t} * 4, 8)",
+                    f"{_ind_sp}    if not _sw_ropt:",
+                    f'{_ind_sp}        raise Error("MemoryError")',
+                    f"{_ind_sp}    {_p_lhb}.addr = Int(_sw_ropt.unsafe_value())",
+                    f"{_ind_sp}    {_p_lhb}.cap = {_p_cap_t} * 4",
+                    f"{_ind_sp}    {_p_ldq} = _sw_ropt.unsafe_value()",
+                    f"{_ind_sp}var {_p_lvq} = {_p_ldq}.unsafe_offset({_p_cap_t})",
+                    f"{_ind_sp}var {_p_hdq} = {_p_ldq}.unsafe_offset({_p_cap_t} * 2)",
+                    f"{_ind_sp}var {_p_hvq} = {_p_ldq}.unsafe_offset({_p_cap_t} * 3)",
                 ])
                 for _av in (_p_lo_v, _p_hi_v):
                     if not any(_av in sc for sc in self.scopes):
                         self.scopes[-1].add(_av)
                         self.var_types[_av] = "Int"
                         lines.append(f"{_ind_sp}var {_av}: Int = 0")
-                _swep_meta = (_swep_plan["stmt_idx"], _swep_plan["span"], _p_ok_t, _p_val_t, _p_li_t, _p_lhd, _p_ltl, _p_lcn, _p_hhd, _p_htl, _p_hcn, _p_cap_t, _p_ldq, _p_hdq, _p_w_t, _p_seq, _p_lo_v, _p_hi_v, _swep_plan["ivar"], _swep_plan["stmts"])
+                _swep_meta = (_swep_plan["stmt_idx"], _swep_plan["span"], _p_ok_t, _p_val_t, _p_li_t, _p_lhd, _p_ltl, _p_lcn, _p_hhd, _p_htl, _p_hcn, _p_mask_t, _p_ldq, _p_lvq, _p_hdq, _p_hvq, _p_w_t, _p_seq, _p_lo_v, _p_hi_v, _swep_plan["ivar"], _swep_plan["stmts"])
             _pf_meta = None
             if _pf_plan is not None:
                 _pf_seq = _pf_plan["seq_var"]
@@ -20498,6 +23722,148 @@ def _fc_mx_{func_def.name}(
                     self.var_types[_pfc_acc_v] = "Int"
                     lines.append(f"{_ind_pfc}var {_pfc_acc_v}: Int = 0")
                 _pfc_meta = (_pfc_plan["stmt_idx"], _pfc_ok_tmp, _pfc_val_tmp, _pfc_last_tmp, _pfc_cnt_tmp, _pfc_thr_tmp, _pfc_op, _pfc_d, _pfc_seq, _pfc_acc_v, _pfc_plan["ivar"], _pfc_plan["acc_stmt"], _pfc_plan["inner_stmt"])
+
+            _c19_meta = None
+            if _c19_plan is not None:
+                _c19_seq = _c19_plan["seq_var"]
+                _c19_s_v = _c19_plan["s_var"]
+                _c19_sq_v = _c19_plan["sq_var"]
+                _c19_st_c = self.visit_expr(_c19_plan["start_expr"])
+                _c19_sp_c = self.visit_expr(_c19_plan["stop_expr"])
+                _c19_w_c = self.visit_expr(_c19_plan["w_expr"])
+                _c19_len_c = self.active_ptr_lens[_c19_seq] if _c19_seq in self.active_ptr_lens else f"len({_c19_seq})"
+                _c19_st_t = self._next_tmp("_c19_st")
+                _c19_sp_t = self._next_tmp("_c19_sp")
+                _c19_w_t = self._next_tmp("_c19_w")
+                _c19_ok_t = self._next_tmp("_c19_ok")
+                _c19_val_t = self._next_tmp("_c19_val")
+                _c19_li_t = self._next_tmp("_c19_li")
+                _c19_s128_t = self._next_tmp("_c19_s128")
+                _c19_sq128_t = self._next_tmp("_c19_sq128")
+                _ind_c19 = self.indent()
+                lines.extend([
+                    f"{_ind_c19}var {_c19_st_t}: Int = {_c19_st_c}",
+                    f"{_ind_c19}var {_c19_sp_t}: Int = {_c19_sp_c}",
+                    f"{_ind_c19}var {_c19_w_t}: Int = {_c19_w_c}",
+                    f"{_ind_c19}var {_c19_ok_t}: Bool = (({_c19_w_t} >= {_cost_model.SW_SUM_SQ_MIN_W}) and ({_c19_w_t} <= {_cost_model.SW_SUM_SQ_MAX_W}) and ({_c19_st_t} >= 0) and ({_c19_sp_t} > {_c19_st_t}) and ((Int128({_c19_sp_t}) - 1 + Int128({_c19_w_t})) <= Int128({_c19_len_c})))",
+                    f"{_ind_c19}var {_c19_val_t}: Bool = False",
+                    f"{_ind_c19}var {_c19_li_t}: Int = 0",
+                    f"{_ind_c19}var {_c19_s128_t}: Int128 = 0",
+                    f"{_ind_c19}var {_c19_sq128_t}: Int128 = 0",
+                ])
+                for _cv in (_c19_s_v, _c19_sq_v):
+                    if not any(_cv in sc for sc in self.scopes):
+                        self.scopes[-1].add(_cv)
+                        self.var_types[_cv] = "Int"
+                        lines.append(f"{_ind_c19}var {_cv}: Int = 0")
+                _c19_meta = (_c19_plan["stmt_idx"], _c19_ok_t, _c19_val_t, _c19_li_t, _c19_s128_t, _c19_sq128_t, _c19_w_t, _c19_seq, _c19_s_v, _c19_sq_v, _c19_plan["ivar"], _c19_plan["stmts"])
+            _c18_meta = None
+            if _c18_plan is not None:
+                _c18_seq = _c18_plan["seq_var"]
+                if (
+                    _c18_seq not in self.count_hist_map
+                    and _c18_seq not in self.stack_reused_lists
+                    and _c18_seq not in self.unicode_ptr_vars
+                    and _c18_seq not in self.static_tuple_lens
+                    and _c18_seq not in (body_mutated | orig_names)
+                ):
+                    _c18_ek = _c18_plan.get("elem_kind", "int")
+                    _c18_q = _c18_plan["q_expr"]
+                    _outer_bt = {vn: vt for vn, vt in b_types if vt}
+                    _c18_q_ok = False
+                    if _c18_ek == "str":
+                        if isinstance(_c18_q, ast.Constant):
+                            _c18_q_ok = type(_c18_q.value) is str
+                        elif isinstance(_c18_q, ast.Name):
+                            _qt = _outer_bt.get(_c18_q.id, self.var_types.get(_c18_q.id))
+                            if _qt in ("String", "_PyStr", "_StrView", "_ByteSpan"):
+                                _c18_q_ok = True
+                            elif _qt is None:
+                                for _pst in node.body[:_c18_plan["stmt_idx"]]:
+                                    if (
+                                        isinstance(_pst, ast.Assign)
+                                        and len(_pst.targets) == 1
+                                        and isinstance(_pst.targets[0], ast.Name)
+                                        and _pst.targets[0].id == _c18_q.id
+                                        and isinstance(_pst.value, ast.Subscript)
+                                        and not isinstance(_pst.value.slice, ast.Slice)
+                                        and isinstance(_pst.value.value, ast.Name)
+                                        and self.var_types.get(_pst.value.value.id) in ("List[String]", "List[_PyStr]", "_PyListStrView")
+                                    ):
+                                        _c18_q_ok = True
+                    elif _c18_ek == "bool":
+                        if isinstance(_c18_q, ast.Constant):
+                            _c18_q_ok = type(_c18_q.value) in (bool, int)
+                        elif isinstance(_c18_q, ast.Name):
+                            _qt = _outer_bt.get(_c18_q.id, self.var_types.get(_c18_q.id))
+                            if _qt in ("Bool", "Int"):
+                                _c18_q_ok = True
+                    else:
+                        if isinstance(_c18_q, ast.Constant):
+                            _c18_q_ok = _opt_analysis._is_exact_int_const(_c18_q) is not None
+                        elif isinstance(_c18_q, ast.Name):
+                            _qt = _outer_bt.get(_c18_q.id, self.var_types.get(_c18_q.id))
+                            if _qt == "Int":
+                                _c18_q_ok = True
+                            elif _qt is None:
+                                for _pst in node.body[:_c18_plan["stmt_idx"]]:
+                                    if (
+                                        isinstance(_pst, ast.Assign)
+                                        and len(_pst.targets) == 1
+                                        and isinstance(_pst.targets[0], ast.Name)
+                                        and _pst.targets[0].id == _c18_q.id
+                                        and isinstance(_pst.value, ast.Subscript)
+                                        and not isinstance(_pst.value.slice, ast.Slice)
+                                        and isinstance(_pst.value.value, ast.Name)
+                                        and _pst.value.value.id in _int_seq_avail
+                                    ):
+                                        _c18_q_ok = True
+                    if _c18_q_ok:
+                        _c18_trip_c = _trip_est_c if _trip_est_c is not None else self._estimate_for_trip_expr(node.iter, body_mutated | orig_names)
+                        _c18_vt = self.var_types.get(_c18_seq, "")
+                        _c18_spec = None
+                        if _c18_trip_c is not None:
+                            if _c18_ek == "str":
+                                if _c18_vt == "_PyListStrView":
+                                    _c18_spec = ("strview", f"len({_c18_seq})", f"_py_build_hist_from_strview({_c18_seq})", "")
+                                elif _c18_vt == "List[String]":
+                                    _c18_spec = ("list_str", f"len({_c18_seq})", f"_py_build_hist_from_list_str({_c18_seq})", "")
+                                elif _c18_vt == "List[_PyStr]":
+                                    _c18_spec = ("list_pystr", f"len({_c18_seq})", f"_py_build_hist_from_list_pystr({_c18_seq})", "")
+                            elif _c18_ek == "bool" and _c18_vt == "List[Bool]":
+                                _c18_spec = ("list_bool", f"len({_c18_seq})", f"_py_build_hist_from_list_bool({_c18_seq})", "")
+                            elif _c18_seq in self.active_ptr_lens and _c18_vt == "UnsafePointer[Int, ImmUntrackedOrigin]":
+                                _c18_n = self.active_ptr_lens[_c18_seq]
+                                if _c18_seq in self.active_ptr_strides:
+                                    _c18_st = self.active_ptr_strides[_c18_seq]
+                                    _c18_spec = ("sptr_int", _c18_n, f"_py_build_hist_from_sptr_int({_c18_seq}, {_c18_n}, {_c18_st})", _c18_st)
+                                else:
+                                    _c18_spec = ("ptr_int", _c18_n, f"_py_build_hist_from_ptr_int({_c18_seq}, {_c18_n})", "")
+                            elif _c18_vt == "List[Int]":
+                                _c18_spec = ("list_int", f"len({_c18_seq})", f"_py_build_hist_from_list_int({_c18_seq})", "")
+                        if _c18_spec is not None:
+                            _c18_kind, _c18_len_c, _c18_build_c, _c18_stride_c = _c18_spec
+                            _c18_done_t = self._next_tmp("_c18_done")
+                            _c18_use_t = self._next_tmp("_c18_use")
+                            _c18_map_t = self._next_tmp("_c18_map")
+                            _c18_map_decl = "Dict[String, Int]()" if _c18_ek == "str" else "Dict[Int, Int]()"
+                            _c18_cond_c = _cost_model.choose_freq_hist_expr(_c18_trip_c, _c18_len_c)
+                            _c18_acc_v = _c18_plan["acc_var"]
+                            _ind_c18 = self.indent()
+                            lines.extend([
+                                f"{_ind_c18}var {_c18_done_t}: Bool = False",
+                                f"{_ind_c18}var {_c18_use_t}: Bool = False",
+                                f"{_ind_c18}var {_c18_map_t} = {_c18_map_decl}",
+                            ])
+                            if not any(_c18_acc_v in sc for sc in self.scopes):
+                                self.scopes[-1].add(_c18_acc_v)
+                                self.var_types[_c18_acc_v] = "Int"
+                                lines.append(f"{_ind_c18}var {_c18_acc_v}: Int = 0")
+                            _c18_meta = (
+                                _c18_plan["stmt_idx"], _c18_done_t, _c18_use_t, _c18_map_t,
+                                _c18_kind, _c18_cond_c, _c18_build_c, _c18_len_c, _c18_stride_c,
+                                _c18_seq, _c18_acc_v, _c18_q, _c18_plan["acc_stmt"], _c18_plan["inner_stmt"],
+                            )
 
             lines.append(hdr_l)
             self.indent_level += 1
@@ -20604,7 +23970,7 @@ def _fc_mx_{func_def.name}(
                             lines.append(self.visit_stmt(node.body[_bi]))
                             _bi += 1
                 elif _swep_meta is not None:
-                    (_sp_idx, _sp_span, _sp_ok, _sp_val, _sp_li, _sp_lhd, _sp_ltl, _sp_lcn, _sp_hhd, _sp_htl, _sp_hcn, _sp_cap, _sp_ldq, _sp_hdq, _sp_w, _sp_seq_n, _sp_lo_n, _sp_hi_n, _sp_iv_n, _sp_stmts) = _swep_meta
+                    (_sp_idx, _sp_span, _sp_ok, _sp_val, _sp_li, _sp_lhd, _sp_ltl, _sp_lcn, _sp_hhd, _sp_htl, _sp_hcn, _sp_mask, _sp_ldq, _sp_lvq, _sp_hdq, _sp_hvq, _sp_w, _sp_seq_n, _sp_lo_n, _sp_hi_n, _sp_iv_n, _sp_stmts) = _swep_meta
                     _bi = 0
                     while _bi < len(node.body):
                         if _bi == _sp_idx:
@@ -20615,7 +23981,7 @@ def _fc_mx_{func_def.name}(
                                     if _st_e:
                                         return f"{_sp_seq_n}[unsafe_offset=({idx_expr}) * {_st_e}]"
                                     return f"{_sp_seq_n}[unsafe_offset={idx_expr}]"
-                                return f"{_sp_seq_n}[{idx_expr}]" 
+                                return f"{_sp_seq_n}[{idx_expr}]"
                             _sp_r = self._next_tmp("_swep_r")
                             _sp_rv = self._next_tmp("_swep_rv")
                             _sp_bi = self._next_tmp("_swep_bi")
@@ -20625,45 +23991,35 @@ def _fc_mx_{func_def.name}(
                             lines.extend([
                                 f"{_ind_b}if {_sp_ok}:",
                                 f"{_ind_b}    if {_sp_val} and ({_sp_iv_n} == ({_sp_li} + 1)):",
-                                f"{_ind_b}        while {_sp_lcn} > 0 and {_sp_ldq}[unsafe_offset={_sp_lhd}] < {_sp_iv_n}:",
-                                f"{_ind_b}            {_sp_lhd} += 1",
-                                f"{_ind_b}            if {_sp_lhd} == {_sp_cap}:",
-                                f"{_ind_b}                {_sp_lhd} = 0",
+                                f"{_ind_b}        if {_sp_lcn} > 0 and {_sp_ldq}[unsafe_offset={_sp_lhd}] < {_sp_iv_n}:",
+                                f"{_ind_b}            {_sp_lhd} = ({_sp_lhd} + 1) & {_sp_mask}",
                                 f"{_ind_b}            {_sp_lcn} -= 1",
-                                f"{_ind_b}        while {_sp_hcn} > 0 and {_sp_hdq}[unsafe_offset={_sp_hhd}] < {_sp_iv_n}:",
-                                f"{_ind_b}            {_sp_hhd} += 1",
-                                f"{_ind_b}            if {_sp_hhd} == {_sp_cap}:",
-                                f"{_ind_b}                {_sp_hhd} = 0",
+                                f"{_ind_b}        if {_sp_hcn} > 0 and {_sp_hdq}[unsafe_offset={_sp_hhd}] < {_sp_iv_n}:",
+                                f"{_ind_b}            {_sp_hhd} = ({_sp_hhd} + 1) & {_sp_mask}",
                                 f"{_ind_b}            {_sp_hcn} -= 1",
                                 f"{_ind_b}        var {_sp_r}: Int = {_sp_iv_n} + {_sp_w} - 1",
                                 f"{_ind_b}        var {_sp_rv}: Int = {_sp_read(_sp_r)}",
                                 f"{_ind_b}        while {_sp_lcn} > 0:",
-                                f"{_ind_b}            var {_sp_bi}: Int = {_sp_ltl} - 1",
-                                f"{_ind_b}            if {_sp_bi} < 0:",
-                                f"{_ind_b}                {_sp_bi} = {_sp_cap} - 1",
-                                f"{_ind_b}            if ({_sp_read(f'{_sp_ldq}[unsafe_offset={_sp_bi}]')}) >= {_sp_rv}:",
+                                f"{_ind_b}            var {_sp_bi}: Int = ({_sp_ltl} - 1) & {_sp_mask}",
+                                f"{_ind_b}            if {_sp_lvq}[unsafe_offset={_sp_bi}] >= {_sp_rv}:",
                                 f"{_ind_b}                {_sp_ltl} = {_sp_bi}",
                                 f"{_ind_b}                {_sp_lcn} -= 1",
                                 f"{_ind_b}            else:",
                                 f"{_ind_b}                break",
                                 f"{_ind_b}        {_sp_ldq}[unsafe_offset={_sp_ltl}] = {_sp_r}",
-                                f"{_ind_b}        {_sp_ltl} += 1",
-                                f"{_ind_b}        if {_sp_ltl} == {_sp_cap}:",
-                                f"{_ind_b}            {_sp_ltl} = 0",
+                                f"{_ind_b}        {_sp_lvq}[unsafe_offset={_sp_ltl}] = {_sp_rv}",
+                                f"{_ind_b}        {_sp_ltl} = ({_sp_ltl} + 1) & {_sp_mask}",
                                 f"{_ind_b}        {_sp_lcn} += 1",
                                 f"{_ind_b}        while {_sp_hcn} > 0:",
-                                f"{_ind_b}            var {_sp_bi}: Int = {_sp_htl} - 1",
-                                f"{_ind_b}            if {_sp_bi} < 0:",
-                                f"{_ind_b}                {_sp_bi} = {_sp_cap} - 1",
-                                f"{_ind_b}            if ({_sp_read(f'{_sp_hdq}[unsafe_offset={_sp_bi}]')}) <= {_sp_rv}:",
+                                f"{_ind_b}            var {_sp_bi}: Int = ({_sp_htl} - 1) & {_sp_mask}",
+                                f"{_ind_b}            if {_sp_hvq}[unsafe_offset={_sp_bi}] <= {_sp_rv}:",
                                 f"{_ind_b}                {_sp_htl} = {_sp_bi}",
                                 f"{_ind_b}                {_sp_hcn} -= 1",
                                 f"{_ind_b}            else:",
                                 f"{_ind_b}                break",
                                 f"{_ind_b}        {_sp_hdq}[unsafe_offset={_sp_htl}] = {_sp_r}",
-                                f"{_ind_b}        {_sp_htl} += 1",
-                                f"{_ind_b}        if {_sp_htl} == {_sp_cap}:",
-                                f"{_ind_b}            {_sp_htl} = 0",
+                                f"{_ind_b}        {_sp_hvq}[unsafe_offset={_sp_htl}] = {_sp_rv}",
+                                f"{_ind_b}        {_sp_htl} = ({_sp_htl} + 1) & {_sp_mask}",
                                 f"{_ind_b}        {_sp_hcn} += 1",
                                 f"{_ind_b}    else:",
                                 f"{_ind_b}        {_sp_lhd} = 0",
@@ -20675,37 +24031,31 @@ def _fc_mx_{func_def.name}(
                                 f"{_ind_b}        for {_sp_k} in range({_sp_iv_n}, {_sp_iv_n} + {_sp_w}):",
                                 f"{_ind_b}            var {_sp_kv}: Int = {_sp_read(_sp_k)}",
                                 f"{_ind_b}            while {_sp_lcn} > 0:",
-                                f"{_ind_b}                var {_sp_kb}: Int = {_sp_ltl} - 1",
-                                f"{_ind_b}                if {_sp_kb} < 0:",
-                                f"{_ind_b}                    {_sp_kb} = {_sp_cap} - 1",
-                                f"{_ind_b}                if ({_sp_read(f'{_sp_ldq}[unsafe_offset={_sp_kb}]')}) >= {_sp_kv}:",
+                                f"{_ind_b}                var {_sp_kb}: Int = ({_sp_ltl} - 1) & {_sp_mask}",
+                                f"{_ind_b}                if {_sp_lvq}[unsafe_offset={_sp_kb}] >= {_sp_kv}:",
                                 f"{_ind_b}                    {_sp_ltl} = {_sp_kb}",
                                 f"{_ind_b}                    {_sp_lcn} -= 1",
                                 f"{_ind_b}                else:",
                                 f"{_ind_b}                    break",
                                 f"{_ind_b}            {_sp_ldq}[unsafe_offset={_sp_ltl}] = {_sp_k}",
-                                f"{_ind_b}            {_sp_ltl} += 1",
-                                f"{_ind_b}            if {_sp_ltl} == {_sp_cap}:",
-                                f"{_ind_b}                {_sp_ltl} = 0",
+                                f"{_ind_b}            {_sp_lvq}[unsafe_offset={_sp_ltl}] = {_sp_kv}",
+                                f"{_ind_b}            {_sp_ltl} = ({_sp_ltl} + 1) & {_sp_mask}",
                                 f"{_ind_b}            {_sp_lcn} += 1",
                                 f"{_ind_b}            while {_sp_hcn} > 0:",
-                                f"{_ind_b}                var {_sp_kb}: Int = {_sp_htl} - 1",
-                                f"{_ind_b}                if {_sp_kb} < 0:",
-                                f"{_ind_b}                    {_sp_kb} = {_sp_cap} - 1",
-                                f"{_ind_b}                if ({_sp_read(f'{_sp_hdq}[unsafe_offset={_sp_kb}]')}) <= {_sp_kv}:",
+                                f"{_ind_b}                var {_sp_kb}: Int = ({_sp_htl} - 1) & {_sp_mask}",
+                                f"{_ind_b}                if {_sp_hvq}[unsafe_offset={_sp_kb}] <= {_sp_kv}:",
                                 f"{_ind_b}                    {_sp_htl} = {_sp_kb}",
                                 f"{_ind_b}                    {_sp_hcn} -= 1",
                                 f"{_ind_b}                else:",
                                 f"{_ind_b}                    break",
                                 f"{_ind_b}            {_sp_hdq}[unsafe_offset={_sp_htl}] = {_sp_k}",
-                                f"{_ind_b}            {_sp_htl} += 1",
-                                f"{_ind_b}            if {_sp_htl} == {_sp_cap}:",
-                                f"{_ind_b}                {_sp_htl} = 0",
+                                f"{_ind_b}            {_sp_hvq}[unsafe_offset={_sp_htl}] = {_sp_kv}",
+                                f"{_ind_b}            {_sp_htl} = ({_sp_htl} + 1) & {_sp_mask}",
                                 f"{_ind_b}            {_sp_hcn} += 1",
                                 f"{_ind_b}    {_sp_val} = True",
                                 f"{_ind_b}    {_sp_li} = {_sp_iv_n}",
-                                f"{_ind_b}    {_sp_lo_n} = {_sp_read(f'{_sp_ldq}[unsafe_offset={_sp_lhd}]')}",
-                                f"{_ind_b}    {_sp_hi_n} = {_sp_read(f'{_sp_hdq}[unsafe_offset={_sp_hhd}]')}",
+                                f"{_ind_b}    {_sp_lo_n} = {_sp_lvq}[unsafe_offset={_sp_lhd}]",
+                                f"{_ind_b}    {_sp_hi_n} = {_sp_hvq}[unsafe_offset={_sp_hhd}]",
                             ])
                             for _av in (_sp_lo_n, _sp_hi_n):
                                 if self.ptr_np_tracking and _av in self.ptr_np_vars:
@@ -20884,6 +24234,135 @@ def _fc_mx_{func_def.name}(
                         else:
                             lines.append(self.visit_stmt(node.body[_bi]))
                             _bi += 1
+                elif _c19_meta is not None:
+                    _c19_idx, _c19_ok_t, _c19_val_t, _c19_li_t, _c19_s128_t, _c19_sq128_t, _c19_w_t, _c19_seq_n, _c19_s_n, _c19_sq_n, _c19_iv_n, _c19_stmts = _c19_meta
+                    _bi = 0
+                    while _bi < len(node.body):
+                        if _bi == _c19_idx:
+                            _ind_b = self.indent()
+                            def _c19_read(idx_expr: str) -> str:
+                                if _c19_seq_n in self.active_ptr_lens:
+                                    _st_e = self.active_ptr_strides.get(_c19_seq_n)
+                                    if _st_e:
+                                        return f"{_c19_seq_n}[unsafe_offset=({idx_expr}) * {_st_e}]"
+                                    return f"{_c19_seq_n}[unsafe_offset={idx_expr}]"
+                                return f"{_c19_seq_n}[{idx_expr}]"
+                            _c19_j_t = self._next_tmp("_c19_j")
+                            _c19_o_t = self._next_tmp("_c19_old")
+                            _c19_n_t = self._next_tmp("_c19_new")
+                            _c19_o128_t = self._next_tmp("_c19_o128")
+                            _c19_n128_t = self._next_tmp("_c19_n128")
+                            _c19_v_t = self._next_tmp("_c19_v")
+                            _c19_v128_t = self._next_tmp("_c19_v128")
+                            lines.extend([
+                                f"{_ind_b}# hotloop:c19_sw_sum_sq:{_c19_seq_n}",
+                                f"{_ind_b}if {_c19_ok_t}:",
+                                f"{_ind_b}    if {_c19_val_t} and ({_c19_iv_n} == ({_c19_li_t} + 1)):",
+                                f"{_ind_b}        var {_c19_o_t}: Int = {_c19_read(f'{_c19_iv_n} - 1')}",
+                                f"{_ind_b}        var {_c19_n_t}: Int = {_c19_read(f'{_c19_iv_n} + {_c19_w_t} - 1')}",
+                                f"{_ind_b}        if {_c19_n_t} > 3037000499 or {_c19_n_t} < -3037000499:",
+                                f'{_ind_b}            _ = _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer multiplication overflow")',
+                                f"{_ind_b}        var {_c19_o128_t}: Int128 = Int128({_c19_o_t})",
+                                f"{_ind_b}        var {_c19_n128_t}: Int128 = Int128({_c19_n_t})",
+                                f"{_ind_b}        {_c19_s128_t} = ({_c19_s128_t} - {_c19_o128_t}) + {_c19_n128_t}",
+                                f"{_ind_b}        {_c19_sq128_t} = ({_c19_sq128_t} - ({_c19_o128_t} * {_c19_o128_t})) + ({_c19_n128_t} * {_c19_n128_t})",
+                                f"{_ind_b}    else:",
+                                f"{_ind_b}        {_c19_s128_t} = 0",
+                                f"{_ind_b}        {_c19_sq128_t} = 0",
+                                f"{_ind_b}        for {_c19_j_t} in range({_c19_iv_n}, {_c19_iv_n} + {_c19_w_t}):",
+                                f"{_ind_b}            var {_c19_v_t}: Int = {_c19_read(_c19_j_t)}",
+                                f"{_ind_b}            if {_c19_v_t} > 3037000499 or {_c19_v_t} < -3037000499:",
+                                f'{_ind_b}                _ = _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer multiplication overflow")',
+                                f"{_ind_b}            var {_c19_v128_t}: Int128 = Int128({_c19_v_t})",
+                                f"{_ind_b}            {_c19_s128_t} += {_c19_v128_t}",
+                                f"{_ind_b}            {_c19_sq128_t} += {_c19_v128_t} * {_c19_v128_t}",
+                                f"{_ind_b}    {_c19_val_t} = True",
+                                f"{_ind_b}    {_c19_li_t} = {_c19_iv_n}",
+                                f"{_ind_b}    {_c19_s_n} = Int({_c19_s128_t})",
+                                f"{_ind_b}    if Int128({_c19_s_n}) != {_c19_s128_t}:",
+                                f'{_ind_b}        _ = _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")',
+                                f"{_ind_b}    {_c19_sq_n} = Int({_c19_sq128_t})",
+                                f"{_ind_b}    if Int128({_c19_sq_n}) != {_c19_sq128_t}:",
+                                f'{_ind_b}        _ = _raise_int_err("HOTLOOP_INTEGER_OVERFLOW: integer addition overflow")',
+                            ])
+                            for _cv_n in (_c19_s_n, _c19_sq_n):
+                                if self.ptr_np_tracking and _cv_n in self.ptr_np_vars:
+                                    lines.append(f"{_ind_b}    {self.ptr_np_prefix}{_cv_n} = False")
+                                if self.origin_plan is not None and _cv_n in self.origin_plan.tags:
+                                    lines.append(f"{_ind_b}    {self.origin_plan.tags[_cv_n]} = -1")
+                                    lines.append(f"{_ind_b}    {self.origin_plan.slots[_cv_n]} = -1")
+                            lines.append(f"{_ind_b}else:")
+                            self.indent_level += 1
+                            lines.extend(self._emit_stmt_block(_c19_stmts))
+                            self.indent_level -= 1
+                            _bi += 3
+                        else:
+                            lines.append(self.visit_stmt(node.body[_bi]))
+                            _bi += 1
+                elif _c18_meta is not None:
+                    (
+                        _c18_idx, _c18_done_t, _c18_use_t, _c18_map_t,
+                        _c18_kind, _c18_cond_c, _c18_build_c, _c18_len_c, _c18_stride_c,
+                        _c18_seq_n, _c18_acc_n, _c18_q_n, _c18_ast, _c18_ist,
+                    ) = _c18_meta
+                    _bi = 0
+                    while _bi < len(node.body):
+                        if _bi == _c18_idx:
+                            _ind_b = self.indent()
+                            _c18_call = None
+                            if _c18_kind == "strview":
+                                _qt_c18 = self._infer_expr_mojo_type(_c18_q_n)
+                                if _qt_c18 in ("String", "_PyStr", "_StrView", "_ByteSpan"):
+                                    _q_code = self._coerce_ro_str_key_slice(_c18_q_n)
+                                    if _qt_c18 == "String":
+                                        _q_code = f"StringSlice(unsafe_from_utf8=Span(unsafe_ptr={_q_code}.as_bytes().unsafe_ptr(), length={_q_code}.byte_length()))"
+                                    _c18_call = f"_py_fhist_count_strview({_c18_map_t}, {_c18_use_t}, {_c18_seq_n}, {_q_code})"
+                            elif _c18_kind in ("list_str", "list_pystr"):
+                                _qt_c18 = self._infer_expr_mojo_type(_c18_q_n)
+                                if _qt_c18 in ("String", "_PyStr", "_StrView", "_ByteSpan"):
+                                    _q_code = self._coerce_dict_key(_c18_q_n, "String", own=False)
+                                    _hfn = "_py_fhist_count_str" if _c18_kind == "list_str" else "_py_fhist_count_pystr"
+                                    _c18_call = f"{_hfn}({_c18_map_t}, {_c18_use_t}, {_c18_seq_n}, {_q_code})"
+                            elif _c18_kind == "list_bool":
+                                _qt_c18 = self._infer_expr_mojo_type(_c18_q_n)
+                                if _qt_c18 in ("Bool", "Int"):
+                                    _q_code = self.visit_expr(_c18_q_n)
+                                    if _qt_c18 == "Bool":
+                                        _q_code = f"(1 if {_q_code} else 0)"
+                                    _c18_call = f"_py_fhist_count_bool({_c18_map_t}, {_c18_use_t}, {_c18_seq_n}, {_q_code})"
+                            else:
+                                _q_is_int = isinstance(_c18_q_n, ast.Constant) or (
+                                    isinstance(_c18_q_n, ast.Name) and self.var_types.get(_c18_q_n.id) == "Int"
+                                )
+                                if _q_is_int:
+                                    _q_code = self.visit_expr(_c18_q_n)
+                                    if _c18_kind == "sptr_int":
+                                        _c18_call = f"_py_fhist_count_sptr_int({_c18_map_t}, {_c18_use_t}, {_c18_seq_n}, {_c18_len_c}, {_c18_stride_c}, {_q_code})"
+                                    elif _c18_kind == "ptr_int":
+                                        _c18_call = f"_py_fhist_count_ptr_int({_c18_map_t}, {_c18_use_t}, {_c18_seq_n}, {_c18_len_c}, {_q_code})"
+                                    else:
+                                        _c18_call = f"_py_fhist_count_int({_c18_map_t}, {_c18_use_t}, {_c18_seq_n}, {_q_code})"
+                            if _c18_call is not None:
+                                lines.extend([
+                                    f"{_ind_b}# hotloop:c18_nested_freq_hist:{_c18_seq_n}",
+                                    f"{_ind_b}if not {_c18_done_t}:",
+                                    f"{_ind_b}    {_c18_use_t} = {_c18_cond_c}",
+                                    f"{_ind_b}    if {_c18_use_t}:",
+                                    f"{_ind_b}        {_c18_map_t} = {_c18_build_c}",
+                                    f"{_ind_b}    {_c18_done_t} = True",
+                                    f"{_ind_b}{_c18_acc_n} = {_c18_call}",
+                                ])
+                                if self.ptr_np_tracking and _c18_acc_n in self.ptr_np_vars:
+                                    lines.append(f"{_ind_b}{self.ptr_np_prefix}{_c18_acc_n} = False")
+                                if self.origin_plan is not None and _c18_acc_n in self.origin_plan.tags:
+                                    lines.append(f"{_ind_b}{self.origin_plan.tags[_c18_acc_n]} = -1")
+                                    lines.append(f"{_ind_b}{self.origin_plan.slots[_c18_acc_n]} = -1")
+                            else:
+                                lines.extend(self._emit_stmt_block([_c18_ast, _c18_ist]))
+                            _bi += 2
+                        else:
+                            lines.append(self.visit_stmt(node.body[_bi]))
+                            _bi += 1
                 else:
                     lines.extend(self._emit_stmt_block(node.body))
             finally:
@@ -20897,14 +24376,21 @@ def _fc_mx_{func_def.name}(
             self._pop_block_scope()
             self.indent_level -= 1
             self.licm_expr_map = prev_licm
+            self.inv_scaled_thr_map = prev_sthr
+            self.inv_scaled_thr_updates = prev_sthr_upd
+            self.bool_licm_map = prev_blicm
+            self.u32_lcg_map = prev_u32_lcg
             self.len_licm_map = prev_len_licm
             self.red_licm_map = prev_red_licm
+            for _lx_wb, _lu_wb in _u32_lcg_writebacks:
+                lines.append(f"{self.indent()}{_lx_wb} = Int({_lu_wb})")
             self.strq_licm_map = prev_strq_licm
             self.strp_licm_map = prev_strp_licm
             self.dict_licm_map = prev_dict_licm
             self.count_hist_map = prev_chist
             self.index_map_hoist = prev_imap
             self.ro_pyds_snap_hoist = prev_rsnap
+            self.c36_licm_map = prev_c36
             self.hoisted_membership_sets = prev_hsets
             self._restore_bounds(snap)
             self._invalidate_bounds(body_mutated | orig_names)
@@ -21668,6 +25154,14 @@ def _fc_mx_{func_def.name}(
             _licm_hit = self.licm_expr_map.get(ast.dump(node))
             if _licm_hit is not None:
                 return _licm_hit
+        if self.inv_scaled_thr_map and isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+            _st_hit = self.inv_scaled_thr_map.get(ast.dump(node))
+            if _st_hit is not None:
+                return _st_hit
+        if self.bool_licm_map and isinstance(node, ast.Compare):
+            _bl_hit = self.bool_licm_map.get(ast.dump(node))
+            if _bl_hit is not None:
+                return _bl_hit
         if not isinstance(node, ast.Constant):
             c_val = _eval_constant_expr(node)
             if c_val is not None:
@@ -21686,6 +25180,8 @@ def _fc_mx_{func_def.name}(
                 raise ASTTranspileError(f"Unsupported constant type: {type(node.value).__name__}")
 
         elif isinstance(node, ast.Name):
+            if self.u32_lcg_map and node.id in self.u32_lcg_map:
+                return f"Int({self.u32_lcg_map[node.id]})"
             rn = self._resolve_var_name(node.id)
             _is_unproven_fb = bool(
                 self._in_restricted_fn
@@ -21820,7 +25316,18 @@ def _fc_mx_{func_def.name}(
                 if val_t == "_RoDictII" and isinstance(node.value, ast.Name) and node.value.id in self.ro_pyds_snap_hoist:
                     _sd, _so, _sm, _st, _ = self.ro_pyds_snap_hoist[node.value.id]
                     return f"_pyds_snap_get_ii({d_expr}, {_sd}, {_so}, {_sm}, {_st}, {kc})"
-                rfn = "_pyds_dict_get_ii" if val_t == "_RoDictII" else ("_pyds_dict_get_si" if val_t == "_RoDictSI" else "_pyds_dict_get_if")
+                if val_t == "_RoDictIF" and isinstance(node.value, ast.Name) and node.value.id in self.ro_pyds_snap_hoist:
+                    _sd, _so, _sm, _st, _ = self.ro_pyds_snap_hoist[node.value.id]
+                    return f"_pyds_snap_get_if({d_expr}, {_sd}, {_so}, {_sm}, {_st}, {kc})"
+                if val_t == "_RoDictSF" and isinstance(node.value, ast.Name) and node.value.id in self.ro_pyds_snap_hoist:
+                    _sd, _so, _sm, _st, _ = self.ro_pyds_snap_hoist[node.value.id]
+                    _ksl = self._coerce_ro_str_key_slice(node.slice)
+                    return f"_pyds_snap_get_sf({d_expr}, {_sd}, {_so}, {_sm}, {_st}, {_ksl})"
+                if val_t == "_RoDictSI" and isinstance(node.value, ast.Name) and node.value.id in self.ro_pyds_snap_hoist:
+                    _sd, _so, _sm, _st, _ = self.ro_pyds_snap_hoist[node.value.id]
+                    _ksl = self._coerce_ro_str_key_slice(node.slice)
+                    return f"_pyds_snap_get_si({d_expr}, {_sd}, {_so}, {_sm}, {_st}, {_ksl})"
+                rfn = "_pyds_dict_get_ii" if val_t == "_RoDictII" else ("_pyds_dict_get_si" if val_t == "_RoDictSI" else ("_pyds_dict_get_sf" if val_t == "_RoDictSF" else "_pyds_dict_get_if"))
                 return f"{rfn}({d_expr}, {kc})"
             kv = self._parse_dict_mojo_kv(val_t)
             if kv is not None:
@@ -21985,6 +25492,10 @@ def _fc_mx_{func_def.name}(
             return f"[{', '.join(elts)}]"
 
         elif isinstance(node, ast.BinOp):
+            if self.c36_licm_map and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)):
+                _c36_k = ast.dump(node, include_attributes=False)
+                if _c36_k in self.c36_licm_map:
+                    return self.c36_licm_map[_c36_k]
             lt_bin = self._infer_expr_mojo_type(node.left)
             rt_bin = self._infer_expr_mojo_type(node.right)
             if isinstance(node.op, ast.Mult):
@@ -22123,6 +25634,8 @@ def _fc_mx_{func_def.name}(
             elif isinstance(node.op, ast.LShift):
                 return f"_checked_lshift({left}, {right})"
             elif isinstance(node.op, ast.RShift):
+                if isinstance(node.right, ast.Constant) and type(node.right.value) is int and 0 <= node.right.value <= 63:
+                    return f"({left} >> {node.right.value})"
                 return f"_checked_rshift({left}, {right})"
             elif isinstance(node.op, (ast.BitAnd, ast.BitOr, ast.BitXor)):
                 op = self.visit_op(node.op)
@@ -22436,7 +25949,18 @@ def _fc_mx_{func_def.name}(
                     if rhs_t == "_RoDictII" and isinstance(rhs_n, ast.Name) and rhs_n.id in self.ro_pyds_snap_hoist:
                         _sd, _so, _sm, _st, _ = self.ro_pyds_snap_hoist[rhs_n.id]
                         return _wrap_in_res(f"_pyds_snap_dict_contains_i({rhs_code}, {_sd}, {_so}, {_sm}, {_st}, {kc})")
-                    dfn = "_pyds_dict_contains_i" if rhs_t == "_RoDictII" else ("_pyds_dict_contains_s" if rhs_t == "_RoDictSI" else "_pyds_dict_contains_if")
+                    if rhs_t == "_RoDictIF" and isinstance(rhs_n, ast.Name) and rhs_n.id in self.ro_pyds_snap_hoist:
+                        _sd, _so, _sm, _st, _ = self.ro_pyds_snap_hoist[rhs_n.id]
+                        return _wrap_in_res(f"_pyds_snap_dict_contains_if({rhs_code}, {_sd}, {_so}, {_sm}, {_st}, {kc})")
+                    if rhs_t == "_RoDictSF" and isinstance(rhs_n, ast.Name) and rhs_n.id in self.ro_pyds_snap_hoist:
+                        _sd, _so, _sm, _st, _ = self.ro_pyds_snap_hoist[rhs_n.id]
+                        _ksl = self._coerce_ro_str_key_slice(lhs_n)
+                        return _wrap_in_res(f"_pyds_snap_dict_contains_sf({rhs_code}, {_sd}, {_so}, {_sm}, {_st}, {_ksl})")
+                    if rhs_t == "_RoDictSI" and isinstance(rhs_n, ast.Name) and rhs_n.id in self.ro_pyds_snap_hoist:
+                        _sd, _so, _sm, _st, _ = self.ro_pyds_snap_hoist[rhs_n.id]
+                        _ksl = self._coerce_ro_str_key_slice(lhs_n)
+                        return _wrap_in_res(f"_pyds_snap_dict_contains_si({rhs_code}, {_sd}, {_so}, {_sm}, {_st}, {_ksl})")
+                    dfn = "_pyds_dict_contains_i" if rhs_t == "_RoDictII" else ("_pyds_dict_contains_s" if rhs_t == "_RoDictSI" else ("_pyds_dict_contains_sf" if rhs_t == "_RoDictSF" else "_pyds_dict_contains_if"))
                     return _wrap_in_res(f"{dfn}({rhs_code}, {kc})")
                 sk_m = self._parse_set_mojo_k(rhs_t)
                 if sk_m is not None:
@@ -22517,11 +26041,11 @@ def _fc_mx_{func_def.name}(
                             v_c = f"(1 if {lhs_code} else 0)" if lhs_t == "Bool" else lhs_code
                             if _hs_info is not None:
                                 if _hs_info[3] == "sptr_int" and is_ptr and _in_st_i and rhs_name:
-                                    return _wrap_in_res(f"_py_hset_contains_sptr_int({_hs_info[0]}, {_hs_info[1]}, {rhs_code}, {self.active_ptr_lens[rhs_name]}, {_in_st_i}, {v_c})")
+                                    return _wrap_in_res(f"_py_snap_contains_sptr_int({_hs_info[0]}, {_hs_info[1]}, {rhs_code}, {self.active_ptr_lens[rhs_name]}, {_in_st_i}, {v_c})")
                                 if _hs_info[3] == "ptr_int" and is_ptr and not _in_st_i and rhs_name:
-                                    return _wrap_in_res(f"_py_hset_contains_ptr_int({_hs_info[0]}, {_hs_info[1]}, {rhs_code}, {self.active_ptr_lens[rhs_name]}, {v_c})")
+                                    return _wrap_in_res(f"_py_snap_contains_ptr_int({_hs_info[0]}, {_hs_info[1]}, {rhs_code}, {self.active_ptr_lens[rhs_name]}, {v_c})")
                                 if _hs_info[3] == "list_int" and not is_ptr:
-                                    return _wrap_in_res(f"_py_hset_contains_int({_hs_info[0]}, {_hs_info[1]}, {rhs_code}, {v_c})")
+                                    return _wrap_in_res(f"_py_snap_contains_int({_hs_info[0]}, {_hs_info[1]}, {rhs_code}, {v_c})")
                             if is_ptr and _in_st_i:
                                 call_s = f"_py_sptr_contains_int({rhs_code}, {self.active_ptr_lens[rhs_name]}, {_in_st_i}, {v_c})"
                             else:
@@ -23403,6 +26927,8 @@ def _fc_mx_{func_def.name}(
                             return f"_pyds_dict_len_si({aname})"
                         if _ro_lt == "_RoDictIF":
                             return f"_pyds_dict_len_if({aname})"
+                        if _ro_lt == "_RoDictSF":
+                            return f"_pyds_dict_len_sf({aname})"
                         if _ro_lt == "_RoSetI":
                             return f"_pyds_set_len_i({aname})"
                         if _ro_lt == "_RoSetS":
@@ -23869,7 +27395,18 @@ def _fc_mx_{func_def.name}(
                         if _dg_rt == "_RoDictII" and isinstance(node.func.value, ast.Name) and node.func.value.id in self.ro_pyds_snap_hoist:
                             _sd, _so, _sm, _st, _ = self.ro_pyds_snap_hoist[node.func.value.id]
                             return f"_pyds_snap_get_ii_def({d_expr}, {_sd}, {_so}, {_sm}, {_st}, {kc}, {db})"
-                        rfn = "_pyds_dict_get_ii_def" if _dg_rt == "_RoDictII" else ("_pyds_dict_get_si_def" if _dg_rt == "_RoDictSI" else "_pyds_dict_get_if_def")
+                        if _dg_rt == "_RoDictIF" and isinstance(node.func.value, ast.Name) and node.func.value.id in self.ro_pyds_snap_hoist:
+                            _sd, _so, _sm, _st, _ = self.ro_pyds_snap_hoist[node.func.value.id]
+                            return f"_pyds_snap_get_if_def({d_expr}, {_sd}, {_so}, {_sm}, {_st}, {kc}, {db})"
+                        if _dg_rt == "_RoDictSF" and isinstance(node.func.value, ast.Name) and node.func.value.id in self.ro_pyds_snap_hoist:
+                            _sd, _so, _sm, _st, _ = self.ro_pyds_snap_hoist[node.func.value.id]
+                            _ksl = self._coerce_ro_str_key_slice(node.args[0])
+                            return f"_pyds_snap_get_sf_def({d_expr}, {_sd}, {_so}, {_sm}, {_st}, {_ksl}, {db})"
+                        if _dg_rt == "_RoDictSI" and isinstance(node.func.value, ast.Name) and node.func.value.id in self.ro_pyds_snap_hoist:
+                            _sd, _so, _sm, _st, _ = self.ro_pyds_snap_hoist[node.func.value.id]
+                            _ksl = self._coerce_ro_str_key_slice(node.args[0])
+                            return f"_pyds_snap_get_si_def({d_expr}, {_sd}, {_so}, {_sm}, {_st}, {_ksl}, {db})"
+                        rfn = "_pyds_dict_get_ii_def" if _dg_rt == "_RoDictII" else ("_pyds_dict_get_si_def" if _dg_rt == "_RoDictSI" else ("_pyds_dict_get_sf_def" if _dg_rt == "_RoDictSF" else "_pyds_dict_get_if_def"))
                         return f"{rfn}({d_expr}, {kc}, {db})"
                     kv = self._parse_dict_mojo_kv(_dg_rt)
                     if kv is None or node.keywords or len(node.args) != 2:
@@ -25173,6 +28710,3366 @@ def prepare_mojoc_module(mojo_source: str) -> Optional[Tuple[str, List[str]]]:
     return f"{imports_text}{rt_imp}\n\n{_MOJO_BODY_MARKER}{rewritten_body}", used_rt
 
 
+
+
+def _emit_a63_special_func(
+    fn_name: str,
+    dedup_spec: Optional[Dict[str, Any]],
+    dict_ret_spec: Optional[Dict[str, Any]],
+) -> Tuple[str, str, str]:
+    """Alpha.65 Phase C33 + Phase E: Emit C-API kernel, _pywrap_ fallback, AND _fc_ fast capsule
+    (cached types_ptr, zero per-call PyList_New/PyLong_FromLong/PyUnicode probe allocations)
+    for C24 dedup and C29 dict-returning functions. Includes:
+      - C33 zero-copy borrowed PyObjectPtr open-addressing freq_count(list[str])
+      - C33 recoverable dense bounded integer histogram freq_count(list[int])
+    """
+    def _wrap_fc(arity: int, tp_args_fc: str, tp_init_pyw: str, arg_ptrs_pyw: str, arg_decls_pyw: str, call_args_pyw: str) -> Tuple[str, str]:
+        reg = f'        m.def_function[_pywrap_{fn_name}]("{fn_name}")'
+        wrap = f"""def _pywrap_{fn_name}({arg_decls_pyw}) raises -> PythonObject:
+{tp_init_pyw}    return PythonObject(from_owned=_a63_kern_{fn_name}({arg_ptrs_pyw}{call_args_pyw}))
+
+def _fc_{fn_name}(
+    pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    ctx_obj: PyObjectPtr,
+    args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
+    buf_mod: PyObjectPtr,
+    err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
+) abi("C") -> PyObjectPtr:
+    # hotloop:e65_c24_c29_fast_capsule:{fn_name}
+    try:
+        return _a63_kern_{fn_name}({tp_args_fc})
+    except e:
+        return _capi_set_err_out(e, err_out)
+"""
+        return reg, wrap
+
+    _pyw_list_tp = """    var _tmp_l = external_call["PyList_New", PyObjectPtr](0)
+    if not _tmp_l:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _list_tp = _raw_ob_type_addr(_tmp_l)
+    external_call["Py_DecRef", NoneType](_tmp_l)
+"""
+    _pyw_int_tp = """    var _tmp_i = external_call["PyLong_FromLong", PyObjectPtr](0)
+    if not _tmp_i:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _int_tp = _raw_ob_type_addr(_tmp_i)
+    external_call["Py_DecRef", NoneType](_tmp_i)
+"""
+    _pyw_flt_tp = """    var _tmp_f = external_call["PyFloat_FromDouble", PyObjectPtr](Float64(0.0))
+    if not _tmp_f:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _flt_tp = _raw_ob_type_addr(_tmp_f)
+    external_call["Py_DecRef", NoneType](_tmp_f)
+"""
+    _pyw_str_tp = """    var _tmp_s = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](String("").as_bytes().unsafe_ptr(), 0)
+    if not _tmp_s:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _str_tp = _raw_ob_type_addr(_tmp_s)
+    external_call["Py_DecRef", NoneType](_tmp_s)
+"""
+    _pyw_dict_tp = """    var _tmp_d = external_call["PyDict_New", PyObjectPtr]()
+    if not _tmp_d:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _dict_tp = _raw_ob_type_addr(_tmp_d)
+    external_call["Py_DecRef", NoneType](_tmp_d)
+"""
+
+    if dedup_spec is not None:
+        elem = dedup_spec["elem"]
+        kind = dedup_spec["kind"]
+        marker = f"# hotloop:c24_unique_ordered_o_n:{elem}" if kind == "c24_naive" else f"# hotloop:a63_dedup_identity:{elem}"
+        if elem == "int":
+            kern_body = f"""def _a63_kern_{fn_name}(p_xs: PyObjectPtr, _list_tp: Int, _int_tp: Int) raises -> PyObjectPtr:
+    {marker}
+    # hotloop:e63_alloc_guard:dedup_int
+    if _raw_ob_type_addr(p_xs) != _list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list required")
+    var _n = _raw_list_size(p_xs)
+    if not _hl_alloc_fits(_n, 24, 268435456) or _n > 1048576:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: allocation guard deferred dedup to Python")
+    var _items = _raw_list_items(p_xs)
+    var _out_idx = List[Int](capacity=_n if _n <= 4096 else 4096)
+    if _n > 0:
+        if _n < 32:
+            var _vals = List[Int]()
+            for _i in range(_n):
+                var _el = _items[unsafe_offset=_i]
+                if _raw_ob_type_addr(_el) != _int_tp:
+                    raise Error("HOTLOOP_PYTHON_SEMANTICS: exact int element required")
+                var _tag = Pointer(to=_el).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+                var _v = _capi_unbox_int_val(_el, _tag)
+                var _dup = False
+                for _k in range(len(_vals)):
+                    if _vals[_k] == _v:
+                        _dup = True
+                        break
+                if not _dup:
+                    _vals.append(_v)
+                    _out_idx.append(_i)
+        else:
+            var _nslots = _hl_next_pow2(_n * 2)
+            var _mask = _nslots - 1
+            var _tk_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](_nslots, 8)
+            if not _tk_opt:
+                raise Error("MemoryError")
+            var _tk_p = _tk_opt.unsafe_value()
+            var _has_z = False
+            try:
+                for _i in range(_n):
+                    var _el = _items[unsafe_offset=_i]
+                    if _raw_ob_type_addr(_el) != _int_tp:
+                        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact int element required")
+                    var _tag = Pointer(to=_el).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+                    var _v: Int
+                    if _tag == 8:
+                        _v = Int(Pointer(to=_el).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+                    elif _tag == 10:
+                        _v = -Int(Pointer(to=_el).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+                    elif _tag == 1:
+                        _v = 0
+                    else:
+                        _v = _capi_unbox_int_val(_el, _tag)
+                    if _v == 0:
+                        if not _has_z:
+                            _has_z = True
+                            _out_idx.append(_i)
+                        continue
+                    var _idx = _hl_int_hash_slot(_v, _mask)
+                    var _found = False
+                    while True:
+                        var _ek = _tk_p[unsafe_offset=_idx]
+                        if _ek == _v:
+                            _found = True
+                            break
+                        if _ek == 0:
+                            break
+                        _idx = (_idx + 1) & _mask
+                    if not _found:
+                        _tk_p[unsafe_offset=_idx] = _v
+                        _out_idx.append(_i)
+            finally:
+                external_call["free", NoneType](_tk_p)
+    var _m = len(_out_idx)
+    var _res = external_call["PyList_New", PyObjectPtr](_m)
+    if not _res:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    for _k in range(_m):
+        var _orig = _items[unsafe_offset=_out_idx[_k]]
+        external_call["Py_IncRef", NoneType](_orig)
+        _ = external_call["PyList_SetItem", c_int](_res, _k, _orig)
+    return _res
+"""
+            reg, wrap = _wrap_fc(
+                1,
+                "args_ptr[unsafe_offset=0], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=0]",
+                _pyw_list_tp + _pyw_int_tp,
+                "arg0._obj_ptr, ",
+                "_hotloop_origin_context: PythonObject, arg0: PythonObject",
+                "_list_tp, _int_tp",
+            )
+            return reg, wrap, kern_body
+        else:
+            kern_body = f"""def _a63_kern_{fn_name}(p_xs: PyObjectPtr, _list_tp: Int, _str_tp: Int) raises -> PyObjectPtr:
+    {marker}
+    # hotloop:e63_alloc_guard:dedup_str
+    if _raw_ob_type_addr(p_xs) != _list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list required")
+    var _n = _raw_list_size(p_xs)
+    if not _hl_alloc_fits(_n, 32, 268435456) or _n > 1048576:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: allocation guard deferred dedup to Python")
+    var _items = _raw_list_items(p_xs)
+    var _out_idx = List[Int](capacity=_n if _n <= 4096 else 4096)
+    if _n > 0:
+        var _nslots = _hl_next_pow2(_n * 2)
+        var _mask = _nslots - 1
+        var _kp_opt = external_call["calloc", Optional[UnsafePointer[PyObjectPtr, MutAnyOrigin]]](_nslots, 8)
+        if not _kp_opt:
+            raise Error("MemoryError")
+        var _kp_tbl = _kp_opt.unsafe_value()
+        var _hp_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](_nslots, 8)
+        if not _hp_opt:
+            external_call["free", NoneType](_kp_tbl)
+            raise Error("MemoryError")
+        var _hp_tbl = _hp_opt.unsafe_value()
+        try:
+            for _i in range(_n):
+                var _el = _items[unsafe_offset=_i]
+                if _raw_ob_type_addr(_el) != _str_tp:
+                    raise Error("HOTLOOP_PYTHON_SEMANTICS: exact str element required")
+                var _hv = external_call["PyObject_Hash", Int](_el)
+                if _hv == -1 and external_call["PyErr_Occurred", PyObjectPtr]():
+                    external_call["PyErr_Clear", NoneType]()
+                    raise Error("HOTLOOP_PYTHON_SEMANTICS: hash error deferred to Python")
+                var _idx = Int(UInt64(_hv) * UInt64(0x9E3779B97F4A7C15) >> 32) & _mask
+                var _found = False
+                while True:
+                    var _sk = _kp_tbl[unsafe_offset=_idx]
+                    if not _sk:
+                        break
+                    if _sk == _el:
+                        _found = True
+                        break
+                    if _hp_tbl[unsafe_offset=_idx] == _hv:
+                        var _eq = external_call["PyObject_RichCompareBool", c_int](_sk, _el, c_int(2))
+                        if _eq < 0:
+                            external_call["PyErr_Clear", NoneType]()
+                            raise Error("HOTLOOP_PYTHON_SEMANTICS: compare error deferred to Python")
+                        if _eq == 1:
+                            _found = True
+                            break
+                    _idx = (_idx + 1) & _mask
+                if not _found:
+                    _kp_tbl[unsafe_offset=_idx] = _el
+                    _hp_tbl[unsafe_offset=_idx] = _hv
+                    _out_idx.append(_i)
+        finally:
+            external_call["free", NoneType](_kp_tbl)
+            external_call["free", NoneType](_hp_tbl)
+    var _m = len(_out_idx)
+    var _res = external_call["PyList_New", PyObjectPtr](_m)
+    if not _res:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    for _k in range(_m):
+        var _orig = _items[unsafe_offset=_out_idx[_k]]
+        external_call["Py_IncRef", NoneType](_orig)
+        _ = external_call["PyList_SetItem", c_int](_res, _k, _orig)
+    return _res
+"""
+            reg, wrap = _wrap_fc(
+                1,
+                "args_ptr[unsafe_offset=0], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=3]",
+                _pyw_list_tp + _pyw_str_tp,
+                "arg0._obj_ptr, ",
+                "_hotloop_origin_context: PythonObject, arg0: PythonObject",
+                "_list_tp, _str_tp",
+            )
+            return reg, wrap, kern_body
+
+    assert dict_ret_spec is not None
+    kind = dict_ret_spec["kind"]
+    kt = dict_ret_spec["key_type"]
+    vt = dict_ret_spec["val_type"]
+    marker = f"# hotloop:a63_dict_ret:{kind}_{kt}_{vt}"
+    k_tp_slot = "0" if kt == "int" else "3"
+    v_tp_slot = "0" if vt == "int" else "1"
+    k_pyw_init = _pyw_int_tp if kt == "int" else _pyw_str_tp
+    v_pyw_init = "" if vt == kt else (_pyw_int_tp if vt == "int" else _pyw_flt_tp)
+    k_pyw_nm = "_int_tp" if kt == "int" else "_str_tp"
+    v_pyw_nm = "_int_tp" if vt == "int" else "_flt_tp"
+
+    if kind == "cond_freq_int":
+        marker_f65 = "# hotloop:f65_cond_freq_dict:int"
+        cmp_op = dict_ret_spec["op"]
+        kern_body = f"""def _a63_kern_{fn_name}(p_keys: PyObjectPtr, p_thr: PyObjectPtr, _list_tp: Int, _k_tp: Int) raises -> PyObjectPtr:
+    {marker_f65}
+    # hotloop:e65_recoverable_calloc:cond_freq_int
+    if _raw_ob_type_addr(p_keys) != _list_tp or _raw_ob_type_addr(p_thr) != _k_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list and int threshold required")
+    var _tt = Pointer(to=p_thr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+    var _thr = _capi_unbox_int_val(p_thr, _tt)
+    var _nk = _raw_list_size(p_keys)
+    if not _hl_alloc_fits(_nk, 32, 268435456) or _nk > 1048576:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: allocation guard deferred dict build to Python")
+    var _res = external_call["PyDict_New", PyObjectPtr]()
+    if not _res:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    if _nk == 0:
+        return _res
+    var _k_items = _raw_list_items(p_keys)
+    var _nslots = _hl_next_pow2(_nk * 2)
+    var _mask = _nslots - 1
+    var _tk_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](_nslots, 8)
+    var _tc_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](_nslots, 8)
+    var _to_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](_nk, 8)
+    if not _tk_opt or not _tc_opt or not _to_opt:
+        if _tk_opt: external_call["free", NoneType](_tk_opt.unsafe_value())
+        if _tc_opt: external_call["free", NoneType](_tc_opt.unsafe_value())
+        if _to_opt: external_call["free", NoneType](_to_opt.unsafe_value())
+        external_call["Py_DecRef", NoneType](_res)
+        raise Error("MemoryError")
+    var _tk = _tk_opt.unsafe_value()
+    var _tc = _tc_opt.unsafe_value()
+    var _to = _to_opt.unsafe_value()
+    var _has_z = False
+    var _z_cnt: Int = 0
+    var _uniq: Int = 0
+    try:
+        for _i in range(_nk):
+            var _pk = _k_items[unsafe_offset=_i]
+            if _raw_ob_type_addr(_pk) != _k_tp:
+                raise Error("HOTLOOP_PYTHON_SEMANTICS: exact int element required")
+            var _kt = Pointer(to=_pk).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+            var _kv: Int
+            if _kt == 8:
+                _kv = Int(Pointer(to=_pk).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+            elif _kt == 10:
+                _kv = -Int(Pointer(to=_pk).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+            elif _kt == 1:
+                _kv = 0
+            else:
+                _kv = _capi_unbox_int_val(_pk, _kt)
+            if not (_kv {cmp_op} _thr):
+                continue
+            if _kv == 0:
+                if not _has_z:
+                    _has_z = True
+                    _to[unsafe_offset=_uniq] = -1
+                    _uniq += 1
+                _z_cnt += 1
+                continue
+            var _idx = _hl_int_hash_slot(_kv, _mask)
+            while True:
+                var _ek = _tk[unsafe_offset=_idx]
+                if _ek == _kv:
+                    _tc[unsafe_offset=_idx] += 1
+                    break
+                if _ek == 0:
+                    _tk[unsafe_offset=_idx] = _kv
+                    _tc[unsafe_offset=_idx] = 1
+                    _to[unsafe_offset=_uniq] = _idx
+                    _uniq += 1
+                    break
+                _idx = (_idx + 1) & _mask
+        for _u in range(_uniq):
+            var _slot = _to[unsafe_offset=_u]
+            var _ok_v = 0 if _slot == -1 else _tk[unsafe_offset=_slot]
+            var _oc_v = _z_cnt if _slot == -1 else _tc[unsafe_offset=_slot]
+            var _ko = external_call["PyLong_FromLong", PyObjectPtr](_ok_v)
+            if not _ko:
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("MemoryError")
+            var _vo = external_call["PyLong_FromLong", PyObjectPtr](_oc_v)
+            if not _vo:
+                external_call["Py_DecRef", NoneType](_ko)
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("MemoryError")
+            var _rc = external_call["PyDict_SetItem", c_int](_res, _ko, _vo)
+            external_call["Py_DecRef", NoneType](_ko)
+            external_call["Py_DecRef", NoneType](_vo)
+            if _rc != 0:
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("MemoryError")
+    except _fe:
+        external_call["Py_DecRef", NoneType](_res)
+        raise _fe^
+    finally:
+        external_call["free", NoneType](_to)
+        external_call["free", NoneType](_tc)
+        external_call["free", NoneType](_tk)
+    return _res
+"""
+        reg, wrap = _wrap_fc(
+            2,
+            "args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=0]",
+            _pyw_list_tp + _pyw_int_tp,
+            "arg0._obj_ptr, arg1._obj_ptr, ",
+            "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject",
+            "_list_tp, _int_tp",
+        )
+        return reg, wrap, kern_body
+
+    if kind == "cond_freq_str":
+        marker_f65 = "# hotloop:f65_cond_freq_dict:str"
+        kern_body = f"""def _a63_kern_{fn_name}(p_keys: PyObjectPtr, p_pfx: PyObjectPtr, _list_tp: Int, _k_tp: Int) raises -> PyObjectPtr:
+    {marker_f65}
+    # hotloop:e65_recoverable_calloc:cond_freq_str
+    if _raw_ob_type_addr(p_keys) != _list_tp or _raw_ob_type_addr(p_pfx) != _k_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list and str prefix required")
+    var _plen: Int = 0
+    var _pptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmutAnyOrigin]]](p_pfx, Pointer(to=_plen))
+    if not _pptr or _plen < 0:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: invalid UTF-8 prefix")
+    var _nk = _raw_list_size(p_keys)
+    if not _hl_alloc_fits(_nk, 32, 268435456) or _nk > 1048576:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: allocation guard deferred dict build to Python")
+    var _res = external_call["PyDict_New", PyObjectPtr]()
+    if not _res:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    if _nk == 0:
+        return _res
+    var _k_items = _raw_list_items(p_keys)
+    var _nslots = _hl_next_pow2(_nk * 2)
+    var _mask = _nslots - 1
+    var _kp_opt = external_call["calloc", Optional[UnsafePointer[PyObjectPtr, MutAnyOrigin]]](_nslots, 8)
+    var _hp_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](_nslots, 8)
+    var _cp_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](_nslots, 8)
+    var _op_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](_nk, 8)
+    if not _kp_opt or not _hp_opt or not _cp_opt or not _op_opt:
+        if _kp_opt: external_call["free", NoneType](_kp_opt.unsafe_value())
+        if _hp_opt: external_call["free", NoneType](_hp_opt.unsafe_value())
+        if _cp_opt: external_call["free", NoneType](_cp_opt.unsafe_value())
+        if _op_opt: external_call["free", NoneType](_op_opt.unsafe_value())
+        external_call["Py_DecRef", NoneType](_res)
+        raise Error("MemoryError")
+    var _kp_tbl = _kp_opt.unsafe_value()
+    var _hp_tbl = _hp_opt.unsafe_value()
+    var _cp_tbl = _cp_opt.unsafe_value()
+    var _op_tbl = _op_opt.unsafe_value()
+    var _p_raw = _pptr.unsafe_value()
+    var _uniq: Int = 0
+    try:
+        for _i in range(_nk):
+            var _pk = _k_items[unsafe_offset=_i]
+            if _raw_ob_type_addr(_pk) != _k_tp:
+                raise Error("HOTLOOP_PYTHON_SEMANTICS: exact str element required")
+            if _plen > 0:
+                var _slen: Int = 0
+                var _sptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmutAnyOrigin]]](_pk, Pointer(to=_slen))
+                if not _sptr or _slen < 0:
+                    external_call["PyErr_Clear", NoneType]()
+                    raise Error("HOTLOOP_PYTHON_SEMANTICS: invalid UTF-8 key")
+                if _slen < _plen:
+                    continue
+                if not _hl_bytes_eq(_sptr.unsafe_value(), _p_raw, _plen):
+                    continue
+            var _hv = external_call["PyObject_Hash", Int](_pk)
+            if _hv == -1 and external_call["PyErr_Occurred", PyObjectPtr]():
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("HOTLOOP_PYTHON_SEMANTICS: hash error deferred to Python")
+            var _idx = Int(UInt64(_hv) * UInt64(0x9E3779B97F4A7C15) >> 32) & _mask
+            while True:
+                var _sk = _kp_tbl[unsafe_offset=_idx]
+                if not _sk:
+                    _kp_tbl[unsafe_offset=_idx] = _pk
+                    _hp_tbl[unsafe_offset=_idx] = _hv
+                    _cp_tbl[unsafe_offset=_idx] = 1
+                    _op_tbl[unsafe_offset=_uniq] = _idx
+                    _uniq += 1
+                    break
+                if _sk == _pk:
+                    _cp_tbl[unsafe_offset=_idx] += 1
+                    break
+                if _hp_tbl[unsafe_offset=_idx] == _hv:
+                    var _eq = external_call["PyObject_RichCompareBool", c_int](_sk, _pk, c_int(2))
+                    if _eq < 0:
+                        external_call["PyErr_Clear", NoneType]()
+                        raise Error("HOTLOOP_PYTHON_SEMANTICS: compare error deferred to Python")
+                    if _eq == 1:
+                        _cp_tbl[unsafe_offset=_idx] += 1
+                        break
+                _idx = (_idx + 1) & _mask
+        for _u in range(_uniq):
+            var _slot = _op_tbl[unsafe_offset=_u]
+            var _ko = _kp_tbl[unsafe_offset=_slot]
+            var _vo = external_call["PyLong_FromLong", PyObjectPtr](_cp_tbl[unsafe_offset=_slot])
+            if not _vo:
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("MemoryError")
+            var _rc = external_call["PyDict_SetItem", c_int](_res, _ko, _vo)
+            external_call["Py_DecRef", NoneType](_vo)
+            if _rc != 0:
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("MemoryError")
+    except _fe:
+        external_call["Py_DecRef", NoneType](_res)
+        raise _fe^
+    finally:
+        external_call["free", NoneType](_op_tbl)
+        external_call["free", NoneType](_cp_tbl)
+        external_call["free", NoneType](_hp_tbl)
+        external_call["free", NoneType](_kp_tbl)
+    return _res
+"""
+        reg, wrap = _wrap_fc(
+            2,
+            "args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=3]",
+            _pyw_list_tp + _pyw_str_tp,
+            "arg0._obj_ptr, arg1._obj_ptr, ",
+            "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject",
+            "_list_tp, _str_tp",
+        )
+        return reg, wrap, kern_body
+
+    if kind == "freq_count":
+        marker_c29 = f"# hotloop:c29_dict_ret:{kind}_{kt}_{vt}"
+        if kt == "str":
+            kern_body = f"""def _a63_kern_{fn_name}(p_keys: PyObjectPtr, _list_tp: Int, _k_tp: Int) raises -> PyObjectPtr:
+    {marker_c29}
+    # hotloop:c33_zero_copy_freq_dict:str
+    # hotloop:e65_recoverable_calloc:freq_str_tbl
+    if _raw_ob_type_addr(p_keys) != _list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list required")
+    var _nk = _raw_list_size(p_keys)
+    if not _hl_alloc_fits(_nk, 32, 268435456) or _nk > 1048576:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: allocation guard deferred dict build to Python")
+    var _res = external_call["PyDict_New", PyObjectPtr]()
+    if not _res:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    if _nk == 0:
+        return _res
+    var _k_items = _raw_list_items(p_keys)
+    var _nslots = _hl_next_pow2(_nk * 2)
+    var _mask = _nslots - 1
+    var _kp_opt = external_call["calloc", Optional[UnsafePointer[PyObjectPtr, MutAnyOrigin]]](_nslots, 8)
+    if not _kp_opt:
+        external_call["Py_DecRef", NoneType](_res)
+        raise Error("MemoryError")
+    var _kp_tbl = _kp_opt.unsafe_value()
+    var _hp_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](_nslots, 8)
+    if not _hp_opt:
+        external_call["free", NoneType](_kp_tbl)
+        external_call["Py_DecRef", NoneType](_res)
+        raise Error("MemoryError")
+    var _hp_tbl = _hp_opt.unsafe_value()
+    var _cp_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](_nslots, 8)
+    if not _cp_opt:
+        external_call["free", NoneType](_hp_tbl)
+        external_call["free", NoneType](_kp_tbl)
+        external_call["Py_DecRef", NoneType](_res)
+        raise Error("MemoryError")
+    var _cp_tbl = _cp_opt.unsafe_value()
+    var _op_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](_nk, 8)
+    if not _op_opt:
+        external_call["free", NoneType](_cp_tbl)
+        external_call["free", NoneType](_hp_tbl)
+        external_call["free", NoneType](_kp_tbl)
+        external_call["Py_DecRef", NoneType](_res)
+        raise Error("MemoryError")
+    var _op_tbl = _op_opt.unsafe_value()
+    var _uniq: Int = 0
+    try:
+        for _i in range(_nk):
+            var _pk = _k_items[unsafe_offset=_i]
+            if _raw_ob_type_addr(_pk) != _k_tp:
+                raise Error("HOTLOOP_PYTHON_SEMANTICS: exact str element required")
+            var _hv = external_call["PyObject_Hash", Int](_pk)
+            if _hv == -1 and external_call["PyErr_Occurred", PyObjectPtr]():
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("HOTLOOP_PYTHON_SEMANTICS: hash error deferred to Python")
+            var _idx = Int(UInt64(_hv) * UInt64(0x9E3779B97F4A7C15) >> 32) & _mask
+            while True:
+                var _sk = _kp_tbl[unsafe_offset=_idx]
+                if not _sk:
+                    _kp_tbl[unsafe_offset=_idx] = _pk
+                    _hp_tbl[unsafe_offset=_idx] = _hv
+                    _cp_tbl[unsafe_offset=_idx] = 1
+                    _op_tbl[unsafe_offset=_uniq] = _idx
+                    _uniq += 1
+                    break
+                if _sk == _pk:
+                    _cp_tbl[unsafe_offset=_idx] += 1
+                    break
+                if _hp_tbl[unsafe_offset=_idx] == _hv:
+                    var _eq = external_call["PyObject_RichCompareBool", c_int](_sk, _pk, c_int(2))
+                    if _eq < 0:
+                        external_call["PyErr_Clear", NoneType]()
+                        raise Error("HOTLOOP_PYTHON_SEMANTICS: compare error deferred to Python")
+                    if _eq == 1:
+                        _cp_tbl[unsafe_offset=_idx] += 1
+                        break
+                _idx = (_idx + 1) & _mask
+        for _u in range(_uniq):
+            var _slot = _op_tbl[unsafe_offset=_u]
+            var _ko = _kp_tbl[unsafe_offset=_slot]
+            var _vo = external_call["PyLong_FromLong", PyObjectPtr](_cp_tbl[unsafe_offset=_slot])
+            if not _vo:
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("MemoryError")
+            var _rc = external_call["PyDict_SetItem", c_int](_res, _ko, _vo)
+            external_call["Py_DecRef", NoneType](_vo)
+            if _rc != 0:
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("MemoryError")
+    except _fe:
+        external_call["Py_DecRef", NoneType](_res)
+        raise _fe^
+    finally:
+        external_call["free", NoneType](_op_tbl)
+        external_call["free", NoneType](_cp_tbl)
+        external_call["free", NoneType](_hp_tbl)
+        external_call["free", NoneType](_kp_tbl)
+    return _res
+"""
+        else:
+            kern_body = f"""def _a63_kern_{fn_name}(p_keys: PyObjectPtr, _list_tp: Int, _k_tp: Int) raises -> PyObjectPtr:
+    {marker_c29}
+    # hotloop:c33_dense_int_hist:int
+    # hotloop:e65_recoverable_calloc:freq_int_tbl
+    if _raw_ob_type_addr(p_keys) != _list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list required")
+    var _nk = _raw_list_size(p_keys)
+    if not _hl_alloc_fits(_nk, 32, 268435456) or _nk > 1048576:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: allocation guard deferred dict build to Python")
+    var _res = external_call["PyDict_New", PyObjectPtr]()
+    if not _res:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    if _nk == 0:
+        return _res
+    var _k_items = _raw_list_items(p_keys)
+    var _vals_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](_nk, 8)
+    if not _vals_opt:
+        external_call["Py_DecRef", NoneType](_res)
+        raise Error("MemoryError")
+    var _vals_p = _vals_opt.unsafe_value()
+    try:
+        var _mn: Int = 0
+        var _mx: Int = 0
+        for _i in range(_nk):
+            var _pk = _k_items[unsafe_offset=_i]
+            if _raw_ob_type_addr(_pk) != _k_tp:
+                raise Error("HOTLOOP_PYTHON_SEMANTICS: exact int element required")
+            var _kt = Pointer(to=_pk).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+            var _kv: Int
+            if _kt == 8:
+                _kv = Int(Pointer(to=_pk).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+            elif _kt == 10:
+                _kv = -Int(Pointer(to=_pk).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+            elif _kt == 1:
+                _kv = 0
+            else:
+                _kv = _capi_unbox_int_val(_pk, _kt)
+            _vals_p[unsafe_offset=_i] = _kv
+            if _i == 0:
+                _mn = _kv
+                _mx = _kv
+            else:
+                if _kv < _mn: _mn = _kv
+                if _kv > _mx: _mx = _kv
+        var _span128 = Int128(_mx) - Int128(_mn) + Int128(1)
+        if _nk >= 32 and _span128 > Int128(0) and _span128 <= Int128(4096):
+            var _span = Int(_span128)
+            var _dc_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](_span, 8)
+            if not _dc_opt:
+                raise Error("MemoryError")
+            var _dc = _dc_opt.unsafe_value()
+            var _do_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](_span, 8)
+            if not _do_opt:
+                external_call["free", NoneType](_dc)
+                raise Error("MemoryError")
+            var _do = _do_opt.unsafe_value()
+            var _uniq: Int = 0
+            try:
+                for _i in range(_nk):
+                    var _off = _vals_p[unsafe_offset=_i] - _mn
+                    var _prev = _dc[unsafe_offset=_off]
+                    if _prev == 0:
+                        _do[unsafe_offset=_uniq] = _off
+                        _uniq += 1
+                    _dc[unsafe_offset=_off] = _prev + 1
+                for _u in range(_uniq):
+                    var _off = _do[unsafe_offset=_u]
+                    var _ko = external_call["PyLong_FromLong", PyObjectPtr](_mn + _off)
+                    if not _ko:
+                        external_call["PyErr_Clear", NoneType]()
+                        raise Error("MemoryError")
+                    var _vo = external_call["PyLong_FromLong", PyObjectPtr](_dc[unsafe_offset=_off])
+                    if not _vo:
+                        external_call["Py_DecRef", NoneType](_ko)
+                        external_call["PyErr_Clear", NoneType]()
+                        raise Error("MemoryError")
+                    var _rc = external_call["PyDict_SetItem", c_int](_res, _ko, _vo)
+                    external_call["Py_DecRef", NoneType](_ko)
+                    external_call["Py_DecRef", NoneType](_vo)
+                    if _rc != 0:
+                        external_call["PyErr_Clear", NoneType]()
+                        raise Error("MemoryError")
+            finally:
+                external_call["free", NoneType](_do)
+                external_call["free", NoneType](_dc)
+        else:
+            var _nslots = _hl_next_pow2(_nk * 2)
+            var _mask = _nslots - 1
+            var _tk_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](_nslots, 8)
+            if not _tk_opt:
+                raise Error("MemoryError")
+            var _tk = _tk_opt.unsafe_value()
+            var _tc_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](_nslots, 8)
+            if not _tc_opt:
+                external_call["free", NoneType](_tk)
+                raise Error("MemoryError")
+            var _tc = _tc_opt.unsafe_value()
+            var _to_opt = external_call["calloc", Optional[UnsafePointer[Int, MutAnyOrigin]]](_nk, 8)
+            if not _to_opt:
+                external_call["free", NoneType](_tc)
+                external_call["free", NoneType](_tk)
+                raise Error("MemoryError")
+            var _to = _to_opt.unsafe_value()
+            var _has_z = False
+            var _z_cnt: Int = 0
+            var _uniq: Int = 0
+            try:
+                for _i in range(_nk):
+                    var _kv = _vals_p[unsafe_offset=_i]
+                    if _kv == 0:
+                        if not _has_z:
+                            _has_z = True
+                            _to[unsafe_offset=_uniq] = -1
+                            _uniq += 1
+                        _z_cnt += 1
+                        continue
+                    var _idx = _hl_int_hash_slot(_kv, _mask)
+                    while True:
+                        var _ek = _tk[unsafe_offset=_idx]
+                        if _ek == _kv:
+                            _tc[unsafe_offset=_idx] += 1
+                            break
+                        if _ek == 0:
+                            _tk[unsafe_offset=_idx] = _kv
+                            _tc[unsafe_offset=_idx] = 1
+                            _to[unsafe_offset=_uniq] = _idx
+                            _uniq += 1
+                            break
+                        _idx = (_idx + 1) & _mask
+                for _u in range(_uniq):
+                    var _slot = _to[unsafe_offset=_u]
+                    var _ok_v = 0 if _slot == -1 else _tk[unsafe_offset=_slot]
+                    var _oc_v = _z_cnt if _slot == -1 else _tc[unsafe_offset=_slot]
+                    var _ko = external_call["PyLong_FromLong", PyObjectPtr](_ok_v)
+                    if not _ko:
+                        external_call["PyErr_Clear", NoneType]()
+                        raise Error("MemoryError")
+                    var _vo = external_call["PyLong_FromLong", PyObjectPtr](_oc_v)
+                    if not _vo:
+                        external_call["Py_DecRef", NoneType](_ko)
+                        external_call["PyErr_Clear", NoneType]()
+                        raise Error("MemoryError")
+                    var _rc = external_call["PyDict_SetItem", c_int](_res, _ko, _vo)
+                    external_call["Py_DecRef", NoneType](_ko)
+                    external_call["Py_DecRef", NoneType](_vo)
+                    if _rc != 0:
+                        external_call["PyErr_Clear", NoneType]()
+                        raise Error("MemoryError")
+            finally:
+                external_call["free", NoneType](_to)
+                external_call["free", NoneType](_tc)
+                external_call["free", NoneType](_tk)
+    except _fe:
+        external_call["Py_DecRef", NoneType](_res)
+        raise _fe^
+    finally:
+        external_call["free", NoneType](_vals_p)
+    return _res
+"""
+        reg, wrap = _wrap_fc(
+            1,
+            f"args_ptr[unsafe_offset=0], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset={k_tp_slot}]",
+            _pyw_list_tp + k_pyw_init,
+            "arg0._obj_ptr, ",
+            "_hotloop_origin_context: PythonObject, arg0: PythonObject",
+            f"_list_tp, {k_pyw_nm}",
+        )
+        return reg, wrap, kern_body
+
+    key_mj = "Int" if kt == "int" else "String"
+    val_mj = "Int" if vt == "int" else "Float64"
+    marker_c29 = f"# hotloop:c29_dict_ret:{kind}_{kt}_{vt}"
+    key_extract = (
+        """        var _kt = Pointer(to=_pk).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        var _kv = _capi_unbox_int_val(_pk, _kt)"""
+        if kt == "int"
+        else """        var _klen: Int = 0
+        var _kptr = external_call["PyUnicode_AsUTF8AndSize", Optional[UnsafePointer[UInt8, ImmutAnyOrigin]]](_pk, Pointer(to=_klen))
+        if not _kptr or _klen < 0:
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: invalid UTF-8 key")
+        if _klen > (268435456 - _total_bytes):
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: allocation guard deferred dict build to Python")
+        _total_bytes += _klen
+        var _kv = String(unsafe_from_utf8=Span(unsafe_ptr=_kptr.unsafe_value(), length=_klen))"""
+    )
+    box_k = (
+        '        var _ko = external_call["PyLong_FromLong", PyObjectPtr](_it.key)'
+        if kt == "int"
+        else '        var _ks = _it.key.as_bytes()\n        var _ko = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](_ks.unsafe_ptr(), len(_ks))'
+    )
+    box_v = (
+        '        var _vo = external_call["PyLong_FromLong", PyObjectPtr](_it.value)'
+        if vt == "int"
+        else '        var _vo = external_call["PyFloat_FromDouble", PyObjectPtr](_it.value)'
+    )
+    k_store = "_kv" if kt == "int" else "_kv.copy()"
+
+    if kind == "weighted_groupby":
+        val_ext_wq = (
+            """        var _wt = Pointer(to=_pw).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        var _wv = _capi_unbox_int_val(_pw, _wt)
+        var _qt = Pointer(to=_pq).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        var _qv = _capi_unbox_int_val(_pq, _qt)
+        var _prod = _checked_mul(_wv, _qv)
+        _acc[{k_store}] = _checked_add(_acc.get(_kv, 0), _prod)""".replace("{k_store}", k_store)
+            if vt == "int"
+            else """        var _wv = Pointer(to=_pw).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        var _qv = Pointer(to=_pq).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        _acc[{k_store}] = _acc.get(_kv, 0.0) + (_wv * _qv)""".replace("{k_store}", k_store)
+        )
+        kern_body = f"""def _a63_kern_{fn_name}(p_keys: PyObjectPtr, p_w: PyObjectPtr, p_q: PyObjectPtr, _list_tp: Int, _k_tp: Int, _v_tp: Int) raises -> PyObjectPtr:
+    {marker_c29}
+    # hotloop:e63_alloc_guard:dict_weighted_groupby
+    if _raw_ob_type_addr(p_keys) != _list_tp or _raw_ob_type_addr(p_w) != _list_tp or _raw_ob_type_addr(p_q) != _list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list required")
+    var _nk = _raw_list_size(p_keys)
+    var _nw = _raw_list_size(p_w)
+    var _nq = _raw_list_size(p_q)
+    if _nk > _nw or _nk > _nq:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: index out of range")
+    if not _hl_alloc_fits(_nk, 32, 268435456) or _nk > 1048576:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: allocation guard deferred dict build to Python")
+    var _k_items = _raw_list_items(p_keys)
+    var _w_items = _raw_list_items(p_w)
+    var _q_items = _raw_list_items(p_q)
+    var _acc = Dict[{key_mj}, {val_mj}]()
+    var _total_bytes: Int = 0
+    for _i in range(_nk):
+        var _pk = _k_items[unsafe_offset=_i]
+        var _pw = _w_items[unsafe_offset=_i]
+        var _pq = _q_items[unsafe_offset=_i]
+        if _raw_ob_type_addr(_pk) != _k_tp or _raw_ob_type_addr(_pw) != _v_tp or _raw_ob_type_addr(_pq) != _v_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact element type required")
+{key_extract}
+{val_ext_wq}
+    var _res = external_call["PyDict_New", PyObjectPtr]()
+    if not _res:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    for _it in _acc.items():
+{box_k}
+        if not _ko:
+            external_call["Py_DecRef", NoneType](_res)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+{box_v}
+        if not _vo:
+            external_call["Py_DecRef", NoneType](_ko)
+            external_call["Py_DecRef", NoneType](_res)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+        var _rc = external_call["PyDict_SetItem", c_int](_res, _ko, _vo)
+        external_call["Py_DecRef", NoneType](_ko)
+        external_call["Py_DecRef", NoneType](_vo)
+        if _rc != 0:
+            external_call["Py_DecRef", NoneType](_res)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+    return _res
+"""
+        reg, wrap = _wrap_fc(
+            3,
+            f"args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1], args_ptr[unsafe_offset=2], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset={k_tp_slot}], types_ptr[unsafe_offset={v_tp_slot}]",
+            _pyw_list_tp + k_pyw_init + v_pyw_init,
+            "arg0._obj_ptr, arg1._obj_ptr, arg2._obj_ptr, ",
+            "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject, arg2: PythonObject",
+            f"_list_tp, {k_pyw_nm}, {v_pyw_nm}",
+        )
+        return reg, wrap, kern_body
+
+    if kind in ("groupby_min", "groupby_max"):
+        cmp_op = "<" if kind == "groupby_min" else ">"
+        val_extract_mm = (
+            """        var _vt = Pointer(to=_pv).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        var _vv = _capi_unbox_int_val(_pv, _vt)"""
+            if vt == "int"
+            else """        var _vv = Pointer(to=_pv).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]"""
+        )
+        kern_body = f"""def _a63_kern_{fn_name}(p_keys: PyObjectPtr, p_vals: PyObjectPtr, _list_tp: Int, _k_tp: Int, _v_tp: Int) raises -> PyObjectPtr:
+    {marker_c29}
+    # hotloop:e63_alloc_guard:dict_groupby_mm
+    if _raw_ob_type_addr(p_keys) != _list_tp or _raw_ob_type_addr(p_vals) != _list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list required")
+    var _nk = _raw_list_size(p_keys)
+    var _nv = _raw_list_size(p_vals)
+    if _nk > _nv:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: index out of range")
+    if not _hl_alloc_fits(_nk, 32, 268435456) or _nk > 1048576:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: allocation guard deferred dict build to Python")
+    var _k_items = _raw_list_items(p_keys)
+    var _v_items = _raw_list_items(p_vals)
+    var _acc = Dict[{key_mj}, {val_mj}]()
+    var _total_bytes: Int = 0
+    for _i in range(_nk):
+        var _pk = _k_items[unsafe_offset=_i]
+        var _pv = _v_items[unsafe_offset=_i]
+        if _raw_ob_type_addr(_pk) != _k_tp or _raw_ob_type_addr(_pv) != _v_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact element type required")
+{key_extract}
+{val_extract_mm}
+        if _kv not in _acc:
+            _acc[{k_store}] = _vv
+        elif _vv {cmp_op} _acc[_kv]:
+            _acc[{k_store}] = _vv
+    var _res = external_call["PyDict_New", PyObjectPtr]()
+    if not _res:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    for _it in _acc.items():
+{box_k}
+        if not _ko:
+            external_call["Py_DecRef", NoneType](_res)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+{box_v}
+        if not _vo:
+            external_call["Py_DecRef", NoneType](_ko)
+            external_call["Py_DecRef", NoneType](_res)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+        var _rc = external_call["PyDict_SetItem", c_int](_res, _ko, _vo)
+        external_call["Py_DecRef", NoneType](_ko)
+        external_call["Py_DecRef", NoneType](_vo)
+        if _rc != 0:
+            external_call["Py_DecRef", NoneType](_res)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+    return _res
+"""
+        reg, wrap = _wrap_fc(
+            2,
+            f"args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset={k_tp_slot}], types_ptr[unsafe_offset={v_tp_slot}]",
+            _pyw_list_tp + k_pyw_init + v_pyw_init,
+            "arg0._obj_ptr, arg1._obj_ptr, ",
+            "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject",
+            f"_list_tp, {k_pyw_nm}, {v_pyw_nm}",
+        )
+        return reg, wrap, kern_body
+
+    if kind == "groupby_add":
+        val_extract = (
+            """        var _vt = Pointer(to=_pv).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        var _vv = _capi_unbox_int_val(_pv, _vt)"""
+            if vt == "int"
+            else """        var _vv = Pointer(to=_pv).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]"""
+        )
+        upd_line = (
+            "        _acc[_kv] = _checked_add(_acc.get(_kv, 0), _vv)"
+            if (kt == "int" and vt == "int")
+            else (
+                "        _acc[_kv.copy()] = _checked_add(_acc.get(_kv, 0), _vv)"
+                if (kt == "str" and vt == "int")
+                else (
+                    "        _acc[_kv] = _acc.get(_kv, 0.0) + _vv"
+                    if kt == "int"
+                    else "        _acc[_kv.copy()] = _acc.get(_kv, 0.0) + _vv"
+                )
+            )
+        )
+        kern_body = f"""def _a63_kern_{fn_name}(p_keys: PyObjectPtr, p_vals: PyObjectPtr, _list_tp: Int, _k_tp: Int, _v_tp: Int) raises -> PyObjectPtr:
+    {marker}
+    # hotloop:e63_alloc_guard:dict_groupby
+    if _raw_ob_type_addr(p_keys) != _list_tp or _raw_ob_type_addr(p_vals) != _list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list required")
+    var _nk = _raw_list_size(p_keys)
+    var _nv = _raw_list_size(p_vals)
+    if _nk > _nv:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: index out of range")
+    if not _hl_alloc_fits(_nk, 32, 268435456) or _nk > 1048576:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: allocation guard deferred dict build to Python")
+    var _k_items = _raw_list_items(p_keys)
+    var _v_items = _raw_list_items(p_vals)
+    var _acc = Dict[{key_mj}, {val_mj}]()
+    var _total_bytes: Int = 0
+    for _i in range(_nk):
+        var _pk = _k_items[unsafe_offset=_i]
+        var _pv = _v_items[unsafe_offset=_i]
+        if _raw_ob_type_addr(_pk) != _k_tp or _raw_ob_type_addr(_pv) != _v_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact element type required")
+{key_extract}
+{val_extract}
+{upd_line}
+    var _res = external_call["PyDict_New", PyObjectPtr]()
+    if not _res:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    for _it in _acc.items():
+{box_k}
+        if not _ko:
+            external_call["Py_DecRef", NoneType](_res)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+{box_v}
+        if not _vo:
+            external_call["Py_DecRef", NoneType](_ko)
+            external_call["Py_DecRef", NoneType](_res)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+        var _rc = external_call["PyDict_SetItem", c_int](_res, _ko, _vo)
+        external_call["Py_DecRef", NoneType](_ko)
+        external_call["Py_DecRef", NoneType](_vo)
+        if _rc != 0:
+            external_call["Py_DecRef", NoneType](_res)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+    return _res
+"""
+        reg, wrap = _wrap_fc(
+            2,
+            f"args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset={k_tp_slot}], types_ptr[unsafe_offset={v_tp_slot}]",
+            _pyw_list_tp + k_pyw_init + v_pyw_init,
+            "arg0._obj_ptr, arg1._obj_ptr, ",
+            "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject",
+            f"_list_tp, {k_pyw_nm}, {v_pyw_nm}",
+        )
+        return reg, wrap, kern_body
+
+    # filter_dict: identity-preserving via PyDict_Next + PyDict_SetItem
+    op_sym = dict_ret_spec["op"]
+    thr_extract = (
+        """    var _tt = Pointer(to=p_thr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+    var _thr = _capi_unbox_int_val(p_thr, _tt)"""
+        if vt == "int"
+        else """    var _thr = Pointer(to=p_thr).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]"""
+    )
+    v_extract = (
+        """        var _vt = Pointer(to=_pv).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        var _vv = _capi_unbox_int_val(_pv, _vt)"""
+        if vt == "int"
+        else """        var _vv = Pointer(to=_pv).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]"""
+    )
+    kern_body = f"""def _a63_kern_{fn_name}(p_d: PyObjectPtr, p_thr: PyObjectPtr, _dict_tp: Int, _k_tp: Int, _v_tp: Int) raises -> PyObjectPtr:
+    {marker}
+    # hotloop:e63_alloc_guard:dict_filter
+    if _raw_ob_type_addr(p_d) != _dict_tp or _raw_ob_type_addr(p_thr) != _v_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact dict and threshold type required")
+    var _dlen = external_call["PyDict_Size", Int](p_d)
+    if not _hl_alloc_fits(_dlen, 32, 268435456) or _dlen > 1048576:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: allocation guard deferred dict filter to Python")
+    var _res = external_call["PyDict_New", PyObjectPtr]()
+    if not _res:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+{thr_extract}
+    var _pos: Int = 0
+    var _pk: PyObjectPtr = PyObjectPtr()
+    var _pv: PyObjectPtr = PyObjectPtr()
+    while external_call["PyDict_Next", c_int](p_d, Pointer(to=_pos), Pointer(to=_pk), Pointer(to=_pv)) != 0:
+        if _raw_ob_type_addr(_pk) != _k_tp or _raw_ob_type_addr(_pv) != _v_tp:
+            external_call["Py_DecRef", NoneType](_res)
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact key/value type required")
+{v_extract}
+        if _vv {op_sym} _thr:
+            var _rc = external_call["PyDict_SetItem", c_int](_res, _pk, _pv)
+            if _rc != 0:
+                external_call["Py_DecRef", NoneType](_res)
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("MemoryError")
+    return _res
+"""
+    reg, wrap = _wrap_fc(
+        2,
+        f"args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1], _pyds_slot(types_ptr[unsafe_offset=18], 9), types_ptr[unsafe_offset={k_tp_slot}], types_ptr[unsafe_offset={v_tp_slot}]",
+        _pyw_dict_tp + k_pyw_init + v_pyw_init,
+        "arg0._obj_ptr, arg1._obj_ptr, ",
+        "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject",
+        f"_dict_tp, {k_pyw_nm}, {v_pyw_nm}",
+    )
+    return reg, wrap, kern_body
+
+
+def _emit_a65_topk_func(fn_name: str, spec: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Alpha.65 Pass C34: Emit _fc_ fast-capsule + _pywrap_ kernel for `sorted(xs)[0/-1]`
+    and `sorted(xs)[:k]` (reverse=True/False) over exact `list[int]` / `list[float]`.
+    NaN values fall back safely to Python to preserve exact CPython sort ordering.
+    """
+    kind = spec["kind"]
+    elem = spec["elem"]
+    is_int = elem == "int"
+    tp_slot = "0" if is_int else "1"
+    mj_t = "Int" if is_int else "Float64"
+    pyw_etp = (
+        '    var _tmp_e = external_call["PyLong_FromLong", PyObjectPtr](0)\n'
+        if is_int
+        else '    var _tmp_e = external_call["PyFloat_FromDouble", PyObjectPtr](Float64(0.0))\n'
+    )
+    unbox_el = (
+        """        var _t = Pointer(to=_el).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        var _v: Int
+        if _t == 8:
+            _v = Int(Pointer(to=_el).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+        elif _t == 10:
+            _v = -Int(Pointer(to=_el).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+        elif _t == 1:
+            _v = 0
+        else:
+            _v = _capi_unbox_int_val(_el, _t)"""
+        if is_int
+        else """        var _v: Float64 = Pointer(to=_el).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        if _v != _v:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: NaN sort order deferred to Python")"""
+    )
+    box_v = (
+        '    var _out = external_call["PyLong_FromLong", PyObjectPtr](_best)'
+        if is_int
+        else '    var _out = external_call["PyFloat_FromDouble", PyObjectPtr](_best)'
+    )
+    if kind == "extremum":
+        cmp_op = ">" if spec["want_max"] else "<"
+        kern_body = f"""def _a65_kern_{fn_name}(p_xs: PyObjectPtr, _list_tp: Int, _elem_tp: Int) raises -> PyObjectPtr:
+    # hotloop:c34_topk_selection:extremum_{elem}
+    if _raw_ob_type_addr(p_xs) != _list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list required")
+    var _n = _raw_list_size(p_xs)
+    if _n == 0:
+        raise Error("HOTLOOP_INDEX_ERROR: list index out of range")
+    var _items = _raw_list_items(p_xs)
+    var _best: {mj_t} = {"0" if is_int else "0.0"}
+    for _i in range(_n):
+        var _el = _items[unsafe_offset=_i]
+        if _raw_ob_type_addr(_el) != _elem_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact element type required")
+{unbox_el}
+        if _i == 0 or _v {cmp_op} _best:
+            _best = _v
+{box_v}
+    if not _out:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    return _out
+"""
+        reg = f'        m.def_function[_pywrap_{fn_name}]("{fn_name}")'
+        wrap = f"""def _pywrap_{fn_name}(_hotloop_origin_context: PythonObject, arg0: PythonObject) raises -> PythonObject:
+    var _tmp_l = external_call["PyList_New", PyObjectPtr](0)
+    if not _tmp_l:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _list_tp = _raw_ob_type_addr(_tmp_l)
+    external_call["Py_DecRef", NoneType](_tmp_l)
+{pyw_etp}    if not _tmp_e:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _elem_tp = _raw_ob_type_addr(_tmp_e)
+    external_call["Py_DecRef", NoneType](_tmp_e)
+    return PythonObject(from_owned=_a65_kern_{fn_name}(arg0._obj_ptr, _list_tp, _elem_tp))
+
+def _fc_{fn_name}(
+    pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    ctx_obj: PyObjectPtr,
+    args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
+    buf_mod: PyObjectPtr,
+    err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
+) abi("C") -> PyObjectPtr:
+    try:
+        return _a65_kern_{fn_name}(args_ptr[unsafe_offset=0], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset={tp_slot}])
+    except e:
+        return _capi_set_err_out(e, err_out)
+"""
+        return reg, wrap, kern_body
+
+    # topk: sorted(xs)[:k] -> bounded insertion buffer of (val, orig_idx) for exact identity & stability!
+    reverse = bool(spec["reverse"])
+    k_const = spec["k_const"]
+    # Insert v BEFORE existing w when strictly better: (v > w) for reverse else (v < w)
+    better_op = ">" if reverse else "<"
+    has_kp = k_const is None
+    kp_decl = ", p_k: PyObjectPtr" if has_kp else ""
+    k_init = (
+        f"    var _k: Int = {k_const}\n"
+        if not has_kp
+        else f"""    if _raw_ob_type_addr(p_k) != {"_elem_tp" if is_int else "_int_tp"}:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact int k required")
+    var _kt_arg = Pointer(to=p_k).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+    var _k: Int = _capi_unbox_int_val(p_k, _kt_arg)
+    if _k <= 0 or _k > 64:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: top-k parameter deferred to Python")
+"""
+    )
+    pyw_sig = "_hotloop_origin_context: PythonObject, arg0: PythonObject" + (", arg1: PythonObject" if has_kp else "")
+    pyw_arg = "arg0._obj_ptr, arg1._obj_ptr, " if has_kp else "arg0._obj_ptr, "
+    fc_arg = "args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1], " if has_kp else "args_ptr[unsafe_offset=0], "
+    pyw_int_extra = (
+        ""
+        if (is_int or not has_kp)
+        else """    var _tmp_i = external_call["PyLong_FromLong", PyObjectPtr](0)
+    if not _tmp_i:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _int_tp = _raw_ob_type_addr(_tmp_i)
+    external_call["Py_DecRef", NoneType](_tmp_i)
+"""
+    )
+    int_tp_param = ", _int_tp: Int" if (has_kp and not is_int) else ""
+    int_tp_pass_pyw = ", _int_tp" if (has_kp and not is_int) else ""
+    int_tp_pass_fc = ", types_ptr[unsafe_offset=0]" if (has_kp and not is_int) else ""
+    kern_body = f"""def _a65_kern_{fn_name}(p_xs: PyObjectPtr{kp_decl}, _list_tp: Int, _elem_tp: Int{int_tp_param}) raises -> PyObjectPtr:
+    # hotloop:c34_topk_selection:topk_{elem}
+    if _raw_ob_type_addr(p_xs) != _list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list required")
+{k_init}    var _n = _raw_list_size(p_xs)
+    if _n == 0:
+        var _emp = external_call["PyList_New", PyObjectPtr](0)
+        if not _emp:
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+        return _emp
+    var _items = _raw_list_items(p_xs)
+    var _m = _n if _n < _k else _k
+    var _bvals = stack_allocation[64, {mj_t}]()
+    var _bidxs = stack_allocation[64, Int]()
+    var _sz: Int = 0
+    for _i in range(_n):
+        var _el = _items[unsafe_offset=_i]
+        if _raw_ob_type_addr(_el) != _elem_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact element type required")
+{unbox_el}
+        if _sz == _m and not (_v {better_op} _bvals[unsafe_offset=_sz - 1]):
+            continue
+        var _pos: Int = _sz if _sz < _m else (_m - 1)
+        while _pos > 0 and (_v {better_op} _bvals[unsafe_offset=_pos - 1]):
+            _bvals[unsafe_offset=_pos] = _bvals[unsafe_offset=_pos - 1]
+            _bidxs[unsafe_offset=_pos] = _bidxs[unsafe_offset=_pos - 1]
+            _pos -= 1
+        _bvals[unsafe_offset=_pos] = _v
+        _bidxs[unsafe_offset=_pos] = _i
+        if _sz < _m:
+            _sz += 1
+    var _res = external_call["PyList_New", PyObjectPtr](_sz)
+    if not _res:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    for _j in range(_sz):
+        var _orig = _items[unsafe_offset=_bidxs[unsafe_offset=_j]]
+        external_call["Py_IncRef", NoneType](_orig)
+        _ = external_call["PyList_SetItem", c_int](_res, _j, _orig)
+    return _res
+"""
+    reg = f'        m.def_function[_pywrap_{fn_name}]("{fn_name}")'
+    wrap = f"""def _pywrap_{fn_name}({pyw_sig}) raises -> PythonObject:
+    var _tmp_l = external_call["PyList_New", PyObjectPtr](0)
+    if not _tmp_l:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _list_tp = _raw_ob_type_addr(_tmp_l)
+    external_call["Py_DecRef", NoneType](_tmp_l)
+{pyw_etp}    if not _tmp_e:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _elem_tp = _raw_ob_type_addr(_tmp_e)
+    external_call["Py_DecRef", NoneType](_tmp_e)
+{pyw_int_extra}    return PythonObject(from_owned=_a65_kern_{fn_name}({pyw_arg}_list_tp, _elem_tp{int_tp_pass_pyw}))
+
+def _fc_{fn_name}(
+    pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    ctx_obj: PyObjectPtr,
+    args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
+    buf_mod: PyObjectPtr,
+    err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
+) abi("C") -> PyObjectPtr:
+    try:
+        return _a65_kern_{fn_name}({fc_arg}types_ptr[unsafe_offset=4], types_ptr[unsafe_offset={tp_slot}]{int_tp_pass_fc})
+    except e:
+        return _capi_set_err_out(e, err_out)
+"""
+    return reg, wrap, kern_body
+
+
+
+def _emit_a65_pair_tuple_func(fn_name: str, spec: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Alpha.65 Phase F2: Emit _fc_ fast-capsule kernel returning fresh CPython 2-tuple."""
+    kind = spec["kind"]
+    elem = spec["elem"]
+    is_int = elem == "int"
+    tp_slot = "0" if is_int else "1"
+    mj_t = "Int" if is_int else "Float64"
+    swap = bool(spec["swap"])
+    pyw_etp = (
+        '    var _tmp_e = external_call["PyLong_FromLong", PyObjectPtr](0)\n'
+        if is_int
+        else '    var _tmp_e = external_call["PyFloat_FromDouble", PyObjectPtr](Float64(0.0))\n'
+    )
+    unbox_el = (
+        """        var _t = Pointer(to=_el).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        var _v: Int
+        if _t == 8:
+            _v = Int(Pointer(to=_el).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+        elif _t == 10:
+            _v = -Int(Pointer(to=_el).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+        elif _t == 1:
+            _v = 0
+        else:
+            _v = _capi_unbox_int_val(_el, _t)"""
+        if is_int
+        else """        var _v: Float64 = Pointer(to=_el).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]"""
+    )
+    box_e = (lambda v: f'external_call["PyLong_FromLong", PyObjectPtr]({v})') if is_int else (lambda v: f'external_call["PyFloat_FromDouble", PyObjectPtr]({v})')
+    if kind == "minmax":
+        a_expr, b_expr = ("_hi", "_lo") if swap else ("_lo", "_hi")
+        kern_body = f"""def _a65_pair_{fn_name}(p_xs: PyObjectPtr, _list_tp: Int, _elem_tp: Int) raises -> PyObjectPtr:
+    # hotloop:f65_scalar_pair_tuple:minmax_{elem}
+    if _raw_ob_type_addr(p_xs) != _list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list required")
+    var _n = _raw_list_size(p_xs)
+    if _n == 0:
+        raise Error("HOTLOOP_INDEX_ERROR: list index out of range")
+    var _items = _raw_list_items(p_xs)
+    var _lo: {mj_t} = {"0" if is_int else "0.0"}
+    var _hi: {mj_t} = {"0" if is_int else "0.0"}
+    for _i in range(_n):
+        var _el = _items[unsafe_offset=_i]
+        if _raw_ob_type_addr(_el) != _elem_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact element type required")
+{unbox_el}
+        if _i == 0:
+            _lo = _v
+            _hi = _v
+        else:
+            if _v < _lo: _lo = _v
+            if _v > _hi: _hi = _v
+    var _tup = external_call["PyTuple_New", PyObjectPtr](2)
+    if not _tup:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _o0 = {box_e(a_expr)}
+    if not _o0:
+        external_call["Py_DecRef", NoneType](_tup)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _o1 = {box_e(b_expr)}
+    if not _o1:
+        external_call["Py_DecRef", NoneType](_o0)
+        external_call["Py_DecRef", NoneType](_tup)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 0, _o0)
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 1, _o1)
+    return _tup
+"""
+    else:
+        acc_init = "var _sum: Int128 = Int128(0)" if is_int else "var _sum: Float64 = 0.0"
+        acc_step = "        _sum += Int128(_v)" if is_int else "        _sum += _v"
+        acc_fin = (
+            """    if _sum < Int128(-9223372036854775807) - Int128(1) or _sum > Int128(9223372036854775807):
+        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer sum overflow")
+    var _sf = Int(_sum)"""
+            if is_int
+            else "    var _sf = _sum"
+        )
+        b_sum = box_e("_sf")
+        b_cnt = 'external_call["PyLong_FromLong", PyObjectPtr](_n)'
+        o0_e, o1_e = (b_cnt, b_sum) if swap else (b_sum, b_cnt)
+        kern_body = f"""def _a65_pair_{fn_name}(p_xs: PyObjectPtr, _list_tp: Int, _elem_tp: Int) raises -> PyObjectPtr:
+    # hotloop:f65_scalar_pair_tuple:sum_count_{elem}
+    if _raw_ob_type_addr(p_xs) != _list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list required")
+    var _n = _raw_list_size(p_xs)
+    var _items = _raw_list_items(p_xs)
+    {acc_init}
+    for _i in range(_n):
+        var _el = _items[unsafe_offset=_i]
+        if _raw_ob_type_addr(_el) != _elem_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact element type required")
+{unbox_el}
+{acc_step}
+{acc_fin}
+    var _tup = external_call["PyTuple_New", PyObjectPtr](2)
+    if not _tup:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _o0 = {o0_e}
+    if not _o0:
+        external_call["Py_DecRef", NoneType](_tup)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _o1 = {o1_e}
+    if not _o1:
+        external_call["Py_DecRef", NoneType](_o0)
+        external_call["Py_DecRef", NoneType](_tup)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 0, _o0)
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 1, _o1)
+    return _tup
+"""
+    reg = f'        m.def_function[_pywrap_{fn_name}]("{fn_name}")'
+    wrap = f"""def _pywrap_{fn_name}(_hotloop_origin_context: PythonObject, arg0: PythonObject) raises -> PythonObject:
+    var _tmp_l = external_call["PyList_New", PyObjectPtr](0)
+    if not _tmp_l:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _list_tp = _raw_ob_type_addr(_tmp_l)
+    external_call["Py_DecRef", NoneType](_tmp_l)
+{pyw_etp}    if not _tmp_e:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _elem_tp = _raw_ob_type_addr(_tmp_e)
+    external_call["Py_DecRef", NoneType](_tmp_e)
+    return PythonObject(from_owned=_a65_pair_{fn_name}(arg0._obj_ptr, _list_tp, _elem_tp))
+
+def _fc_{fn_name}(
+    pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    ctx_obj: PyObjectPtr,
+    args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
+    buf_mod: PyObjectPtr,
+    err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
+) abi("C") -> PyObjectPtr:
+    try:
+        return _a65_pair_{fn_name}(args_ptr[unsafe_offset=0], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset={tp_slot}])
+    except e:
+        return _capi_set_err_out(e, err_out)
+"""
+    return reg, wrap, kern_body
+
+
+def _emit_a64_multi_red_func(fn_name: str, spec: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Alpha.64 Pass C30: Single-pass C-API kernel fusing consecutive min/max/sum over exact list[int]."""
+    reds: List[Tuple[str, str]] = spec["reds"]
+    ret_expr: ast.expr = spec["ret_expr"]
+    first_empty_err: Optional[str] = spec["first_empty_err"]
+    need_min = any(op == "min" for _, op in reds)
+    need_max = any(op == "max" for _, op in reds)
+    need_sum = any(op == "sum" for _, op in reds)
+
+    def _emit_ret_int(e: ast.AST) -> str:
+        if isinstance(e, ast.Name):
+            return f"_rv_{e.id}"
+        if isinstance(e, ast.Constant) and type(e.value) is int:
+            return f"Int({e.value})"
+        if isinstance(e, ast.UnaryOp):
+            return f"({_emit_ret_int(e.operand)})" if isinstance(e.op, ast.UAdd) else f"_checked_sub(0, {_emit_ret_int(e.operand)})"
+        if isinstance(e, ast.BinOp):
+            fn = "_checked_add" if isinstance(e.op, ast.Add) else ("_checked_sub" if isinstance(e.op, ast.Sub) else "_checked_mul")
+            return f"{fn}({_emit_ret_int(e.left)}, {_emit_ret_int(e.right)})"
+        raise ValueError("unsupported C30 return expr")
+
+    empty_blk = (
+        f'        raise Error("HOTLOOP_VALUE_ERROR: {first_empty_err}() arg is an empty sequence")'
+        if first_empty_err is not None
+        else '        return external_call["PyLong_FromLong", PyObjectPtr](0)'
+    )
+    inits = []
+    updates = []
+    if need_min:
+        inits.append("    var _lo: Int = _v0")
+        updates.append("        if _v < _lo: _lo = _v")
+    if need_max:
+        inits.append("    var _hi: Int = _v0")
+        updates.append("        if _v > _hi: _hi = _v")
+    if need_sum:
+        inits.append("    var _sum: Int128 = Int128(_v0)")
+        updates.append("        _sum += Int128(_v)")
+    binds = []
+    if need_sum:
+        binds.append('    if _sum < Int128(-9223372036854775807) - Int128(1) or _sum > Int128(9223372036854775807):')
+        binds.append('        raise Error("HOTLOOP_INTEGER_OVERFLOW: integer sum overflow")')
+    for vn, op in reds:
+        src_v = "_lo" if op == "min" else ("_hi" if op == "max" else "Int(_sum)")
+        binds.append(f"    var _rv_{vn}: Int = {src_v}")
+    ret_code = _emit_ret_int(ret_expr)
+    kern_body = f"""def _a64_kern_{fn_name}(p_xs: PyObjectPtr, _list_tp: Int, _int_tp: Int) raises -> PyObjectPtr:
+    # hotloop:c30_multi_red_1pass:int
+    if _raw_ob_type_addr(p_xs) != _list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list required")
+    var _n = _raw_list_size(p_xs)
+    if _n == 0:
+{empty_blk}
+    var _items = _raw_list_items(p_xs)
+    var _el0 = _items[unsafe_offset=0]
+    if _raw_ob_type_addr(_el0) != _int_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact int element required")
+    var _tag0 = Pointer(to=_el0).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+    var _v0: Int = _capi_unbox_int_val(_el0, _tag0)
+{chr(10).join(inits)}
+    for _i in range(1, _n):
+        var _el = _items[unsafe_offset=_i]
+        if _raw_ob_type_addr(_el) != _int_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact int element required")
+        var _tag = Pointer(to=_el).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        var _v: Int
+        if _tag == 8:
+            _v = Int(Pointer(to=_el).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+        elif _tag == 10:
+            _v = -Int(Pointer(to=_el).unsafe_bitcast[UnsafePointer[UInt32, ImmutAnyOrigin]]()[][unsafe_offset=6])
+        elif _tag == 1:
+            _v = 0
+        else:
+            _v = _capi_unbox_int_val(_el, _tag)
+{chr(10).join(updates)}
+{chr(10).join(binds)}
+    var _ans = {ret_code}
+    var _out = external_call["PyLong_FromLong", PyObjectPtr](_ans)
+    if not _out:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    return _out
+"""
+    reg = f'        m.def_function[_pywrap_{fn_name}]("{fn_name}")'
+    wrap = f"""def _pywrap_{fn_name}(_hotloop_origin_context: PythonObject, arg0: PythonObject) raises -> PythonObject:
+    var _tmp_l = external_call["PyList_New", PyObjectPtr](0)
+    if not _tmp_l:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _ltp = _raw_ob_type_addr(_tmp_l)
+    external_call["Py_DecRef", NoneType](_tmp_l)
+    var _tmp_i = external_call["PyLong_FromLong", PyObjectPtr](0)
+    if not _tmp_i:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _itp = _raw_ob_type_addr(_tmp_i)
+    external_call["Py_DecRef", NoneType](_tmp_i)
+    return PythonObject(from_owned=_a64_kern_{fn_name}(arg0._obj_ptr, _ltp, _itp))
+
+def _fc_{fn_name}(
+    pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    ctx_obj: PyObjectPtr,
+    args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
+    buf_mod: PyObjectPtr,
+    err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
+) abi("C") -> PyObjectPtr:
+    try:
+        return _a64_kern_{fn_name}(args_ptr[unsafe_offset=0], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=0])
+    except e:
+        return _capi_set_err_out(e, err_out)
+"""
+    return reg, wrap, kern_body
+
+def _emit_a66_fc_wrap(fn_name: str, kern_call_fc: str, pyw_args: str, pyw_init: str, pyw_call: str) -> Tuple[str, str]:
+    reg = f'        m.def_function[_pywrap_{fn_name}]("{fn_name}")'
+    wrap = f"""def _pywrap_{fn_name}({pyw_args}) raises -> PythonObject:
+{pyw_init}    return PythonObject(from_owned={pyw_call})
+
+def _fc_{fn_name}(
+    pool_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    ctx_obj: PyObjectPtr,
+    args_ptr: UnsafePointer[PyObjectPtr, ImmutAnyOrigin],
+    types_ptr: UnsafePointer[Int, ImmutAnyOrigin],
+    buf_mod: PyObjectPtr,
+    err_out: UnsafePointer[PyObjectPtr, MutAnyOrigin],
+) abi("C") -> PyObjectPtr:
+    try:
+        return {kern_call_fc}
+    except e:
+        return _capi_set_err_out(e, err_out)
+"""
+    return reg, wrap
+
+
+def _emit_a66_multi_rolling_func(fn_name: str, spec: Dict[str, Any]) -> Tuple[str, str, str]:
+    op_sym = spec["op"]
+    swap = spec["swap"]
+    a_e, b_e = ("_hits", "_tot") if swap else ("_tot", "_hits")
+    kern = f"""def _a66_c39_{fn_name}(p_xs: PyObjectPtr, p_w: PyObjectPtr, p_thr: PyObjectPtr, _list_tp: Int, _int_tp: Int) raises -> PyObjectPtr:
+    # hotloop:c39_multi_rolling_stats:{fn_name}
+    # hotloop:f66_workspace_reuse:c39
+    if _raw_ob_type_addr(p_xs) != _list_tp or _raw_ob_type_addr(p_w) != _int_tp or _raw_ob_type_addr(p_thr) != _int_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list[int], int, int required")
+    var _w = _capi_unbox_int_val(p_w, Pointer(to=p_w).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+    var _thr = _capi_unbox_int_val(p_thr, Pointer(to=p_thr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+    var _n = _raw_list_size(p_xs)
+    var _tot: Int = 0
+    var _hits: Int = 0
+    if _w <= 0:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: non-positive window fallback")
+    if _n >= _w:
+        var _ws_buf = _HlIntWorkspace()
+        var _vals = _ws_buf.ensure_cap(_n)
+        var _items = _raw_list_items(p_xs)
+        for _i in range(_n):
+            var _el = _items[unsafe_offset=_i]
+            if _raw_ob_type_addr(_el) != _int_tp:
+                raise Error("HOTLOOP_PYTHON_SEMANTICS: exact int element required")
+            _vals[unsafe_offset=_i] = _capi_unbox_int_val(_el, Pointer(to=_el).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+        var _win: Int128 = Int128(0)
+        for _i in range(_w):
+            _win += Int128(_vals[unsafe_offset=_i])
+        var _tot128: Int128 = _win
+        if _win {op_sym} Int128(_thr):
+            _hits += 1
+        for _i in range(_w, _n):
+            _win += Int128(_vals[unsafe_offset=_i]) - Int128(_vals[unsafe_offset=_i - _w])
+            _tot128 += _win
+            if _win {op_sym} Int128(_thr):
+                _hits += 1
+        if _tot128 > Int128(9223372036854775807) or _tot128 < Int128(-9223372036854775807 - 1):
+            raise Error("HOTLOOP_INTEGER_OVERFLOW: multi-rolling sum overflow")
+        _tot = Int(_tot128)
+    var _tup = external_call["PyTuple_New", PyObjectPtr](2)
+    if not _tup:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _o0 = external_call["PyLong_FromLong", PyObjectPtr]({a_e})
+    if not _o0:
+        external_call["Py_DecRef", NoneType](_tup)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _o1 = external_call["PyLong_FromLong", PyObjectPtr]({b_e})
+    if not _o1:
+        external_call["Py_DecRef", NoneType](_o0)
+        external_call["Py_DecRef", NoneType](_tup)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 0, _o0)
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 1, _o1)
+    return _tup
+"""
+    pyw_init = '    var _tmp_l = external_call["PyList_New", PyObjectPtr](0)\n    if not _tmp_l:\n        external_call["PyErr_Clear", NoneType]()\n        raise Error("MemoryError")\n    var _list_tp = _raw_ob_type_addr(_tmp_l)\n    external_call["Py_DecRef", NoneType](_tmp_l)\n    var _tmp_i = external_call["PyLong_FromLong", PyObjectPtr](0)\n    if not _tmp_i:\n        external_call["PyErr_Clear", NoneType]()\n        raise Error("MemoryError")\n    var _int_tp = _raw_ob_type_addr(_tmp_i)\n    external_call["Py_DecRef", NoneType](_tmp_i)\n'
+    reg, wrap = _emit_a66_fc_wrap(
+        fn_name,
+        f"_a66_c39_{fn_name}(args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1], args_ptr[unsafe_offset=2], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=0])",
+        "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject, arg2: PythonObject",
+        pyw_init,
+        f"_a66_c39_{fn_name}(arg0._obj_ptr, arg1._obj_ptr, arg2._obj_ptr, _list_tp, _int_tp)",
+    )
+    return reg, wrap, kern
+
+
+def _emit_a66_str_multi_count_func(fn_name: str, spec: Dict[str, Any]) -> Tuple[str, str, str]:
+    (op1, cp1), (op2, cp2) = spec["p1"], spec["p2"]
+    kern = f"""def _a66_c40_{fn_name}(p_s: PyObjectPtr, _str_tp: Int) raises -> PyObjectPtr:
+    # hotloop:c40_str_pipeline_fused:{fn_name}
+    if _raw_ob_type_addr(p_s) != _str_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact str required")
+    var _n = external_call["PyUnicode_GetLength", Int](p_s)
+    var _cnt: Int = 0
+    if _n > 0:
+        if _raw_unicode_is_compact_ascii(p_s):
+            var _bp = _raw_ascii_bytes(p_s)
+            for _i in range(_n):
+                var _c = Int(_bp[unsafe_offset=_i])
+                if _c {op1} {cp1}: _cnt += 1
+                if _c {op2} {cp2}: _cnt += 1
+        else:
+            for _i in range(_n):
+                var _c: Int = external_call["PyUnicode_ReadChar", Int](p_s, _i)
+                if _c < 0:
+                    external_call["PyErr_Clear", NoneType]()
+                    raise Error("HOTLOOP_PYTHON_SEMANTICS: unicode read fallback")
+                if _c {op1} {cp1}: _cnt += 1
+                if _c {op2} {cp2}: _cnt += 1
+    var _lp = external_call["PyLong_FromLong", PyObjectPtr](_cnt)
+    if not _lp:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    return _lp
+"""
+    pyw_init = '    var _tmp_s = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](String("").as_bytes().unsafe_ptr(), 0)\n    if not _tmp_s:\n        external_call["PyErr_Clear", NoneType]()\n        raise Error("MemoryError")\n    var _str_tp = _raw_ob_type_addr(_tmp_s)\n    external_call["Py_DecRef", NoneType](_tmp_s)\n'
+    reg, wrap = _emit_a66_fc_wrap(
+        fn_name,
+        f"_a66_c40_{fn_name}(args_ptr[unsafe_offset=0], types_ptr[unsafe_offset=3])",
+        "_hotloop_origin_context: PythonObject, arg0: PythonObject",
+        pyw_init,
+        f"_a66_c40_{fn_name}(arg0._obj_ptr, _str_tp)",
+    )
+    return reg, wrap, kern
+
+
+def _emit_a66_dict_comp_func(fn_name: str, spec: Dict[str, Any]) -> Tuple[str, str, str]:
+    kind = spec["kind"]
+    if kind == "dict_comp_ii":
+        vf, va, vb, op_sym = spec["vform"], spec["a"], spec["b"], spec["op"]
+        if vf == "id":
+            vexpr = "var _vv: Int = _xv"
+        elif vf == "sq":
+            vexpr = "var _v128 = Int128(_xv) * Int128(_xv)\n        if _v128 > Int128(9223372036854775807):\n            external_call[\"Py_DecRef\", NoneType](_d)\n            raise Error(\"HOTLOOP_INTEGER_OVERFLOW: dictcomp value overflow\")\n        var _vv: Int = Int(_v128)"
+        elif vf == "abs":
+            vexpr = "if _xv == (-9223372036854775807 - 1):\n            external_call[\"Py_DecRef\", NoneType](_d)\n            raise Error(\"HOTLOOP_INTEGER_OVERFLOW: abs overflow\")\n        var _vv: Int = -_xv if _xv < 0 else _xv"
+        else:
+            vexpr = f"var _v128 = Int128(_xv) * Int128({va}) + Int128({vb})\n        if _v128 > Int128(9223372036854775807) or _v128 < Int128(-9223372036854775807 - 1):\n            external_call[\"Py_DecRef\", NoneType](_d)\n            raise Error(\"HOTLOOP_INTEGER_OVERFLOW: dictcomp value overflow\")\n        var _vv: Int = Int(_v128)"
+        if op_sym is not None:
+            sig = "p_xs: PyObjectPtr, p_thr: PyObjectPtr, _list_tp: Int, _int_tp: Int"
+            chk_t = '    if _raw_ob_type_addr(p_xs) != _list_tp or _raw_ob_type_addr(p_thr) != _int_tp:\n        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list[int], int required")\n    var _thr = _capi_unbox_int_val(p_thr, Pointer(to=p_thr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])'
+            f_guard = f"        if not (_xv {op_sym} _thr): continue\n"
+            fc_args = "args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=0]"
+            pyw_args = "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject"
+            pyw_call = f"_a66_dcomp_{fn_name}(arg0._obj_ptr, arg1._obj_ptr, _htp.list_tp, _htp.int_tp)"
+        else:
+            sig = "p_xs: PyObjectPtr, _list_tp: Int, _int_tp: Int"
+            chk_t = '    if _raw_ob_type_addr(p_xs) != _list_tp:\n        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list[int] required")'
+            f_guard = ""
+            fc_args = "args_ptr[unsafe_offset=0], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=0]"
+            pyw_args = "_hotloop_origin_context: PythonObject, arg0: PythonObject"
+            pyw_call = f"_a66_dcomp_{fn_name}(arg0._obj_ptr, _htp.list_tp, _htp.int_tp)"
+        kern = f"""def _a66_dcomp_{fn_name}({sig}) raises -> PyObjectPtr:
+    # hotloop:g66_dict_comp_ret:ii
+{chk_t}
+    var _n = _raw_list_size(p_xs)
+    var _d = external_call["PyDict_New", PyObjectPtr]()
+    if not _d:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _items = _raw_list_items(p_xs)
+    for _i in range(_n):
+        var _el = _items[unsafe_offset=_i]
+        if _raw_ob_type_addr(_el) != _int_tp:
+            external_call["Py_DecRef", NoneType](_d)
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact int element required")
+        var _xv = _capi_unbox_int_val(_el, Pointer(to=_el).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+{f_guard}        {vexpr}
+        var _vo = external_call["PyLong_FromLong", PyObjectPtr](_vv)
+        if not _vo:
+            external_call["Py_DecRef", NoneType](_d)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+        var _rc = external_call["PyDict_SetItem", c_int](_d, _el, _vo)
+        external_call["Py_DecRef", NoneType](_vo)
+        if _rc != 0:
+            external_call["Py_DecRef", NoneType](_d)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+    return _d
+"""
+    elif kind == "dict_comp_s_len":
+        has_pfx = spec["has_pfx"]
+        if has_pfx:
+            sig = "p_xs: PyObjectPtr, p_pfx: PyObjectPtr, _list_tp: Int, _str_tp: Int"
+            chk = '    if _raw_ob_type_addr(p_xs) != _list_tp or _raw_ob_type_addr(p_pfx) != _str_tp:\n        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list[str], str required")'
+            p_chk = "        var _sr = external_call[\"PyUnicode_Tailmatch\", Int](_el, p_pfx, 0, external_call[\"PyUnicode_GetLength\", Int](_el), -1)\n        if _sr < 0:\n            external_call[\"Py_DecRef\", NoneType](_d)\n            external_call[\"PyErr_Clear\", NoneType]()\n            raise Error(\"HOTLOOP_PYTHON_SEMANTICS: tailmatch error\")\n        if _sr == 0: continue\n"
+            fc_args = "args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=3]"
+            pyw_args = "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject"
+            pyw_call = f"_a66_dcomp_{fn_name}(arg0._obj_ptr, arg1._obj_ptr, _htp.list_tp, _htp.str_tp)"
+        else:
+            sig = "p_xs: PyObjectPtr, _list_tp: Int, _str_tp: Int"
+            chk = '    if _raw_ob_type_addr(p_xs) != _list_tp:\n        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list[str] required")'
+            p_chk = ""
+            fc_args = "args_ptr[unsafe_offset=0], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=3]"
+            pyw_args = "_hotloop_origin_context: PythonObject, arg0: PythonObject"
+            pyw_call = f"_a66_dcomp_{fn_name}(arg0._obj_ptr, _htp.list_tp, _htp.str_tp)"
+        kern = f"""def _a66_dcomp_{fn_name}({sig}) raises -> PyObjectPtr:
+    # hotloop:g66_dict_comp_ret:s_len
+{chk}
+    var _n = _raw_list_size(p_xs)
+    var _d = external_call["PyDict_New", PyObjectPtr]()
+    if not _d:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _items = _raw_list_items(p_xs)
+    for _i in range(_n):
+        var _el = _items[unsafe_offset=_i]
+        if _raw_ob_type_addr(_el) != _str_tp:
+            external_call["Py_DecRef", NoneType](_d)
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact str element required")
+{p_chk}        var _vo = external_call["PyLong_FromLong", PyObjectPtr](external_call["PyUnicode_GetLength", Int](_el))
+        if not _vo:
+            external_call["Py_DecRef", NoneType](_d)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+        var _rc = external_call["PyDict_SetItem", c_int](_d, _el, _vo)
+        external_call["Py_DecRef", NoneType](_vo)
+        if _rc != 0:
+            external_call["Py_DecRef", NoneType](_d)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+    return _d
+"""
+    else:  # dict_comp_zip_ii
+        fc_args = "args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=0]"
+        pyw_args = "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject"
+        pyw_call = f"_a66_dcomp_{fn_name}(arg0._obj_ptr, arg1._obj_ptr, _htp.list_tp, _htp.int_tp)"
+        kern = f"""def _a66_dcomp_{fn_name}(p_ks: PyObjectPtr, p_vs: PyObjectPtr, _list_tp: Int, _int_tp: Int) raises -> PyObjectPtr:
+    # hotloop:g66_dict_comp_ret:zip_ii
+    if _raw_ob_type_addr(p_ks) != _list_tp or _raw_ob_type_addr(p_vs) != _list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list[int], list[int] required")
+    var _nk = _raw_list_size(p_ks)
+    var _nv = _raw_list_size(p_vs)
+    var _n = _nk if _nk < _nv else _nv
+    var _d = external_call["PyDict_New", PyObjectPtr]()
+    if not _d:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _ik = _raw_list_items(p_ks)
+    var _iv = _raw_list_items(p_vs)
+    for _i in range(_n):
+        var _ek = _ik[unsafe_offset=_i]
+        var _ev = _iv[unsafe_offset=_i]
+        if _raw_ob_type_addr(_ek) != _int_tp or _raw_ob_type_addr(_ev) != _int_tp:
+            external_call["Py_DecRef", NoneType](_d)
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact int elements required")
+        var _rc = external_call["PyDict_SetItem", c_int](_d, _ek, _ev)
+        if _rc != 0:
+            external_call["Py_DecRef", NoneType](_d)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+    return _d
+"""
+    pyw_init = '    var _tmp_l = external_call["PyList_New", PyObjectPtr](0)\n    if not _tmp_l:\n        external_call["PyErr_Clear", NoneType]()\n        raise Error("MemoryError")\n    var _list_tp = _raw_ob_type_addr(_tmp_l)\n    external_call["Py_DecRef", NoneType](_tmp_l)\n' + ('    var _tmp_s = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](String("").as_bytes().unsafe_ptr(), 0)\n    if not _tmp_s:\n        external_call["PyErr_Clear", NoneType]()\n        raise Error("MemoryError")\n    var _str_tp = _raw_ob_type_addr(_tmp_s)\n    external_call["Py_DecRef", NoneType](_tmp_s)\n' if kind == "dict_comp_s_len" else '    var _tmp_i = external_call["PyLong_FromLong", PyObjectPtr](0)\n    if not _tmp_i:\n        external_call["PyErr_Clear", NoneType]()\n        raise Error("MemoryError")\n    var _int_tp = _raw_ob_type_addr(_tmp_i)\n    external_call["Py_DecRef", NoneType](_tmp_i)\n')
+    pyw_call = pyw_call.replace("_htp.list_tp", "_list_tp").replace("_htp.int_tp", "_int_tp").replace("_htp.str_tp", "_str_tp")
+    reg, wrap = _emit_a66_fc_wrap(fn_name, f"_a66_dcomp_{fn_name}({fc_args})", pyw_args, pyw_init, pyw_call)
+    return reg, wrap, kern
+
+
+def _emit_a66_tuple3_func(fn_name: str, spec: Dict[str, Any]) -> Tuple[str, str, str]:
+    kind, elem = spec["kind"], spec["elem"]
+    is_int = elem == "int"
+    tp_slot = 0 if is_int else 1
+    mj_t = "Int" if is_int else "Float64"
+    unbox = (
+        '        var _v = _capi_unbox_int_val(_el, Pointer(to=_el).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])'
+        if is_int
+        else '        var _v: Float64 = Pointer(to=_el).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]'
+    )
+    box_e = (lambda v: f'external_call["PyLong_FromLong", PyObjectPtr]({v})') if is_int else (lambda v: f'external_call["PyFloat_FromDouble", PyObjectPtr]({v})')
+    if kind == "tuple3_mms":
+        acc_init = "var _sum128: Int128 = Int128(0)" if is_int else "var _sum: Float64 = 0.0"
+        acc_step = "        _sum128 += Int128(_v)" if is_int else "        _sum += _v"
+        acc_fin = (
+            '    if _sum128 > Int128(9223372036854775807) or _sum128 < Int128(-9223372036854775807 - 1):\n        raise Error("HOTLOOP_INTEGER_OVERFLOW: tuple3 sum overflow")\n    var _s_out: Int = Int(_sum128)'
+            if is_int
+            else "    var _s_out: Float64 = _sum"
+        )
+        o0_e, o1_e, o2_e = "_lo", "_hi", "_s_out"
+        empty_chk = '    if _n == 0:\n        raise Error("HOTLOOP_VALUE_ERROR: min() iterable argument is empty")'
+    else:  # tuple3_lsm (int only)
+        acc_init = "var _sum128: Int128 = Int128(0)"
+        acc_step = "        _sum128 += Int128(_v)"
+        acc_fin = '    if _sum128 > Int128(9223372036854775807) or _sum128 < Int128(-9223372036854775807 - 1):\n        raise Error("HOTLOOP_INTEGER_OVERFLOW: tuple3 sum overflow")\n    var _s_out: Int = Int(_sum128)'
+        o0_e, o1_e, o2_e = "_n", "_s_out", "_hi"
+        empty_chk = '    if _n == 0:\n        raise Error("HOTLOOP_VALUE_ERROR: max() iterable argument is empty")'
+    kern = f"""def _a66_tup3_{fn_name}(p_xs: PyObjectPtr, _list_tp: Int, _elem_tp: Int) raises -> PyObjectPtr:
+    # hotloop:g66_tuple3_ret:{kind}_{elem}
+    if _raw_ob_type_addr(p_xs) != _list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list required")
+    var _n = _raw_list_size(p_xs)
+{empty_chk}
+    var _items = _raw_list_items(p_xs)
+    var _lo: {mj_t} = {"0" if is_int else "0.0"}
+    var _hi: {mj_t} = {"0" if is_int else "0.0"}
+    {acc_init}
+    for _i in range(_n):
+        var _el = _items[unsafe_offset=_i]
+        if _raw_ob_type_addr(_el) != _elem_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact element type required")
+{unbox}
+        if _i == 0:
+            _lo = _v
+            _hi = _v
+        else:
+            if _v < _lo: _lo = _v
+            if _v > _hi: _hi = _v
+{acc_step}
+{acc_fin}
+    var _tup = external_call["PyTuple_New", PyObjectPtr](3)
+    if not _tup:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _o0 = {box_e(o0_e)}
+    if not _o0:
+        external_call["Py_DecRef", NoneType](_tup)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _o1 = {box_e(o1_e)}
+    if not _o1:
+        external_call["Py_DecRef", NoneType](_o0)
+        external_call["Py_DecRef", NoneType](_tup)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _o2 = {box_e(o2_e)}
+    if not _o2:
+        external_call["Py_DecRef", NoneType](_o1)
+        external_call["Py_DecRef", NoneType](_o0)
+        external_call["Py_DecRef", NoneType](_tup)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 0, _o0)
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 1, _o1)
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 2, _o2)
+    return _tup
+"""
+    pyw_init = '    var _tmp_l = external_call["PyList_New", PyObjectPtr](0)\n    if not _tmp_l:\n        external_call["PyErr_Clear", NoneType]()\n        raise Error("MemoryError")\n    var _list_tp = _raw_ob_type_addr(_tmp_l)\n    external_call["Py_DecRef", NoneType](_tmp_l)\n' + ('    var _tmp_i = external_call["PyLong_FromLong", PyObjectPtr](0)\n    if not _tmp_i:\n        external_call["PyErr_Clear", NoneType]()\n        raise Error("MemoryError")\n    var _int_tp = _raw_ob_type_addr(_tmp_i)\n    external_call["Py_DecRef", NoneType](_tmp_i)\n' if is_int else '    var _tmp_f = external_call["PyFloat_FromDouble", PyObjectPtr](0.0)\n    if not _tmp_f:\n        external_call["PyErr_Clear", NoneType]()\n        raise Error("MemoryError")\n    var _float_tp = _raw_ob_type_addr(_tmp_f)\n    external_call["Py_DecRef", NoneType](_tmp_f)\n')
+    etp = "_int_tp" if is_int else "_float_tp"
+    reg, wrap = _emit_a66_fc_wrap(
+        fn_name,
+        f"_a66_tup3_{fn_name}(args_ptr[unsafe_offset=0], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset={tp_slot}])",
+        "_hotloop_origin_context: PythonObject, arg0: PythonObject",
+        pyw_init,
+        f"_a66_tup3_{fn_name}(arg0._obj_ptr, _list_tp, {etp})",
+    )
+    return reg, wrap, kern
+
+
+
+
+_A67_PYW_LIST = (
+    '    var _tmp_l = external_call["PyList_New", PyObjectPtr](0)\n'
+    '    if not _tmp_l:\n'
+    '        external_call["PyErr_Clear", NoneType]()\n'
+    '        raise Error("MemoryError")\n'
+    '    var _list_tp = _raw_ob_type_addr(_tmp_l)\n'
+    '    external_call["Py_DecRef", NoneType](_tmp_l)\n'
+)
+_A67_PYW_INT = (
+    '    var _tmp_i = external_call["PyLong_FromLong", PyObjectPtr](0)\n'
+    '    if not _tmp_i:\n'
+    '        external_call["PyErr_Clear", NoneType]()\n'
+    '        raise Error("MemoryError")\n'
+    '    var _int_tp = _raw_ob_type_addr(_tmp_i)\n'
+    '    external_call["Py_DecRef", NoneType](_tmp_i)\n'
+)
+_A67_PYW_FLT = (
+    '    var _tmp_f = external_call["PyFloat_FromDouble", PyObjectPtr](0.0)\n'
+    '    if not _tmp_f:\n'
+    '        external_call["PyErr_Clear", NoneType]()\n'
+    '        raise Error("MemoryError")\n'
+    '    var _float_tp = _raw_ob_type_addr(_tmp_f)\n'
+    '    external_call["Py_DecRef", NoneType](_tmp_f)\n'
+)
+_A67_PYW_STR = (
+    '    var _tmp_s = external_call["PyUnicode_FromStringAndSize", PyObjectPtr](String("").as_bytes().unsafe_ptr(), 0)\n'
+    '    if not _tmp_s:\n'
+    '        external_call["PyErr_Clear", NoneType]()\n'
+    '        raise Error("MemoryError")\n'
+    '    var _str_tp = _raw_ob_type_addr(_tmp_s)\n'
+    '    external_call["Py_DecRef", NoneType](_tmp_s)\n'
+)
+
+
+def _emit_a67_grouped_agg_func(fn_name: str, spec: Dict[str, Any]) -> Tuple[str, str, str]:
+    """C43 (Alpha.68 generalized + role-pruned workspace): Single-pass grouped agg (cnt/sum/min/max)."""
+    kt = spec["key_type"]
+    roles = spec["roles"]
+    has_thr = spec["has_thr"]
+    fop = spec["filt_op"]
+    fconst = spec["filt_const"]
+    f_uses_thr = spec["filt_uses_thr"]
+    f_subj = spec.get("filt_subject", "v")
+    val_scale = int(spec.get("val_scale", 1))
+    val_bias = int(spec.get("val_bias", 0))
+    sum_scale = int(spec.get("sum_scale", 1))
+    sum_bias = int(spec.get("sum_bias", 0))
+    cnt_step = int(spec.get("cnt_step", 1))
+    is_single = bool(spec.get("is_single_dict", False))
+    is_gen = bool(spec.get("generalized", False))
+    n_out = len(roles)
+    need_cnt = "cnt" in roles
+    need_sum = "sum" in roles
+    need_min = "min" in roles
+    need_max = "max" in roles
+
+    thr_param_sig = ", p_thr: PyObjectPtr" if has_thr else ""
+    thr_chk = ' or _raw_ob_type_addr(p_thr) != _int_tp' if has_thr else ""
+    thr_unbox = (
+        '    var _thr: Int = _capi_unbox_int_val(p_thr, Pointer(to=p_thr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])\n'
+        if has_thr else ""
+    )
+    if fop is not None:
+        rhs = "_thr" if f_uses_thr else str(fconst)
+        subj_v = "_k" if (f_subj == "k" and kt == "int") else "_v"
+        f_guard = f"        if not ({subj_v} {fop} {rhs}): continue\n"
+    else:
+        f_guard = ""
+
+    # Affine value transform with Int128 overflow check
+    if (val_scale, val_bias) != (1, 0):
+        clean_str = '            external_call["Py_DecRef", NoneType](_ord_l)\n            external_call["Py_DecRef", NoneType](_idx_d)\n' if kt == "str" else ""
+        v_xform = (
+            f'        var _vx128 = Int128(_v) * Int128({val_scale}) + Int128({val_bias})\n'
+            f'        if _vx128 > Int128(9223372036854775807) or _vx128 < Int128(-9223372036854775807 - 1):\n'
+            f'{clean_str}'
+            f'            raise Error("HOTLOOP_INTEGER_OVERFLOW: grouped value transform overflow")\n'
+            f'        _v = Int(_vx128)\n'
+        )
+    else:
+        v_xform = ""
+
+    # Sum term with Int128 overflow check
+    if need_sum and (sum_scale, sum_bias) != (1, 0):
+        clean_str = '            external_call["Py_DecRef", NoneType](_ord_l)\n            external_call["Py_DecRef", NoneType](_idx_d)\n' if kt == "str" else ""
+        s_term_init = (
+            f'        var _st128 = Int128(_v) * Int128({sum_scale}) + Int128({sum_bias})\n'
+            f'        if _st128 > Int128(9223372036854775807) or _st128 < Int128(-9223372036854775807 - 1):\n'
+            f'{clean_str}'
+            f'            raise Error("HOTLOOP_INTEGER_OVERFLOW: grouped sum term overflow")\n'
+            f'        var _sv: Int = Int(_st128)\n'
+        )
+        sv_var = "_sv"
+    else:
+        s_term_init = ""
+        sv_var = "_v"
+
+    # Role-pruned workspaces (Phase I: never allocate unused stat arrays!)
+    ws_allocs = []
+    if need_cnt:
+        ws_allocs.append("    var _ws_cnt = _HlIntWorkspace()\n    var _cnts = _ws_cnt.ensure_cap(_n + 1)")
+    if need_sum:
+        ws_allocs.append("    var _ws_sum = _HlIntWorkspace()\n    var _sums = _ws_sum.ensure_cap(_n + 1)")
+    if need_min:
+        ws_allocs.append("    var _ws_min = _HlIntWorkspace()\n    var _mins = _ws_min.ensure_cap(_n + 1)")
+    if need_max:
+        ws_allocs.append("    var _ws_max = _HlIntWorkspace()\n    var _maxs = _ws_max.ensure_cap(_n + 1)")
+    ws_block = "\n".join(ws_allocs)
+
+    def _init_slot(idx_e: str, ind: str) -> str:
+        ls = []
+        if need_cnt: ls.append(f"{ind}_cnts[unsafe_offset={idx_e}] = {cnt_step}")
+        if need_sum: ls.append(f"{ind}_sums[unsafe_offset={idx_e}] = {sv_var}")
+        if need_min: ls.append(f"{ind}_mins[unsafe_offset={idx_e}] = _v")
+        if need_max: ls.append(f"{ind}_maxs[unsafe_offset={idx_e}] = _v")
+        return "\n".join(ls)
+
+    def _upd_slot(idx_e: str, ind: str, clean_str: str = "") -> str:
+        ls = []
+        if need_cnt:
+            ls.append(f"{ind}_cnts[unsafe_offset={idx_e}] += {cnt_step}")
+        if need_sum:
+            ls.append(f"{ind}var _s128 = Int128(_sums[unsafe_offset={idx_e}]) + Int128({sv_var})")
+            ls.append(f"{ind}if _s128 > Int128(9223372036854775807) or _s128 < Int128(-9223372036854775807 - 1):")
+            if clean_str:
+                ls.append(clean_str)
+            ls.append(f'{ind}    raise Error("HOTLOOP_INTEGER_OVERFLOW: grouped sum overflow")')
+            ls.append(f"{ind}_sums[unsafe_offset={idx_e}] = Int(_s128)")
+        if need_min:
+            ls.append(f"{ind}if _v < _mins[unsafe_offset={idx_e}]: _mins[unsafe_offset={idx_e}] = _v")
+        if need_max:
+            ls.append(f"{ind}if _v > _maxs[unsafe_offset={idx_e}]: _maxs[unsafe_offset={idx_e}] = _v")
+        return "\n".join(ls)
+
+    dict_news = []
+    dict_sets = []
+    dict_decrefs_all = []
+    tup_sets = []
+    for ri, role in enumerate(roles):
+        dict_news.append(f'    var _d{ri} = external_call["PyDict_New", PyObjectPtr]()')
+        err_clean = "".join(f'        external_call["Py_DecRef", NoneType](_d{j})\n' for j in range(ri))
+        dict_news.append(f'    if not _d{ri}:\n{err_clean}        external_call["PyErr_Clear", NoneType]()\n        raise Error("MemoryError")')
+        val_arr = {"cnt": "_cnts", "sum": "_sums", "min": "_mins", "max": "_maxs"}[role]
+        dict_sets.append(
+            f'        var _vo{ri} = external_call["PyLong_FromLong", PyObjectPtr]({val_arr}[unsafe_offset=_g])\n'
+            f'        if not _vo{ri}:\n'
+            + "".join(f'            external_call["Py_DecRef", NoneType](_d{j})\n' for j in range(n_out))
+            + '            external_call["PyErr_Clear", NoneType]()\n            raise Error("MemoryError")\n'
+            f'        var _rc{ri} = external_call["PyDict_SetItem", c_int](_d{ri}, _ko, _vo{ri})\n'
+            f'        external_call["Py_DecRef", NoneType](_vo{ri})\n'
+            f'        if _rc{ri} != 0:\n'
+            + "".join(f'            external_call["Py_DecRef", NoneType](_d{j})\n' for j in range(n_out))
+            + '            external_call["PyErr_Clear", NoneType]()\n            raise Error("MemoryError")'
+        )
+        dict_decrefs_all.append(f'        external_call["Py_DecRef", NoneType](_d{ri})')
+        tup_sets.append(f'    _ = external_call["PyTuple_SetItem", c_int](_tup, {ri}, _d{ri})')
+
+    if is_single:
+        ret_block = "    return _d0"
+    else:
+        ret_block = (
+            f'    var _tup = external_call["PyTuple_New", PyObjectPtr]({n_out})\n'
+            f'    if not _tup:\n{chr(10).join(dict_decrefs_all)}\n'
+            f'        external_call["PyErr_Clear", NoneType]()\n'
+            f'        raise Error("MemoryError")\n{chr(10).join(tup_sets)}\n    return _tup'
+        )
+    gen_marker = "\n    # hotloop:a68_gen_grouped_agg:true" if is_gen else ""
+
+    if kt == "int":
+        kern = f"""def _a67_c43_{fn_name}(p_ks: PyObjectPtr, p_vs: PyObjectPtr{thr_param_sig}, _list_tp: Int, _int_tp: Int) raises -> PyObjectPtr:
+    # hotloop:c43_grouped_agg_fusion:int_{"_".join(roles)}{gen_marker}
+    if _raw_ob_type_addr(p_ks) != _list_tp or _raw_ob_type_addr(p_vs) != _list_tp{thr_chk}:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list[int], list[int] required")
+    var _n = _raw_list_size(p_ks)
+    if _n != _raw_list_size(p_vs):
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: parallel list length mismatch")
+{thr_unbox}    var _cap: Int = 16
+    while _cap < (_n * 2 + 8):
+        _cap = _cap * 2
+    if _cap > 16777216:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: grouped agg workspace budget exceeded")
+    var _ws_ht = _HlIntWorkspace()
+    var _ht_keys = _ws_ht.ensure_cap(_cap)
+    var _ws_gid = _HlIntWorkspace()
+    var _ht_gid = _ws_gid.ensure_cap(_cap)
+    var _ws_ord = _HlIntWorkspace()
+    var _ord_k = _ws_ord.ensure_cap(_n + 1)
+{ws_block}
+    var _mask: Int = _cap - 1
+    var _ng: Int = 0
+    var _zero_gid: Int = 0
+    var _ik = _raw_list_items(p_ks)
+    var _iv = _raw_list_items(p_vs)
+    for _i in range(_n):
+        var _ek = _ik[unsafe_offset=_i]
+        var _ev = _iv[unsafe_offset=_i]
+        if _raw_ob_type_addr(_ek) != _int_tp or _raw_ob_type_addr(_ev) != _int_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact int elements required")
+        var _k = _capi_unbox_int_val(_ek, Pointer(to=_ek).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+        var _v = _capi_unbox_int_val(_ev, Pointer(to=_ev).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+{v_xform}{f_guard}{s_term_init}        var _gid: Int = 0
+        if _k == 0:
+            if _zero_gid == 0:
+                _ng += 1
+                _zero_gid = _ng
+                _ord_k[unsafe_offset=_ng - 1] = 0
+{_init_slot("_ng - 1", "                ")}
+                continue
+            _gid = _zero_gid - 1
+        else:
+            var _slot = _hl_int_hash_slot(_k, _mask)
+            var _found: Bool = False
+            while True:
+                var _cur = _ht_keys[unsafe_offset=_slot]
+                if _cur == _k:
+                    _gid = _ht_gid[unsafe_offset=_slot] - 1
+                    _found = True
+                    break
+                if _cur == 0:
+                    _ng += 1
+                    _ht_keys[unsafe_offset=_slot] = _k
+                    _ht_gid[unsafe_offset=_slot] = _ng
+                    _ord_k[unsafe_offset=_ng - 1] = _k
+{_init_slot("_ng - 1", "                    ")}
+                    break
+                _slot = (_slot + 1) & _mask
+            if not _found:
+                continue
+{_upd_slot("_gid", "        ")}
+{chr(10).join(dict_news)}
+    for _g in range(_ng):
+        var _ko = external_call["PyLong_FromLong", PyObjectPtr](_ord_k[unsafe_offset=_g])
+        if not _ko:
+{chr(10).join("    " + x for x in dict_decrefs_all)}
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+{chr(10).join(dict_sets)}
+        external_call["Py_DecRef", NoneType](_ko)
+{ret_block}
+"""
+        fc_a = "args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1]" + (", args_ptr[unsafe_offset=2]" if has_thr else "") + ", types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=0]"
+        pw_a = "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject" + (", arg2: PythonObject" if has_thr else "")
+        pw_c = f"_a67_c43_{fn_name}(arg0._obj_ptr, arg1._obj_ptr" + (", arg2._obj_ptr" if has_thr else "") + ", _list_tp, _int_tp)"
+        pw_i = _A67_PYW_LIST + _A67_PYW_INT
+    else:
+        _sc = '                external_call["Py_DecRef", NoneType](_ord_l)\n                external_call["Py_DecRef", NoneType](_idx_d)'
+        kern = f"""def _a67_c43_{fn_name}(p_ks: PyObjectPtr, p_vs: PyObjectPtr{thr_param_sig}, _list_tp: Int, _str_tp: Int, _int_tp: Int) raises -> PyObjectPtr:
+    # hotloop:c43_grouped_agg_fusion:str_{"_".join(roles)}{gen_marker}
+    if _raw_ob_type_addr(p_ks) != _list_tp or _raw_ob_type_addr(p_vs) != _list_tp{thr_chk}:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list[str], list[int] required")
+    var _n = _raw_list_size(p_ks)
+    if _n != _raw_list_size(p_vs):
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: parallel list length mismatch")
+{thr_unbox}{ws_block}
+    var _idx_d = external_call["PyDict_New", PyObjectPtr]()
+    if not _idx_d:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _ord_l = external_call["PyList_New", PyObjectPtr](0)
+    if not _ord_l:
+        external_call["Py_DecRef", NoneType](_idx_d)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _ng: Int = 0
+    var _ik = _raw_list_items(p_ks)
+    var _iv = _raw_list_items(p_vs)
+    for _i in range(_n):
+        var _ek = _ik[unsafe_offset=_i]
+        var _ev = _iv[unsafe_offset=_i]
+        if _raw_ob_type_addr(_ek) != _str_tp or _raw_ob_type_addr(_ev) != _int_tp:
+            external_call["Py_DecRef", NoneType](_ord_l)
+            external_call["Py_DecRef", NoneType](_idx_d)
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact str, int elements required")
+        var _v = _capi_unbox_int_val(_ev, Pointer(to=_ev).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+{v_xform}{f_guard}{s_term_init}        var _hit = external_call["PyDict_GetItemWithError", PyObjectPtr](_idx_d, _ek)
+        if not _hit:
+            if external_call["PyErr_Occurred", PyObjectPtr]():
+                external_call["Py_DecRef", NoneType](_ord_l)
+                external_call["Py_DecRef", NoneType](_idx_d)
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("HOTLOOP_PYTHON_SEMANTICS: dict lookup error")
+            var _go = external_call["PyLong_FromLong", PyObjectPtr](_ng)
+            if not _go:
+                external_call["Py_DecRef", NoneType](_ord_l)
+                external_call["Py_DecRef", NoneType](_idx_d)
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("MemoryError")
+            var _rc_i = external_call["PyDict_SetItem", c_int](_idx_d, _ek, _go)
+            external_call["Py_DecRef", NoneType](_go)
+            var _rc_a = external_call["PyList_Append", c_int](_ord_l, _ek)
+            if _rc_i != 0 or _rc_a != 0:
+                external_call["Py_DecRef", NoneType](_ord_l)
+                external_call["Py_DecRef", NoneType](_idx_d)
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("MemoryError")
+{_init_slot("_ng", "            ")}
+            _ng += 1
+        else:
+            var _gid = _capi_unbox_int_val(_hit, Pointer(to=_hit).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+{_upd_slot("_gid", "            ", _sc)}
+    external_call["Py_DecRef", NoneType](_idx_d)
+{chr(10).join(dict_news)}
+    var _oit = _raw_list_items(_ord_l)
+    for _g in range(_ng):
+        var _ko = _oit[unsafe_offset=_g]
+{chr(10).join(dict_sets)}
+    external_call["Py_DecRef", NoneType](_ord_l)
+{ret_block}
+"""
+        fc_a = "args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1]" + (", args_ptr[unsafe_offset=2]" if has_thr else "") + ", types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=3], types_ptr[unsafe_offset=0]"
+        pw_a = "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject" + (", arg2: PythonObject" if has_thr else "")
+        pw_c = f"_a67_c43_{fn_name}(arg0._obj_ptr, arg1._obj_ptr" + (", arg2._obj_ptr" if has_thr else "") + ", _list_tp, _str_tp, _int_tp)"
+        pw_i = _A67_PYW_LIST + _A67_PYW_STR + _A67_PYW_INT
+
+    reg, wrap = _emit_a66_fc_wrap(fn_name, f"_a67_c43_{fn_name}({fc_a})", pw_a, pw_i, pw_c)
+    return reg, wrap, kern
+
+
+def _emit_a68_tuple_list_ret_func(fn_name: str, spec: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Alpha.68 Phase F: Emit tuple[list[int], list[int]] partition or tuple[dict[int,int], int]."""
+    kind = spec["kind"]
+    if kind == "partition_int":
+        has_thr = spec["has_thr"]
+        op_s = spec["op"]
+        rhs = "_thr" if spec["uses_thr"] else str(spec["const"])
+        t_first = spec["true_first"]
+        thr_sig = ", p_thr: PyObjectPtr" if has_thr else ""
+        thr_chk = " or _raw_ob_type_addr(p_thr) != _int_tp" if has_thr else ""
+        thr_ub = (
+            '    var _thr: Int = _capi_unbox_int_val(p_thr, Pointer(to=p_thr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])\n'
+            if has_thr else ""
+        )
+        t_dst, f_dst = ("_la", "_lb") if t_first else ("_lb", "_la")
+        kern = f"""def _a68_tcoll_{fn_name}(p_xs: PyObjectPtr{thr_sig}, _list_tp: Int, _int_tp: Int) raises -> PyObjectPtr:
+    # hotloop:a68_tuple_list_ret:partition_int
+    if _raw_ob_type_addr(p_xs) != _list_tp{thr_chk}:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list[int] required")
+{thr_ub}    var _n = _raw_list_size(p_xs)
+    var _la = external_call["PyList_New", PyObjectPtr](0)
+    if not _la:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _lb = external_call["PyList_New", PyObjectPtr](0)
+    if not _lb:
+        external_call["Py_DecRef", NoneType](_la)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _items = _raw_list_items(p_xs)
+    for _i in range(_n):
+        var _el = _items[unsafe_offset=_i]
+        if _raw_ob_type_addr(_el) != _int_tp:
+            external_call["Py_DecRef", NoneType](_lb)
+            external_call["Py_DecRef", NoneType](_la)
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact int elements required")
+        var _x = _capi_unbox_int_val(_el, Pointer(to=_el).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+        var _rc: c_int
+        if _x {op_s} {rhs}:
+            _rc = external_call["PyList_Append", c_int]({t_dst}, _el)
+        else:
+            _rc = external_call["PyList_Append", c_int]({f_dst}, _el)
+        if _rc != 0:
+            external_call["Py_DecRef", NoneType](_lb)
+            external_call["Py_DecRef", NoneType](_la)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+    var _tup = external_call["PyTuple_New", PyObjectPtr](2)
+    if not _tup:
+        external_call["Py_DecRef", NoneType](_lb)
+        external_call["Py_DecRef", NoneType](_la)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 0, _la)
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 1, _lb)
+    return _tup
+"""
+        fc_a = "args_ptr[unsafe_offset=0]" + (", args_ptr[unsafe_offset=1]" if has_thr else "") + ", types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=0]"
+        pw_a = "_hotloop_origin_context: PythonObject, arg0: PythonObject" + (", arg1: PythonObject" if has_thr else "")
+        pw_c = f"_a68_tcoll_{fn_name}(arg0._obj_ptr" + (", arg1._obj_ptr" if has_thr else "") + ", _list_tp, _int_tp)"
+        reg, wrap = _emit_a66_fc_wrap(fn_name, f"_a68_tcoll_{fn_name}({fc_a})", pw_a, _A67_PYW_LIST + _A67_PYW_INT, pw_c)
+        return reg, wrap, kern
+
+    # kind == "dict_and_total_int"
+    role = spec["role"]
+    has_thr = spec["has_thr"]
+    fop = spec["filt_op"]
+    rhs = "_thr" if spec["filt_uses_thr"] else str(spec["filt_const"])
+    thr_sig = ", p_thr: PyObjectPtr" if has_thr else ""
+    thr_chk = " or _raw_ob_type_addr(p_thr) != _int_tp" if has_thr else ""
+    thr_ub = (
+        '    var _thr: Int = _capi_unbox_int_val(p_thr, Pointer(to=p_thr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])\n'
+        if has_thr else ""
+    )
+    fg = f"        if not (_v {fop} {rhs}): continue\n" if fop is not None else ""
+    inc_expr = "_v" if role == "sum" else "1"
+    kern = f"""def _a68_tcoll_{fn_name}(p_ks: PyObjectPtr, p_vs: PyObjectPtr{thr_sig}, _list_tp: Int, _int_tp: Int) raises -> PyObjectPtr:
+    # hotloop:a68_tuple_list_ret:dict_and_total_{role}
+    if _raw_ob_type_addr(p_ks) != _list_tp or _raw_ob_type_addr(p_vs) != _list_tp{thr_chk}:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list[int], list[int] required")
+    var _n = _raw_list_size(p_ks)
+    var _m = _raw_list_size(p_vs)
+    var _lim = _n if _n < _m else _m
+{thr_ub}    var _cap: Int = 16
+    while _cap < (_lim * 2 + 8):
+        _cap = _cap * 2
+    if _cap > 16777216:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: dict_and_total workspace budget exceeded")
+    var _ws_ht = _HlIntWorkspace()
+    var _ht_k = _ws_ht.ensure_cap(_cap)
+    var _ws_g = _HlIntWorkspace()
+    var _ht_g = _ws_g.ensure_cap(_cap)
+    var _ws_o = _HlIntWorkspace()
+    var _ord = _ws_o.ensure_cap(_lim + 1)
+    var _ws_v = _HlIntWorkspace()
+    var _vals = _ws_v.ensure_cap(_lim + 1)
+    var _mask = _cap - 1
+    var _ng: Int = 0
+    var _zg: Int = 0
+    var _tot: Int = 0
+    var _ik = _raw_list_items(p_ks)
+    var _iv = _raw_list_items(p_vs)
+    for _i in range(_lim):
+        var _ek = _ik[unsafe_offset=_i]
+        var _ev = _iv[unsafe_offset=_i]
+        if _raw_ob_type_addr(_ek) != _int_tp or _raw_ob_type_addr(_ev) != _int_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact int elements required")
+        var _k = _capi_unbox_int_val(_ek, Pointer(to=_ek).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+        var _v = _capi_unbox_int_val(_ev, Pointer(to=_ev).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+{fg}        _tot += 1
+        var _gid: Int = 0
+        if _k == 0:
+            if _zg == 0:
+                _ng += 1
+                _zg = _ng
+                _ord[unsafe_offset=_ng - 1] = 0
+                _vals[unsafe_offset=_ng - 1] = {inc_expr}
+                continue
+            _gid = _zg - 1
+        else:
+            var _slot = _hl_int_hash_slot(_k, _mask)
+            var _found: Bool = False
+            while True:
+                var _cur = _ht_k[unsafe_offset=_slot]
+                if _cur == _k:
+                    _gid = _ht_g[unsafe_offset=_slot] - 1
+                    _found = True
+                    break
+                if _cur == 0:
+                    _ng += 1
+                    _ht_k[unsafe_offset=_slot] = _k
+                    _ht_g[unsafe_offset=_slot] = _ng
+                    _ord[unsafe_offset=_ng - 1] = _k
+                    _vals[unsafe_offset=_ng - 1] = {inc_expr}
+                    break
+                _slot = (_slot + 1) & _mask
+            if not _found:
+                continue
+        var _s128 = Int128(_vals[unsafe_offset=_gid]) + Int128({inc_expr})
+        if _s128 > Int128(9223372036854775807) or _s128 < Int128(-9223372036854775807 - 1):
+            raise Error("HOTLOOP_INTEGER_OVERFLOW: dict_and_total overflow")
+        _vals[unsafe_offset=_gid] = Int(_s128)
+    var _d = external_call["PyDict_New", PyObjectPtr]()
+    if not _d:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    for _g in range(_ng):
+        var _ko = external_call["PyLong_FromLong", PyObjectPtr](_ord[unsafe_offset=_g])
+        var _vo = external_call["PyLong_FromLong", PyObjectPtr](_vals[unsafe_offset=_g])
+        if not _ko or not _vo:
+            if _ko: external_call["Py_DecRef", NoneType](_ko)
+            if _vo: external_call["Py_DecRef", NoneType](_vo)
+            external_call["Py_DecRef", NoneType](_d)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+        var _rc = external_call["PyDict_SetItem", c_int](_d, _ko, _vo)
+        external_call["Py_DecRef", NoneType](_ko)
+        external_call["Py_DecRef", NoneType](_vo)
+        if _rc != 0:
+            external_call["Py_DecRef", NoneType](_d)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+    var _to = external_call["PyLong_FromLong", PyObjectPtr](_tot)
+    if not _to:
+        external_call["Py_DecRef", NoneType](_d)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _tup = external_call["PyTuple_New", PyObjectPtr](2)
+    if not _tup:
+        external_call["Py_DecRef", NoneType](_to)
+        external_call["Py_DecRef", NoneType](_d)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 0, _d)
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 1, _to)
+    return _tup
+"""
+    fc_a = "args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1]" + (", args_ptr[unsafe_offset=2]" if has_thr else "") + ", types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=0]"
+    pw_a = "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject" + (", arg2: PythonObject" if has_thr else "")
+    pw_c = f"_a68_tcoll_{fn_name}(arg0._obj_ptr, arg1._obj_ptr" + (", arg2._obj_ptr" if has_thr else "") + ", _list_tp, _int_tp)"
+    reg, wrap = _emit_a66_fc_wrap(fn_name, f"_a68_tcoll_{fn_name}({fc_a})", pw_a, _A67_PYW_LIST + _A67_PYW_INT, pw_c)
+    return reg, wrap, kern
+
+
+def _emit_a68_cond_dict_comp_func(fn_name: str, spec: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Alpha.68 Phase F/G: Emit filtered/affine zip dict comprehension."""
+    has_thr = spec["has_thr"]
+    va, vb = int(spec["a"]), int(spec["b"])
+    fop = spec["filt_op"]
+    rhs = "_thr" if spec["filt_uses_thr"] else str(spec["filt_const"])
+    thr_sig = ", p_thr: PyObjectPtr" if has_thr else ""
+    thr_chk = " or _raw_ob_type_addr(p_thr) != _int_tp" if has_thr else ""
+    thr_ub = (
+        '    var _thr: Int = _capi_unbox_int_val(p_thr, Pointer(to=p_thr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])\n'
+        if has_thr else ""
+    )
+    fg = f"        if not (_v {fop} {rhs}): continue\n" if fop is not None else ""
+    kern = f"""def _a68_cdict_{fn_name}(p_ks: PyObjectPtr, p_vs: PyObjectPtr{thr_sig}, _list_tp: Int, _int_tp: Int) raises -> PyObjectPtr:
+    # hotloop:a68_cond_dict_comp:zip_ii
+    if _raw_ob_type_addr(p_ks) != _list_tp or _raw_ob_type_addr(p_vs) != _list_tp{thr_chk}:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list[int], list[int] required")
+    var _n = _raw_list_size(p_ks)
+    var _m = _raw_list_size(p_vs)
+    var _lim = _n if _n < _m else _m
+{thr_ub}    var _d = external_call["PyDict_New", PyObjectPtr]()
+    if not _d:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _ik = _raw_list_items(p_ks)
+    var _iv = _raw_list_items(p_vs)
+    for _i in range(_lim):
+        var _ek = _ik[unsafe_offset=_i]
+        var _ev = _iv[unsafe_offset=_i]
+        if _raw_ob_type_addr(_ek) != _int_tp or _raw_ob_type_addr(_ev) != _int_tp:
+            external_call["Py_DecRef", NoneType](_d)
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact int elements required")
+        var _v = _capi_unbox_int_val(_ev, Pointer(to=_ev).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+{fg}        var _v128 = Int128(_v) * Int128({va}) + Int128({vb})
+        if _v128 > Int128(9223372036854775807) or _v128 < Int128(-9223372036854775807 - 1):
+            external_call["Py_DecRef", NoneType](_d)
+            raise Error("HOTLOOP_INTEGER_OVERFLOW: cond dict comp overflow")
+        var _vo = external_call["PyLong_FromLong", PyObjectPtr](Int(_v128))
+        if not _vo:
+            external_call["Py_DecRef", NoneType](_d)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+        var _rc = external_call["PyDict_SetItem", c_int](_d, _ek, _vo)
+        external_call["Py_DecRef", NoneType](_vo)
+        if _rc != 0:
+            external_call["Py_DecRef", NoneType](_d)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+    return _d
+"""
+    fc_a = "args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1]" + (", args_ptr[unsafe_offset=2]" if has_thr else "") + ", types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=0]"
+    pw_a = "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject" + (", arg2: PythonObject" if has_thr else "")
+    pw_c = f"_a68_cdict_{fn_name}(arg0._obj_ptr, arg1._obj_ptr" + (", arg2._obj_ptr" if has_thr else "") + ", _list_tp, _int_tp)"
+    reg, wrap = _emit_a66_fc_wrap(fn_name, f"_a68_cdict_{fn_name}({fc_a})", pw_a, _A67_PYW_LIST + _A67_PYW_INT, pw_c)
+    return reg, wrap, kern
+
+
+
+def _emit_a69_float_grouped_agg_func(fn_name: str, spec: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Alpha.69 Pass: Single-pass grouped float aggregation by int key (sum/sub/min/max/cnt_f)."""
+    roles: List[str] = spec["roles"]
+    is_single: bool = spec["is_single"]
+    has_thr: bool = spec["has_thr"]
+    fop = spec["filt_op"]
+    f_rhs = "_thr" if spec["filt_uses_thr"] else (repr(spec["filt_const"]) if spec["filt_const"] is not None else "")
+    n_out = len(roles)
+    need_sum = "sum" in roles
+    need_sub = "sub" in roles
+    need_cnt = "cnt_f" in roles
+    need_min = "min" in roles
+    need_max = "max" in roles
+
+    thr_sig = ", p_thr: PyObjectPtr" if has_thr else ""
+    thr_chk = " or _raw_ob_type_addr(p_thr) != _float_tp" if has_thr else ""
+    thr_ub = '    var _thr: Float64 = Pointer(to=p_thr).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]\n' if has_thr else ""
+    fg = f"        if not (_v {fop} {f_rhs}): continue\n" if fop is not None else ""
+
+    ws_lines: List[str] = []
+    if need_sum:
+        ws_lines.append("    var _ws_sum = _HlIntWorkspace()\n    var _sums_i = _ws_sum.ensure_cap(_n + 1)\n    var _sums = UnsafePointer[Float64, MutAnyOrigin](unsafe_from_address=_ws_sum.addr)")
+    if need_sub:
+        ws_lines.append("    var _ws_sub = _HlIntWorkspace()\n    var _subs_i = _ws_sub.ensure_cap(_n + 1)\n    var _subs = UnsafePointer[Float64, MutAnyOrigin](unsafe_from_address=_ws_sub.addr)")
+    if need_cnt:
+        ws_lines.append("    var _ws_cnt = _HlIntWorkspace()\n    var _cnts_i = _ws_cnt.ensure_cap(_n + 1)\n    var _cnts = UnsafePointer[Float64, MutAnyOrigin](unsafe_from_address=_ws_cnt.addr)")
+    if need_min:
+        ws_lines.append("    var _ws_min = _HlIntWorkspace()\n    var _mins_i = _ws_min.ensure_cap(_n + 1)\n    var _mins = UnsafePointer[Float64, MutAnyOrigin](unsafe_from_address=_ws_min.addr)")
+    if need_max:
+        ws_lines.append("    var _ws_max = _HlIntWorkspace()\n    var _maxs_i = _ws_max.ensure_cap(_n + 1)\n    var _maxs = UnsafePointer[Float64, MutAnyOrigin](unsafe_from_address=_ws_max.addr)")
+
+    def _init_s(ix: str, ind: str) -> str:
+        ls = []
+        if need_sum: ls.append(f"{ind}_sums[unsafe_offset={ix}] = _v")
+        if need_sub: ls.append(f"{ind}_subs[unsafe_offset={ix}] = 0.0 - _v")
+        if need_cnt: ls.append(f"{ind}_cnts[unsafe_offset={ix}] = 1.0")
+        if need_min: ls.append(f"{ind}_mins[unsafe_offset={ix}] = _v")
+        if need_max: ls.append(f"{ind}_maxs[unsafe_offset={ix}] = _v")
+        return "\n".join(ls)
+
+    def _upd_s(ix: str, ind: str) -> str:
+        ls = []
+        if need_sum: ls.append(f"{ind}_sums[unsafe_offset={ix}] = _sums[unsafe_offset={ix}] + _v")
+        if need_sub: ls.append(f"{ind}_subs[unsafe_offset={ix}] = _subs[unsafe_offset={ix}] - _v")
+        if need_cnt: ls.append(f"{ind}_cnts[unsafe_offset={ix}] = _cnts[unsafe_offset={ix}] + 1.0")
+        if need_min: ls.append(f"{ind}if _v < _mins[unsafe_offset={ix}]: _mins[unsafe_offset={ix}] = _v")
+        if need_max: ls.append(f"{ind}if _v > _maxs[unsafe_offset={ix}]: _maxs[unsafe_offset={ix}] = _v")
+        return "\n".join(ls)
+
+    arr_map = {"sum": "_sums", "sub": "_subs", "cnt_f": "_cnts", "min": "_mins", "max": "_maxs"}
+    d_news: List[str] = []
+    d_sets: List[str] = []
+    d_decs: List[str] = []
+    t_sets: List[str] = []
+    for ri, role in enumerate(roles):
+        d_news.append(f'    var _d{ri} = external_call["PyDict_New", PyObjectPtr]()')
+        ec = "".join(f'        external_call["Py_DecRef", NoneType](_d{j})\n' for j in range(ri))
+        d_news.append(f'    if not _d{ri}:\n{ec}        external_call["PyErr_Clear", NoneType]()\n        raise Error("MemoryError")')
+        dec_all = "".join(f'            external_call["Py_DecRef", NoneType](_d{j})\n' for j in range(n_out))
+        d_sets.append(
+            f'        var _vo{ri} = external_call["PyFloat_FromDouble", PyObjectPtr]({arr_map[role]}[unsafe_offset=_g])\n'
+            f'        if not _vo{ri}:\n'
+            f'            external_call["Py_DecRef", NoneType](_ko)\n'
+            f'{dec_all}            external_call["PyErr_Clear", NoneType]()\n            raise Error("MemoryError")\n'
+            f'        var _rc{ri} = external_call["PyDict_SetItem", c_int](_d{ri}, _ko, _vo{ri})\n'
+            f'        external_call["Py_DecRef", NoneType](_vo{ri})\n'
+            f'        if _rc{ri} != 0:\n'
+            f'            external_call["Py_DecRef", NoneType](_ko)\n'
+            f'{dec_all}            external_call["PyErr_Clear", NoneType]()\n            raise Error("MemoryError")'
+        )
+        d_decs.append(f'        external_call["Py_DecRef", NoneType](_d{ri})')
+        t_sets.append(f'    _ = external_call["PyTuple_SetItem", c_int](_tup, {ri}, _d{ri})')
+
+    if is_single:
+        ret_blk = "    return _d0"
+    else:
+        ret_blk = (
+            f'    var _tup = external_call["PyTuple_New", PyObjectPtr]({n_out})\n'
+            f'    if not _tup:\n' + "\n".join(d_decs) + '\n        external_call["PyErr_Clear", NoneType]()\n        raise Error("MemoryError")\n'
+            + "\n".join(t_sets) + "\n    return _tup"
+        )
+    kern = f"""def _a69_fga_{fn_name}(p_ks: PyObjectPtr, p_vs: PyObjectPtr{thr_sig}, _list_tp: Int, _int_tp: Int, _float_tp: Int) raises -> PyObjectPtr:
+    # hotloop:a69_float_grouped_agg:{"_".join(roles)}
+    if _raw_ob_type_addr(p_ks) != _list_tp or _raw_ob_type_addr(p_vs) != _list_tp{thr_chk}:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list[int], list[float] required")
+    var _n = _raw_list_size(p_ks)
+    if _n != _raw_list_size(p_vs):
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: parallel list length mismatch")
+{thr_ub}    var _cap: Int = 16
+    while _cap < (_n * 2 + 8):
+        _cap = _cap * 2
+    if _cap > 16777216:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: grouped agg workspace budget exceeded")
+    var _ws_ht = _HlIntWorkspace()
+    var _ht_keys = _ws_ht.ensure_cap(_cap)
+    var _ws_gid = _HlIntWorkspace()
+    var _ht_gid = _ws_gid.ensure_cap(_cap)
+    var _ws_ord = _HlIntWorkspace()
+    var _ord_k = _ws_ord.ensure_cap(_n + 1)
+{chr(10).join(ws_lines)}
+    var _mask: Int = _cap - 1
+    var _ng: Int = 0
+    var _zero_gid: Int = 0
+    var _ik = _raw_list_items(p_ks)
+    var _iv = _raw_list_items(p_vs)
+    for _i in range(_n):
+        var _ek = _ik[unsafe_offset=_i]
+        var _ev = _iv[unsafe_offset=_i]
+        if _raw_ob_type_addr(_ek) != _int_tp or _raw_ob_type_addr(_ev) != _float_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact int/float elements required")
+        var _k = _capi_unbox_int_val(_ek, Pointer(to=_ek).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+        var _v = Pointer(to=_ev).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+{fg}        var _gid: Int = 0
+        if _k == 0:
+            if _zero_gid == 0:
+                _ng += 1
+                _zero_gid = _ng
+                _ord_k[unsafe_offset=_ng - 1] = 0
+{_init_s("_ng - 1", "                ")}
+                continue
+            _gid = _zero_gid - 1
+        else:
+            var _slot = _hl_int_hash_slot(_k, _mask)
+            var _found: Bool = False
+            while True:
+                var _cur = _ht_keys[unsafe_offset=_slot]
+                if _cur == _k:
+                    _gid = _ht_gid[unsafe_offset=_slot] - 1
+                    _found = True
+                    break
+                if _cur == 0:
+                    _ng += 1
+                    _ht_keys[unsafe_offset=_slot] = _k
+                    _ht_gid[unsafe_offset=_slot] = _ng
+                    _ord_k[unsafe_offset=_ng - 1] = _k
+{_init_s("_ng - 1", "                    ")}
+                    break
+                _slot = (_slot + 1) & _mask
+            if not _found:
+                continue
+{_upd_s("_gid", "        ")}
+{chr(10).join(d_news)}
+    for _g in range(_ng):
+        var _ko = external_call["PyLong_FromLong", PyObjectPtr](_ord_k[unsafe_offset=_g])
+        if not _ko:
+{chr(10).join("    " + x for x in d_decs)}
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+{chr(10).join(d_sets)}
+        external_call["Py_DecRef", NoneType](_ko)
+{ret_blk}
+"""
+    fc_a = "args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1]" + (", args_ptr[unsafe_offset=2]" if has_thr else "") + ", types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=0], types_ptr[unsafe_offset=1]"
+    pw_a = "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject" + (", arg2: PythonObject" if has_thr else "")
+    pw_c = f"_a69_fga_{fn_name}(arg0._obj_ptr, arg1._obj_ptr" + (", arg2._obj_ptr" if has_thr else "") + ", _list_tp, _int_tp, _float_tp)"
+    reg, wrap = _emit_a66_fc_wrap(fn_name, f"_a69_fga_{fn_name}({fc_a})", pw_a, _A67_PYW_LIST + _A67_PYW_INT + _A67_PYW_FLT, pw_c)
+    return reg, wrap, kern
+
+
+def _emit_a69_weighted_grouped_int_agg_func(fn_name: str, spec: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Alpha.69 Pass: 3-arg runtime-weighted grouped int sum + optional count."""
+    roles: List[str] = spec["roles"]
+    is_single: bool = spec["is_single"]
+    n_out = len(roles)
+    need_cnt = "cnt" in roles
+    need_wsum = "wsum" in roles
+    ws_lines = []
+    if need_cnt:
+        ws_lines.append("    var _ws_cnt = _HlIntWorkspace()\n    var _cnts = _ws_cnt.ensure_cap(_n + 1)")
+    if need_wsum:
+        ws_lines.append("    var _ws_sum = _HlIntWorkspace()\n    var _sums = _ws_sum.ensure_cap(_n + 1)")
+
+    def _init_w(ix: str, ind: str) -> str:
+        ls = []
+        if need_cnt: ls.append(f"{ind}_cnts[unsafe_offset={ix}] = 1")
+        if need_wsum: ls.append(f"{ind}_sums[unsafe_offset={ix}] = _wv")
+        return "\n".join(ls)
+
+    def _upd_w(ix: str, ind: str) -> str:
+        ls = []
+        if need_cnt: ls.append(f"{ind}_cnts[unsafe_offset={ix}] += 1")
+        if need_wsum:
+            ls.append(f"{ind}var _s128 = Int128(_sums[unsafe_offset={ix}]) + Int128(_wv)")
+            ls.append(f"{ind}if _s128 > Int128(9223372036854775807) or _s128 < Int128(-9223372036854775807 - 1):")
+            ls.append(f'{ind}    raise Error("HOTLOOP_INTEGER_OVERFLOW: weighted grouped sum overflow")')
+            ls.append(f"{ind}_sums[unsafe_offset={ix}] = Int(_s128)")
+        return "\n".join(ls)
+
+    arr_m = {"cnt": "_cnts", "wsum": "_sums"}
+    d_news, d_sets, d_decs, t_sets = [], [], [], []
+    for ri, role in enumerate(roles):
+        d_news.append(f'    var _d{ri} = external_call["PyDict_New", PyObjectPtr]()')
+        ec = "".join(f'        external_call["Py_DecRef", NoneType](_d{j})\n' for j in range(ri))
+        d_news.append(f'    if not _d{ri}:\n{ec}        external_call["PyErr_Clear", NoneType]()\n        raise Error("MemoryError")')
+        dec_all = "".join(f'            external_call["Py_DecRef", NoneType](_d{j})\n' for j in range(n_out))
+        d_sets.append(
+            f'        var _vo{ri} = external_call["PyLong_FromLong", PyObjectPtr]({arr_m[role]}[unsafe_offset=_g])\n'
+            f'        if not _vo{ri}:\n'
+            f'            external_call["Py_DecRef", NoneType](_ko)\n'
+            f'{dec_all}            external_call["PyErr_Clear", NoneType]()\n            raise Error("MemoryError")\n'
+            f'        var _rc{ri} = external_call["PyDict_SetItem", c_int](_d{ri}, _ko, _vo{ri})\n'
+            f'        external_call["Py_DecRef", NoneType](_vo{ri})\n'
+            f'        if _rc{ri} != 0:\n'
+            f'            external_call["Py_DecRef", NoneType](_ko)\n'
+            f'{dec_all}            external_call["PyErr_Clear", NoneType]()\n            raise Error("MemoryError")'
+        )
+        d_decs.append(f'        external_call["Py_DecRef", NoneType](_d{ri})')
+        t_sets.append(f'    _ = external_call["PyTuple_SetItem", c_int](_tup, {ri}, _d{ri})')
+    ret_blk = "    return _d0" if is_single else (
+        f'    var _tup = external_call["PyTuple_New", PyObjectPtr]({n_out})\n'
+        f'    if not _tup:\n' + "\n".join(d_decs) + '\n        external_call["PyErr_Clear", NoneType]()\n        raise Error("MemoryError")\n'
+        + "\n".join(t_sets) + "\n    return _tup"
+    )
+    kern = f"""def _a69_wgint_{fn_name}(p_ks: PyObjectPtr, p_vs: PyObjectPtr, p_w: PyObjectPtr, _list_tp: Int, _int_tp: Int) raises -> PyObjectPtr:
+    # hotloop:a69_weighted_grouped_int_agg:{"_".join(roles)}
+    if _raw_ob_type_addr(p_ks) != _list_tp or _raw_ob_type_addr(p_vs) != _list_tp or _raw_ob_type_addr(p_w) != _int_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list[int], list[int], int required")
+    var _n = _raw_list_size(p_ks)
+    var _m = _raw_list_size(p_vs)
+    var _lim = _n if _n < _m else _m
+    var _w = _capi_unbox_int_val(p_w, Pointer(to=p_w).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+    var _cap: Int = 16
+    while _cap < (_lim * 2 + 8):
+        _cap = _cap * 2
+    if _cap > 16777216:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: grouped agg workspace budget exceeded")
+    var _ws_ht = _HlIntWorkspace()
+    var _ht_keys = _ws_ht.ensure_cap(_cap)
+    var _ws_gid = _HlIntWorkspace()
+    var _ht_gid = _ws_gid.ensure_cap(_cap)
+    var _ws_ord = _HlIntWorkspace()
+    var _ord_k = _ws_ord.ensure_cap(_lim + 1)
+{chr(10).join(ws_lines)}
+    var _mask: Int = _cap - 1
+    var _ng: Int = 0
+    var _zero_gid: Int = 0
+    var _ik = _raw_list_items(p_ks)
+    var _iv = _raw_list_items(p_vs)
+    for _i in range(_lim):
+        var _ek = _ik[unsafe_offset=_i]
+        var _ev = _iv[unsafe_offset=_i]
+        if _raw_ob_type_addr(_ek) != _int_tp or _raw_ob_type_addr(_ev) != _int_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact int elements required")
+        var _k = _capi_unbox_int_val(_ek, Pointer(to=_ek).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+        var _v = _capi_unbox_int_val(_ev, Pointer(to=_ev).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+        var _wv128 = Int128(_w) * Int128(_v)
+        if _wv128 > Int128(9223372036854775807) or _wv128 < Int128(-9223372036854775807 - 1):
+            raise Error("HOTLOOP_INTEGER_OVERFLOW: weighted term overflow")
+        var _wv = Int(_wv128)
+        var _gid: Int = 0
+        if _k == 0:
+            if _zero_gid == 0:
+                _ng += 1
+                _zero_gid = _ng
+                _ord_k[unsafe_offset=_ng - 1] = 0
+{_init_w("_ng - 1", "                ")}
+                continue
+            _gid = _zero_gid - 1
+        else:
+            var _slot = _hl_int_hash_slot(_k, _mask)
+            var _found: Bool = False
+            while True:
+                var _cur = _ht_keys[unsafe_offset=_slot]
+                if _cur == _k:
+                    _gid = _ht_gid[unsafe_offset=_slot] - 1
+                    _found = True
+                    break
+                if _cur == 0:
+                    _ng += 1
+                    _ht_keys[unsafe_offset=_slot] = _k
+                    _ht_gid[unsafe_offset=_slot] = _ng
+                    _ord_k[unsafe_offset=_ng - 1] = _k
+{_init_w("_ng - 1", "                    ")}
+                    break
+                _slot = (_slot + 1) & _mask
+            if not _found:
+                continue
+{_upd_w("_gid", "        ")}
+{chr(10).join(d_news)}
+    for _g in range(_ng):
+        var _ko = external_call["PyLong_FromLong", PyObjectPtr](_ord_k[unsafe_offset=_g])
+        if not _ko:
+{chr(10).join("    " + x for x in d_decs)}
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+{chr(10).join(d_sets)}
+        external_call["Py_DecRef", NoneType](_ko)
+{ret_blk}
+"""
+    fc_a = "args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1], args_ptr[unsafe_offset=2], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=0]"
+    pw_a = "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject, arg2: PythonObject"
+    pw_c = f"_a69_wgint_{fn_name}(arg0._obj_ptr, arg1._obj_ptr, arg2._obj_ptr, _list_tp, _int_tp)"
+    reg, wrap = _emit_a66_fc_wrap(fn_name, f"_a69_wgint_{fn_name}({fc_a})", pw_a, _A67_PYW_LIST + _A67_PYW_INT, pw_c)
+    return reg, wrap, kern
+
+
+def _emit_a69_tuple_float_ret_func(fn_name: str, spec: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Alpha.69 Pass: partition_float or stream_stats_float (zero-alloc IEEE-754 streaming)."""
+    if spec["kind"] == "partition_float":
+        has_thr = spec["has_thr"]
+        op_s = spec["op"]
+        rhs = "_thr" if spec["uses_thr"] else repr(spec["const"])
+        t_dst, f_dst = ("_la", "_lb") if spec["true_first"] else ("_lb", "_la")
+        thr_sig = ", p_thr: PyObjectPtr" if has_thr else ""
+        thr_chk = " or _raw_ob_type_addr(p_thr) != _float_tp" if has_thr else ""
+        thr_ub = '    var _thr: Float64 = Pointer(to=p_thr).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]\n' if has_thr else ""
+        kern = f"""def _a69_tflt_{fn_name}(p_xs: PyObjectPtr{thr_sig}, _list_tp: Int, _float_tp: Int) raises -> PyObjectPtr:
+    # hotloop:a69_tuple_float_ret:partition_float
+    if _raw_ob_type_addr(p_xs) != _list_tp{thr_chk}:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list[float] required")
+{thr_ub}    var _n = _raw_list_size(p_xs)
+    var _la = external_call["PyList_New", PyObjectPtr](0)
+    if not _la:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _lb = external_call["PyList_New", PyObjectPtr](0)
+    if not _lb:
+        external_call["Py_DecRef", NoneType](_la)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _items = _raw_list_items(p_xs)
+    for _i in range(_n):
+        var _el = _items[unsafe_offset=_i]
+        if _raw_ob_type_addr(_el) != _float_tp:
+            external_call["Py_DecRef", NoneType](_lb)
+            external_call["Py_DecRef", NoneType](_la)
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact float elements required")
+        var _x = Pointer(to=_el).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+        var _rc: c_int
+        if _x {op_s} {rhs}:
+            _rc = external_call["PyList_Append", c_int]({t_dst}, _el)
+        else:
+            _rc = external_call["PyList_Append", c_int]({f_dst}, _el)
+        if _rc != 0:
+            external_call["Py_DecRef", NoneType](_lb)
+            external_call["Py_DecRef", NoneType](_la)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+    var _tup = external_call["PyTuple_New", PyObjectPtr](2)
+    if not _tup:
+        external_call["Py_DecRef", NoneType](_lb)
+        external_call["Py_DecRef", NoneType](_la)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 0, _la)
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 1, _lb)
+    return _tup
+"""
+        fc_a = "args_ptr[unsafe_offset=0]" + (", args_ptr[unsafe_offset=1]" if has_thr else "") + ", types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=1]"
+        pw_a = "_hotloop_origin_context: PythonObject, arg0: PythonObject" + (", arg1: PythonObject" if has_thr else "")
+        pw_c = f"_a69_tflt_{fn_name}(arg0._obj_ptr" + (", arg1._obj_ptr" if has_thr else "") + ", _list_tp, _float_tp)"
+        reg, wrap = _emit_a66_fc_wrap(fn_name, f"_a69_tflt_{fn_name}({fc_a})", pw_a, _A67_PYW_LIST + _A67_PYW_FLT, pw_c)
+        return reg, wrap, kern
+
+    # stream_stats_float
+    roles: List[str] = spec["roles"]
+    rmap = {"sum": "_s", "sum_sq": "_ss", "min": "_mn", "max": "_mx"}
+    need_s = "sum" in roles
+    need_ss = "sum_sq" in roles
+    need_mn = "min" in roles
+    need_mx = "max" in roles
+    upds = []
+    if need_s: upds.append("        _s = _s + _x")
+    if need_ss: upds.append("        _ss = _ss + (_x * _x)")
+    if need_mn: upds.append("        if _x < _mn: _mn = _x")
+    if need_mx: upds.append("        if _x > _mx: _mx = _x")
+    decls = []
+    if need_s: decls.append("    var _s: Float64 = 0.0")
+    if need_ss: decls.append("    var _ss: Float64 = 0.0")
+    if need_mn: decls.append("    var _mn: Float64 = _x0")
+    if need_mx: decls.append("    var _mx: Float64 = _x0")
+    out_vars = [rmap[r] for r in roles]
+    kern = f"""def _a69_tflt_{fn_name}(p_xs: PyObjectPtr, _list_tp: Int, _float_tp: Int) raises -> PyObjectPtr:
+    # hotloop:a69_tuple_float_ret:stream_stats_{"_".join(roles)}
+    if _raw_ob_type_addr(p_xs) != _list_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list[float] required")
+    var _n = _raw_list_size(p_xs)
+    var _o0: Float64 = 0.0
+    var _o1: Float64 = 0.0
+    var _o2: Float64 = 0.0
+    if _n > 0:
+        var _items = _raw_list_items(p_xs)
+        var _e0 = _items[unsafe_offset=0]
+        if _raw_ob_type_addr(_e0) != _float_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact float elements required")
+        var _x0 = Pointer(to=_e0).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+{chr(10).join("    " + d for d in decls)}
+        for _i in range(_n):
+            var _el = _items[unsafe_offset=_i]
+            if _raw_ob_type_addr(_el) != _float_tp:
+                raise Error("HOTLOOP_PYTHON_SEMANTICS: exact float elements required")
+            var _x = Pointer(to=_el).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+{chr(10).join("    " + u for u in upds)}
+        _o0 = {out_vars[0]}
+        _o1 = {out_vars[1]}
+        _o2 = {out_vars[2]}
+    var _p0 = external_call["PyFloat_FromDouble", PyObjectPtr](_o0)
+    if not _p0:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _p1 = external_call["PyFloat_FromDouble", PyObjectPtr](_o1)
+    if not _p1:
+        external_call["Py_DecRef", NoneType](_p0)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _p2 = external_call["PyFloat_FromDouble", PyObjectPtr](_o2)
+    if not _p2:
+        external_call["Py_DecRef", NoneType](_p1)
+        external_call["Py_DecRef", NoneType](_p0)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _tup = external_call["PyTuple_New", PyObjectPtr](3)
+    if not _tup:
+        external_call["Py_DecRef", NoneType](_p2)
+        external_call["Py_DecRef", NoneType](_p1)
+        external_call["Py_DecRef", NoneType](_p0)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 0, _p0)
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 1, _p1)
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 2, _p2)
+    return _tup
+"""
+    fc_a = "args_ptr[unsafe_offset=0], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=1]"
+    pw_a = "_hotloop_origin_context: PythonObject, arg0: PythonObject"
+    pw_c = f"_a69_tflt_{fn_name}(arg0._obj_ptr, _list_tp, _float_tp)"
+    reg, wrap = _emit_a66_fc_wrap(fn_name, f"_a69_tflt_{fn_name}({fc_a})", pw_a, _A67_PYW_LIST + _A67_PYW_FLT, pw_c)
+    return reg, wrap, kern
+
+
+
+
+def _emit_a70_str_float_grouped_agg_func(fn_name: str, spec: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Alpha.70 Pass: Single-pass grouped float aggregation by str key (sum/sub/min/max/cnt_f)."""
+    roles: List[str] = spec["roles"]
+    is_single: bool = spec["is_single"]
+    has_thr: bool = spec["has_thr"]
+    fop = spec["filt_op"]
+    f_rhs = "_thr" if spec["filt_uses_thr"] else (repr(spec["filt_const"]) if spec["filt_const"] is not None else "")
+    n_out = len(roles)
+    need_sum = "sum" in roles
+    need_sub = "sub" in roles
+    need_cnt = "cnt_f" in roles
+    need_min = "min" in roles
+    need_max = "max" in roles
+
+    thr_sig = ", p_thr: PyObjectPtr" if has_thr else ""
+    thr_chk = " or _raw_ob_type_addr(p_thr) != _float_tp" if has_thr else ""
+    thr_ub = '    var _thr: Float64 = Pointer(to=p_thr).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]\n' if has_thr else ""
+    fg = f"        if not (_v {fop} {f_rhs}): continue\n" if fop is not None else ""
+
+    ws_lines: List[str] = []
+    for flag, wn, an in ((need_sum, "_ws_sum", "_sums"), (need_sub, "_ws_sub", "_subs"), (need_cnt, "_ws_cnt", "_cnts"), (need_min, "_ws_min", "_mins"), (need_max, "_ws_max", "_maxs")):
+        if flag:
+            ws_lines.append(f"    var {wn} = _HlIntWorkspace()\n    var {an}_i = {wn}.ensure_cap(_n + 1)\n    var {an} = UnsafePointer[Float64, MutAnyOrigin](unsafe_from_address={wn}.addr)")
+
+    init_ls: List[str] = []
+    if need_sum: init_ls.append("            _sums[unsafe_offset=_ng] = _v")
+    if need_sub: init_ls.append("            _subs[unsafe_offset=_ng] = 0.0 - _v")
+    if need_cnt: init_ls.append("            _cnts[unsafe_offset=_ng] = 1.0")
+    if need_min: init_ls.append("            _mins[unsafe_offset=_ng] = _v")
+    if need_max: init_ls.append("            _maxs[unsafe_offset=_ng] = _v")
+
+    upd_ls: List[str] = []
+    if need_sum: upd_ls.append("            _sums[unsafe_offset=_gid] = _sums[unsafe_offset=_gid] + _v")
+    if need_sub: upd_ls.append("            _subs[unsafe_offset=_gid] = _subs[unsafe_offset=_gid] - _v")
+    if need_cnt: upd_ls.append("            _cnts[unsafe_offset=_gid] = _cnts[unsafe_offset=_gid] + 1.0")
+    if need_min: upd_ls.append("            if _v < _mins[unsafe_offset=_gid]: _mins[unsafe_offset=_gid] = _v")
+    if need_max: upd_ls.append("            if _v > _maxs[unsafe_offset=_gid]: _maxs[unsafe_offset=_gid] = _v")
+
+    arr_map = {"sum": "_sums", "sub": "_subs", "cnt_f": "_cnts", "min": "_mins", "max": "_maxs"}
+    d_news: List[str] = []
+    d_sets: List[str] = []
+    d_decs: List[str] = []
+    t_sets: List[str] = []
+    for ri, role in enumerate(roles):
+        d_news.append(f'    var _d{ri} = external_call["PyDict_New", PyObjectPtr]()')
+        ec = "".join(f'        external_call["Py_DecRef", NoneType](_d{j})\n' for j in range(ri))
+        d_news.append(f'    if not _d{ri}:\n{ec}        external_call["Py_DecRef", NoneType](_ord_l)\n        external_call["Py_DecRef", NoneType](_idx_d)\n        external_call["PyErr_Clear", NoneType]()\n        raise Error("MemoryError")')
+        dec_all = "".join(f'            external_call["Py_DecRef", NoneType](_d{j})\n' for j in range(n_out))
+        d_sets.append(
+            f'        var _vo{ri} = external_call["PyFloat_FromDouble", PyObjectPtr]({arr_map[role]}[unsafe_offset=_g])\n'
+            f'        if not _vo{ri}:\n'
+            f'{dec_all}            external_call["Py_DecRef", NoneType](_ord_l)\n            external_call["Py_DecRef", NoneType](_idx_d)\n            external_call["PyErr_Clear", NoneType]()\n            raise Error("MemoryError")\n'
+            f'        var _rc{ri} = external_call["PyDict_SetItem", c_int](_d{ri}, _ko, _vo{ri})\n'
+            f'        external_call["Py_DecRef", NoneType](_vo{ri})\n'
+            f'        if _rc{ri} != 0:\n'
+            f'{dec_all}            external_call["Py_DecRef", NoneType](_ord_l)\n            external_call["Py_DecRef", NoneType](_idx_d)\n            external_call["PyErr_Clear", NoneType]()\n            raise Error("MemoryError")'
+        )
+        d_decs.append(f'        external_call["Py_DecRef", NoneType](_d{ri})')
+        t_sets.append(f'    _ = external_call["PyTuple_SetItem", c_int](_tup, {ri}, _d{ri})')
+
+    if is_single:
+        ret_blk = '    external_call["Py_DecRef", NoneType](_ord_l)\n    external_call["Py_DecRef", NoneType](_idx_d)\n    return _d0'
+    else:
+        ret_blk = (
+            f'    var _tup = external_call["PyTuple_New", PyObjectPtr]({n_out})\n'
+            f'    if not _tup:\n' + "\n".join(d_decs)
+            + '\n        external_call["Py_DecRef", NoneType](_ord_l)\n        external_call["Py_DecRef", NoneType](_idx_d)\n        external_call["PyErr_Clear", NoneType]()\n        raise Error("MemoryError")\n'
+            + "\n".join(t_sets)
+            + '\n    external_call["Py_DecRef", NoneType](_ord_l)\n    external_call["Py_DecRef", NoneType](_idx_d)\n    return _tup'
+        )
+
+    kern = f"""def _a70_sfga_{fn_name}(p_ks: PyObjectPtr, p_vs: PyObjectPtr{thr_sig}, _list_tp: Int, _str_tp: Int, _float_tp: Int) raises -> PyObjectPtr:
+    # hotloop:a70_str_float_gagg:{"_".join(roles)}
+    if _raw_ob_type_addr(p_ks) != _list_tp or _raw_ob_type_addr(p_vs) != _list_tp{thr_chk}:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list[str], list[float] required")
+    var _n = _raw_list_size(p_ks)
+    if _n != _raw_list_size(p_vs):
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: parallel list length mismatch")
+{thr_ub}{chr(10).join(ws_lines)}
+    var _idx_d = external_call["PyDict_New", PyObjectPtr]()
+    if not _idx_d:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _ord_l = external_call["PyList_New", PyObjectPtr](0)
+    if not _ord_l:
+        external_call["Py_DecRef", NoneType](_idx_d)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _ng: Int = 0
+    var _ik = _raw_list_items(p_ks)
+    var _iv = _raw_list_items(p_vs)
+    for _i in range(_n):
+        var _ek = _ik[unsafe_offset=_i]
+        var _ev = _iv[unsafe_offset=_i]
+        if _raw_ob_type_addr(_ek) != _str_tp or _raw_ob_type_addr(_ev) != _float_tp:
+            external_call["Py_DecRef", NoneType](_ord_l)
+            external_call["Py_DecRef", NoneType](_idx_d)
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact str, float elements required")
+        var _v = Pointer(to=_ev).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]
+{fg}        var _hit = external_call["PyDict_GetItemWithError", PyObjectPtr](_idx_d, _ek)
+        if not _hit:
+            if external_call["PyErr_Occurred", PyObjectPtr]():
+                external_call["Py_DecRef", NoneType](_ord_l)
+                external_call["Py_DecRef", NoneType](_idx_d)
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("HOTLOOP_PYTHON_SEMANTICS: dict lookup error")
+            var _go = external_call["PyLong_FromLong", PyObjectPtr](_ng)
+            if not _go:
+                external_call["Py_DecRef", NoneType](_ord_l)
+                external_call["Py_DecRef", NoneType](_idx_d)
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("MemoryError")
+            var _rc_i = external_call["PyDict_SetItem", c_int](_idx_d, _ek, _go)
+            external_call["Py_DecRef", NoneType](_go)
+            var _rc_a = external_call["PyList_Append", c_int](_ord_l, _ek)
+            if _rc_i != 0 or _rc_a != 0:
+                external_call["Py_DecRef", NoneType](_ord_l)
+                external_call["Py_DecRef", NoneType](_idx_d)
+                external_call["PyErr_Clear", NoneType]()
+                raise Error("MemoryError")
+{chr(10).join(init_ls)}
+            _ng += 1
+        else:
+            var _gid = _capi_unbox_int_val(_hit, Pointer(to=_hit).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+{chr(10).join(upd_ls)}
+{chr(10).join(d_news)}
+    var _oi = _raw_list_items(_ord_l)
+    for _g in range(_ng):
+        var _ko = _oi[unsafe_offset=_g]
+{chr(10).join(d_sets)}
+{ret_blk}
+"""
+    fc_a = "args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1]" + (", args_ptr[unsafe_offset=2]" if has_thr else "") + ", types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=3], types_ptr[unsafe_offset=1]"
+    pw_a = "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject" + (", arg2: PythonObject" if has_thr else "")
+    pw_c = f"_a70_sfga_{fn_name}(arg0._obj_ptr, arg1._obj_ptr" + (", arg2._obj_ptr" if has_thr else "") + ", _list_tp, _str_tp, _float_tp)"
+    reg, wrap = _emit_a66_fc_wrap(fn_name, f"_a70_sfga_{fn_name}({fc_a})", pw_a, _A67_PYW_LIST + _A67_PYW_STR + _A67_PYW_FLT, pw_c)
+    return reg, wrap, kern
+
+
+def _emit_a70_cond_dict_comp_ext_func(fn_name: str, spec: Dict[str, Any]) -> Tuple[str, str, str]:
+    """Alpha.70 Pass: Filtered/affine zip dict comprehension (int->float, str->int, str->float)."""
+    kt, vt = spec["k_type"], spec["v_type"]
+    has_thr = spec["has_thr"]
+    fop = spec["filt_op"]
+    f_rhs = "_thr" if spec["filt_uses_thr"] else (repr(spec["filt_const"]) if spec["filt_const"] is not None else "")
+    k_tp_v = "_int_tp" if kt == "int" else "_str_tp"
+    v_tp_v = "_int_tp" if vt == "int" else "_float_tp"
+    thr_sig = ", p_thr: PyObjectPtr" if has_thr else ""
+    thr_chk = f" or _raw_ob_type_addr(p_thr) != {v_tp_v}" if has_thr else ""
+    if has_thr and vt == "float":
+        thr_ub = '    var _thr: Float64 = Pointer(to=p_thr).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]\n'
+    elif has_thr:
+        thr_ub = '    var _thr: Int = _capi_unbox_int_val(p_thr, Pointer(to=p_thr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])\n'
+    else:
+        thr_ub = ""
+    fg = f"        if not (_v {fop} {f_rhs}): continue\n" if fop is not None else ""
+    if vt == "float":
+        va, vb = repr(float(spec["a"])), repr(float(spec["b"]))
+        v_load = "        var _v = Pointer(to=_ev).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]"
+        v_make = f'        var _vo = external_call["PyFloat_FromDouble", PyObjectPtr](_v * {va} + {vb})'
+        p_nm = f"_a70_fdcomp_{fn_name}"
+        marker = f"# hotloop:a70_float_cond_dcomp:zip_{kt}_{vt}"
+    else:
+        va, vb = int(spec["a"]), int(spec["b"])
+        v_load = "        var _v = _capi_unbox_int_val(_ev, Pointer(to=_ev).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])"
+        v_make = (
+            f"        var _v128 = Int128(_v) * Int128({va}) + Int128({vb})\n"
+            '        if _v128 > Int128(9223372036854775807) or _v128 < Int128(-9223372036854775807 - 1):\n'
+            '            external_call["Py_DecRef", NoneType](_d)\n'
+            '            raise Error("HOTLOOP_INTEGER_OVERFLOW: cond dict comp overflow")\n'
+            '        var _vo = external_call["PyLong_FromLong", PyObjectPtr](Int(_v128))'
+        )
+        p_nm = f"_a70_sdcomp_{fn_name}"
+        marker = f"# hotloop:a70_str_cond_dcomp:zip_{kt}_{vt}"
+
+    tp_sig = f"_list_tp: Int, {k_tp_v}: Int, {v_tp_v}: Int"
+    fc_k = "types_ptr[unsafe_offset=0]" if kt == "int" else "types_ptr[unsafe_offset=3]"
+    fc_v = "types_ptr[unsafe_offset=0]" if vt == "int" else "types_ptr[unsafe_offset=1]"
+    pyw_i = _A67_PYW_LIST + (_A67_PYW_INT if kt == "int" or vt == "int" else "") + (_A67_PYW_STR if kt == "str" else "") + (_A67_PYW_FLT if vt == "float" else "")
+    kern = f"""def {p_nm}(p_ks: PyObjectPtr, p_vs: PyObjectPtr{thr_sig}, {tp_sig}) raises -> PyObjectPtr:
+    {marker}
+    if _raw_ob_type_addr(p_ks) != _list_tp or _raw_ob_type_addr(p_vs) != _list_tp{thr_chk}:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list[{kt}], list[{vt}] required")
+    var _n = _raw_list_size(p_ks)
+    var _m = _raw_list_size(p_vs)
+    var _lim = _n if _n < _m else _m
+{thr_ub}    var _d = external_call["PyDict_New", PyObjectPtr]()
+    if not _d:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _ik = _raw_list_items(p_ks)
+    var _iv = _raw_list_items(p_vs)
+    for _i in range(_lim):
+        var _ek = _ik[unsafe_offset=_i]
+        var _ev = _iv[unsafe_offset=_i]
+        if _raw_ob_type_addr(_ek) != {k_tp_v} or _raw_ob_type_addr(_ev) != {v_tp_v}:
+            external_call["Py_DecRef", NoneType](_d)
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact {kt}/{vt} elements required")
+{v_load}
+{fg}{v_make}
+        if not _vo:
+            external_call["Py_DecRef", NoneType](_d)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+        var _rc = external_call["PyDict_SetItem", c_int](_d, _ek, _vo)
+        external_call["Py_DecRef", NoneType](_vo)
+        if _rc != 0:
+            external_call["Py_DecRef", NoneType](_d)
+            external_call["PyErr_Clear", NoneType]()
+            raise Error("MemoryError")
+    return _d
+"""
+    fc_a = "args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1]" + (", args_ptr[unsafe_offset=2]" if has_thr else "") + f", types_ptr[unsafe_offset=4], {fc_k}, {fc_v}"
+    pw_a = "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject" + (", arg2: PythonObject" if has_thr else "")
+    pw_c = f"{p_nm}(arg0._obj_ptr, arg1._obj_ptr" + (", arg2._obj_ptr" if has_thr else "") + f", _list_tp, {k_tp_v}, {v_tp_v})"
+    reg, wrap = _emit_a66_fc_wrap(fn_name, f"{p_nm}({fc_a})", pw_a, pyw_i, pw_c)
+    return reg, wrap, kern
+
+
+def _emit_a67_repeated_join_func(fn_name: str, spec: Dict[str, Any]) -> Tuple[str, str, str]:
+    """C44: Duplicate-aware conditional equality join aggregation via recoverable open-addr table."""
+    kind = spec["kind"]
+    swap = spec["swap"]
+    has_thr = spec["has_thr"]
+    fop = spec["filt_op"]
+    fconst = spec["filt_const"]
+    f_uses_thr = spec["filt_uses_thr"]
+
+    thr_sig = ", p_thr: PyObjectPtr" if has_thr else ""
+    thr_chk = ' or _raw_ob_type_addr(p_thr) != _int_tp' if has_thr else ""
+    thr_unb = (
+        '    var _thr: Int = _capi_unbox_int_val(p_thr, Pointer(to=p_thr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])\n'
+        if has_thr else ""
+    )
+    if fop is not None:
+        rhs = "_thr" if f_uses_thr else str(fconst)
+        fg = f"        if not (_wv {fop} {rhs}): continue\n"
+    else:
+        fg = ""
+
+    if kind == "join_pair":
+        a_e, b_e = ("_tot_cnt", "_tot_sum") if swap else ("_tot_sum", "_tot_cnt")
+        ret_code = f"""    var _tup = external_call["PyTuple_New", PyObjectPtr](2)
+    if not _tup:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _o0 = external_call["PyLong_FromLong", PyObjectPtr]({a_e})
+    if not _o0:
+        external_call["Py_DecRef", NoneType](_tup)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    var _o1 = external_call["PyLong_FromLong", PyObjectPtr]({b_e})
+    if not _o1:
+        external_call["Py_DecRef", NoneType](_o0)
+        external_call["Py_DecRef", NoneType](_tup)
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 0, _o0)
+    _ = external_call["PyTuple_SetItem", c_int](_tup, 1, _o1)
+    return _tup"""
+    else:
+        ret_code = """    var _lp = external_call["PyLong_FromLong", PyObjectPtr](_tot_sum)
+    if not _lp:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    return _lp"""
+
+    kern = f"""def _a67_c44_{fn_name}(p_a: PyObjectPtr, p_b: PyObjectPtr, p_w: PyObjectPtr{thr_sig}, _list_tp: Int, _int_tp: Int) raises -> PyObjectPtr:
+    # hotloop:c44_repeated_join_idx:{kind}
+    # hotloop:c41_adaptive_algo_select:join_hash_or_fallback
+    if _raw_ob_type_addr(p_a) != _list_tp or _raw_ob_type_addr(p_b) != _list_tp or _raw_ob_type_addr(p_w) != _list_tp{thr_chk}:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list[int] args required")
+    var _na = _raw_list_size(p_a)
+    var _nb = _raw_list_size(p_b)
+    if _raw_list_size(p_w) < _nb:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: weight list shorter than b")
+{thr_unb}    var _cap: Int = 16
+    while _cap < (_nb * 2 + 8):
+        _cap = _cap * 2
+    if _cap > 16777216:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: join index workspace exceeded")
+    var _ws_k = _HlIntWorkspace()
+    var _ht_k = _ws_k.ensure_cap(_cap)
+    var _ws_s = _HlIntWorkspace()
+    var _ht_s = _ws_s.ensure_cap(_cap)
+    var _ws_c = _HlIntWorkspace()
+    var _ht_c = _ws_c.ensure_cap(_cap)
+    var _mask: Int = _cap - 1
+    var _z_sum: Int128 = Int128(0)
+    var _z_cnt: Int = 0
+    var _ib = _raw_list_items(p_b)
+    var _iw = _raw_list_items(p_w)
+    for _j in range(_nb):
+        var _eb = _ib[unsafe_offset=_j]
+        var _ew = _iw[unsafe_offset=_j]
+        if _raw_ob_type_addr(_eb) != _int_tp or _raw_ob_type_addr(_ew) != _int_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact int elements required")
+        var _bv = _capi_unbox_int_val(_eb, Pointer(to=_eb).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+        var _wv = _capi_unbox_int_val(_ew, Pointer(to=_ew).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+{fg}        if _bv == 0:
+            _z_sum += Int128(_wv)
+            _z_cnt += 1
+        else:
+            var _slot = _hl_int_hash_slot(_bv, _mask)
+            while True:
+                var _ck = _ht_k[unsafe_offset=_slot]
+                if _ck == _bv or _ck == 0:
+                    _ht_k[unsafe_offset=_slot] = _bv
+                    var _ns = Int128(_ht_s[unsafe_offset=_slot]) + Int128(_wv)
+                    if _ns > Int128(9223372036854775807) or _ns < Int128(-9223372036854775807 - 1):
+                        raise Error("HOTLOOP_INTEGER_OVERFLOW: join bucket overflow")
+                    _ht_s[unsafe_offset=_slot] = Int(_ns)
+                    _ht_c[unsafe_offset=_slot] += 1
+                    break
+                _slot = (_slot + 1) & _mask
+    var _sum128: Int128 = Int128(0)
+    var _cnt128: Int128 = Int128(0)
+    var _ia = _raw_list_items(p_a)
+    for _i in range(_na):
+        var _ea = _ia[unsafe_offset=_i]
+        if _raw_ob_type_addr(_ea) != _int_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact int elements required")
+        var _av = _capi_unbox_int_val(_ea, Pointer(to=_ea).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])
+        if _av == 0:
+            _sum128 += _z_sum
+            _cnt128 += Int128(_z_cnt)
+        else:
+            var _slot = _hl_int_hash_slot(_av, _mask)
+            while True:
+                var _ck = _ht_k[unsafe_offset=_slot]
+                if _ck == _av:
+                    _sum128 += Int128(_ht_s[unsafe_offset=_slot])
+                    _cnt128 += Int128(_ht_c[unsafe_offset=_slot])
+                    break
+                if _ck == 0:
+                    break
+                _slot = (_slot + 1) & _mask
+    if _sum128 > Int128(9223372036854775807) or _sum128 < Int128(-9223372036854775807 - 1) or _cnt128 > Int128(9223372036854775807):
+        raise Error("HOTLOOP_INTEGER_OVERFLOW: join total overflow")
+    var _tot_sum: Int = Int(_sum128)
+    var _tot_cnt: Int = Int(_cnt128)
+{ret_code}
+"""
+    fc_a = "args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1], args_ptr[unsafe_offset=2]" + (", args_ptr[unsafe_offset=3]" if has_thr else "") + ", types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=0]"
+    pw_a = "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject, arg2: PythonObject" + (", arg3: PythonObject" if has_thr else "")
+    pw_c = f"_a67_c44_{fn_name}(arg0._obj_ptr, arg1._obj_ptr, arg2._obj_ptr" + (", arg3._obj_ptr" if has_thr else "") + ", _list_tp, _int_tp)"
+    reg, wrap = _emit_a66_fc_wrap(fn_name, f"_a67_c44_{fn_name}({fc_a})", pw_a, _A67_PYW_LIST + _A67_PYW_INT, pw_c)
+    return reg, wrap, kern
+
+
+def _emit_a67_streaming_multi_red_func(fn_name: str, spec: Dict[str, Any]) -> Tuple[str, str, str]:
+    """C45: Zero-temp-list streaming multi-stat filtered reduction."""
+    elem, op_s, tags = spec["elem"], spec["op"], spec["tags"]
+    is_int = elem == "int"
+    mj_t = "Int" if is_int else "Float64"
+    tp_slot = 0 if is_int else 1
+    if is_int:
+        unb_thr = '    var _thr = _capi_unbox_int_val(p_thr, Pointer(to=p_thr).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])'
+        unb_el = '        var _v = _capi_unbox_int_val(_el, Pointer(to=_el).unsafe_bitcast[UnsafePointer[Int, ImmutAnyOrigin]]()[][unsafe_offset=2])'
+        acc_init = "var _sum128: Int128 = Int128(0)"
+        acc_step = "        _sum128 += Int128(_v)"
+        acc_fin = '    if _sum128 > Int128(9223372036854775807) or _sum128 < Int128(-9223372036854775807 - 1):\n        raise Error("HOTLOOP_INTEGER_OVERFLOW: streaming sum overflow")\n    var _s_out: Int = Int(_sum128)'
+        box_val = lambda v: f'external_call["PyLong_FromLong", PyObjectPtr]({v})'
+        pw_i = _A67_PYW_LIST + _A67_PYW_INT
+        pw_etp = "_int_tp"
+    else:
+        unb_thr = '    var _thr: Float64 = Pointer(to=p_thr).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]'
+        unb_el = '        var _v: Float64 = Pointer(to=_el).unsafe_bitcast[UnsafePointer[Float64, ImmutAnyOrigin]]()[][unsafe_offset=2]'
+        acc_init = "var _sum: Float64 = 0.0"
+        acc_step = "        _sum += _v"
+        acc_fin = "    var _s_out: Float64 = _sum"
+        box_val = lambda v: f'external_call["PyFloat_FromDouble", PyObjectPtr]({v})'
+        pw_i = _A67_PYW_LIST + _A67_PYW_FLT
+        pw_etp = "_float_tp"
+
+    box_map = {
+        "len": 'external_call["PyLong_FromLong", PyObjectPtr](_cnt)',
+        "sum": box_val("_s_out"),
+        "min": box_val("_lo"),
+        "max": box_val("_hi"),
+    }
+    n_t = len(tags)
+    tup_build = [
+        '    var _tup = external_call["PyTuple_New", PyObjectPtr](' + str(n_t) + ')',
+        '    if not _tup:\n        external_call["PyErr_Clear", NoneType]()\n        raise Error("MemoryError")',
+    ]
+    for ti, tg in enumerate(tags):
+        clean = "".join(f'        external_call["Py_DecRef", NoneType](_o{j})\n' for j in range(ti))
+        tup_build.append(f'    var _o{ti} = {box_map[tg]}')
+        tup_build.append(f'    if not _o{ti}:\n{clean}        external_call["Py_DecRef", NoneType](_tup)\n        external_call["PyErr_Clear", NoneType]()\n        raise Error("MemoryError")')
+    for ti in range(n_t):
+        tup_build.append(f'    _ = external_call["PyTuple_SetItem", c_int](_tup, {ti}, _o{ti})')
+    tup_build.append("    return _tup")
+
+    kern = f"""def _a67_c45_{fn_name}(p_xs: PyObjectPtr, p_thr: PyObjectPtr, _list_tp: Int, _elem_tp: Int) raises -> PyObjectPtr:
+    # hotloop:c45_streaming_bounded_red:{elem}_{"_".join(tags)}
+    if _raw_ob_type_addr(p_xs) != _list_tp or _raw_ob_type_addr(p_thr) != _elem_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact list, scalar required")
+{unb_thr}
+    var _n = _raw_list_size(p_xs)
+    var _items = _raw_list_items(p_xs)
+    var _cnt: Int = 0
+    var _lo: {mj_t} = {"0" if is_int else "0.0"}
+    var _hi: {mj_t} = {"0" if is_int else "0.0"}
+    {acc_init}
+    for _i in range(_n):
+        var _el = _items[unsafe_offset=_i]
+        if _raw_ob_type_addr(_el) != _elem_tp:
+            raise Error("HOTLOOP_PYTHON_SEMANTICS: exact element type required")
+{unb_el}
+        if not (_v {op_s} _thr):
+            continue
+        if _cnt == 0:
+            _lo = _v
+            _hi = _v
+        else:
+            if _v < _lo: _lo = _v
+            if _v > _hi: _hi = _v
+{acc_step}
+        _cnt += 1
+    if _cnt == 0:
+        raise Error("HOTLOOP_VALUE_ERROR: min()/max() iterable argument is empty")
+{acc_fin}
+{chr(10).join(tup_build)}
+"""
+    reg, wrap = _emit_a66_fc_wrap(
+        fn_name,
+        f"_a67_c45_{fn_name}(args_ptr[unsafe_offset=0], args_ptr[unsafe_offset=1], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset={tp_slot}])",
+        "_hotloop_origin_context: PythonObject, arg0: PythonObject, arg1: PythonObject",
+        pw_i,
+        f"_a67_c45_{fn_name}(arg0._obj_ptr, arg1._obj_ptr, _list_tp, {pw_etp})",
+    )
+    return reg, wrap, kern
+
+
+def _emit_a67_str_scan_fusion_func(fn_name: str, spec: Dict[str, Any]) -> Tuple[str, str, str]:
+    """C46: Single-pass 2-4 predicate Unicode/ASCII string classification fusion."""
+    preds = spec["preds"]
+    has_method = spec["has_ascii_method"]
+
+    def _mojo_pred(pr: Tuple[str, Any]) -> str:
+        pk, pv = pr
+        if pk == "ord_cmp":
+            op_s, cp = pv
+            return f"(_c {op_s} {cp})"
+        if pv == "isdigit":
+            return "(_c >= 48 and _c <= 57)"
+        if pv == "isalpha":
+            return "((_c >= 65 and _c <= 90) or (_c >= 97 and _c <= 122))"
+        if pv == "isspace":
+            return "(_c == 32 or (_c >= 9 and _c <= 13) or (_c >= 28 and _c <= 31))"
+        if pv == "isupper":
+            return "(_c >= 65 and _c <= 90)"
+        return "(_c >= 97 and _c <= 122)"  # islower
+
+    checks = "\n                ".join(f"if {_mojo_pred(pr)}: _cnt += 1" for pr in preds)
+    if has_method:
+        # Exact ASCII raw-byte fast path; non-ASCII safely falls back to Python to preserve 100% Unicode methods!
+        non_ascii_branch = '            raise Error("HOTLOOP_PYTHON_SEMANTICS: non-ascii unicode char method fallback")'
+    else:
+        checks_u = "\n                ".join(f"if {_mojo_pred(pr)}: _cnt += 1" for pr in preds)
+        non_ascii_branch = f"""            for _i in range(_n):
+                var _c: Int = external_call["PyUnicode_ReadChar", Int](p_s, _i)
+                if _c < 0:
+                    external_call["PyErr_Clear", NoneType]()
+                    raise Error("HOTLOOP_PYTHON_SEMANTICS: unicode read fallback")
+                {checks_u}"""
+
+    kern = f"""def _a67_c46_{fn_name}(p_s: PyObjectPtr, _str_tp: Int) raises -> PyObjectPtr:
+    # hotloop:c46_str_scan_fusion:{len(preds)}_{"meth" if has_method else "ord"}
+    if _raw_ob_type_addr(p_s) != _str_tp:
+        raise Error("HOTLOOP_PYTHON_SEMANTICS: exact str required")
+    var _n = external_call["PyUnicode_GetLength", Int](p_s)
+    var _cnt: Int = 0
+    if _n > 0:
+        if _raw_unicode_is_compact_ascii(p_s):
+            var _bp = _raw_ascii_bytes(p_s)
+            for _i in range(_n):
+                var _c = Int(_bp[unsafe_offset=_i])
+                {checks}
+        else:
+{non_ascii_branch}
+    var _lp = external_call["PyLong_FromLong", PyObjectPtr](_cnt)
+    if not _lp:
+        external_call["PyErr_Clear", NoneType]()
+        raise Error("MemoryError")
+    return _lp
+"""
+    reg, wrap = _emit_a66_fc_wrap(
+        fn_name,
+        f"_a67_c46_{fn_name}(args_ptr[unsafe_offset=0], types_ptr[unsafe_offset=3])",
+        "_hotloop_origin_context: PythonObject, arg0: PythonObject",
+        _A67_PYW_STR,
+        f"_a67_c46_{fn_name}(arg0._obj_ptr, _str_tp)",
+    )
+    return reg, wrap, kern
+
+
 def transpile_python_to_mojo(source_code: str, mod_name: str) -> str:
     """Parses Python source, finds ALL @hotloop functions and helpers, and transpiles them into a unified Mojo module."""
     _kw_rev_out: Dict[str, str] = {}
@@ -25254,6 +32151,7 @@ def _transpile_python_to_mojo_impl(source_code: str, mod_name: str, _kw_rev_out:
 
     # Withhold an entry if copying its list arguments can change Python behavior.
     # Propagate the restriction to native callers before generating any wrappers.
+    _escaped_restricted: Set[str] = set()
     restricted = set()
     calls = {}
     for node in (*helper_nodes, *target_nodes):
@@ -25339,7 +32237,9 @@ def _transpile_python_to_mojo_impl(source_code: str, mod_name: str, _kw_rev_out:
 
         if _has_escaped_for_target(node.body, {a.arg for a in node.args.args}, set()):
             restricted.add(node.name)
+            _escaped_restricted.add(node.name)
 
+    _direct_restricted = set(restricted)
     while callers := {name for name, targets in calls.items() if targets & restricted} - restricted:
         restricted.update(callers)
 
@@ -25350,6 +32250,93 @@ def _transpile_python_to_mojo_impl(source_code: str, mod_name: str, _kw_rev_out:
                 layout.maps[_h_mangled] = layout.maps[_h_orig]
     except (ValueError,TypeError) as exc:
         raise ASTTranspileError(f"Unproven Python code mapping: {exc}") from exc
+    # Alpha.63 Phase D: Inline pure single-listcomp producer helpers directly into consumer reductions
+    _d63_helper_map = {hn.name: hn for hn in helper_nodes}
+    _d63_inlined_notes: List[str] = []
+    # Alpha.67 Pass C48: repeated pure helper constant-arg specialization with live rebinding guards
+    _a67_helper_map = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef) and not any((isinstance(d, ast.Name) and d.id == "hotloop") or (isinstance(d, ast.Call) and isinstance(d.func, ast.Name) and d.func.id == "hotloop") for d in n.decorator_list)}
+    for _tn_c48 in target_nodes:
+        _c48_guards = _opt_analysis.try_specialize_repeated_pure_helper(_tn_c48, _a67_helper_map)
+        if _c48_guards:
+            _d63_inlined_notes.append(f"# hotloop:c48_pure_helper_spec:{_tn_c48.name}:{','.join(_c48_guards)}")
+            _d63_inlined_notes.append(f"# hotloop:d64_helper_guard:{_tn_c48.name}:{','.join(_c48_guards)}")
+    for _tn_d in target_nodes:
+        _h_used_d: Set[str] = set()
+        _cnt_d = _opt_analysis.try_inline_prod_cons_calls(_tn_d, _d63_helper_map, _h_used_d)
+        # Alpha.66 Phase H: second bounded pass for 2-stage helper chains (`sum(h2(h1(xs)))`)
+        _h_used_d2: Set[str] = set()
+        _cnt_d2 = _opt_analysis.try_inline_prod_cons_calls(_tn_d, _d63_helper_map, _h_used_d2)
+        if _cnt_d2 > 0:
+            _cnt_d += _cnt_d2
+            _h_used_d |= _h_used_d2
+            _d63_inlined_notes.append(f"# hotloop:h66_multi_helper_pipe:{_tn_d.name}:{_cnt_d}")
+        _cnt_c38 = _opt_analysis.try_fuse_multistage_listcomp(_tn_d)
+        if _cnt_c38 > 0:
+            _d63_inlined_notes.append(f"# hotloop:c38_multistage_pipeline_fused:{_tn_d.name}:{_cnt_c38}")
+        _cnt_c35 = _opt_analysis.try_fuse_local_listcomp(_tn_d)
+        if _cnt_c35 > 0:
+            _d63_inlined_notes.append(f"# hotloop:c35_local_comp_fused:{_tn_d.name}:{_cnt_c35}")
+        _cnt_c42 = _opt_analysis.try_cse_repeated_reductions(_tn_d)
+        if _cnt_c42 > 0:
+            _d63_inlined_notes.append(f"# hotloop:c42_pure_cse_reuse:{_tn_d.name}:{_cnt_c42}")
+        _c37_nm = _opt_analysis.detect_reusable_int_membership_index(_tn_d)
+        if _c37_nm is not None:
+            _d63_inlined_notes.append(f"# hotloop:c37_reusable_grouped_index:{_tn_d.name}:{_c37_nm}")
+        if _cnt_d > 0:
+            _d63_inlined_notes.append(f"# hotloop:d63_prod_cons_inlined:{_tn_d.name}:{_cnt_d}")
+            if _h_used_d:
+                _imp65 = sorted(x.split(":", 1)[1] for x in _h_used_d if x.startswith("__g65_imp__:"))
+                _clean_h_d = sorted({x.split(":", 1)[1] if x.startswith("__g65_imp__:") else x for x in _h_used_d})
+                if _imp65:
+                    _d63_inlined_notes.append(f"# hotloop:g65_imp_helper_inlined:{_tn_d.name}:{','.join(_imp65)}")
+                if len(_clean_h_d) >= 2:
+                    _d63_inlined_notes.append(f"# hotloop:h66_multi_helper_pipe:{_tn_d.name}:{','.join(_clean_h_d)}")
+                _d63_inlined_notes.append(f"# hotloop:d64_helper_guard:{_tn_d.name}:{','.join(_clean_h_d)}")
+            # Recompute calls for this inlined target so dead producer reference does not restrict it
+            _new_calls_d = {
+                nd.func.id for nd in _opt_analysis.fast_walk(_tn_d)
+                if isinstance(nd, ast.Call) and isinstance(nd.func, ast.Name) and nd.func.id in _d63_helper_map
+            }
+            calls[_tn_d.name] = _new_calls_d
+    if _d63_inlined_notes:
+        _inlined_names = {n.split(':', 3)[2] for n in _d63_inlined_notes if n.startswith('# hotloop:d63_prod_cons_inlined:')}
+        for _tn_chk in target_nodes:
+            if _tn_chk.name not in _inlined_names:
+                continue
+            _still_bad = False
+            for _arg_c in _tn_chk.args.args:
+                if _arg_c.annotation and parse_ro_dict_set_param(_arg_c.annotation) is None and parse_type_annotation(_arg_c.annotation)[2] is not None:
+                    if not _borrowed_list_is_read_only(_tn_chk, _arg_c.arg):
+                        _still_bad = True
+            if _tn_chk.name in _escaped_restricted:
+                _still_bad = True
+            if not _still_bad:
+                _direct_restricted.discard(_tn_chk.name)
+        restricted = set(_direct_restricted)
+        while callers := {name for name, targets in calls.items() if targets & restricted} - restricted:
+            restricted.update(callers)
+    if _d63_inlined_notes:
+        _g64_inlined_h = set()
+        for _nt in _d63_inlined_notes:
+            if _nt.startswith("# hotloop:d64_helper_guard:"):
+                _g64_inlined_h.update(x for x in _nt.split(":", 3)[3].split(",") if x)
+        if _g64_inlined_h:
+            _live_called = set()
+            for _tn_l in target_nodes:
+                for _nd_l in _opt_analysis.fast_walk(_tn_l):
+                    if isinstance(_nd_l, ast.Call) and isinstance(_nd_l.func, ast.Name):
+                        _live_called.add(_nd_l.func.id)
+            _grow = True
+            _hmap_l = {h.name: h for h in helper_nodes}
+            while _grow:
+                _grow = False
+                for _hn_l in list(_live_called):
+                    if _hn_l in _hmap_l:
+                        for _nd_l in _opt_analysis.fast_walk(_hmap_l[_hn_l]):
+                            if isinstance(_nd_l, ast.Call) and isinstance(_nd_l.func, ast.Name) and _nd_l.func.id not in _live_called:
+                                _live_called.add(_nd_l.func.id)
+                                _grow = True
+            helper_nodes = [h for h in helper_nodes if not (h.name in _g64_inlined_h and h.name not in _live_called)]
     return_origins = _return_origin.analyze([*helper_nodes, *target_nodes],layout)
     # An unproven helper must not be reached through an otherwise fresh return.
     # Its native value may also differ (for example Python's operand-selecting or).
@@ -25369,13 +32356,18 @@ def _transpile_python_to_mojo_impl(source_code: str, mod_name: str, _kw_rev_out:
         for name in callers:
             return_origins[name].reason = "callee return semantics are unproven"
         unproven.update(callers)
+    _a63_non_dret = [*helper_nodes, *(fn for fn in target_nodes if getattr(return_origins.get(fn.name), "dict_ret_spec", None) is None)]
     func_pystr_params, func_pystr_list_params = _opt_analysis.collect_pystr_params_and_lists(
-        [*helper_nodes, *target_nodes],
+        _a63_non_dret,
         _parse_param_type_annotation,
         return_origins,
         _borrowed_list_is_read_only,
     )
-    all_nodes_list = [*helper_nodes, *target_nodes]
+    _a63_dict_ret_fns = {
+        fn.name for fn in target_nodes
+        if getattr(return_origins.get(fn.name), "dict_ret_spec", None) is not None
+    }
+    all_nodes_list = [*helper_nodes, *(fn for fn in target_nodes if fn.name not in _a63_dict_ret_fns)]
     func_map = {fn.name: fn for fn in all_nodes_list}
     bytespan_helpers = _opt_analysis.collect_bytespan_bool_helpers(all_nodes_list, _parse_param_type_annotation)
     byte_stream_plans: Dict[str, Dict[str, Any]] = {}
@@ -25709,7 +32701,86 @@ def _transpile_python_to_mojo_impl(source_code: str, mod_name: str, _kw_rev_out:
     # Next, transpile @hotloop target functions with C-ABI wrappers and module export
     exported_target_names: Set[str] = set()
     for node in target_nodes:
+        _ro_a63 = return_origins.get(node.name)
+        _dedup_a63 = getattr(_ro_a63, "dedup_list_spec", None) if _ro_a63 is not None else None
+        _dret_a63 = getattr(_ro_a63, "dict_ret_spec", None) if _ro_a63 is not None else None
+        if (_dedup_a63 is not None or _dret_a63 is not None) and node.name not in restricted:
+            reg, wrap, nat = _emit_a63_special_func(node.name, _dedup_a63, _dret_a63)
+            exported_target_names.add(node.name)
+            transpiler.fc_funcs[node.name] = f"_fc_{node.name}"
+            export_regs.append(reg)
+            wrappers.append(wrap)
+            native_funcs.append(nat)
+            continue
+        _pair_a65 = getattr(_ro_a63, "pair_tuple_spec", None) if _ro_a63 is not None else None
+        _a66_emitted = None
+        if node.name not in restricted:
+            if _pair_a65 is not None:
+                _a66_emitted = _emit_a65_pair_tuple_func(node.name, _pair_a65)
+            elif (_c39_a66 := _opt_analysis.detect_a66_multi_rolling_stats(node)) is not None:
+                _a66_emitted = _emit_a66_multi_rolling_func(node.name, _c39_a66)
+            elif (_c40_a66 := _opt_analysis.detect_a66_str_multi_count(node)) is not None:
+                _a66_emitted = _emit_a66_str_multi_count_func(node.name, _c40_a66)
+            elif (_dc_a66 := _opt_analysis.detect_a66_dict_comp_ret(node)) is not None:
+                _a66_emitted = _emit_a66_dict_comp_func(node.name, _dc_a66)
+            elif (_t3_a66 := _opt_analysis.detect_a66_tuple3_ret(node)) is not None:
+                _a66_emitted = _emit_a66_tuple3_func(node.name, _t3_a66)
+            elif (_c43_a67 := _opt_analysis.detect_a67_grouped_agg_fusion(node)) is not None:
+                _a66_emitted = _emit_a67_grouped_agg_func(node.name, _c43_a67)
+            elif (_c44_a67 := _opt_analysis.detect_a67_repeated_join_idx(node)) is not None:
+                _a66_emitted = _emit_a67_repeated_join_func(node.name, _c44_a67)
+            elif (_c45_a67 := _opt_analysis.detect_a67_streaming_multi_red(node)) is not None:
+                _a66_emitted = _emit_a67_streaming_multi_red_func(node.name, _c45_a67)
+            elif (_c46_a67 := _opt_analysis.detect_a67_str_scan_fusion(node)) is not None:
+                _a66_emitted = _emit_a67_str_scan_fusion_func(node.name, _c46_a67)
+            elif (_tcoll_a68 := _opt_analysis.detect_a68_tuple_list_ret(node)) is not None:
+                _a66_emitted = _emit_a68_tuple_list_ret_func(node.name, _tcoll_a68)
+            elif (_cdict_a68 := _opt_analysis.detect_a68_cond_dict_comp(node)) is not None:
+                _a66_emitted = _emit_a68_cond_dict_comp_func(node.name, _cdict_a68)
+            elif (_fga_a69 := _opt_analysis.detect_a69_float_grouped_agg(node)) is not None:
+                _a66_emitted = _emit_a69_float_grouped_agg_func(node.name, _fga_a69)
+            elif (_wg_a69 := _opt_analysis.detect_a69_weighted_grouped_int_agg(node)) is not None:
+                _a66_emitted = _emit_a69_weighted_grouped_int_agg_func(node.name, _wg_a69)
+            elif (_tflt_a69 := _opt_analysis.detect_a69_tuple_float_ret(node)) is not None:
+                _a66_emitted = _emit_a69_tuple_float_ret_func(node.name, _tflt_a69)
+            elif (_sfga_a70 := _opt_analysis.detect_a70_str_float_grouped_agg(node)) is not None:
+                _a66_emitted = _emit_a70_str_float_grouped_agg_func(node.name, _sfga_a70)
+            elif (_cdext_a70 := _opt_analysis.detect_a70_cond_dict_comp_ext(node)) is not None:
+                _a66_emitted = _emit_a70_cond_dict_comp_ext_func(node.name, _cdext_a70)
+        if _a66_emitted is not None:
+            reg, wrap, nat = _a66_emitted
+            exported_target_names.add(node.name)
+            transpiler.fc_funcs[node.name] = f"_fc_{node.name}"
+            export_regs.append(reg)
+            wrappers.append(wrap)
+            native_funcs.append(nat)
+            continue
+        _topk_a65 = getattr(_ro_a63, "topk_spec", None) if _ro_a63 is not None else None
+        if _topk_a65 is not None and node.name not in restricted:
+            reg, wrap, nat = _emit_a65_topk_func(node.name, _topk_a65)
+            exported_target_names.add(node.name)
+            transpiler.fc_funcs[node.name] = f"_fc_{node.name}"
+            export_regs.append(reg)
+            wrappers.append(wrap)
+            native_funcs.append(nat)
+            continue
+        _mred_a64 = getattr(_ro_a63, "multi_red_spec", None) if _ro_a63 is not None else None
         reg, wrap, nat = transpiler.transpile_function_components(node)
+        if _mred_a64 is not None and node.name not in restricted and node.name in transpiler.fc_funcs:
+            _, _, _c30_kern = _emit_a64_multi_red_func(node.name, _mred_a64)
+            _fc_hdr = f"def _fc_{node.name}(\n"
+            _try_needle = "    try:\n"
+            _hp = wrap.find(_fc_hdr)
+            if _hp != -1:
+                _tp = wrap.find(_try_needle, _hp)
+                if _tp != -1:
+                    _inj = (
+                        f"        if _raw_ob_type_addr(args_ptr[unsafe_offset=0]) == types_ptr[unsafe_offset=4]:\n"
+                        f"            return _a64_kern_{node.name}(args_ptr[unsafe_offset=0], types_ptr[unsafe_offset=4], types_ptr[unsafe_offset=0])\n"
+                    )
+                    _ins_at = _tp + len(_try_needle)
+                    wrap = wrap[:_ins_at] + _inj + wrap[_ins_at:]
+                    nat = nat + "\n\n" + _c30_kern
         if node.name in restricted:
             continue
         exported_target_names.add(node.name)
@@ -25749,7 +32820,8 @@ def _transpile_python_to_mojo_impl(source_code: str, mod_name: str, _kw_rev_out:
     _roots_text = f"{ro_u8_block}\n{export_block}\n{wrappers_block}"
     native_block = _tree_shake_native_block(native_block, _roots_text)
 
-    body_text = f"""{ro_u8_block}# Python-only entries: {", ".join(sorted(restricted))}
+    _d63_hdr = ("\n".join(_d63_inlined_notes) + "\n") if _d63_inlined_notes else ""
+    body_text = f"""{ro_u8_block}{_d63_hdr}# Python-only entries: {", ".join(sorted(restricted))}
 @export
 def PyInit_{mod_name}() abi("C") -> PythonObject:
     try:

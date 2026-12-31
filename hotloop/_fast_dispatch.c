@@ -11,6 +11,7 @@
 #include <time.h>
 #if !defined(_WIN32)
 #include <dlfcn.h>
+#include <pthread.h>
 #endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <cpuid.h>
@@ -57,8 +58,10 @@ typedef PyObject *(*hotloop_fast_fn_t)(
 #define HL_GATE_HAS_COLL   0x02
 #define HL_GATE_UNPREPARED 0x04
 #define HL_GATE_NO_BIND    0x08
-#define HL_GATE_STALE_TSC  0x10
-#define HL_GATE_STALE_SLOW 0x20
+#define HL_GATE_STALE_TSC    0x10
+#define HL_GATE_STALE_SLOW   0x20
+#define HL_GATE_EMPTY_STR    0x40
+#define HL_GATE_GUARD_BDICTS 0x80
 
 typedef struct {
     PyObject_HEAD
@@ -210,6 +213,7 @@ hl_clear_guard_bdicts(HotloopDispatcherObject *d)
         d->guard_funcs = NULL;
     }
     d->n_guard_bdicts = 0;
+    d->gate_flags &= (uint8_t)~HL_GATE_GUARD_BDICTS;
 }
 
 static inline int
@@ -232,6 +236,7 @@ hl_sync_guard_bdicts(HotloopDispatcherObject *d)
                 return 0;
             }
             d->n_guard_bdicts = ng;
+            d->gate_flags |= HL_GATE_GUARD_BDICTS;
         }
     }
     for (Py_ssize_t i = 0; i < ng; i++) {
@@ -660,42 +665,115 @@ __attribute__((target("avx2")))
 static int64_t
 hl_utf8_scan_avx2(const uint8_t *p, int64_t len, uint32_t *out_max_cp)
 {
-    Py_ssize_t cp_len = 0;
-    uint32_t max_cp = 0;
+    /* Branchless 32-byte RFC 3629 UTF-8 validator + continuation popcount + width class.
+     * Returns -1 on any invalid sequence so caller falls back to PyUnicode_FromStringAndSize. */
+    const __m256i bias = _mm256_set1_epi8((char)0x80);
+    const __m256i c_cont = _mm256_set1_epi8((char)-64);
+    const __m256i c_c0 = _mm256_set1_epi8((char)0xC0);
+    const __m256i c_c1 = _mm256_set1_epi8((char)0xC1);
+    const __m256i c_e0 = _mm256_set1_epi8((char)0xE0);
+    const __m256i c_ed = _mm256_set1_epi8((char)0xED);
+    const __m256i c_f0 = _mm256_set1_epi8((char)0xF0);
+    const __m256i c_f4 = _mm256_set1_epi8((char)0xF4);
+    const __m256i lim_bf = _mm256_set1_epi8((char)(0xBF ^ 0x80));
+    const __m256i lim_df = _mm256_set1_epi8((char)(0xDF ^ 0x80));
+    const __m256i lim_ef = _mm256_set1_epi8((char)(0xEF ^ 0x80));
+    const __m256i lim_f4 = _mm256_set1_epi8((char)(0xF4 ^ 0x80));
+    const __m256i lim_c3 = _mm256_set1_epi8((char)(0xC3 ^ 0x80));
+    const __m256i lim_a0 = _mm256_set1_epi8((char)(0xA0 ^ 0x80));
+    const __m256i lim_9f = _mm256_set1_epi8((char)(0x9F ^ 0x80));
+    const __m256i lim_90 = _mm256_set1_epi8((char)(0x90 ^ 0x80));
+    const __m256i lim_8f = _mm256_set1_epi8((char)(0x8F ^ 0x80));
+
+    __m256i prev = _mm256_setzero_si256();
+    __m256i err = _mm256_setzero_si256();
+    uint32_t any_non = 0;
+    uint32_t any_u2 = 0;
+    uint32_t any_u4 = 0;
+    int prev_hi_tail = 0;
+    int64_t cont = 0;
     int64_t i = 0;
-    while (i < len) {
-        if (i + 32 <= len) {
-            __m256i v = _mm256_loadu_si256((const __m256i *)(p + i));
-            uint32_t mask = (uint32_t)_mm256_movemask_epi8(v);
-            if (mask == 0) {
-                if (max_cp < 127u) {
-                    max_cp = 127u;
-                }
-                cp_len += 32;
-                i += 32;
-                continue;
-            }
-            int tz = __builtin_ctz(mask);
-            if (tz > 0) {
-                if (max_cp < 127u) {
-                    max_cp = 127u;
-                }
-                cp_len += tz;
-                i += tz;
-            }
+
+    while (i + 32 <= len) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(p + i));
+        uint32_t m_hi = (uint32_t)_mm256_movemask_epi8(v);
+        if (m_hi == 0 && !prev_hi_tail) {
+            prev = v;
+            i += 32;
+            continue;
         }
-        uint8_t b0 = p[i];
+        any_non |= m_hi;
+        __m256i vb = _mm256_xor_si256(v, bias);
+        __m256i is_cont = _mm256_cmpgt_epi8(c_cont, v);
+        cont += (int64_t)__builtin_popcount((uint32_t)_mm256_movemask_epi8(is_cont));
+        any_u2 |= (uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(vb, lim_c3));
+        any_u4 |= (uint32_t)_mm256_movemask_epi8(_mm256_cmpgt_epi8(vb, lim_ef));
+
+        __m256i prev_hi16 = _mm256_permute2x128_si256(prev, v, 0x21);
+        __m256i prev1 = _mm256_alignr_epi8(v, prev_hi16, 15);
+        __m256i prev2 = _mm256_alignr_epi8(v, prev_hi16, 14);
+        __m256i prev3 = _mm256_alignr_epi8(v, prev_hi16, 13);
+
+        __m256i p1b = _mm256_xor_si256(prev1, bias);
+        __m256i p2b = _mm256_xor_si256(prev2, bias);
+        __m256i p3b = _mm256_xor_si256(prev3, bias);
+
+        __m256i mb_req = _mm256_or_si256(
+            _mm256_cmpgt_epi8(p1b, lim_bf),
+            _mm256_or_si256(
+                _mm256_cmpgt_epi8(p2b, lim_df),
+                _mm256_cmpgt_epi8(p3b, lim_ef)));
+
+        __m256i bad_cont = _mm256_xor_si256(mb_req, is_cont);
+        __m256i bad_byte = _mm256_or_si256(
+            _mm256_cmpeq_epi8(v, c_c0),
+            _mm256_or_si256(
+                _mm256_cmpeq_epi8(v, c_c1),
+                _mm256_cmpgt_epi8(vb, lim_f4)));
+        __m256i bad_3 = _mm256_or_si256(
+            _mm256_and_si256(_mm256_cmpeq_epi8(prev1, c_e0), _mm256_cmpgt_epi8(lim_a0, vb)),
+            _mm256_and_si256(_mm256_cmpeq_epi8(prev1, c_ed), _mm256_cmpgt_epi8(vb, lim_9f)));
+        __m256i bad_4 = _mm256_or_si256(
+            _mm256_and_si256(_mm256_cmpeq_epi8(prev1, c_f0), _mm256_cmpgt_epi8(lim_90, vb)),
+            _mm256_and_si256(_mm256_cmpeq_epi8(prev1, c_f4), _mm256_cmpgt_epi8(vb, lim_8f)));
+
+        err = _mm256_or_si256(err, _mm256_or_si256(_mm256_or_si256(bad_cont, bad_byte), _mm256_or_si256(bad_3, bad_4)));
+        prev = v;
+        prev_hi_tail = ((m_hi & 0xE0000000u) != 0);
+        i += 32;
+    }
+
+    if (HL_UNLIKELY(!_mm256_testz_si256(err, err))) {
+        return -1;
+    }
+
+    /* Validate any sequence spanning i (at most 3 bytes back) and the <32-byte tail. */
+    int64_t tail_start = i;
+    if (prev_hi_tail) {
+        if (i >= 1 && p[i - 1] >= 0xC0u) {
+            tail_start = i - 1;
+        } else if (i >= 2 && p[i - 2] >= 0xE0u) {
+            tail_start = i - 2;
+        } else if (i >= 3 && p[i - 3] >= 0xF0u) {
+            tail_start = i - 3;
+        }
+    }
+    for (int64_t j = i; j < len; j++) {
+        uint8_t bj = p[j];
+        if ((bj & 0xC0u) == 0x80u) {
+            cont++;
+        }
+    }
+    int64_t ti = tail_start;
+    while (ti < len) {
+        uint8_t b0 = p[ti];
         if (HL_LIKELY(b0 < 0x80u)) {
-            if (b0 > max_cp) {
-                max_cp = b0;
-            }
-            cp_len++;
-            i++;
+            ti++;
         } else if ((b0 & 0xE0u) == 0xC0u) {
-            if (HL_UNLIKELY(i + 2 > len)) {
+            if (HL_UNLIKELY(ti + 2 > len)) {
                 return -1;
             }
-            uint8_t b1 = p[i + 1];
+            uint8_t b1 = p[ti + 1];
             if (HL_UNLIKELY((b1 & 0xC0u) != 0x80u)) {
                 return -1;
             }
@@ -703,17 +781,17 @@ hl_utf8_scan_avx2(const uint8_t *p, int64_t len, uint32_t *out_max_cp)
             if (HL_UNLIKELY(cp < 0x80u)) {
                 return -1;
             }
-            if (cp > max_cp) {
-                max_cp = cp;
+            any_non = 1;
+            if (cp >= 0x100u) {
+                any_u2 = 1;
             }
-            cp_len++;
-            i += 2;
+            ti += 2;
         } else if ((b0 & 0xF0u) == 0xE0u) {
-            if (HL_UNLIKELY(i + 3 > len)) {
+            if (HL_UNLIKELY(ti + 3 > len)) {
                 return -1;
             }
-            uint8_t b1 = p[i + 1];
-            uint8_t b2 = p[i + 2];
+            uint8_t b1 = p[ti + 1];
+            uint8_t b2 = p[ti + 2];
             if (HL_UNLIKELY(((b1 & 0xC0u) != 0x80u) || ((b2 & 0xC0u) != 0x80u))) {
                 return -1;
             }
@@ -721,18 +799,16 @@ hl_utf8_scan_avx2(const uint8_t *p, int64_t len, uint32_t *out_max_cp)
             if (HL_UNLIKELY(cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu))) {
                 return -1;
             }
-            if (cp > max_cp) {
-                max_cp = cp;
-            }
-            cp_len++;
-            i += 3;
+            any_non = 1;
+            any_u2 = 1;
+            ti += 3;
         } else if ((b0 & 0xF8u) == 0xF0u) {
-            if (HL_UNLIKELY(i + 4 > len)) {
+            if (HL_UNLIKELY(ti + 4 > len)) {
                 return -1;
             }
-            uint8_t b1 = p[i + 1];
-            uint8_t b2 = p[i + 2];
-            uint8_t b3 = p[i + 3];
+            uint8_t b1 = p[ti + 1];
+            uint8_t b2 = p[ti + 2];
+            uint8_t b3 = p[ti + 3];
             if (HL_UNLIKELY(((b1 & 0xC0u) != 0x80u) || ((b2 & 0xC0u) != 0x80u) || ((b3 & 0xC0u) != 0x80u))) {
                 return -1;
             }
@@ -741,17 +817,16 @@ hl_utf8_scan_avx2(const uint8_t *p, int64_t len, uint32_t *out_max_cp)
             if (HL_UNLIKELY(cp < 0x10000u || cp > 0x10FFFFu)) {
                 return -1;
             }
-            if (cp > max_cp) {
-                max_cp = cp;
-            }
-            cp_len++;
-            i += 4;
+            any_non = 1;
+            any_u4 = 1;
+            ti += 4;
         } else {
             return -1;
         }
     }
-    *out_max_cp = max_cp;
-    return (int64_t)cp_len;
+
+    *out_max_cp = any_u4 ? 0x10FFFFu : (any_u2 ? 0xFFFFu : (any_non ? 0xFFu : 0x7Fu));
+    return len - cont;
 }
 
 __attribute__((target("avx2")))
@@ -761,27 +836,29 @@ hl_utf8_fill_u1_avx2(const uint8_t *p, int64_t len, Py_UCS1 *out)
     int64_t i = 0;
     Py_ssize_t k = 0;
     while (i < len) {
-        if (i + 32 <= len) {
-            __m256i v = _mm256_loadu_si256((const __m256i *)(p + i));
-            uint32_t mask = (uint32_t)_mm256_movemask_epi8(v);
-            if (mask == 0) {
-                _mm256_storeu_si256((__m256i *)(out + k), v);
-                i += 32;
-                k += 32;
+        if (p[i] < 0x80u) {
+            if (i + 32 <= len) {
+                __m256i v = _mm256_loadu_si256((const __m256i *)(p + i));
+                uint32_t mask = (uint32_t)_mm256_movemask_epi8(v);
+                if (mask == 0) {
+                    _mm256_storeu_si256((__m256i *)(out + k), v);
+                    i += 32;
+                    k += 32;
+                    continue;
+                }
+                int tz = __builtin_ctz(mask);
+                if (tz > 0) {
+                    memcpy(out + k, p + i, (size_t)tz);
+                    i += tz;
+                    k += tz;
+                }
+            } else {
+                out[k++] = p[i++];
                 continue;
             }
-            int tz = __builtin_ctz(mask);
-            if (tz > 0) {
-                memcpy(out + k, p + i, (size_t)tz);
-                i += tz;
-                k += tz;
-            }
         }
-        uint8_t b0 = p[i];
-        if (HL_LIKELY(b0 < 0x80u)) {
-            out[k++] = b0;
-            i++;
-        } else {
+        while (i < len && p[i] >= 0x80u) {
+            uint8_t b0 = p[i];
             out[k++] = (Py_UCS1)(((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[i + 1] & 0x3Fu));
             i += 2;
         }
@@ -795,36 +872,43 @@ hl_utf8_fill_u2_avx2(const uint8_t *p, int64_t len, Py_UCS2 *out)
     int64_t i = 0;
     Py_ssize_t k = 0;
     while (i < len) {
-        if (i + 16 <= len) {
-            __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
-            uint32_t mask = (uint32_t)_mm_movemask_epi8(v);
-            if (mask == 0) {
-                _mm256_storeu_si256((__m256i *)(out + k), _mm256_cvtepu8_epi16(v));
-                i += 16;
-                k += 16;
+        if (p[i] < 0x80u) {
+            if (i + 16 <= len) {
+                __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
+                uint32_t mask = (uint32_t)_mm_movemask_epi8(v);
+                if (mask == 0) {
+                    _mm256_storeu_si256((__m256i *)(out + k), _mm256_cvtepu8_epi16(v));
+                    i += 16;
+                    k += 16;
+                    continue;
+                }
+                int tz = __builtin_ctz(mask);
+                if (tz >= 8) {
+                    _mm_storeu_si128((__m128i *)(out + k), _mm_cvtepu8_epi16(v));
+                    i += 8;
+                    k += 8;
+                    tz -= 8;
+                }
+                for (int t = 0; t < tz; t++) {
+                    out[k++] = p[i++];
+                }
+            } else {
+                out[k++] = p[i++];
                 continue;
             }
-            int tz = __builtin_ctz(mask);
-            if (tz >= 8) {
-                _mm_storeu_si128((__m128i *)(out + k), _mm_cvtepu8_epi16(v));
-                i += 8;
-                k += 8;
-                tz -= 8;
-            }
-            for (int t = 0; t < tz; t++) {
-                out[k++] = p[i++];
-            }
         }
-        uint8_t b0 = p[i];
-        if (HL_LIKELY(b0 < 0x80u)) {
-            out[k++] = b0;
-            i++;
-        } else if ((b0 & 0xE0u) == 0xC0u) {
-            out[k++] = (Py_UCS2)(((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[i + 1] & 0x3Fu));
-            i += 2;
-        } else {
-            out[k++] = (Py_UCS2)(((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(p[i + 1] & 0x3Fu) << 6) | (uint32_t)(p[i + 2] & 0x3Fu));
-            i += 3;
+        while (i < len) {
+            uint8_t b0 = p[i];
+            if (b0 < 0x80u) {
+                break;
+            }
+            if ((b0 & 0xF0u) == 0xE0u) {
+                out[k++] = (Py_UCS2)(((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(p[i + 1] & 0x3Fu) << 6) | (uint32_t)(p[i + 2] & 0x3Fu));
+                i += 3;
+            } else {
+                out[k++] = (Py_UCS2)(((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[i + 1] & 0x3Fu));
+                i += 2;
+            }
         }
     }
 }
@@ -836,41 +920,48 @@ hl_utf8_fill_u4_avx2(const uint8_t *p, int64_t len, Py_UCS4 *out)
     int64_t i = 0;
     Py_ssize_t k = 0;
     while (i < len) {
-        if (i + 16 <= len) {
-            __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
-            uint32_t mask = (uint32_t)_mm_movemask_epi8(v);
-            if (mask == 0) {
-                _mm256_storeu_si256((__m256i *)(out + k), _mm256_cvtepu8_epi32(v));
-                _mm256_storeu_si256((__m256i *)(out + k + 8), _mm256_cvtepu8_epi32(_mm_srli_si128(v, 8)));
-                i += 16;
-                k += 16;
+        if (p[i] < 0x80u) {
+            if (i + 16 <= len) {
+                __m128i v = _mm_loadu_si128((const __m128i *)(p + i));
+                uint32_t mask = (uint32_t)_mm_movemask_epi8(v);
+                if (mask == 0) {
+                    _mm256_storeu_si256((__m256i *)(out + k), _mm256_cvtepu8_epi32(v));
+                    _mm256_storeu_si256((__m256i *)(out + k + 8), _mm256_cvtepu8_epi32(_mm_srli_si128(v, 8)));
+                    i += 16;
+                    k += 16;
+                    continue;
+                }
+                int tz = __builtin_ctz(mask);
+                if (tz >= 8) {
+                    _mm256_storeu_si256((__m256i *)(out + k), _mm256_cvtepu8_epi32(v));
+                    i += 8;
+                    k += 8;
+                    tz -= 8;
+                }
+                for (int t = 0; t < tz; t++) {
+                    out[k++] = p[i++];
+                }
+            } else {
+                out[k++] = p[i++];
                 continue;
             }
-            int tz = __builtin_ctz(mask);
-            if (tz >= 8) {
-                _mm256_storeu_si256((__m256i *)(out + k), _mm256_cvtepu8_epi32(v));
-                i += 8;
-                k += 8;
-                tz -= 8;
-            }
-            for (int t = 0; t < tz; t++) {
-                out[k++] = p[i++];
-            }
         }
-        uint8_t b0 = p[i];
-        if (HL_LIKELY(b0 < 0x80u)) {
-            out[k++] = b0;
-            i++;
-        } else if ((b0 & 0xE0u) == 0xC0u) {
-            out[k++] = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[i + 1] & 0x3Fu);
-            i += 2;
-        } else if ((b0 & 0xF0u) == 0xE0u) {
-            out[k++] = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(p[i + 1] & 0x3Fu) << 6) | (uint32_t)(p[i + 2] & 0x3Fu);
-            i += 3;
-        } else {
-            out[k++] = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(p[i + 1] & 0x3Fu) << 12)
-                     | ((uint32_t)(p[i + 2] & 0x3Fu) << 6) | (uint32_t)(p[i + 3] & 0x3Fu);
-            i += 4;
+        while (i < len) {
+            uint8_t b0 = p[i];
+            if (b0 < 0x80u) {
+                break;
+            }
+            if ((b0 & 0xF0u) == 0xE0u) {
+                out[k++] = ((uint32_t)(b0 & 0x0Fu) << 12) | ((uint32_t)(p[i + 1] & 0x3Fu) << 6) | (uint32_t)(p[i + 2] & 0x3Fu);
+                i += 3;
+            } else if ((b0 & 0xE0u) == 0xC0u) {
+                out[k++] = ((uint32_t)(b0 & 0x1Fu) << 6) | (uint32_t)(p[i + 1] & 0x3Fu);
+                i += 2;
+            } else {
+                out[k++] = ((uint32_t)(b0 & 0x07u) << 18) | ((uint32_t)(p[i + 1] & 0x3Fu) << 12)
+                         | ((uint32_t)(p[i + 2] & 0x3Fu) << 6) | (uint32_t)(p[i + 3] & 0x3Fu);
+                i += 4;
+            }
         }
     }
 }
@@ -2956,7 +3047,9 @@ hl_refresh_gate_flags(HotloopDispatcherObject *d)
         (d->prepared ? 0 : HL_GATE_UNPREPARED) |
         (d->has_guards ? HL_GATE_HAS_GUARDS : 0) |
         ((d->min_buf_len >= 0 || d->min_list_len >= 0 || d->returns_list_str) ? HL_GATE_HAS_COLL : 0) |
-        (d->can_bind_sig ? 0 : HL_GATE_NO_BIND)
+        (d->can_bind_sig ? 0 : HL_GATE_NO_BIND) |
+        (d->empty_str_arg >= 0 ? HL_GATE_EMPTY_STR : 0) |
+        (d->n_guard_bdicts > 0 ? HL_GATE_GUARD_BDICTS : 0)
     );
     if (d->check_interval_ns >= 0 && d->mod_file != NULL && d->mod_file != Py_None) {
         if (d->check_interval_ns >= 10000000LL && d->tsc_interval > 0) {
@@ -3113,16 +3206,6 @@ hl_vectorcall_empty_str_n_tail(
         d->call_count_native++;
         return Py_NewRef(es);
     }
-    return hl_dispatch_fast_inline(d, args, nargs);
-}
-
-static HL_NOINLINE PyObject *
-hl_dispatch_fast_tail(
-    HotloopDispatcherObject *d,
-    PyObject *const *args,
-    Py_ssize_t nargs
-)
-{
     return hl_dispatch_fast_inline(d, args, nargs);
 }
 
@@ -3313,9 +3396,21 @@ HotloopDispatcher_vectorcall(
         return hl_vectorcall_full_tail(d, args, nargs);
     }
 
-    if (gflags & HL_GATE_HAS_GUARDS) {
-        if (HL_UNLIKELY(!hl_fast_guards_valid(d))) {
+    if (HL_LIKELY(gflags & HL_GATE_HAS_GUARDS)) {
+        /* Alpha.68 C2: fast epoch-first check; guard_bdicts loop skipped unless flag set. */
+        if (HL_UNLIKELY(
+                d->root_epoch != g_root_epoch ||
+                d->validated_epoch != g_guard_epoch ||
+                !d->root_watched ||
+                !d->watchers_armed ||
+                PyInterpreterState_Get() != g_watcher_interp
+            )) {
             return hl_vectorcall_full_tail(d, args, nargs);
+        }
+        if (HL_UNLIKELY(gflags & HL_GATE_GUARD_BDICTS)) {
+            if (HL_UNLIKELY(!hl_fast_guards_valid(d))) {
+                return hl_vectorcall_full_tail(d, args, nargs);
+            }
         }
     } else if (HL_UNLIKELY(!hl_check_root_valid(d))) {
         return hl_invalidate_root_slow(d, args, nargs);
@@ -3328,7 +3423,7 @@ HotloopDispatcher_vectorcall(
         }
     }
 
-    if (d->empty_str_arg >= 0) {
+    if (HL_UNLIKELY(gflags & HL_GATE_EMPTY_STR)) {
         PyObject *es = args[d->empty_str_arg];
         if (HL_LIKELY(Py_TYPE(es) == &PyUnicode_Type) && PyUnicode_GET_LENGTH(es) == 0) {
             if (HL_LIKELY(nargs == 1)) {
@@ -3342,7 +3437,7 @@ HotloopDispatcher_vectorcall(
         }
     }
 
-    return hl_dispatch_fast_tail(d, args, nargs);
+    return hl_dispatch_fast_inline(d, args, nargs);
 }
 
 static PyObject *
@@ -3981,6 +4076,32 @@ static int64_t hl_pydict_get_if(PyObject *d, int64_t k, double *out_val)
     return 1;
 }
 
+static int64_t hl_pydict_get_sf(PyObject *d, const uint8_t *kp, int64_t klen, double *out_val)
+{
+    if (HL_UNLIKELY(klen < 0 || klen > (int64_t)PY_SSIZE_T_MAX)) {
+        return -2;
+    }
+    PyObject *ko = PyUnicode_FromStringAndSize((const char *)kp, (Py_ssize_t)klen);
+    if (HL_UNLIKELY(!ko)) {
+        PyErr_Clear();
+        return -2;
+    }
+    PyObject *v = PyDict_GetItemWithError(d, ko);
+    Py_DECREF(ko);
+    if (v == NULL) {
+        if (HL_UNLIKELY(PyErr_Occurred())) {
+            PyErr_Clear();
+            return -2;
+        }
+        return 0;
+    }
+    if (HL_UNLIKELY(Py_TYPE(v) != &PyFloat_Type)) {
+        return -2;
+    }
+    *out_val = PyFloat_AS_DOUBLE(v);
+    return 1;
+}
+
 static int64_t hl_pydict_contains_i(PyObject *d, int64_t k)
 {
     PyObject *ko = PyLong_FromLongLong((long long)k);
@@ -4092,6 +4213,31 @@ static int64_t hl_pydict_snap_ii(PyObject *d, int64_t *keys_out, int64_t *vals_o
     return idx;
 }
 
+static int64_t hl_pydict_snap_if(PyObject *d, int64_t *keys_out, double *vals_out, int64_t cap)
+{
+    Py_ssize_t sz = PyDict_Size(d);
+    if (HL_UNLIKELY(sz < 0 || (int64_t)sz > cap)) {
+        return -2;
+    }
+    Py_ssize_t pos = 0;
+    PyObject *k = NULL;
+    PyObject *v = NULL;
+    int64_t idx = 0;
+    while (PyDict_Next(d, &pos, &k, &v)) {
+        if (HL_UNLIKELY(idx >= cap)) {
+            return -2;
+        }
+        int64_t kv = 0;
+        if (HL_UNLIKELY(hl_pyds_extract_i64(k, &kv) != 1 || Py_TYPE(v) != &PyFloat_Type)) {
+            return -2;
+        }
+        keys_out[idx] = kv;
+        vals_out[idx] = PyFloat_AS_DOUBLE(v);
+        idx++;
+    }
+    return idx;
+}
+
 static int64_t hl_pyset_snap_i(PyObject *s, int64_t *keys_out, int64_t cap)
 {
     Py_ssize_t sz = PySet_Size(s);
@@ -4128,7 +4274,215 @@ static int64_t hl_pyset_snap_i(PyObject *s, int64_t *keys_out, int64_t cap)
     return idx;
 }
 
-static int64_t g_hl_pyds_table[13];
+static int64_t hl_pydict_snap_sf(
+    PyObject *d,
+    uint8_t *buf_out,
+    int64_t buf_cap,
+    int64_t *offs_out,
+    int64_t *lens_out,
+    double *vals_out,
+    int64_t cap
+)
+{
+    Py_ssize_t sz = PyDict_Size(d);
+    if (HL_UNLIKELY(sz < 0 || (int64_t)sz > cap || buf_cap < 0)) {
+        return -2;
+    }
+    Py_ssize_t pos = 0;
+    PyObject *k = NULL;
+    PyObject *v = NULL;
+    int64_t idx = 0;
+    int64_t byte_pos = 0;
+    while (PyDict_Next(d, &pos, &k, &v)) {
+        if (HL_UNLIKELY(idx >= cap || Py_TYPE(k) != &PyUnicode_Type || Py_TYPE(v) != &PyFloat_Type)) {
+            return -2;
+        }
+        Py_ssize_t klen = 0;
+        const char *kp = PyUnicode_AsUTF8AndSize(k, &klen);
+        if (HL_UNLIKELY(!kp || klen < 0)) {
+            PyErr_Clear();
+            return -2;
+        }
+        if (HL_UNLIKELY((int64_t)klen > buf_cap - byte_pos)) {
+            return -2;
+        }
+        if (buf_out != NULL) {
+            if (klen > 0) {
+                memcpy(buf_out + byte_pos, kp, (size_t)klen);
+            }
+            offs_out[idx] = byte_pos;
+            lens_out[idx] = (int64_t)klen;
+            vals_out[idx] = PyFloat_AS_DOUBLE(v);
+        }
+        byte_pos += (int64_t)klen;
+        idx++;
+    }
+    return (buf_out == NULL) ? byte_pos : idx;
+}
+
+static int64_t hl_pydict_snap_si(
+    PyObject *d,
+    uint8_t *buf_out,
+    int64_t buf_cap,
+    int64_t *offs_out,
+    int64_t *lens_out,
+    int64_t *vals_out,
+    int64_t cap
+)
+{
+    Py_ssize_t sz = PyDict_Size(d);
+    if (HL_UNLIKELY(sz < 0 || (int64_t)sz > cap || buf_cap < 0)) {
+        return -2;
+    }
+    Py_ssize_t pos = 0;
+    PyObject *k = NULL;
+    PyObject *v = NULL;
+    int64_t idx = 0;
+    int64_t byte_pos = 0;
+    while (PyDict_Next(d, &pos, &k, &v)) {
+        if (HL_UNLIKELY(idx >= cap || Py_TYPE(k) != &PyUnicode_Type)) {
+            return -2;
+        }
+        int64_t vv = 0;
+        if (HL_UNLIKELY(hl_pyds_extract_i64(v, &vv) != 1)) {
+            return -2;
+        }
+        Py_ssize_t klen = 0;
+        const char *kp = PyUnicode_AsUTF8AndSize(k, &klen);
+        if (HL_UNLIKELY(!kp || klen < 0)) {
+            PyErr_Clear();
+            return -2;
+        }
+        if (HL_UNLIKELY((int64_t)klen > buf_cap - byte_pos)) {
+            return -2;
+        }
+        if (buf_out != NULL) {
+            if (klen > 0) {
+                memcpy(buf_out + byte_pos, kp, (size_t)klen);
+            }
+            offs_out[idx] = byte_pos;
+            lens_out[idx] = (int64_t)klen;
+            vals_out[idx] = vv;
+        }
+        byte_pos += (int64_t)klen;
+        idx++;
+    }
+    return (buf_out == NULL) ? byte_pos : idx;
+}
+
+static int64_t hl_pydict_next_ii(PyObject *d, Py_ssize_t *pos, int64_t *ok, int64_t *ov)
+{
+    PyObject *k = NULL;
+    PyObject *v = NULL;
+    if (!PyDict_Next(d, pos, &k, &v)) {
+        return 0;
+    }
+    if (HL_UNLIKELY(hl_pyds_extract_i64(k, ok) != 1 || hl_pyds_extract_i64(v, ov) != 1)) {
+        return -2;
+    }
+    return 1;
+}
+
+static int64_t hl_pydict_next_if(PyObject *d, Py_ssize_t *pos, int64_t *ok, double *ov)
+{
+    PyObject *k = NULL;
+    PyObject *v = NULL;
+    if (!PyDict_Next(d, pos, &k, &v)) {
+        return 0;
+    }
+    if (HL_UNLIKELY(hl_pyds_extract_i64(k, ok) != 1 || Py_TYPE(v) != &PyFloat_Type)) {
+        return -2;
+    }
+    *ov = PyFloat_AS_DOUBLE(v);
+    return 1;
+}
+
+static int64_t hl_pydict_next_si(PyObject *d, Py_ssize_t *pos, const uint8_t **okp, int64_t *okl, int64_t *ov)
+{
+    PyObject *k = NULL;
+    PyObject *v = NULL;
+    if (!PyDict_Next(d, pos, &k, &v)) {
+        return 0;
+    }
+    if (HL_UNLIKELY(Py_TYPE(k) != &PyUnicode_Type || hl_pyds_extract_i64(v, ov) != 1)) {
+        return -2;
+    }
+    Py_ssize_t kl = 0;
+    const char *kp = PyUnicode_AsUTF8AndSize(k, &kl);
+    if (HL_UNLIKELY(!kp || kl < 0)) {
+        PyErr_Clear();
+        return -2;
+    }
+    *okp = (const uint8_t *)kp;
+    *okl = (int64_t)kl;
+    return 1;
+}
+
+static int64_t hl_pydict_next_sf(PyObject *d, Py_ssize_t *pos, const uint8_t **okp, int64_t *okl, double *ov)
+{
+    PyObject *k = NULL;
+    PyObject *v = NULL;
+    if (!PyDict_Next(d, pos, &k, &v)) {
+        return 0;
+    }
+    if (HL_UNLIKELY(Py_TYPE(k) != &PyUnicode_Type || Py_TYPE(v) != &PyFloat_Type)) {
+        return -2;
+    }
+    Py_ssize_t kl = 0;
+    const char *kp = PyUnicode_AsUTF8AndSize(k, &kl);
+    if (HL_UNLIKELY(!kp || kl < 0)) {
+        PyErr_Clear();
+        return -2;
+    }
+    *okp = (const uint8_t *)kp;
+    *okl = (int64_t)kl;
+    *ov = PyFloat_AS_DOUBLE(v);
+    return 1;
+}
+
+static int64_t hl_pydict_batch_sum_get_ii(
+    PyObject *d,
+    const int64_t *keys,
+    int64_t n,
+    int64_t stride,
+    int64_t dflt,
+    int64_t *out_sum
+)
+{
+    if (HL_UNLIKELY(!d || Py_TYPE(d) != &PyDict_Type || n < 0)) {
+        return -2;
+    }
+    __int128 acc = 0;
+    for (int64_t i = 0; i < n; i++) {
+        int64_t k = keys[i * stride];
+        PyObject *ko = PyLong_FromLongLong((long long)k);
+        if (HL_UNLIKELY(!ko)) {
+            PyErr_Clear();
+            return -2;
+        }
+        PyObject *v = PyDict_GetItemWithError(d, ko);
+        Py_DECREF(ko);
+        int64_t addv = dflt;
+        if (v == NULL) {
+            if (HL_UNLIKELY(PyErr_Occurred())) {
+                PyErr_Clear();
+                return -2;
+            }
+        } else {
+            if (HL_UNLIKELY(hl_pyds_extract_i64(v, &addv) != 1)) {
+                return -2;
+            }
+        }
+        acc += (__int128)addv;
+        if (HL_UNLIKELY(acc > (__int128)INT64_MAX || acc < (__int128)INT64_MIN)) {
+            return -2;
+        }
+    }
+    *out_sum = (int64_t)acc;
+    return 1;
+}
+
+static int64_t g_hl_pyds_table[22];
 static int g_hl_pyds_inited = 0;
 
 static int64_t hl_pyds_table_ptr(void)
@@ -4147,6 +4501,15 @@ static int64_t hl_pyds_table_ptr(void)
         g_hl_pyds_table[10] = (int64_t)(uintptr_t)&PySet_Type;
         g_hl_pyds_table[11] = (int64_t)(uintptr_t)&hl_pydict_snap_ii;
         g_hl_pyds_table[12] = (int64_t)(uintptr_t)&hl_pyset_snap_i;
+        g_hl_pyds_table[13] = (int64_t)(uintptr_t)&hl_pydict_get_sf;
+        g_hl_pyds_table[14] = (int64_t)(uintptr_t)&hl_pydict_snap_if;
+        g_hl_pyds_table[15] = (int64_t)(uintptr_t)&hl_pydict_snap_sf;
+        g_hl_pyds_table[16] = (int64_t)(uintptr_t)&hl_pydict_snap_si;
+        g_hl_pyds_table[17] = (int64_t)(uintptr_t)&hl_pydict_next_ii;
+        g_hl_pyds_table[18] = (int64_t)(uintptr_t)&hl_pydict_next_if;
+        g_hl_pyds_table[19] = (int64_t)(uintptr_t)&hl_pydict_next_si;
+        g_hl_pyds_table[20] = (int64_t)(uintptr_t)&hl_pydict_next_sf;
+        g_hl_pyds_table[21] = (int64_t)(uintptr_t)&hl_pydict_batch_sum_get_ii;
         g_hl_pyds_inited = 1;
     }
     return (int64_t)(uintptr_t)g_hl_pyds_table;
@@ -4158,10 +4521,635 @@ static PyObject *hl_pyds_table_ptr_py(PyObject *self, PyObject *Py_UNUSED(ignore
     return PyLong_FromLongLong((long long)hl_pyds_table_ptr());
 }
 
+
+/* ============================================================================
+ * Alpha.67 Phase G: Opt-in experimental GIL-released native pthread kernels.
+ * Strict safety contract:
+ *  - ZERO PyObject* access or CPython API calls while GIL is released.
+ *  - Contiguous float64 buffers are copied into owned heap snapshots under GIL
+ *    so concurrent Python mutation cannot race.
+ *  - Byte/ASCII buffers are strictly immutable (PyBytes / compact-ASCII str)
+ *    with strong Py_INCREF held across pthread_join.
+ *  - Deterministic chunk order: left-to-right accumulation per worker, combined
+ *    strictly left-to-right on the main thread (no non-deterministic reduction).
+ *  - Bounded workers in {1, 2, 4}; never called on default single-thread path.
+ * ============================================================================ */
+#if !defined(_WIN32)
+/* Alpha.68 Phase E1: Lazy, bounded, fork-safe persistent worker pool.
+ * - Max 3 background threads (+ calling thread runs chunk 0 = up to 4 workers).
+ * - Single in-flight job slot (no unbounded queue); nested/contended callers run inline.
+ * - Zero PyObject* access off-GIL; mutable buffers snapshotted under GIL.
+ * - pthread_atfork resets pool state cleanly in forked children (no deadlocks/orphans).
+ * - Py_AtExit + fastdispatch_free + par_pool_shutdown ensure deterministic cleanup.
+ */
+#define HL_PAR_MAX_BG 3
+#define HL_PAR_DEF_MIN_SUMSQ 250000
+#define HL_PAR_DEF_MIN_EMA 131072
+#define HL_PAR_DEF_MIN_BCOUNT 262144
+
+typedef void (*_hl_par_job_fn_t)(void *arg);
+
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t work_cv;
+    pthread_cond_t done_cv;
+    pthread_t threads[HL_PAR_MAX_BG];
+    int workers_alive;
+    int stop;
+    int in_flight;
+    int active_bg;
+    int done_bg;
+    unsigned long long gen;
+    _hl_par_job_fn_t cur_fn;
+    void *cur_args[HL_PAR_MAX_BG];
+    int atfork_registered;
+    int atexit_registered;
+    /* Stats */
+    unsigned long long stat_inits;
+    unsigned long long stat_shutdowns;
+    unsigned long long stat_pool_dispatches;
+    unsigned long long stat_percall_dispatches;
+    unsigned long long stat_inline_fallbacks;
+    unsigned long long stat_fork_resets;
+} _hl_par_pool_t;
+
+static _hl_par_pool_t g_hl_pool = {
+    .mu = PTHREAD_MUTEX_INITIALIZER,
+    .work_cv = PTHREAD_COND_INITIALIZER,
+    .done_cv = PTHREAD_COND_INITIALIZER,
+};
+
+static pthread_mutex_t g_hl_pool_dispatch_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void _hl_pool_atfork_prepare(void) {
+    /* Only acquire mutexes if not already mid-fork; wait for idle pool */
+    pthread_mutex_lock(&g_hl_pool_dispatch_mu);
+    pthread_mutex_lock(&g_hl_pool.mu);
+}
+
+static void _hl_pool_atfork_parent(void) {
+    pthread_mutex_unlock(&g_hl_pool.mu);
+    pthread_mutex_unlock(&g_hl_pool_dispatch_mu);
+}
+
+static void _hl_pool_atfork_child(void) {
+    /* Reinitialize synchronization primitives and discard parent thread handles */
+    pthread_mutex_init(&g_hl_pool_dispatch_mu, NULL);
+    pthread_mutex_init(&g_hl_pool.mu, NULL);
+    pthread_cond_init(&g_hl_pool.work_cv, NULL);
+    pthread_cond_init(&g_hl_pool.done_cv, NULL);
+    g_hl_pool.workers_alive = 0;
+    g_hl_pool.stop = 0;
+    g_hl_pool.in_flight = 0;
+    g_hl_pool.active_bg = 0;
+    g_hl_pool.done_bg = 0;
+    g_hl_pool.gen = 0;
+    g_hl_pool.cur_fn = NULL;
+    g_hl_pool.stat_fork_resets++;
+}
+
+static void *_hl_pool_worker_main(void *arg) {
+    int slot = (int)(uintptr_t)arg;
+    unsigned long long seen_gen = 0;
+    for (;;) {
+        pthread_mutex_lock(&g_hl_pool.mu);
+        while (!g_hl_pool.stop && g_hl_pool.gen == seen_gen) {
+            pthread_cond_wait(&g_hl_pool.work_cv, &g_hl_pool.mu);
+        }
+        if (g_hl_pool.stop) {
+            pthread_mutex_unlock(&g_hl_pool.mu);
+            return NULL;
+        }
+        seen_gen = g_hl_pool.gen;
+        _hl_par_job_fn_t fn = g_hl_pool.cur_fn;
+        void *job_arg = (slot < g_hl_pool.active_bg) ? g_hl_pool.cur_args[slot] : NULL;
+        pthread_mutex_unlock(&g_hl_pool.mu);
+
+        if (job_arg != NULL && fn != NULL) {
+            fn(job_arg);
+            pthread_mutex_lock(&g_hl_pool.mu);
+            g_hl_pool.done_bg++;
+            if (g_hl_pool.done_bg >= g_hl_pool.active_bg) {
+                pthread_cond_signal(&g_hl_pool.done_cv);
+            }
+            pthread_mutex_unlock(&g_hl_pool.mu);
+        }
+    }
+}
+
+static void _hl_pool_shutdown_nolock(void) {
+    pthread_mutex_lock(&g_hl_pool.mu);
+    int n = g_hl_pool.workers_alive;
+    if (n == 0) {
+        g_hl_pool.stop = 0;
+        pthread_mutex_unlock(&g_hl_pool.mu);
+        return;
+    }
+    g_hl_pool.stop = 1;
+    pthread_cond_broadcast(&g_hl_pool.work_cv);
+    pthread_mutex_unlock(&g_hl_pool.mu);
+
+    for (int i = 0; i < n; i++) {
+        pthread_join(g_hl_pool.threads[i], NULL);
+    }
+    pthread_mutex_lock(&g_hl_pool.mu);
+    g_hl_pool.workers_alive = 0;
+    g_hl_pool.stop = 0;
+    g_hl_pool.in_flight = 0;
+    g_hl_pool.active_bg = 0;
+    g_hl_pool.done_bg = 0;
+    g_hl_pool.cur_fn = NULL;
+    g_hl_pool.stat_shutdowns++;
+    pthread_mutex_unlock(&g_hl_pool.mu);
+}
+
+static void hl_par_pool_shutdown_c(void) {
+    pthread_mutex_lock(&g_hl_pool_dispatch_mu);
+    _hl_pool_shutdown_nolock();
+    pthread_mutex_unlock(&g_hl_pool_dispatch_mu);
+}
+
+static int _hl_pool_ensure_workers_nolock(int need_bg) {
+    if (need_bg > HL_PAR_MAX_BG) need_bg = HL_PAR_MAX_BG;
+    if (!g_hl_pool.atfork_registered) {
+        if (pthread_atfork(_hl_pool_atfork_prepare, _hl_pool_atfork_parent, _hl_pool_atfork_child) == 0) {
+            g_hl_pool.atfork_registered = 1;
+        }
+    }
+    if (g_hl_pool.workers_alive >= need_bg) {
+        return g_hl_pool.workers_alive;
+    }
+    pthread_mutex_lock(&g_hl_pool.mu);
+    g_hl_pool.stop = 0;
+    pthread_mutex_unlock(&g_hl_pool.mu);
+    int started_any = 0;
+    while (g_hl_pool.workers_alive < need_bg) {
+        int slot = g_hl_pool.workers_alive;
+        if (pthread_create(&g_hl_pool.threads[slot], NULL, _hl_pool_worker_main, (void *)(uintptr_t)slot) != 0) {
+            break;
+        }
+        g_hl_pool.workers_alive++;
+        started_any = 1;
+    }
+    if (started_any) {
+        pthread_mutex_lock(&g_hl_pool.mu);
+        g_hl_pool.stat_inits++;
+        pthread_mutex_unlock(&g_hl_pool.mu);
+    }
+    return g_hl_pool.workers_alive;
+}
+
+typedef struct {
+    _hl_par_job_fn_t fn;
+    void *arg;
+} _hl_percall_arg_t;
+
+static void *_hl_percall_tramp(void *p) {
+    _hl_percall_arg_t *pa = (_hl_percall_arg_t *)p;
+    pa->fn(pa->arg);
+    return NULL;
+}
+
+static void _hl_pool_dispatch_sync(int eff_w, _hl_par_job_fn_t fn, void **task_ptrs, int use_pool) {
+    /* task_ptrs has eff_w entries: [0] runs on caller thread, [1..eff_w-1] run on bg workers. */
+    if (eff_w <= 1) {
+        fn(task_ptrs[0]);
+        return;
+    }
+    if (!use_pool) {
+        pthread_t th[HL_PAR_MAX_BG];
+        _hl_percall_arg_t pargs[HL_PAR_MAX_BG];
+        int spawned = 0;
+        for (int w = 1; w < eff_w; w++) {
+            pargs[w - 1].fn = fn;
+            pargs[w - 1].arg = task_ptrs[w];
+            if (pthread_create(&th[w - 1], NULL, _hl_percall_tramp, &pargs[w - 1]) == 0) {
+                spawned |= (1 << (w - 1));
+            } else {
+                fn(task_ptrs[w]);
+            }
+        }
+        fn(task_ptrs[0]);
+        for (int w = 1; w < eff_w; w++) {
+            if (spawned & (1 << (w - 1))) pthread_join(th[w - 1], NULL);
+        }
+        pthread_mutex_lock(&g_hl_pool.mu);
+        g_hl_pool.stat_percall_dispatches++;
+        pthread_mutex_unlock(&g_hl_pool.mu);
+        return;
+    }
+
+    int need_bg = eff_w - 1;
+    if (pthread_mutex_trylock(&g_hl_pool_dispatch_mu) != 0) {
+        /* Controlled nested parallelism / contention: execute inline, no unbounded queue */
+        for (int w = 0; w < eff_w; w++) fn(task_ptrs[w]);
+        pthread_mutex_lock(&g_hl_pool.mu);
+        g_hl_pool.stat_inline_fallbacks++;
+        pthread_mutex_unlock(&g_hl_pool.mu);
+        return;
+    }
+    int avail_bg = _hl_pool_ensure_workers_nolock(need_bg);
+    if (avail_bg < 1) {
+        for (int w = 0; w < eff_w; w++) fn(task_ptrs[w]);
+        pthread_mutex_lock(&g_hl_pool.mu);
+        g_hl_pool.stat_inline_fallbacks++;
+        pthread_mutex_unlock(&g_hl_pool.mu);
+        pthread_mutex_unlock(&g_hl_pool_dispatch_mu);
+        return;
+    }
+    int run_bg = (need_bg <= avail_bg) ? need_bg : avail_bg;
+    pthread_mutex_lock(&g_hl_pool.mu);
+    g_hl_pool.in_flight = 1;
+    g_hl_pool.cur_fn = fn;
+    g_hl_pool.active_bg = run_bg;
+    g_hl_pool.done_bg = 0;
+    for (int s = 0; s < HL_PAR_MAX_BG; s++) {
+        g_hl_pool.cur_args[s] = (s < run_bg) ? task_ptrs[s + 1] : NULL;
+    }
+    g_hl_pool.gen++;
+    g_hl_pool.stat_pool_dispatches++;
+    pthread_cond_broadcast(&g_hl_pool.work_cv);
+    pthread_mutex_unlock(&g_hl_pool.mu);
+
+    /* Caller executes chunk 0 + any leftover chunks if fewer bg workers started */
+    fn(task_ptrs[0]);
+    for (int w = run_bg + 1; w < eff_w; w++) fn(task_ptrs[w]);
+
+    pthread_mutex_lock(&g_hl_pool.mu);
+    while (g_hl_pool.done_bg < run_bg) {
+        pthread_cond_wait(&g_hl_pool.done_cv, &g_hl_pool.mu);
+    }
+    g_hl_pool.in_flight = 0;
+    g_hl_pool.cur_fn = NULL;
+    for (int s = 0; s < HL_PAR_MAX_BG; s++) g_hl_pool.cur_args[s] = NULL;
+    pthread_mutex_unlock(&g_hl_pool.mu);
+    pthread_mutex_unlock(&g_hl_pool_dispatch_mu);
+}
+
+static void _hl_register_pool_atexit_once(void) {
+    if (!g_hl_pool.atexit_registered) {
+        g_hl_pool.atexit_registered = 1;
+        Py_AtExit(hl_par_pool_shutdown_c);
+    }
+}
+
+static int _hl_parse_par_mode(PyObject *obj, int *out_use_pool) {
+    if (obj == NULL || obj == Py_None) { *out_use_pool = 1; return 1; }
+    if (!PyUnicode_Check(obj)) {
+        PyErr_SetString(PyExc_TypeError, "mode must be 'pool' or 'per_call'");
+        return 0;
+    }
+    if (PyUnicode_CompareWithASCIIString(obj, "pool") == 0) { *out_use_pool = 1; return 1; }
+    if (PyUnicode_CompareWithASCIIString(obj, "per_call") == 0) { *out_use_pool = 0; return 1; }
+    PyErr_SetString(PyExc_ValueError, "mode must be 'pool' or 'per_call'");
+    return 0;
+}
+
+typedef struct {
+    const double *data;
+    Py_ssize_t lo;
+    Py_ssize_t hi;
+    double partial;
+} _hl_par_sumsq_task_t;
+
+static void _hl_par_sumsq_job(void *arg) {
+    _hl_par_sumsq_task_t *t = (_hl_par_sumsq_task_t *)arg;
+    double s = 0.0;
+    const double *d = t->data;
+    for (Py_ssize_t i = t->lo; i < t->hi; i++) {
+        double v = d[i];
+        s += v * v;
+    }
+    t->partial = s;
+}
+
+static PyObject *hl_par_sum_sq_f64(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs < 2 || nargs > 4) {
+        PyErr_SetString(PyExc_TypeError, "par_sum_sq_f64 expects (buffer, workers[, mode[, adaptive]])");
+        return NULL;
+    }
+    long workers = PyLong_AsLong(args[1]);
+    if (workers == -1 && PyErr_Occurred()) return NULL;
+    if (workers != 1 && workers != 2 && workers != 4) {
+        PyErr_SetString(PyExc_ValueError, "workers must be 1, 2, or 4");
+        return NULL;
+    }
+    int use_pool = 1, adaptive = 1;
+    if (nargs >= 3 && !_hl_parse_par_mode(args[2], &use_pool)) return NULL;
+    if (nargs >= 4) { adaptive = PyObject_IsTrue(args[3]); if (adaptive < 0) return NULL; }
+    _hl_register_pool_atexit_once();
+
+    Py_buffer view;
+    if (PyObject_GetBuffer(args[0], &view, PyBUF_CONTIG_RO | PyBUF_FORMAT) != 0) return NULL;
+    if (!view.format || strcmp(view.format, "d") != 0 || view.itemsize != (Py_ssize_t)sizeof(double)) {
+        PyBuffer_Release(&view);
+        PyErr_SetString(PyExc_TypeError, "contiguous float64 buffer required");
+        return NULL;
+    }
+    Py_ssize_t n = view.len / (Py_ssize_t)sizeof(double);
+    if (n <= 0) {
+        PyBuffer_Release(&view);
+        return PyFloat_FromDouble(0.0);
+    }
+    /* Copy into owned immutable snapshot under GIL to prevent concurrent mutation races */
+    double *snap = (double *)malloc((size_t)n * sizeof(double));
+    if (!snap) {
+        PyBuffer_Release(&view);
+        return PyErr_NoMemory();
+    }
+    memcpy(snap, view.buf, (size_t)n * sizeof(double));
+    PyBuffer_Release(&view);
+
+    double total = 0.0;
+    Py_ssize_t min_work = adaptive ? HL_PAR_DEF_MIN_SUMSQ : 4;
+    int eff_w = (n < min_work || workers == 1) ? 1 : (int)workers;
+    if (eff_w == 1) {
+        Py_BEGIN_ALLOW_THREADS
+        for (Py_ssize_t i = 0; i < n; i++) {
+            double v = snap[i];
+            total += v * v;
+        }
+        Py_END_ALLOW_THREADS
+    } else {
+        _hl_par_sumsq_task_t tasks[4];
+        void *ptrs[4];
+        Py_BEGIN_ALLOW_THREADS
+        for (int w = 0; w < eff_w; w++) {
+            tasks[w].data = snap;
+            tasks[w].lo = (n * w) / eff_w;
+            tasks[w].hi = (n * (w + 1)) / eff_w;
+            tasks[w].partial = 0.0;
+            ptrs[w] = &tasks[w];
+        }
+        _hl_pool_dispatch_sync(eff_w, _hl_par_sumsq_job, ptrs, use_pool);
+        for (int w = 0; w < eff_w; w++) total += tasks[w].partial;
+        Py_END_ALLOW_THREADS
+    }
+    free(snap);
+    return PyFloat_FromDouble(total);
+}
+
+typedef struct {
+    const double *data;
+    double *out;
+    Py_ssize_t series_len;
+    Py_ssize_t rlo;
+    Py_ssize_t rhi;
+    double decay;
+} _hl_par_ema_task_t;
+
+static void _hl_par_ema_job(void *arg) {
+    _hl_par_ema_task_t *t = (_hl_par_ema_task_t *)arg;
+    const double weight = 1.0 - t->decay;
+    const Py_ssize_t L = t->series_len;
+    for (Py_ssize_t r = t->rlo; r < t->rhi; r++) {
+        if (L <= 0) { t->out[r] = 0.0; continue; }
+        const double *row = t->data + r * L;
+        double st = row[0];
+        for (Py_ssize_t i = 1; i < L; i++) {
+            st = st * t->decay + row[i] * weight;
+        }
+        t->out[r] = st;
+    }
+}
+
+static PyObject *hl_par_exp_decay_batch_f64(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs < 4 || nargs > 6) {
+        PyErr_SetString(PyExc_TypeError, "par_exp_decay_batch_f64 expects (flat_buf, n_series, decay, workers[, mode[, adaptive]])");
+        return NULL;
+    }
+    Py_ssize_t n_series = PyLong_AsSsize_t(args[1]);
+    if (n_series == -1 && PyErr_Occurred()) return NULL;
+    double decay = PyFloat_AsDouble(args[2]);
+    if (decay == -1.0 && PyErr_Occurred()) return NULL;
+    long workers = PyLong_AsLong(args[3]);
+    if (workers == -1 && PyErr_Occurred()) return NULL;
+    if (workers != 1 && workers != 2 && workers != 4) {
+        PyErr_SetString(PyExc_ValueError, "workers must be 1, 2, or 4");
+        return NULL;
+    }
+    int use_pool = 1, adaptive = 1;
+    if (nargs >= 5 && !_hl_parse_par_mode(args[4], &use_pool)) return NULL;
+    if (nargs >= 6) { adaptive = PyObject_IsTrue(args[5]); if (adaptive < 0) return NULL; }
+    _hl_register_pool_atexit_once();
+
+    Py_buffer view;
+    if (PyObject_GetBuffer(args[0], &view, PyBUF_CONTIG_RO | PyBUF_FORMAT) != 0) return NULL;
+    if (!view.format || strcmp(view.format, "d") != 0 || view.itemsize != (Py_ssize_t)sizeof(double)) {
+        PyBuffer_Release(&view);
+        PyErr_SetString(PyExc_TypeError, "contiguous float64 buffer required");
+        return NULL;
+    }
+    Py_ssize_t total_n = view.len / (Py_ssize_t)sizeof(double);
+    if (n_series <= 0 || (total_n % n_series) != 0) {
+        PyBuffer_Release(&view);
+        PyErr_SetString(PyExc_ValueError, "n_series must be >0 and evenly divide buffer length");
+        return NULL;
+    }
+    Py_ssize_t slen = total_n / n_series;
+    double *snap = (double *)malloc((size_t)total_n * sizeof(double));
+    double *out = (double *)calloc((size_t)n_series, sizeof(double));
+    if (!snap || !out) {
+        free(snap); free(out);
+        PyBuffer_Release(&view);
+        return PyErr_NoMemory();
+    }
+    memcpy(snap, view.buf, (size_t)total_n * sizeof(double));
+    PyBuffer_Release(&view);
+
+    Py_ssize_t min_work = adaptive ? HL_PAR_DEF_MIN_EMA : 2;
+    int eff_w = (total_n < min_work || n_series < 2 || workers == 1) ? 1 : (int)workers;
+    if (eff_w > (int)n_series) eff_w = (int)n_series;
+    _hl_par_ema_task_t tasks[4];
+    void *ptrs[4];
+    Py_BEGIN_ALLOW_THREADS
+    for (int w = 0; w < eff_w; w++) {
+        tasks[w].data = snap;
+        tasks[w].out = out;
+        tasks[w].series_len = slen;
+        tasks[w].rlo = (n_series * w) / eff_w;
+        tasks[w].rhi = (n_series * (w + 1)) / eff_w;
+        tasks[w].decay = decay;
+        ptrs[w] = &tasks[w];
+    }
+    _hl_pool_dispatch_sync(eff_w, _hl_par_ema_job, ptrs, use_pool);
+    Py_END_ALLOW_THREADS
+
+    PyObject *res = PyList_New(n_series);
+    if (!res) { free(snap); free(out); return NULL; }
+    for (Py_ssize_t r = 0; r < n_series; r++) {
+        PyObject *fv = PyFloat_FromDouble(out[r]);
+        if (!fv) { Py_DECREF(res); free(snap); free(out); return NULL; }
+        PyList_SET_ITEM(res, r, fv);
+    }
+    free(snap); free(out);
+    return res;
+}
+
+typedef struct {
+    const unsigned char *const *ptrs;
+    const Py_ssize_t *lens;
+    Py_ssize_t *out;
+    Py_ssize_t dlo;
+    Py_ssize_t dhi;
+    unsigned char thr;
+} _hl_par_bcount_task_t;
+
+static void _hl_par_bcount_job(void *arg) {
+    _hl_par_bcount_task_t *t = (_hl_par_bcount_task_t *)arg;
+    unsigned char thr = t->thr;
+    for (Py_ssize_t d = t->dlo; d < t->dhi; d++) {
+        const unsigned char *bp = t->ptrs[d];
+        Py_ssize_t n = t->lens[d];
+        Py_ssize_t c = 0;
+        for (Py_ssize_t i = 0; i < n; i++) {
+            c += (Py_ssize_t)(bp[i] > thr);
+        }
+        t->out[d] = c;
+    }
+}
+
+static PyObject *hl_par_count_byte_batch(PyObject *self, PyObject *const *args, Py_ssize_t nargs) {
+    (void)self;
+    if (nargs < 3 || nargs > 5) {
+        PyErr_SetString(PyExc_TypeError, "par_count_byte_batch expects (list_of_bytes_or_ascii, thr_byte, workers[, mode[, adaptive]])");
+        return NULL;
+    }
+    if (!PyList_CheckExact(args[0])) {
+        PyErr_SetString(PyExc_TypeError, "exact list required");
+        return NULL;
+    }
+    long thr = PyLong_AsLong(args[1]);
+    if (thr == -1 && PyErr_Occurred()) return NULL;
+    if (thr < 0 || thr > 255) {
+        PyErr_SetString(PyExc_ValueError, "thr_byte must be in [0, 255]");
+        return NULL;
+    }
+    long workers = PyLong_AsLong(args[2]);
+    if (workers == -1 && PyErr_Occurred()) return NULL;
+    if (workers != 1 && workers != 2 && workers != 4) {
+        PyErr_SetString(PyExc_ValueError, "workers must be 1, 2, or 4");
+        return NULL;
+    }
+    int use_pool = 1, adaptive = 1;
+    if (nargs >= 4 && !_hl_parse_par_mode(args[3], &use_pool)) return NULL;
+    if (nargs >= 5) { adaptive = PyObject_IsTrue(args[4]); if (adaptive < 0) return NULL; }
+    _hl_register_pool_atexit_once();
+
+    Py_ssize_t nd = PyList_GET_SIZE(args[0]);
+    if (nd == 0) return PyList_New(0);
+    const unsigned char *stk_ptrs[64];
+    Py_ssize_t stk_lens[64], stk_out[64];
+    PyObject *stk_pins[64];
+    int on_heap = (nd > 64);
+    const unsigned char **ptrs = on_heap ? (const unsigned char **)malloc((size_t)nd * sizeof(void *)) : stk_ptrs;
+    Py_ssize_t *lens = on_heap ? (Py_ssize_t *)malloc((size_t)nd * sizeof(Py_ssize_t)) : stk_lens;
+    Py_ssize_t *out = on_heap ? (Py_ssize_t *)calloc((size_t)nd, sizeof(Py_ssize_t)) : stk_out;
+    PyObject **pins = on_heap ? (PyObject **)malloc((size_t)nd * sizeof(PyObject *)) : stk_pins;
+    if (!ptrs || !lens || !out || !pins) {
+        if (on_heap) { free(ptrs); free(lens); free(out); free(pins); }
+        return PyErr_NoMemory();
+    }
+    if (!on_heap) memset(out, 0, (size_t)nd * sizeof(Py_ssize_t));
+    Py_ssize_t pinned = 0, total_b = 0;
+    for (Py_ssize_t i = 0; i < nd; i++) {
+        PyObject *el = PyList_GET_ITEM(args[0], i);
+        if (PyBytes_CheckExact(el)) {
+            ptrs[i] = (const unsigned char *)PyBytes_AS_STRING(el);
+            lens[i] = PyBytes_GET_SIZE(el);
+        } else if (PyUnicode_CheckExact(el) && PyUnicode_IS_COMPACT_ASCII(el)) {
+            ptrs[i] = (const unsigned char *)PyUnicode_1BYTE_DATA(el);
+            lens[i] = PyUnicode_GET_LENGTH(el);
+        } else {
+            for (Py_ssize_t j = 0; j < pinned; j++) Py_DECREF(pins[j]);
+            if (on_heap) { free(ptrs); free(lens); free(out); free(pins); }
+            PyErr_SetString(PyExc_TypeError, "exact bytes or compact-ASCII str elements required");
+            return NULL;
+        }
+        Py_INCREF(el);
+        pins[pinned++] = el;
+        total_b += lens[i];
+    }
+
+    Py_ssize_t min_b = adaptive ? HL_PAR_DEF_MIN_BCOUNT : 2;
+    int eff_w = (total_b < min_b || nd < 2 || workers == 1) ? 1 : (int)workers;
+    if (eff_w > (int)nd) eff_w = (int)nd;
+    _hl_par_bcount_task_t tasks[4];
+    void *tptrs[4];
+    Py_BEGIN_ALLOW_THREADS
+    for (int w = 0; w < eff_w; w++) {
+        tasks[w].ptrs = ptrs;
+        tasks[w].lens = lens;
+        tasks[w].out = out;
+        tasks[w].dlo = (nd * w) / eff_w;
+        tasks[w].dhi = (nd * (w + 1)) / eff_w;
+        tasks[w].thr = (unsigned char)thr;
+        tptrs[w] = &tasks[w];
+    }
+    _hl_pool_dispatch_sync(eff_w, _hl_par_bcount_job, tptrs, use_pool);
+    Py_END_ALLOW_THREADS
+
+    PyObject *res = PyList_New(nd);
+    if (!res) {
+        for (Py_ssize_t j = 0; j < pinned; j++) Py_DECREF(pins[j]);
+        if (on_heap) { free(ptrs); free(lens); free(out); free(pins); }
+        return NULL;
+    }
+    for (Py_ssize_t i = 0; i < nd; i++) {
+        PyObject *iv = PyLong_FromSsize_t(out[i]);
+        if (!iv) {
+            Py_DECREF(res);
+            for (Py_ssize_t j = 0; j < pinned; j++) Py_DECREF(pins[j]);
+            if (on_heap) { free(ptrs); free(lens); free(out); free(pins); }
+            return NULL;
+        }
+        PyList_SET_ITEM(res, i, iv);
+    }
+    for (Py_ssize_t j = 0; j < pinned; j++) Py_DECREF(pins[j]);
+    if (on_heap) { free(ptrs); free(lens); free(out); free(pins); }
+    return res;
+}
+
+static PyObject *hl_par_pool_shutdown(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+    (void)self;
+    hl_par_pool_shutdown_c();
+    Py_RETURN_NONE;
+}
+
+static PyObject *hl_par_pool_stats(PyObject *self, PyObject *Py_UNUSED(ignored)) {
+    (void)self;
+    pthread_mutex_lock(&g_hl_pool.mu);
+    PyObject *d = Py_BuildValue(
+        "{s:i,s:K,s:K,s:K,s:K,s:K,s:K,s:n,s:n,s:n}",
+        "workers_alive", g_hl_pool.workers_alive,
+        "inits", g_hl_pool.stat_inits,
+        "shutdowns", g_hl_pool.stat_shutdowns,
+        "pool_dispatches", g_hl_pool.stat_pool_dispatches,
+        "per_call_dispatches", g_hl_pool.stat_percall_dispatches,
+        "inline_fallbacks", g_hl_pool.stat_inline_fallbacks,
+        "fork_resets", g_hl_pool.stat_fork_resets,
+        "min_sumsq", (Py_ssize_t)HL_PAR_DEF_MIN_SUMSQ,
+        "min_ema", (Py_ssize_t)HL_PAR_DEF_MIN_EMA,
+        "min_bcount_bytes", (Py_ssize_t)HL_PAR_DEF_MIN_BCOUNT
+    );
+    pthread_mutex_unlock(&g_hl_pool.mu);
+    return d;
+}
+#endif
+
 static PyMethodDef FastDispatchMethods[] = {
     {"create_dispatcher", (PyCFunction)(void (*)(void))create_dispatcher, METH_FASTCALL, NULL},
     {"avx2_status", hl_avx2_status, METH_NOARGS, NULL},
     {"_pyds_table_ptr", hl_pyds_table_ptr_py, METH_NOARGS, NULL},
+#if !defined(_WIN32)
+    {"par_sum_sq_f64", (PyCFunction)(void (*)(void))hl_par_sum_sq_f64, METH_FASTCALL, NULL},
+    {"par_exp_decay_batch_f64", (PyCFunction)(void (*)(void))hl_par_exp_decay_batch_f64, METH_FASTCALL, NULL},
+    {"par_count_byte_batch", (PyCFunction)(void (*)(void))hl_par_count_byte_batch, METH_FASTCALL, NULL},
+    {"par_pool_shutdown", hl_par_pool_shutdown, METH_NOARGS, NULL},
+    {"par_pool_stats", hl_par_pool_stats, METH_NOARGS, NULL},
+#endif
     {NULL, NULL, 0, NULL}
 };
 
@@ -4216,6 +5204,7 @@ fastdispatch_free(void *m)
     Py_CLEAR(g_np_i64_cls);
     Py_CLEAR(g_np_bool_cls);
 #if !defined(_WIN32)
+    hl_par_pool_shutdown_c();
     if (g_hl_mvec_handle != NULL) {
         dlclose(g_hl_mvec_handle);
         g_hl_mvec_handle = NULL;

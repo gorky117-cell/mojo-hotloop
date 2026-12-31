@@ -126,7 +126,7 @@ def main():
             "speedup_vs_regex": speedup_vs_regex,
         }
         
-    out_file = str(_Path(__file__).resolve().parents[2] / "examples/pii_scrubber/bench_results.json")
+    out_file = str(_Path(__file__).resolve().parent / "bench_results.json")
     with open(out_file, "w") as f:
         json.dump(results, f, indent=2)
     print(f"\n[✓] Stage D1 benchmarks saved to {out_file}")

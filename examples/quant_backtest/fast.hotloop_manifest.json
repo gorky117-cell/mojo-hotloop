@@ -3,7 +3,7 @@
   "context": {
     "abi": "bc0bdc185f18f246b122d76d60eceb7ac1137bc2f996e97b38d0f163e29a7de8",
     "compiler_version": "Mojo 1.2.0 (2016d0cd)",
-    "implementation": "c0f24f1241b4b15c0e011d9ef5f663bc45f2223911ca6bfc3e9ce7a8fd3f12ad",
+    "implementation": "c9155b4b61508c6f836acbed5653bc263871c019d193dcda978ea36c64ad1d34",
     "launcher": "mojo",
     "settings": "5c23e166b1f1cd395d037e5b668c60f3e48c181dbe7fbc5a2b9700dc7482c5ab",
     "toolchain": "3a59b45400ee1726e18507644e1429bc246b47625a179f86e44a29f398b074e2"
@@ -11,7 +11,7 @@
   "generated_sha256": "854cadc3b221f56526866c3ebaac14007c47747f0f11bdb1b290ff851a4768d6",
   "module": "fast",
   "schema": 4,
-  "so_sha256": "8e9fe2d8b39bfaa3a7859865b5319f5b536c4c12c59b0d5a1ec69e75e2b93d5d",
+  "so_sha256": "1ab88c81cf61b09b078358ab162e94cd4a217bbcf5103aac9dcc02300c36f74d",
   "source_file": "original.py",
   "source_sha256": "526819d568d413ef3cd34042e60cb89b5ff5a9098679c31a1274c218abf584ba",
   "transpiler_version": "0.3.0-ast"

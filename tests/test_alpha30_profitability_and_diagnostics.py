@@ -98,7 +98,11 @@ def test_alpha30_profitability_routing_and_diagnostics(tmp_path, monkeypatch):
 
         with warnings.catch_warnings(record=True) as wrec:
             warnings.simplefilter("always")
+            # Alpha.63: dict-grouping/hist threshold lowered to min_lst=8 (measured 1.70x at N=180: 10.835 vs 18.471 us).
             assert m.def_sparse_hist(keys, 10) == m.def_sparse_hist._original(keys, 10)
+            assert m.def_sparse_hist._last_backend == "native"
+            keys_small = [f"k_{i % 3}" for i in range(4)]
+            assert m.def_sparse_hist(keys_small, 1) == m.def_sparse_hist._original(keys_small, 1)
             assert m.def_sparse_hist._last_backend == "python_fallback_slower"
             assert m.def_kth_abs(vals, 24) == pytest.approx(m.def_kth_abs._original(vals, 24))
             assert m.def_kth_abs._last_backend == "python_fallback_slower"

@@ -160,7 +160,7 @@ def main():
             "speedup_vs_numba": speedup_vs_numba,
         }
 
-    out_file = str(_Path(__file__).resolve().parents[2] / "examples/ar_spatial/bench_results.json")
+    out_file = str(_Path(__file__).resolve().parent / "bench_results.json")
     with open(out_file, "w") as f:
         json.dump(results, f, indent=2)
     print(f"\n[✓] Stage D7 benchmarks saved to {out_file}")

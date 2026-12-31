@@ -1,4 +1,4 @@
-# Independent Developer Evaluation Kit (`v0.3.0a58`)
+# Independent Developer Evaluation Kit (`v0.3.0a70`)
 
 > If you try Mojo Hotloop on an existing Python function, I would appreciate feedback on installation, correctness, performance, unsupported patterns and where the developer experience can improve.
 
@@ -15,6 +15,9 @@ Independent external developer validation is **not yet complete**. Zero telemetr
    ```bash
    hotloop explain path/to/your_module.py
    python tools/m1_evaluate.py --file path/to/your_module.py --json-out eval_report.json
+   # Or export a local static / opt-in runtime JSON report:
+   hotloop eval path/to/your_module.py --json
+   hotloop eval path/to/your_module.py --run --iters 40 --json   # trusted code only
    ```
 4. **Inspect backend, correctness, warm timing, and fallback:** Compare `fn(...)` vs `fn._original(...)`, check `fn._last_backend`, and call `hotloop.why(fn)`.
 

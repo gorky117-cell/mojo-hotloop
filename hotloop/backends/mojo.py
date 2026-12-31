@@ -217,23 +217,48 @@ class MojoBackend(BaseBackend):
         env: dict,
         context: dict,
     ) -> bool:
+        self.last_build_telemetry = {"used_mojoc": False, "mojoc_prep_ms": 0.0, "mojo_compile_ms": 0.0, "auto_precompiled": False}
         if os.environ.get("HOTLOOP_NO_PRECOMPILE", "").strip().lower() in ("1", "true", "yes"):
             return False
-        if os.environ.get("HOTLOOP_PRECOMPILE", "").strip().lower() not in ("1", "true", "yes"):
-            return False
+        _want_pre = os.environ.get("HOTLOOP_PRECOMPILE", "").strip().lower() in ("1", "true", "yes")
         if getattr(self.compile_mojo, "__func__", None) is not MojoBackend.compile_mojo:
             return False
-        prepared = prepare_mojoc_module(mojo_code.decode("utf-8"))
+        code_str = mojo_code.decode("utf-8")
+        prepared = prepare_mojoc_module(code_str)
         if prepared is None:
             return False
         thin_src, _ = prepared
         try:
+            import time as _t_mj
+            _rt_root = self._runtime_cache_root()
+            _rt_src_sha = hashlib.sha256(build_hotloop_rt_source().encode("utf-8")).hexdigest()
+            _rt_key = _json_hash(self._runtime_cache_context(env, context, _rt_src_sha))
+            _manifest_present = (_rt_root / _rt_key / "manifest.json").is_file()
+            # Alpha.68 Phase D: auto-prepare hotloop_rt.mojoc on substantial multi-function builds
+            # (never during `import hotloop`), while preserving HOTLOOP_NO_PRECOMPILE=1 opt-out.
+            _auto_multi = (
+                not _manifest_present
+                and os.environ.get("HOTLOOP_NO_AUTO_PRECOMPILE", "").strip().lower() not in ("1", "true", "yes")
+                and (len(mojo_code) >= 80000 or code_str.count("\ndef _fc_") >= 4)
+            )
+            if not _want_pre and not _manifest_present and not _auto_multi:
+                return False
+            _t0_p = _t_mj.perf_counter()
             rt_dir = self.ensure_runtime_mojoc(env=env, context=context)
+            _prep_ms = round((_t_mj.perf_counter() - _t0_p) * 1000.0, 2) if not _manifest_present else 0.0
             thin_path = work_dir / f"{mod_name}_rt.mojo"
             thin_path.write_bytes(thin_src.encode("utf-8"))
             cmd = [self.mojo_bin, "build", "-I", str(rt_dir), *BUILD_FLAGS[1:], str(thin_path), "-o", str(built)]
+            _t0_c = _t_mj.perf_counter()
             proc = subprocess.run(cmd, capture_output=True, text=True, env=env)
+            _comp_ms = round((_t_mj.perf_counter() - _t0_c) * 1000.0, 2)
             if proc.returncode == 0 and built.is_file() and built.read_bytes().startswith(b"\x7fELF"):
+                self.last_build_telemetry = {
+                    "used_mojoc": True,
+                    "mojoc_prep_ms": _prep_ms,
+                    "mojo_compile_ms": _comp_ms,
+                    "auto_precompiled": bool(_auto_multi),
+                }
                 return True
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
